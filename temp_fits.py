@@ -22,7 +22,10 @@ Design notes (plan ``2026-11-30-fit-drag-drop-editor``, Task 8, D6-D11):
   resolves a temp fit's slot through the injected ``find_member`` (which
   matches a slot's active fit OR any of its refits) by BOTH anchors,
   ``key.slot_fit_id`` and ``base_fit_id``, so an active swap, a new default
-  or a removed default never orphans a temp fit. The slot is "gone" when
+  or a removed default does not orphan a temp fit copied from ANOTHER refit.
+  A temp fit copied FROM the default (base == key fit) has one anchor: when
+  that refit leaves the slot, its base left too and it expires "slot
+  removed". The slot is "gone" when
   NEITHER anchor resolves, or when they resolve to DIFFERENT slots (no slot
   may claim it then); a provider that RAISES proves nothing and never
   expires anything. Slot matching is copy-safe (identity, or a shared fit
@@ -166,30 +169,29 @@ class TempFitSession:
         ``base_fit.name or base_fit.hull_name``).
 
         ``find_member`` is optional only for tests: HOSTS MUST ALWAYS PASS IT,
-        or a slot whose default moved gets a second live temp fit. Here a
-        raising ``find_member`` propagates (never a silent second temp fit),
-        and a key fit and base fit in DIFFERENT slots raise ``ValueError``.
+        or a slot whose default moved gets a second live temp fit. With it:
+        the base fit must be a fit of a slot of the doctrine (``ValueError``
+        otherwise -- no live orphan), a key fit in a DIFFERENT slot from the
+        base raises ``ValueError``, and the same-slot scan is STRICT: a
+        raising ``find_member`` propagates (never a silent second temp fit).
         A raising ``to_dna`` propagates. Any raise creates nothing."""
         existing = self._fits.get(key)
         if existing is not None and existing.is_live:
             return existing
         if find_member is not None:
-            by_key = find_member(key.doctrine_id, key.slot_fit_id)
-            by_base = (by_key if base_fit.id == key.slot_fit_id
-                       else find_member(key.doctrine_id, base_fit.id))
-            if (by_key is not None and by_base is not None
-                    and not _same_slot(by_key, by_base)):
+            by_base = find_member(key.doctrine_id, base_fit.id)
+            if by_base is None:
+                raise ValueError(
+                    "temporary fit: the base fit is in no slot of the doctrine")
+            by_key = (by_base if base_fit.id == key.slot_fit_id
+                      else find_member(key.doctrine_id, key.slot_fit_id))
+            if by_key is not None and not _same_slot(by_key, by_base):
                 raise ValueError(
                     "temporary fit: key fit and base fit are in different slots")
-            if by_key is not None:
-                anchor, target = key.slot_fit_id, by_key
-            else:
-                anchor, target = base_fit.id, by_base
-            if target is not None:
-                same = self._find_in_slot(key.doctrine_id, anchor, target,
-                                          find_member)
-                if same is not None and same.is_live:
-                    return same
+            same = self._find_in_slot(key.doctrine_id, base_fit.id, by_base,
+                                      find_member, strict=True)
+            if same is not None and same.is_live:
+                return same
         parsed = copy.deepcopy(base_fit.parsed)
         dna = to_dna(parsed)
         temp = TempFit(
@@ -291,9 +293,11 @@ class TempFitSession:
         """The library changed. A temp fit ends "slot removed" when its slot
         is truly gone (neither its key fit nor its base fit resolves to a slot
         of its doctrine -- the doctrine gone included) or when its base fit
-        was deleted. Removing / deleting the slot's DEFAULT refit keeps it, and
-        a rename changes nothing (the name was captured at creation, D7). A
-        raising provider never expires anything."""
+        was deleted. Removing / deleting the slot's DEFAULT refit keeps a temp
+        fit copied from another refit (its base still anchors the slot), but
+        ends one copied FROM that default (base == key fit: its base left the
+        slot). A rename changes nothing (the name was captured at creation,
+        D7). A raising provider never expires anything."""
 
         def removed(temp: TempFit) -> bool:
             state, _member = self._member_of(temp, find_member)
@@ -342,14 +346,15 @@ class TempFitSession:
         self._generation += 1
 
     @staticmethod
-    def _member_of(temp: TempFit, find_member: FindMember):
+    def _member_of(temp: TempFit, find_member: FindMember, *,
+                   strict: bool = False):
         """``(state, member)`` of the slot ``temp`` belongs to, from BOTH
         anchors (``key.slot_fit_id`` and ``base_fit_id``).
 
         ``_UNKNOWN`` when a lookup raised (no conclusion -- never a reason to
-        expire); ``_GONE`` when neither resolves OR they resolve to DIFFERENT
-        slots (the anchors disagree, so no slot may claim the temp fit);
-        otherwise ``_FOUND`` + the member."""
+        expire; ``strict=True`` re-raises instead); ``_GONE`` when neither
+        resolves OR they resolve to DIFFERENT slots (the anchors disagree, so
+        no slot may claim the temp fit); otherwise ``_FOUND`` + the member."""
         anchors = [temp.key.slot_fit_id]
         if temp.base_fit_id != temp.key.slot_fit_id:
             anchors.append(temp.base_fit_id)
@@ -358,6 +363,8 @@ class TempFitSession:
             try:
                 member = find_member(temp.key.doctrine_id, fit_id)
             except Exception:
+                if strict:
+                    raise
                 return _UNKNOWN, None
             if member is not None:
                 found.append(member)
@@ -369,14 +376,16 @@ class TempFitSession:
 
     def _find_in_slot(self, doctrine_id: str, fit_id: str,
                       target: DoctrineMember,
-                      find_member: FindMember) -> TempFit | None:
+                      find_member: FindMember, *,
+                      strict: bool = False) -> TempFit | None:
         """The temp fit (live preferred) whose slot matches ``target`` -- the
-        member ``fit_id`` resolved to -- by the ``_matches`` rule."""
+        member ``fit_id`` resolved to -- by the ``_matches`` rule. ``strict``
+        lets a raising ``find_member`` propagate (``create``'s scan)."""
         hit: TempFit | None = None
         for temp in self._fits.values():
             if temp.key.doctrine_id != doctrine_id:
                 continue
-            state, member = self._member_of(temp, find_member)
+            state, member = self._member_of(temp, find_member, strict=strict)
             if state != _FOUND or not _matches(member, target, fit_id):
                 continue
             if temp.is_live:
