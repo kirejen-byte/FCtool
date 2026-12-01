@@ -15109,12 +15109,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         return seen
 
     def _motd_refit_active(self, dna, doctrine=None):
-        """``(dna, name)`` of the ACTIVE refit for a fit pill's ``dna`` — or None.
+        """``(active dna, "")`` for a fit pill's ``dna`` that follows a refit, or None.
 
         The ``motd_doc.ResolveContext.refit_active`` seam (design 2026-09-12
-        §13): a hand-placed pill for a fit that is one of a slot's REFITS renders
-        as whatever that slot is currently flying, so "update the MOTD with DPS 1
-        swapped to DPS 2" needs no template edit. Returns None for a plain
+        §13): a hand-placed pill for a fit that is one of a slot's REFITS links
+        whatever that slot is currently flying, so "update the MOTD with DPS 1
+        swapped to DPS 2" needs no template edit. The substitute NAME is blank
+        (owner 2026-12-01): the link keeps the pill's own label (e.g. the hull
+        "Machariel"), never the active refit's library name -- that name reaches
+        only the chip tooltip, via :meth:`_motd_refit_active_name`. None for a plain
         member's fit, for an already-ACTIVE refit (nothing to substitute) and
         whenever no doctrine is selected — i.e. today's behaviour everywhere the
         feature is not in use.
@@ -15157,7 +15160,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # leaves the PREVIOUS memo (and key) untouched, so the next call
             # simply tries again.
             try:
-                table = self._motd_build_refit_map(doctrine)
+                names = {}
+                table = self._motd_build_refit_map(doctrine, names)
                 overlay = getattr(self, "_temp_fit_overlay", None)
                 claimed = (overlay(doctrine, table) if overlay is not None
                            else frozenset())
@@ -15166,6 +15170,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 return None
             self._motd_refit_key = key
             self._motd_refit_map = table
+            self._motd_refit_names = names
             self._motd_refit_temp = claimed
         table = getattr(self, "_motd_refit_map", None)
         if not table:
@@ -15180,8 +15185,29 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 hit = table.get(canon)
         return hit
 
-    def _motd_build_refit_map(self, doctrine):
-        """``{canonical refit dna: (active dna, active name)}`` for one doctrine.
+    def _motd_refit_active_name(self, dna, doctrine=None):
+        """``ResolveContext.refit_name``: the ACTIVE refit's library name for a
+        pill :meth:`_motd_refit_active` substitutes, else "".
+
+        Tooltip only ("follows the active refit -> <name>"): the link itself
+        keeps the pill's label, so this is how the FC still sees WHICH refit is
+        flying. Shares the refit memo (built by the call below)."""
+        if self._motd_refit_active(dna, doctrine) is None:
+            return ""
+        names = getattr(self, "_motd_refit_names", None) or {}
+        name = names.get(dna)
+        if name is None:
+            name = names.get(self._canonical_fit_dna(dna), "")
+        return name
+
+    def _motd_build_refit_map(self, doctrine, names=None):
+        """``{canonical refit dna: (active dna, "")}`` for one doctrine.
+
+        The name is deliberately BLANK (owner 2026-12-01) so
+        :func:`motd_doc._refit_substitute` keeps the pill's own label; only the
+        DNA follows the active refit. When a ``names`` dict is passed it is
+        filled with ``{canonical refit dna: active fit's name}`` (the compact
+        label for an unnamed fit) for the chip tooltip.
 
         Only slots WITH refits contribute, and the slot's OWN active fit is
         excluded — an already-active pill must resolve to None so
@@ -15200,8 +15226,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if active is None or not active.dna:
                 continue
             active_dna = self._canonical_fit_dna(active.dna, active.parsed)
-            target = (active_dna,
-                      active.name or self._motd_fit_compact_label(active))
+            target = (active_dna, "")
+            active_name = (active.name or self._motd_fit_compact_label(active)
+                           if names is not None else "")
             for fid in fit_ids:
                 if fid == mem.fit_id:
                     continue
@@ -15212,6 +15239,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 if canon == active_dna:   # identical DNA: substitution is a no-op
                     continue
                 out[canon] = target
+                if names is not None:
+                    names[canon] = active_name
         return out
 
     def _motd_build_resolve_context(self):
@@ -15255,6 +15284,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         def follows_temp(dna):
             return bool(temp_seam(dna, doctrine)) if temp_seam else False
+        name_seam = getattr(self, "_motd_refit_active_name", None)
+
+        def refit_name(dna):
+            return name_seam(dna, doctrine) if name_seam else ""
         return motd_doc.ResolveContext(
             selected_doctrine=doctrine,
             fits_by_tag=fits_by_tag,
@@ -15267,6 +15300,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             legacy_fits=self._motd_loaded_fits,
             refit_active=refit_active,
             follows_temp=follows_temp,
+            refit_name=refit_name,
         )
 
     def _motd_resolve_token_label(self, run):

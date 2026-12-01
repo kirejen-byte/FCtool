@@ -114,8 +114,16 @@ class ResolveContext:
     # WITH refits in the selected doctrine AND the active fit differs; else None.
     # Every fit link in the document is substituted through it, so a saved
     # template's hand-placed pill FOLLOWS the FC's refit swap without the stored
-    # document ever being mutated (templates stay literal on disk).
+    # document ever being mutated (templates stay literal on disk). A BLANK
+    # substitute name keeps the pill's own label (owner 2026-12-01: the app's
+    # wiring always answers blank -- a link keeps its generic label, e.g. the
+    # hull "Machariel", and only the DNA follows the refit).
     refit_active: Callable[[str], "tuple | None"] = lambda dna: None
+    # The ACTIVE refit's library name for a pill ``refit_active`` substitutes,
+    # read ONLY by the chip tooltip ("follows the active refit -> <name>"), so
+    # the FC still sees WHICH refit is flying though the link label does not
+    # say. Blank / raising -> the tooltip names the emitted label instead.
+    refit_name: Callable[[str], str] = lambda dna: ""
     # Temporary fits (plan 2026-11-30, D7): True when ``refit_active`` answers
     # this pill's DNA with a TEMPORARY fit, so the chip tooltip can say so.
     # The emitted link is unchanged (``refit_active`` already carries it): a
@@ -199,6 +207,15 @@ def _refit_substitute(dna: str, name: str, ctx: ResolveContext):
 _ARROW = chr(0x2192)
 
 
+def _refit_name(dna, ctx: ResolveContext) -> str:
+    """``ctx.refit_name(dna)``, total: a raising / non-str answer reads ""."""
+    try:
+        name = ctx.refit_name(dna)
+    except Exception:
+        return ""
+    return name if isinstance(name, str) else ""
+
+
 def _follows_temp(dna, ctx: ResolveContext) -> bool:
     """``ctx.follows_temp(dna)``, total: a raising provider reads False."""
     try:
@@ -255,7 +272,8 @@ def _no_link_warning(what: str, name, why: str) -> str:
 def _fit_markup(dna, name, ctx: ResolveContext):
     """``(markup, warnings)`` for one fit link -- :func:`_finalize_fit` plus the
     no-link report. The warning names the label the MOTD actually shows (the
-    ACTIVE refit's when the pill follows one)."""
+    substitute's name when ``refit_active`` gives one; the app's wiring gives a
+    blank one, so that is the pill's own label)."""
     markup = _finalize_fit(dna, name, ctx)[0]
     if _linked(markup):
         return markup, []
@@ -655,8 +673,11 @@ def token_label(tok: TokenRun, ctx: ResolveContext) -> TokenLabel:
             # ACTIVE refit (§13), so the tooltip must not name a fit the MOTD
             # will not contain. The LABEL stays the saved name (the document did
             # not change), and the delta is unaffected: refits are same-hull by
-            # rule, so the substitute parses to the same ship_type_id.
-            tip = f"follows the active refit → {sub[1]}"
+            # rule, so the substitute parses to the same ship_type_id. The link
+            # keeps the pill's label (blank substitute name), so WHICH refit is
+            # active comes from ``refit_name`` when the wiring supplies it.
+            active = _refit_name(dna, ctx) or sub[1]
+            tip = f"follows the active refit {_ARROW} {active}"
         elif ok:
             tip = f"resolves to fit link: {name}"
         else:
