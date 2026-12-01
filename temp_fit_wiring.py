@@ -52,10 +52,13 @@ Rules
   fit..." for it.
 * Edits are pushed through the shared per-doctrine debouncer
   (``_refit_change_soon``): a burst of edits is ONE auto-push.
-* The USER closing the window of a LIVE, changed temp fit pushes through
-  "Set as fleet MOTD" (``_set_fleet_motd``) whatever the Auto-update box
-  says (owner request 2026-12-01; see :meth:`_temp_fit_window_closed`).
-  Discard, expiry, ``destroy`` and FCTool close never reach it.
+* Two USER actions push through "Set as fleet MOTD" (``_set_fleet_motd``)
+  whatever the Auto-update box says, via ONE helper
+  (:meth:`_temp_fit_user_push`): closing the window of a LIVE, changed temp
+  fit (owner request 2026-12-01; :meth:`_temp_fit_window_closed`) and
+  Discarding a LIVE one from its window or the MOTD menu (owner decision
+  2026-12-01; :meth:`_temp_fit_discard`). Expiry, ``destroy``, a discard of
+  an ENDED fit and FCTool close never reach it.
 * ``dogma_data.load()`` runs only in ``_temp_fit_build_index`` (a worker,
   listed in ``tests/test_no_worker_after.py::WORKER_METHODS``); stats go
   through the existing ``_fit_sim_worker``.
@@ -258,14 +261,35 @@ class TempFitWiringMixin:
             self._temp_fit_discard(temp.key)
 
     def _temp_fit_discard(self, key):
-        """Discard (menu or window): the session forgets it, its window goes,
-        the MOTD follows the library fit again (push allowed)."""
+        """Discard (the window's button or the MOTD menu - both USER
+        actions): the session forgets it, its window goes, the composer
+        re-resolves to the library fit, THEN the fleet MOTD is pushed through
+        :meth:`_temp_fit_user_push` ("Set as fleet MOTD") whatever the
+        Auto-update box says (owner decision 2026-12-01), so the fleet stops
+        linking the discarded fit. No "changed" test: a discard always changes
+        what the MOTD should link (an unchanged markup is still skipped).
+
+        A discarded ENDED temp fit never pushes (Review Focus 1). When the
+        helper did not push, the owed refresh chain runs here once and an
+        ARMED auto-update link sends the change as before - never after a
+        manual push, so one discard is at most one push."""
         session = self._temp_fit_session()
         if session is None:
             return
+        doctrine_id = key.doctrine_id
+        temp = session.get(key)
+        was_live = temp is not None and temp.is_live
         session.discard(key)
         self._temp_fit_close_window(key)
-        self._temp_fit_motd_refresh(key.doctrine_id, push=True)
+        if not was_live:
+            self._temp_fit_motd_refresh(doctrine_id, push=False)
+            return
+        if self._temp_fit_user_push(doctrine_id, "discarded"):
+            return
+        if self._refit_change_cancel(doctrine_id):
+            self._after_refit_change(doctrine_id)
+        else:
+            self._temp_fit_motd_refresh(doctrine_id, push=True)
 
     # -- the window -----------------------------------------------------------------
     def _temp_fit_show(self, temp):
@@ -331,26 +355,13 @@ class TempFitWiringMixin:
 
     def _temp_fit_window_closed(self, key):
         """The USER closed ``key``'s window (``Close`` / the title-bar X; the
-        window hid itself first). Pushes the composer's MOTD exactly as the
-        "Set as fleet MOTD" button does (``_set_fleet_motd``: its status
-        line, its manual-push record, never the Auto-update box), whatever
-        the Auto-update box says - but only when that makes sense:
-
-        * the temp fit is still LIVE (expired / discarded never push from
-          here, Review Focus 1);
-        * its DNA differs from the window's baseline (untouched since the
-          window opened or the last close push: nothing to send);
-        * the composer shows its doctrine (else the composed MOTD does not
-          carry it; debug log);
-        * the FC is the fleet boss with an authenticated character (else a
-          status line - never the button's warning box on a close);
-        * no auto-update PUT is in flight (that loop re-checks on its next
-          tick).
-
-        Then flush to ONE push: cancel the doctrine's pending debounce, run
-        the chain it owed without its autopush (or just re-resolve the
-        composer), and skip when the built markup is what was last pushed.
-        Returns True when the push was handed to ``_set_fleet_motd``."""
+        window hid itself first). Pushes through :meth:`_temp_fit_user_push`
+        - but only while the temp fit is still LIVE (expired / discarded
+        never push from here, Review Focus 1) and its DNA differs from the
+        window's baseline (untouched since the window opened or the last
+        close push: nothing to send). The baseline moves to the pushed DNA
+        once the MOTD is composed. Returns True when the push was handed to
+        ``_set_fleet_motd``."""
         session = self._temp_fit_session()
         temp = session.get(key) if session is not None else None
         if temp is None or not temp.is_live:
@@ -358,7 +369,38 @@ class TempFitWiringMixin:
         baselines = self._temp_fit_close_baselines()
         if baselines.get(key) == temp.dna:
             return False
-        doctrine_id = key.doctrine_id
+
+        def still_live():
+            current = session.get(key)
+            if current is None or not current.is_live:
+                return False
+            baselines[key] = current.dna
+            return True
+        return self._temp_fit_user_push(key.doctrine_id, "edited",
+                                        check=still_live)
+
+    def _temp_fit_user_push(self, doctrine_id, what, *, check=None):
+        """THE push of a USER temp-fit action (window Close, Discard):
+        the composer's MOTD goes out exactly as the "Set as fleet MOTD"
+        button sends it (``_set_fleet_motd``: its status line, its
+        manual-push record, never the Auto-update box), whatever the
+        Auto-update box says - but only when:
+
+        * the composer shows ``doctrine_id`` (else the composed MOTD does not
+          carry it; debug log);
+        * the FC is the fleet boss with an authenticated character (else the
+          status line "Temporary fit <what> - MOTD not pushed (not fleet
+          boss)." - never the button's warning box);
+        * no auto-update PUT is in flight (that loop re-checks on its next
+          tick).
+
+        Then flush to ONE push: cancel the doctrine's pending debounce, run
+        the chain it owed without its autopush (or just re-resolve the
+        composer), compose, ask ``check()`` (the caller's last word; False
+        aborts), and skip when the markup is what was last pushed. System
+        endings (fleet end, disband, library deletes, expiry, shutdown) never
+        reach this (Review Focus 1). Returns True when the push was handed to
+        ``_set_fleet_motd``."""
         selected = None
         if getattr(self, "_motd_doctrine_var", None) is not None:
             try:
@@ -366,8 +408,8 @@ class TempFitWiringMixin:
             except Exception:
                 selected = None
         if selected is None or getattr(selected, "id", None) != doctrine_id:
-            log.debug("[temp-fit] close: the MOTD composer shows another "
-                      "doctrine - not pushed")
+            log.debug("[temp-fit] %s: the MOTD composer shows another "
+                      "doctrine - not pushed", what)
             return False
         auth = None
         if (getattr(self, "_motd_is_boss", False)
@@ -378,30 +420,28 @@ class TempFitWiringMixin:
                 auth = None
         if auth is None or not getattr(auth, "is_authenticated", False):
             self._temp_fit_status(
-                "Temporary fit edited - MOTD not pushed (not fleet boss).")
+                f"Temporary fit {what} - MOTD not pushed (not fleet boss).")
             return False
         if getattr(self, "_motd_autopush_inflight", False):
-            log.debug("[temp-fit] close: an auto-update push is in flight")
+            log.debug("[temp-fit] %s: an auto-update push is in flight", what)
             return False
         if self._refit_change_cancel(doctrine_id):
             self._after_refit_change(doctrine_id, push=False)
         else:
             self._temp_fit_motd_refresh(doctrine_id, push=False)
-        temp = session.get(key)
-        if temp is None or not temp.is_live:
-            return False
         try:
             markup = self._motd_output_markup()[0]
         except Exception:
-            log.exception("[temp-fit] close: composing the MOTD failed")
+            log.exception("[temp-fit] %s: composing the MOTD failed", what)
             return False
-        baselines[key] = temp.dna
+        if check is not None and not check():
+            return False
         if markup == getattr(self, "_motd_last_pushed_markup", None):
             return False
         try:
             self._set_fleet_motd()
         except Exception as exc:
-            log.exception("[temp-fit] close: Set as fleet MOTD failed")
+            log.exception("[temp-fit] %s: Set as fleet MOTD failed", what)
             self._temp_fit_status(f"MOTD not pushed: {exc}", error=True)
             return False
         return True
