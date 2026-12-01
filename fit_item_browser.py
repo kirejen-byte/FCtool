@@ -11,7 +11,10 @@ with :meth:`FitItemBrowser.set_index`; until then the panel says
 What a hit can do:
 
 * double-click it, or press ``Return`` on the selected one ->
-  ``on_add(type_id, quantity)``;
+  ``on_add(type_id, quantity)``.  A double-click adds on the RELEASE of its
+  second press, and only if neither press crossed the drag threshold (Tk pairs
+  two presses within 500 ms / 5 px as a double-click even when one of them was
+  a drag -- a drag must never add);
 * press on it and move past :data:`DRAG_THRESHOLD_PX` -> ONE
   ``controller.begin_external(Pos("new", type_id=..., quantity=...), event)``
   on the :class:`fit_edit_view.DragController` the host passed in; from then on
@@ -31,10 +34,29 @@ cargo-only items -- charges, boosters, deployables -- or they vanish from the
 list while the toggle is on.**  A predicate that raises counts as "does not
 fit" (the index's rule).
 
+**The host must call** :meth:`FitItemBrowser.flush_query` **when the dogma
+table finishes loading** (the CPU / PG / volume columns and the size letters
+fill in only then) **and whenever the inputs of its fits predicate change**
+(the fit was edited, the hull changed): the panel does not watch either.
+``on_add`` is NOT gated on the dogma table -- an add while it is still loading
+reaches the host, which decides what "loading" means.
+
 Quantities: 1 for modules, drones, fighters, subsystems, boosters and
-deployables, 100 for charges; whatever the user types is remembered per
-category for the life of the panel.  The category follows the selected hit,
-or the active pill when a pill is picked.
+deployables, 100 for charges; each category remembers its last valid value for
+the life of the panel.  The category follows the selected hit, or the active
+pill when a pill is picked.  A value TYPED since the last category switch
+survives the next switch (and becomes that category's value too), so "type
+500, double-click a charge" adds 500.  Reading the box: a number above
+1,000,000 counts as 1,000,000; anything else that is not a whole number of at
+least 1 counts as the category's remembered value.
+
+The list is filled in ONE Tcl call (a per-row ``insert`` from Python takes
+~38 s for 3,351 rows while a CPU-bound Python thread holds the GIL -- the
+convoy in ``map/facts.md``), and each row's values are cached per type id for
+the panel's life.  Column widths are measured from the Treeview style's fonts
+when the panel is built, so headings and values fit at any ``tk scaling``;
+Name stretches, and a horizontal scrollbar takes over when the panel is
+narrower than the columns.
 
 Rules this module keeps (``docs/agents/map/facts.md``): Tk thread only; no
 ``grab_set()``; one pending ``after`` for the 150 ms keystroke debounce,
@@ -74,9 +96,12 @@ HINT_TEXT = "Type to search, or pick a category."
 NO_MATCH_TEXT = "No items match."
 
 QTY_MIN, QTY_MAX = 1, 1_000_000
+_QTY_MAX_DIGITS = len(str(QTY_MAX))
 _CHARGE_CATEGORY = 8
 _DEFAULT_QTY = {_CHARGE_CATEGORY: 100}       # every other category: 1
 _MODULE_CATEGORY = 7
+#: Categories whose CPU / PG read "0" (not blank) once the table is loaded.
+_FITTED_CATEGORIES = frozenset({7, 32})
 
 # Dogma attribute ids (SDE dogmaAttributes) for the number columns.
 _ATTR_CPU = 50
@@ -86,18 +111,30 @@ _ATTR_CHARGE_SIZE = 128
 _ATTR_RIG_SIZE = 1547
 _SIZE_LETTER = {1: "S", 2: "M", 3: "L", 4: "XL"}
 
+#: (id, heading, anchor, widest cell texts the column must show whole).
 COLUMNS = (
-    # (id, heading, width, anchor)
-    ("name", "Name", 230, tk.W),
-    ("group", "Group", 140, tk.W),
-    ("slot", "Slot / size", 72, tk.W),
-    ("cpu", "CPU", 52, tk.E),
-    ("pg", "PG", 60, tk.E),
-    ("volume", "m3", 60, tk.E),
+    ("name", "Name", tk.W, ()),
+    ("group", "Group", tk.W, ()),
+    ("slot", "Slot / size", tk.W, ("subsystem", "high XL")),
+    ("cpu", "CPU", tk.E, ("1,234.5",)),
+    ("pg", "PG", tk.E, ("125,000", "12,345.5")),
+    ("volume", "m3", tk.E, ("1,234,567",)),
 )
+#: Base widths (in "0" glyphs of the cell font) of the two text columns.
+#: Name stretches from its base and never shrinks below it.
+NAME_BASE_CHARS = 20
+GROUP_CHARS = 12
+#: Cell text sits 4 px in from each column edge (ttk, measured) + slack.
+_CELL_PAD = 12
+_PILL_COLUMNS = 3
 
 _FONT = ("Consolas", 9)
 _ENTRY_FONT = ("Consolas", 10)
+
+#: Fill the Treeview in ONE Tcl call: ``apply`` over a flat
+#: ``iid values iid values ...`` list (values = a Tcl list per row).
+_FILL_SCRIPT = ("{w rows} {foreach {iid vals} $rows "
+                "{$w insert {} end -id $iid -values $vals}}")
 
 
 def default_quantity(category_id: int) -> int:
@@ -106,15 +143,22 @@ def default_quantity(category_id: int) -> int:
 
 
 def parse_quantity(text) -> int | None:
-    """The Spinbox text as an int, or None when it is not a plain decimal
-    number (empty, letters, a superscript digit, absurdly long).  Not clamped."""
+    """The Spinbox text as a usable quantity: a whole decimal number (commas
+    allowed) of at least 1, capped at 1,000,000 whatever its length.  None
+    for anything else (empty, letters, a sign, a fraction, 0)."""
     s = str(text or "").strip().replace(",", "")
-    if not s or len(s) > 12 or not s.isdecimal():
+    if not s or not s.isdecimal():
         return None
+    digits = s.lstrip("0")
+    if not digits:
+        return None                        # 0, 00, ...
+    if len(digits) > _QTY_MAX_DIGITS:
+        return QTY_MAX                     # never int() an unbounded string
     try:
-        return int(s)
+        value = int(digits)
     except ValueError:
         return None
+    return min(value, QTY_MAX)
 
 
 def clamp_quantity(value: int) -> int:
@@ -136,19 +180,25 @@ def _pill_category(label: str) -> int:
 
 def row_values(hit: Hit, dogma_ready: bool) -> tuple[str, ...]:
     """The Treeview values of one hit.  CPU / PG / volume and the size letter
-    come from the dogma table only while it is loaded; blank otherwise."""
+    come from the dogma table only while it is loaded; blank otherwise.  Once
+    loaded, a module's or subsystem's missing CPU / PG reads ``0``."""
     attrs: dict = {}
+    known = False
     if dogma_ready:
         try:
             if dogma_data.has_type(hit.type_id):
                 attrs = dogma_data.type_attrs(hit.type_id)
+                known = True
         except (dogma_data.DogmaUnavailable, KeyError, ValueError):
-            attrs = {}
+            attrs, known = {}, False
     size = attrs.get(_ATTR_RIG_SIZE) or attrs.get(_ATTR_CHARGE_SIZE)
     letter = _SIZE_LETTER.get(int(size)) if size else None
     slot = " ".join(part for part in (hit.slot, letter) if part)
-    return (hit.name, hit.group_name, slot, _num(attrs.get(_ATTR_CPU)),
-            _num(attrs.get(_ATTR_PG)), _num(attrs.get(_ATTR_VOLUME)))
+    fitted = known and hit.category_id in _FITTED_CATEGORIES
+    cpu = attrs.get(_ATTR_CPU, 0.0 if fitted else None)
+    pg = attrs.get(_ATTR_PG, 0.0 if fitted else None)
+    return (hit.name, hit.group_name, slot, _num(cpu), _num(pg),
+            _num(attrs.get(_ATTR_VOLUME)))
 
 
 class FitItemBrowser:
@@ -173,11 +223,15 @@ class FitItemBrowser:
         self._destroyed = False
         self._hits: list[Hit] = []
         self._iids: dict[int, str] = {}
+        self._row_cache: dict[tuple[int, bool], tuple[str, ...]] = {}
         self.active_pill: str | None = None
         self._qty_memory: dict[int, int] = {}
         self._qty_category = _MODULE_CATEGORY
         self._qty_setting = False
+        self._qty_typed = False     # typed since the last category switch
         self._press = None          # (hit, x_root, y_root, handled) or None
+        self._press_dragged = False  # the current/last press crossed 6 px
+        self._pending_double = None  # hit to add on release (a double-click)
         self._placeholder_active = False
 
         bg = ui_theme.BG_DARK
@@ -187,7 +241,7 @@ class FitItemBrowser:
         self._text_var = tk.StringVar(master=self.frame)
         self.entry = tk.Entry(self.frame, textvariable=self._text_var,
                               font=_ENTRY_FONT, bg=ui_theme.BG_ENTRY,
-                              fg=ui_theme.FG_TEXT,
+                              fg=ui_theme.FG_TEXT, width=1,
                               insertbackground=ui_theme.FG_TEXT,
                               relief=tk.FLAT)
         self.entry.pack(fill=tk.X, padx=4, pady=(4, 2), ipady=2)
@@ -197,17 +251,21 @@ class FitItemBrowser:
         self.entry.bind("<FocusOut>", self._on_focus_out, add="+")
         self.entry.bind("<Return>", lambda _e: self.flush_query(), add="+")
 
-        # -- category pills (one or none) ---------------------------------------------
+        # -- category pills (one or none), a grid so all six stay on screen ------------
         pills = tk.Frame(self.frame, bg=bg)
         pills.pack(fill=tk.X, padx=4, pady=2)
         self.pill_buttons: dict[str, tk.Button] = {}
-        for label in CATEGORY_FILTERS:
+        for i, label in enumerate(CATEGORY_FILTERS):
             btn = tk.Button(pills, text=label, font=_FONT, relief=tk.RIDGE,
-                            bd=1, padx=6, pady=0, cursor="hand2",
+                            bd=1, padx=4, pady=0, cursor="hand2",
                             bg=ui_theme.BG_ENTRY, fg=ui_theme.FG_TEXT,
                             command=lambda k=label: self._toggle_pill(k))
-            btn.pack(side=tk.LEFT, padx=(0, 4))
+            row, col = divmod(i, _PILL_COLUMNS)
+            btn.grid(row=row, column=col, sticky="ew", padx=(0, 3),
+                     pady=(0, 2))
             self.pill_buttons[label] = btn
+        for col in range(_PILL_COLUMNS):
+            pills.grid_columnconfigure(col, weight=1, uniform="pill")
         self._restyle_pills()
 
         # -- options: fits toggle + quantity -------------------------------------------
@@ -235,24 +293,33 @@ class FitItemBrowser:
         self._qty_trace = self.quantity_var.trace_add("write", self._on_qty)
 
         # -- results ---------------------------------------------------------------
+        # width=1: the status line never widens the panel; it wraps instead.
         self._status_label = tk.Label(self.frame, text="", font=_FONT, bg=bg,
-                                      fg=ui_theme.FG_DIM, anchor=tk.W)
+                                      fg=ui_theme.FG_DIM, anchor=tk.W,
+                                      justify=tk.LEFT, width=1)
         self._status_label.pack(side=tk.BOTTOM, fill=tk.X, padx=4,
                                 pady=(0, 2))
+        self._status_label.bind(
+            "<Configure>",
+            lambda e: self._status_label.configure(
+                wraplength=max(40, int(e.width) - 4)), add="+")
         body = tk.Frame(self.frame, bg=bg)
         body.pack(fill=tk.BOTH, expand=True, padx=4, pady=(2, 2))
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
         self.tree = ttk.Treeview(body, columns=[c[0] for c in COLUMNS],
                                  show="headings", selectmode="browse",
                                  style="Dark.Treeview")
-        for cid, heading, width, anchor in COLUMNS:
-            self.tree.heading(cid, text=heading, anchor=anchor)
-            self.tree.column(cid, width=width, anchor=anchor,
-                             stretch=(cid == "name"))
-        scroll = ttk.Scrollbar(body, orient=tk.VERTICAL,
-                               command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.yscroll = ttk.Scrollbar(body, orient=tk.VERTICAL,
+                                     command=self.tree.yview)
+        self.xscroll = ttk.Scrollbar(body, orient=tk.HORIZONTAL,
+                                     command=self.tree.xview)
+        self.tree.configure(yscrollcommand=self.yscroll.set,
+                            xscrollcommand=self.xscroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.yscroll.grid(row=0, column=1, sticky="ns")
+        self.xscroll.grid(row=1, column=0, sticky="ew")
+        self._size_columns()
         for seq, handler in (("<ButtonPress-1>", self._on_press),
                              ("<B1-Motion>", self._on_motion),
                              ("<ButtonRelease-1>", self._on_release),
@@ -271,6 +338,7 @@ class FitItemBrowser:
         """Hand over the built index (from the host's worker, marshalled onto
         the Tk thread); whatever is typed or picked runs at once."""
         self._index = index
+        self._row_cache.clear()
         if not self._destroyed:
             self.flush_query()
 
@@ -280,6 +348,7 @@ class FitItemBrowser:
         whenever the host builds a new layout view."""
         self._controller = controller
         self._press = None
+        self._pending_double = None
         if controller is not None:
             try:
                 controller.register_trash(self.tree)
@@ -287,13 +356,14 @@ class FitItemBrowser:
                 log.exception("fit item browser: register_trash failed")
 
     def flush_query(self) -> None:
-        """Run the query now (cancelling the pending debounce)."""
+        """Run the query now (cancelling the pending debounce).  The host
+        calls this when the dogma table loads or its fits inputs change."""
         self._cancel_query()
         self._run_query()
 
     def quantity(self) -> int:
-        """The quantity to add: the Spinbox text clamped to 1..1,000,000, or
-        the category's remembered value when the text is not a number."""
+        """The quantity to add: the Spinbox number capped at 1,000,000, or the
+        category's remembered value when the text is not a number >= 1."""
         value = parse_quantity(self.quantity_var.get())
         if value is None:
             value = self._qty_memory.get(
@@ -316,6 +386,36 @@ class FitItemBrowser:
             self.frame.destroy()
         except tk.TclError:
             pass
+
+    # -- layout ---------------------------------------------------------------------
+    def _size_columns(self) -> None:
+        """Column widths from the fonts the Treeview really draws with, so the
+        headings and the widest expected values fit at any ``tk scaling``."""
+        tree = self.tree
+        style = ttk.Style(tree)
+        name = str(tree.cget("style") or "Treeview")
+        cell = (style.lookup(name, "font") or style.lookup("Treeview", "font")
+                or "TkDefaultFont")
+        head = (style.lookup(name + ".Heading", "font")
+                or style.lookup("Heading", "font") or "TkHeadingFont")
+
+        def measure(font, text: str) -> int:
+            try:
+                return int(tree.tk.call("font", "measure", font, text))
+            except tk.TclError:
+                return 7 * len(text)
+
+        for cid, heading, anchor, samples in COLUMNS:
+            if cid == "name":
+                width = measure(cell, "0" * NAME_BASE_CHARS)
+            elif cid == "group":
+                width = measure(cell, "0" * GROUP_CHARS)
+            else:
+                width = max([measure(cell, s) for s in samples] or [0])
+            width = max(width, measure(head, heading)) + _CELL_PAD
+            tree.heading(cid, text=heading, anchor=anchor)
+            tree.column(cid, width=width, minwidth=width, anchor=anchor,
+                        stretch=(cid == "name"))
 
     # -- placeholder ----------------------------------------------------------------
     def _show_placeholder(self) -> None:
@@ -396,23 +496,37 @@ class FitItemBrowser:
         self._fill(list(hits))
 
     def _fill(self, hits: list) -> None:
-        """Replace the list with ``hits`` in one pass."""
+        """Replace the list with ``hits``: one Tcl call to delete, one to
+        insert (see the module docstring)."""
         tree = self.tree
+        path = str(tree)
         self._press = None
+        self._pending_double = None
         try:
-            children = tree.get_children()
+            children = tree.tk.call(path, "children", "")
             if children:
-                tree.delete(*children)
+                tree.tk.call(path, "delete", children)
         except tk.TclError:
             return
         self._hits = hits
         self._iids = {}
         ready = dogma_data.is_loaded()
-        insert = tree.insert
+        cache = self._row_cache
+        flat: list = []
         for i, hit in enumerate(hits):
+            key = (hit.type_id, ready)
+            values = cache.get(key)
+            if values is None:
+                values = cache[key] = row_values(hit, ready)
             iid = f"h{i}"
-            insert("", tk.END, iid=iid, values=row_values(hit, ready))
+            flat.append(iid)
+            flat.append(values)
             self._iids.setdefault(hit.type_id, iid)
+        if flat:
+            try:
+                tree.tk.call("apply", _FILL_SCRIPT, path, tuple(flat))
+            except tk.TclError:
+                log.exception("fit item browser: fill failed")
         self._refresh_status()
 
     def _refresh_status(self) -> None:
@@ -463,17 +577,29 @@ class FitItemBrowser:
 
     # -- quantity -------------------------------------------------------------------
     def _on_qty(self, *_args) -> None:
-        """Remember a typed in-range value for the current category."""
+        """A user write (typing, the arrows): remember a valid value for the
+        current category and mark the box as typed."""
         if self._qty_setting:
             return
+        self._qty_typed = True
         value = parse_quantity(self.quantity_var.get())
-        if value is not None and QTY_MIN <= value <= QTY_MAX:
+        if value is not None:
             self._qty_memory[self._qty_category] = value
 
     def _use_quantity_category(self, category_id: int) -> None:
+        """Switch the box to ``category_id``.  A valid value typed since the
+        last switch stays in the box and is remembered for the new category;
+        otherwise the box shows that category's remembered value."""
         if category_id == self._qty_category:
             return
         self._qty_category = category_id
+        typed = self._qty_typed
+        self._qty_typed = False
+        if typed:
+            value = parse_quantity(self.quantity_var.get())
+            if value is not None:
+                self._qty_memory[category_id] = value
+                return
         value = self._qty_memory.get(category_id,
                                      default_quantity(category_id))
         self._qty_setting = True
@@ -513,15 +639,6 @@ class FitItemBrowser:
         except Exception:
             log.exception("fit item browser: on_add failed")
 
-    def _on_double(self, event):
-        self._press = None
-        try:
-            iid = self.tree.identify_row(event.y)
-        except tk.TclError:
-            return None
-        self._add(self._hit_of(iid))
-        return "break"
-
     def _on_return(self, _event=None):
         try:
             iid = self.tree.focus() or (self.tree.selection() or ("",))[0]
@@ -530,17 +647,32 @@ class FitItemBrowser:
         self._add(self._hit_of(iid))
         return "break"
 
-    # -- drag source ------------------------------------------------------------------
-    def _on_press(self, event) -> None:
+    # -- press / double-click / drag ------------------------------------------------------
+    def _begin_press(self, event) -> Hit | None:
         self._press = None
+        self._pending_double = None
+        self._press_dragged = False
         if self._index is None:
-            return
+            return None
         try:
             hit = self._hit_of(self.tree.identify_row(event.y))
         except tk.TclError:
-            return
+            return None
         if hit is not None:
             self._press = (hit, int(event.x_root), int(event.y_root), False)
+        return hit
+
+    def _on_press(self, event) -> None:
+        self._begin_press(event)
+
+    def _on_double(self, event) -> None:
+        """The second press of a Tk double-click.  If the FIRST press was a
+        drag this is just a press; otherwise the add waits for the release and
+        is dropped if this press turns into a drag."""
+        after_drag = self._press_dragged
+        hit = self._begin_press(event)
+        if hit is not None and not after_drag:
+            self._pending_double = hit
 
     def _on_motion(self, event) -> None:
         press = self._press
@@ -551,8 +683,10 @@ class FitItemBrowser:
                       int(event.y_root) - y0) <= DRAG_THRESHOLD_PX:
             return
         # One attempt per press: once handed over (or refused) the controller,
-        # not this panel, owns the rest of the gesture.
+        # not this panel, owns the rest of the gesture -- and it never adds.
         self._press = (hit, x0, y0, True)
+        self._press_dragged = True
+        self._pending_double = None
         controller = self._controller
         if controller is None:
             return
@@ -564,7 +698,10 @@ class FitItemBrowser:
             log.exception("fit item browser: begin_external failed")
 
     def _on_release(self, _event=None) -> None:
+        pending, self._pending_double = self._pending_double, None
         self._press = None
+        if pending is not None and not self._press_dragged:
+            self._add(pending)
 
     # -- lifetime -------------------------------------------------------------------
     def _on_destroy(self, event) -> None:
