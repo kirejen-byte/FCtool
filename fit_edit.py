@@ -112,11 +112,6 @@ EFFECT_HI_POWER = 12
 EFFECT_MED_POWER = 13
 EFFECT_RIG_SLOT = 2663
 EFFECT_SUBSYSTEM = 3772
-#: What a hull effect writes to set ``maxGroupFitted`` on a whole group (the
-#: FAX effect 8029: ``shipID`` / LocationGroupModifier / postAssign 1544 on
-#: group 76 from the hull's attr 793).  The modules carry no value of their own.
-_FUNC_LOCATION_GROUP = "LocationGroupModifier"
-_OP_POST_ASSIGN = 7
 
 #: Slot effect -> rack, in the order :func:`rack_of` tests them.
 _RACK_EFFECTS = ((EFFECT_HI_POWER, "high"), (EFFECT_MED_POWER, "med"),
@@ -474,17 +469,22 @@ def _hull_group_limits(hull_id: int) -> dict:
     """``{group_id: limit}`` the HULL forces on a whole group: every hull
     effect row that postAssigns ``maxGroupFitted`` (1544) to a group of the
     ship location, valued at the hull's own modifying attribute.  Today that is
-    the six force auxiliaries' effect 8029 (one capacitor booster).  A hull
-    value of 0 imposes nothing (the modules' own limit, if any, then holds)."""
+    the six force auxiliaries' effect 8029 (one capacitor booster: the
+    boosters carry no ``maxGroupFitted`` of their own).  The hull's limit
+    REPLACES a module's own one.
+
+    A hull value of 0 imposes nothing -- deliberately: no row of the shipped
+    table has that shape, and EVE / pyfa read a ``maxGroupFitted`` of 0 as "no
+    limit", so the modules' own limit (if any) then holds."""
     forced: dict = {}
     hull = _attrs(hull_id)
     for effect_id in _effects(hull_id):
         definition = dogma_data.effect(effect_id)
         for modifier in (definition.modifiers if definition else ()):
-            if (modifier.domain == "shipID"
-                    and modifier.func == _FUNC_LOCATION_GROUP
+            if (modifier.domain == fit_sim.DOMAIN_SHIP
+                    and modifier.func == fit_sim.FUNC_LOCATION_GROUP
                     and modifier.modified_attr == ATTR_MAX_GROUP_FITTED
-                    and modifier.operation == _OP_POST_ASSIGN
+                    and modifier.operation == fit_sim.OP_POST_ASSIGN
                     and modifier.group_id is not None):
                 limit = int(_attr(hull, modifier.modifying_attr))
                 if limit > 0:
@@ -763,7 +763,7 @@ class MoveResult(NamedTuple):
 def try_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
              name_of: Callable[[int], str | None] | None = None,
              group_name_of: Callable[[int], str | None] | None = None,
-             before: FitBudgets | None = None,
+             previous: MoveResult | None = None,
              ) -> MoveResult:
     """Should this move be allowed?  Applies it (:func:`apply_move`), then
     collects the static rule problems (:func:`static_problems`) followed by the
@@ -772,12 +772,21 @@ def try_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
     Never raises for a bad pair: ``apply_move``'s ``ValueError`` becomes
     ``ok=False`` with its text as the one problem.  ``name_of`` reaches both
     ``apply_move`` and ``static_problems``; ``group_name_of`` reaches
-    ``static_problems`` (it names a ``maxGroupFitted`` group).  ``before`` is
-    ``budgets(parsed)`` when the caller already holds it (the previous move's
-    ``after_budgets``): it is trusted as given and saves one engine
-    evaluation; None computes it.  ``parsed`` is never mutated.
+    ``static_problems`` (it names a ``maxGroupFitted`` group).
+
+    ``previous`` is the :class:`MoveResult` of the move that PRODUCED
+    ``parsed``: its ``after_budgets`` then are ``budgets(parsed)`` and save
+    one engine evaluation.  It is used only when ``previous.ok`` and
+    ``previous.after is parsed`` (identity, not equality) -- any other
+    previous (a refused move, an undo, a reload, another fit) is ignored and
+    the budgets are computed fresh, so a stale result can never feed D3 the
+    wrong "before".  ``parsed`` is never mutated.
     ``dogma_data.DogmaUnavailable`` propagates (the views render inert)."""
-    if before is None:
+    if (previous is not None and previous.ok
+            and previous.after is parsed
+            and previous.after_budgets is not None):
+        before = previous.after_budgets
+    else:
         before = budgets(parsed)
     try:
         after, notes = apply_move(parsed, src, dst, name_of=name_of)

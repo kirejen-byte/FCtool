@@ -105,7 +105,8 @@ golden test proves that over twelve real fits, bare and under a full ``max``
 broadcast, with :data:`_SKILL_GATE_ENABLED` as the only difference.
 
 The gate needs no character-side skill index: the two gated modifier kinds reach
-only ``ship_location`` (ship + modules + charges + drones) and the
+only ``ship_location`` (ship + modules + charges + drones, plus the subsystems
+when ``build_fit(..., subsystems=True)`` built them) and the
 character-OWNED items (drones + charges, a subset of the same list), and neither
 set changes when a skill is dropped.  Skills and implants -- the character
 LOCATION -- are reachable only by modifier kinds the gate always keeps.  What
@@ -681,8 +682,8 @@ def _build_gate_index(prototypes) -> _GateIndex:
 def _gated_prototypes(prototypes, gate: _GateIndex, ship_items, skill_gaps):
     """The prototypes this fit must evaluate, in prototype order.
 
-    ``ship_items`` is the ship location (ship + modules + charges + drones);
-    the character-owned items are a subset of it, so ONE required-skill index
+    ``ship_items`` is the ship location (ship + modules + charges + drones,
+    plus the subsystems when they were built); the character-owned items are a subset of it, so ONE required-skill index
     answers both gate kinds.  A skipped skill's would-be gaps are folded into
     ``skill_gaps`` so the caller's bookkeeping does not depend on the gate.
     """
@@ -775,9 +776,13 @@ def build_fit(parsed: ParsedFit, *, implants: Sequence[int] = (),
     (:attr:`FitState.subsystems`, after the drones; not stack-penalised -- the
     category is neither module nor drone), so a Tech III cruiser's subsystem
     bonuses reach the hull (``cpuOutput`` / ``powerOutput`` / drone bay /
-    bandwidth adds, the core's powergrid %), and the skills its subsystems
-    require pass the skill gate.  Nothing is then recorded as an "unmodeled
-    subsystem".  Off, subsystems are recorded as unmodeled and build nothing
+    bandwidth adds, the core's powergrid %).  The skills that scale those
+    bonuses per level (e.g. effect 3846: a ``shipID`` LocationGroupModifier
+    preMul of the offensive group's attribute by ``skillLevel``) are never
+    dropped by the gate -- it classes every non-required-skill ``shipID``
+    modifier as outward; the subsystems still join the ship location the gate
+    reads, so a required-skill modifier aimed at them would be kept too.
+    Nothing is then recorded as an "unmodeled subsystem".  Off, subsystems are recorded as unmodeled and build nothing
     -- the stats readout's behaviour, byte-identical to before the option
     existed.  The fit editor's budgets are the one caller that turns it on.
 
@@ -986,7 +991,8 @@ def _targets(modifier, source: Item, fit: FitState, scope: _Scope) -> list[Item]
 
     * ``ItemModifier`` -- the domain item itself.
     * ``LocationModifier`` -- everything in the domain's location (ship
-      location = ship + modules + charges + drones; character location =
+      location = ship + modules + charges + drones, plus the subsystems when
+      they were built; character location =
       skills + implants; ``itemID`` / ``otherID`` locations are the one
       resolved item).
     * ``LocationGroupModifier`` -- located items of the named group.
