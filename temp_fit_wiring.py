@@ -67,9 +67,9 @@ Rules
   Auto-update ON: the normal chain WITH push (autopush's rules apply).
   OFF: "Set as fleet MOTD" in its QUIET form (``_set_fleet_motd(quiet=True)``)
   - every refusal or failure is a status line, never a modal dialog. One
-  quiet push at a time: a request while a quiet or auto-update push is out
-  is queued (latest wins; a Close replacing a queued Discard can no longer
-  veto it) and re-run from that push's done (``motd_idle``) - unless the
+  quiet push at a time: a request while a quiet push, an auto-update push or
+  a chat refit push is out is queued (latest wins; a Close replacing a
+  queued Discard of the same doctrine can no longer veto it) and re-run from that push's done (``motd_idle``) - unless the
   fleet poll saw another fleet meanwhile.
   Expiry, ``destroy``, a discard of an ENDED fit and FCTool close never reach
   it.
@@ -582,8 +582,8 @@ class TempFitWiringMixin:
         return None
 
     def _temp_fit_on_motd_idle(self):
-        """A quiet or auto-update MOTD push reported back (fc_gui's ``_done``
-        of either, after its latch cleared): send the queued request, if any,
+        """A quiet, auto-update or chat refit MOTD push reported back (fc_gui's
+        ``_done`` of any, after its latch cleared): send the queued request, if any,
         by re-running :meth:`_temp_fit_user_push` from the top - its gates
         (composer doctrine, Disband running, FC auth), composition and
         ``check`` are re-asked NOW. Still busy (another writer is out):

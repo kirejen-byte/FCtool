@@ -26903,6 +26903,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if motd_builder.estimate_length(markup) >= self._motd_budget():
             return "(MOTD over budget — not pushed)"
 
+        # Another fleet-wide MOTD owner is out: a fleet-chat form push (its
+        # PUT would race this one) or a running Disband Fleet (it is about to
+        # clear the fleet). Refuse rather than write over either.
+        if getattr(getattr(self, "_form_controller", None),
+                   "push_inflight", False):
+            return ("(MOTD not pushed " + chr(0x2014)
+                    + " a fleet-chat form push is in flight)")
+        if getattr(getattr(self, "_disband_flow", None), "busy", False):
+            return ("(MOTD not pushed " + chr(0x2014)
+                    + " Disband Fleet is running)")
+
         fleet_id = self._motd_fleet_id
         self._motd_set_fleet_status("Setting MOTD...", FG_ACCENT)
 
@@ -26965,7 +26976,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             log.exception("[refit] MOTD push worker did not start")
             _release()              # a thread that never started never clears it
             self._motd_set_fleet_status("Failed to set MOTD.", FG_RED)
-            return "(MOTD not pushed - push did not start)"
+            return ("(MOTD not pushed " + chr(0x2014)
+                    + " push did not start)")
         return "MOTD push requested"
 
     def _motd_set_fleet_status(self, text, colour):

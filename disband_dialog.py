@@ -89,8 +89,8 @@ def run(auth, fleet_id, ids, own_id, *, inflight, clock=None, sleep=None,
     re-reads wait on the same ``clock`` / ``sleep``). ``motd_risk`` is True
     when an autopush PUT was still in flight after the run and the disband
     message could not be written back after it (the template may be what the
-    fleet sees). ``inflight`` reads whether an MOTD push (auto-update or a
-    quiet Set) is out (the link is already off, so no NEW autopush starts;
+    fleet sees). ``inflight`` reads whether an MOTD push (auto-update, a
+    quiet Set or a chat refit push) is out (the link is already off, so no NEW autopush starts;
     only one already dispatched can land).
     ``progress(text)``: optional worker-side status lines (see
     ``kick_pods.disband``)."""
@@ -127,8 +127,8 @@ class DisbandFlow:
                          "info" / "error".
     ``disarm_link()``    Tk thread: turn "Auto-update MOTD" off for good;
                          truthy when it was on (live or remembered).
-    ``inflight()``       worker thread: is an MOTD push (auto-update or a
-                         quiet Set) in flight?
+    ``inflight()``       worker thread: is an MOTD push (auto-update, a
+                         quiet Set or a chat refit push) in flight?
     ``on_motd_set(markup)``  Tk thread, after the message was written: move
                          the autopush baseline to it.
     ``log``              logger; counts only, never a name.
