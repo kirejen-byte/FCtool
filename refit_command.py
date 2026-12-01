@@ -190,14 +190,19 @@ class Resolution:
     fit_label: str = ""
     options: tuple[tuple[str, str], ...] = field(default=())
     message: str = ""
+    # ``noop`` only: the already-ACTIVE fit ids the line re-picked. Still not
+    # a swap (``fit_id`` stays None); the host ends those slots' temporary
+    # fits with it (plan 2026-11-30 D10: even a re-pick ends one).
+    repicked: tuple[str, ...] = field(default=())
 
 
 def _error(message) -> Resolution:
     return Resolution(kind="error", message=str(message))
 
 
-def _noop(message) -> Resolution:
-    return Resolution(kind="noop", message=str(message))
+def _noop(message, repicked=()) -> Resolution:
+    return Resolution(kind="noop", message=str(message),
+                      repicked=tuple(str(f) for f in repicked))
 
 
 def slot_refits(member) -> list:
@@ -315,7 +320,7 @@ def _swap_or_noop(member, fit_id, fit, get_fit) -> Resolution:
     hull = _slot_hull(member, get_fit)
     name = _fit_name(fit, fallback=str(fit_id))
     if str(getattr(member, "fit_id", "") or "") == str(fit_id):
-        return _noop(f"{name} is already active")
+        return _noop(f"{name} is already active", (fit_id,))
     return Resolution(kind="swap", fit_id=fit_id, slot_label=hull,
                       fit_label=name, message=f"Refit: {hull} {ARROW} {name}")
 
@@ -408,10 +413,12 @@ def _from_picks(picks, get_fit, *, empty_message) -> Resolution:
     if len(picks) == 1:
         member, fit_id, fit = picks[0]
         return _swap_or_noop(member, fit_id, fit, get_fit)
+    repicked = [p[1] for p in picks
+                if str(getattr(p[0], "fit_id", "") or "") == str(p[1])]
     picks = [p for p in picks
              if str(getattr(p[0], "fit_id", "") or "") != str(p[1])]
     if not picks:
-        return _noop("already at that refit")
+        return _noop("already at that refit", repicked)
     labels = _slot_label_map(picks, get_fit)
     options = tuple(
         (fit_id, _option_label(labels[id(member)], _fit_name(fit)))

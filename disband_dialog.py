@@ -134,11 +134,16 @@ class DisbandFlow:
     ``status(text)``     optional, Tk thread: a transient progress line while
                          the run works ("" clears it; the run can take tens
                          of seconds waiting on ESI's members cache).
+    ``on_done(res)``     optional, Tk thread: once per finished RUN (the slide
+                         was confirmed and the worker returned), before the
+                         result modal; ``res`` is the run's ``DisbandResult``
+                         tuple, or None when the run itself failed. Never
+                         called for a gate / roster / cancel ending.
     """
 
     def __init__(self, parent, auth, fleet_id, is_boss, *, post_ui, notify,
                  disarm_link, inflight, on_motd_set, log, resolve_name=None,
-                 clock=None, sleep=None, status=None):
+                 clock=None, sleep=None, status=None, on_done=None):
         self.parent, self.auth = parent, auth
         self.fleet_id, self.is_boss = fleet_id, bool(is_boss)
         self._post_ui, self._notify = post_ui, notify
@@ -147,6 +152,7 @@ class DisbandFlow:
         self._resolve_name = resolve_name
         self._clock, self._sleep = clock, sleep
         self._status = status
+        self._on_done = on_done
         self._link_off = False
         self.busy = False
 
@@ -255,6 +261,11 @@ class DisbandFlow:
         self._log.info("Disband Fleet: motd=%s risk=%s kicked=%d failed=%d "
                        "skipped=%d left=%d reread=%s link_off=%s", motd, risk,
                        kicked, failed, skipped, left, reread, self._link_off)
+        if self._on_done is not None:
+            try:
+                self._on_done(res)
+            except Exception:
+                self._log.exception("Disband Fleet: on_done failed")
         self._notify(*kick_pods.disband_result_text(
             res, link_off=self._link_off, motd_risk=risk))
 

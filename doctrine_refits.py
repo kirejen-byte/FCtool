@@ -50,6 +50,12 @@ ADD_GLYPH = "+"
 
 MISSING_LABEL = "(missing fit)"
 RESET_LABEL = "Reset refits to defaults"
+# The MOTD host's temporary-fit cascade (plan 2026-11-30, Task 10).
+TEMP_CREATE_LABEL = "Create temporary fit"
+TEMP_EDIT_LABEL = "Edit temporary fit" + chr(0x2026)
+TEMP_DISCARD_LABEL = "Discard temporary fit"
+TEMP_LIVE = "live"
+_MIDDOT = chr(0x00B7)
 
 # Mirrors ``refit_command.MIN_HULL_PREFIX_LEN`` (same reasoning: below this a
 # hull-name word is a coin-flip). Kept as a LOCAL constant rather than an
@@ -90,11 +96,31 @@ class SlotSpec:
 
 
 @dataclass(frozen=True)
+class TempSlotSpec:
+    """One slot under the MOTD host's "Create temporary fit" cascade.
+
+    EVERY slot is listed (a plain member too: a temporary fit needs no
+    refits). ``slot_fit_id`` is the slot's default fit id (``refits[0]``, or
+    ``fit_id`` for a plain member) -- the host re-resolves it, it never keys
+    anything. ``live`` = a live temporary fit holds the slot, so the cascade
+    offers Edit / Discard instead of the fits. ``entries`` is ``(fit_id,
+    label, active)``, default first (the refit numbering of ``SlotSpec``).
+    """
+    label: str
+    slot_fit_id: str
+    live: bool
+    entries: tuple[tuple[str, str, bool], ...]
+
+
+@dataclass(frozen=True)
 class MenuSpec:
     """The whole ``Refits ▾`` menu: the slots WITH refits, plus whether the
-    reset entry does anything (False = every slot already flies its default)."""
+    reset entry does anything (False = every slot already flies its default).
+    ``temp_slots`` is the MOTD host's temporary-fit cascade -- empty unless
+    ``menu_spec`` was given ``temp_state_of`` (the Fleet tab never is)."""
     slots: tuple[SlotSpec, ...]
     reset_enabled: bool
+    temp_slots: tuple[TempSlotSpec, ...] = ()
 
 
 def _refits_of(member) -> list[str]:
@@ -278,7 +304,59 @@ def _slot_hull(member, get_fit) -> str:
             or _fit_label(getattr(member, "fit_id", ""), fit))
 
 
-def menu_spec(doctrine, get_fit) -> MenuSpec:
+def has_slots(doctrine) -> bool:
+    """True when the doctrine has at least one slot -- the MOTD host's
+    ``Refits`` button visibility rule (a temporary fit needs no refits)."""
+    return bool(_members(doctrine))
+
+
+def _slot_labels(members, get_fit) -> list[str]:
+    """The cascade label of each of ``members``: the active fit's hull, plus
+    ``<dot> <first tag>`` (or ``<dot> <active fit name>`` for an untagged slot) when
+    two or more of THESE members share a hull."""
+    hulls = [_slot_hull(m, get_fit) for m in members]
+    clashing = {h for h in hulls if hulls.count(h) > 1}
+    labels = []
+    for member, hull in zip(members, hulls):
+        label = hull
+        if hull in clashing:
+            active_id = str(getattr(member, "fit_id", "") or "")
+            tags = [t for t in (getattr(member, "tags", None) or []) if _text(t)]
+            suffix = _text(tags[0]) if tags else _fit_label(
+                active_id, _get(get_fit, active_id))
+            label = f"{hull} {_MIDDOT} {suffix}"
+        labels.append(label)
+    return labels
+
+
+def _temp_slots(doctrine, get_fit, temp_state_of) -> tuple[TempSlotSpec, ...]:
+    """The temporary-fit cascade: every slot with a fit, in member order.
+    ``temp_state_of(member)`` answers ``TEMP_LIVE`` for a slot a live
+    temporary fit holds; anything else (a raise included) means "none"."""
+    members = [m for m in _members(doctrine)
+               if str(getattr(m, "fit_id", "") or "")]
+    out = []
+    for member, label in zip(members, _slot_labels(members, get_fit)):
+        active_id = str(getattr(member, "fit_id", "") or "")
+        refits = _refits_of(member)
+        if refits:
+            entries = tuple(
+                (fit_id, f"{index}  {_fit_label(fit_id, _get(get_fit, fit_id))}",
+                 fit_id == active_id)
+                for index, fit_id in enumerate(refits, start=1))
+        else:
+            entries = ((active_id,
+                        _fit_label(active_id, _get(get_fit, active_id)), True),)
+        try:
+            live = temp_state_of(member) == TEMP_LIVE
+        except Exception:
+            live = False
+        out.append(TempSlotSpec(label=label, slot_fit_id=entries[0][0],
+                                live=live, entries=entries))
+    return tuple(out)
+
+
+def menu_spec(doctrine, get_fit, *, temp_state_of=None) -> MenuSpec:
     """The ``Refits ▾`` menu model: one ``SlotSpec`` per slot WITH refits, in
     member order.
 
@@ -292,14 +370,15 @@ def menu_spec(doctrine, get_fit) -> MenuSpec:
     (``"1  Muninn Arty"``) — the same number the chip strip shows and
     ``refit_command`` resolves for ``refit <slot> N`` — so ``build_refit_menu``
     only has to prepend the active/inactive glyph.
+
+    ``temp_state_of`` (MOTD host only) adds the temporary-fit cascade
+    (``temp_slots``); without it the spec is exactly the Fleet tab's.
     """
     slots = [m for m in _members(doctrine) if _refits_of(m)]
-    hulls = [_slot_hull(m, get_fit) for m in slots]
-    clashing = {h for h in hulls if hulls.count(h) > 1}
 
     specs = []
     reset_enabled = False
-    for member, hull in zip(slots, hulls):
+    for member, label in zip(slots, _slot_labels(slots, get_fit)):
         refits = _refits_of(member)
         active_id = str(getattr(member, "fit_id", "") or "")
         if active_id != refits[0]:
@@ -309,14 +388,11 @@ def menu_spec(doctrine, get_fit) -> MenuSpec:
              fit_id == active_id)
             for index, fit_id in enumerate(refits, start=1)
         )
-        label = hull
-        if hull in clashing:
-            tags = [t for t in (getattr(member, "tags", None) or []) if _text(t)]
-            suffix = _text(tags[0]) if tags else _fit_label(
-                active_id, _get(get_fit, active_id))
-            label = f"{hull} · {suffix}"
         specs.append(SlotSpec(label=label, entries=entries))
-    return MenuSpec(slots=tuple(specs), reset_enabled=reset_enabled)
+    temp = (_temp_slots(doctrine, get_fit, temp_state_of)
+            if temp_state_of is not None else ())
+    return MenuSpec(slots=tuple(specs), reset_enabled=reset_enabled,
+                    temp_slots=temp)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -643,8 +719,41 @@ def _make_menu(parent) -> tk.Menu:
                    activebackground=FG_ACCENT, activeforeground=BG_DARK)
 
 
+def _add_temp_cascade(menu, spec, on_temp_create, on_temp_open,
+                      on_temp_discard) -> None:
+    """The MOTD host's "Create temporary fit" cascade: one submenu per slot.
+    A slot without a live temporary fit lists its fits (default first, the
+    active one accented, like the refit cascades) and a pick calls
+    ``on_temp_create(slot_fit_id, fit_id)``; a slot WITH one offers
+    "Edit temporary fit..." (``on_temp_open(slot_fit_id)``) and "Discard
+    temporary fit" (``on_temp_discard(slot_fit_id)``) instead."""
+    cascade = _make_menu(menu)
+    for slot in spec.temp_slots:
+        sub = _make_menu(cascade)
+        if slot.live:
+            sub.add_command(
+                label=TEMP_EDIT_LABEL,
+                command=lambda s=slot.slot_fit_id: _call(on_temp_open, s))
+            sub.add_command(
+                label=TEMP_DISCARD_LABEL,
+                command=lambda s=slot.slot_fit_id: _call(on_temp_discard, s))
+        else:
+            for fit_id, label, active in slot.entries:
+                glyph = ACTIVE_GLYPH if active else INACTIVE_GLYPH
+                sub.add_command(
+                    label=f"{glyph} {label}",
+                    foreground=FG_ACCENT if active else FG_TEXT,
+                    command=lambda s=slot.slot_fit_id, f=fit_id: _call(
+                        on_temp_create, s, f))
+        cascade.add_cascade(label=slot.label, menu=sub)
+    if menu.index("end") is not None:
+        menu.add_separator()
+    menu.add_cascade(label=TEMP_CREATE_LABEL, menu=cascade)
+
+
 def build_refit_menu(parent, spec: MenuSpec, *, on_pick=None,
-                     on_reset=None) -> tk.Menu:
+                     on_reset=None, on_temp_create=None, on_temp_open=None,
+                     on_temp_discard=None) -> tk.Menu:
     """Build (do NOT post) the ``Refits ▾`` menu for ``spec``.
 
     One cascade per slot, each entry prefixed by the active/inactive glyph.
@@ -656,6 +765,10 @@ def build_refit_menu(parent, spec: MenuSpec, *, on_pick=None,
     returns False and never saves — so nothing is protected by disabling it.
     Then the reset row, disabled when nothing is off its default. Returned for
     the caller to post and for tests to inspect without entering Tk's menu loop.
+
+    The temporary-fit cascade (``spec.temp_slots``) is drawn only when the
+    host passes ``on_temp_create``: the Fleet tab passes none of the three
+    ``on_temp_*`` callbacks, so its menu is unchanged.
     """
     menu = _make_menu(parent)
     for slot in getattr(spec, "slots", ()) or ():
@@ -667,6 +780,9 @@ def build_refit_menu(parent, spec: MenuSpec, *, on_pick=None,
                 foreground=FG_ACCENT if active else FG_TEXT,
                 command=lambda f=fit_id: _call(on_pick, f))
         menu.add_cascade(label=slot.label, menu=sub)
+    if on_temp_create is not None and getattr(spec, "temp_slots", ()):
+        _add_temp_cascade(menu, spec, on_temp_create, on_temp_open,
+                          on_temp_discard)
     if menu.index("end") is not None:
         menu.add_separator()
     menu.add_command(

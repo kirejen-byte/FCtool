@@ -139,6 +139,10 @@ import fit_sim_panel
 # FitEditWiringMixin (a base of FCToolGUI) persists; fit_edit is the engine.
 import fit_edit
 import fit_edit_wiring
+# Temporary doctrine fits (MOTD Refits menu): TempFitWiringMixin (a base of
+# FCToolGUI) wires the PURE temp_fits session to the menu, MOTD and expiry.
+import temp_fits
+import temp_fit_wiring
 import fleet_stats
 import pyfa_import
 import motd_builder
@@ -1420,7 +1424,8 @@ _MOTD_NO_INFO = object()   # "fleet could not be re-resolved" marker (set-MOTD p
 
 
 class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
-               fit_edit_wiring.FitEditWiringMixin):
+               fit_edit_wiring.FitEditWiringMixin,
+               temp_fit_wiring.TempFitWiringMixin):
     def __init__(self):
         _apply_dpi_awareness(_read_overlay_dpi_pref())
         self.root = tk.Tk()
@@ -1622,6 +1627,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._fit_edit_fit_id = None
         self._fit_edit_loading = False
         self._refit_change_after = {}
+        # Temporary doctrine fits, memory only (temp_fit_wiring documents each).
+        self._temp_fits = temp_fits.TempFitSession()
+        self._temp_fit_windows = {}
+        self._temp_fit_index = None
+        self._temp_fit_index_loading = False
         # Per-section ship-type expand state, keyed by id(content_frame) -> set of
         # open type_ids. Lets _populate_role_section preserve user expansions
         # across its frequent destroy/recreate rebuilds (every fleet poll and
@@ -13178,6 +13188,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if doctrine is None:
                 return False
             doctrine_id = doctrine.id
+        # D10: any pick ends the slot's temporary fit, even a no-change re-pick.
+        temp_fit_wiring.notify(self, "pick", doctrine_id, fit_id)
         mem = self.fittings.find_member(doctrine_id, fit_id)
         already = mem is not None and getattr(mem, "fit_id", None) == fit_id
         ok = self.fittings.set_active_refit(doctrine_id, fit_id)
@@ -13196,6 +13208,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if doctrine is None:
                 return 0
             doctrine_id = doctrine.id
+        temp_fit_wiring.notify(self, "reset", doctrine_id)    # D10, every slot
         changed = self.fittings.reset_refits(doctrine_id)
         if changed:
             self.fittings.save()
@@ -13243,6 +13256,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         the Fittings tab before first open) refreshes what exists and skips the
         rest instead of raising into a store mutation that already committed.
         """
+        # A removed slot / deleted base fit ends its temporary fit (no push).
+        temp_fit_wiring.notify(self, "library_change")
         # (a) Doctrines detail pane.
         if getattr(self, "_doctrine_selected_id", None) == doctrine_id:
             pane = getattr(self, "_doctrine_detail", None)
@@ -13295,8 +13310,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         the MOTD sub-tab before its first open), the doctrine resolvers read Tk
         vars that may not exist yet, and this runs at the TAIL of a chain whose
         earlier steps already committed a store mutation."""
-        for attr, resolve in (("_fleet_refits_btn", self._active_fleet_doctrine),
-                              ("_motd_refits_btn", self._motd_selected_doctrine)):
+        # The MOTD host also offers "Create temporary fit", so it shows for any
+        # doctrine with a slot; the Fleet tab keeps the has-refits rule.
+        for attr, resolve, visible in (
+                ("_fleet_refits_btn", self._active_fleet_doctrine,
+                 doctrine_refits.has_refits),
+                ("_motd_refits_btn", self._motd_selected_doctrine,
+                 doctrine_refits.has_slots)):
             button = getattr(self, attr, None)
             if button is None:
                 continue
@@ -13305,7 +13325,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             except Exception:
                 doctrine = None
             try:
-                if doctrine_refits.has_refits(doctrine):
+                if visible(doctrine):
                     # Re-packing an already-packed slave would be harmless but
                     # pointless; the check also keeps the row's widget order
                     # obviously stable.
@@ -13316,7 +13336,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             except tk.TclError:
                 pass
 
-    def _build_refits_menu(self, doctrine):
+    def _build_refits_menu(self, doctrine, temp=False):
         """Mint the ``Refits ▾`` menu for ``doctrine`` — the ONE factory both
         hosts use, so the Fleet tab and the MOTD tab can never offer different
         menus for the same doctrine.
@@ -13324,14 +13344,20 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         The doctrine id is bound HERE rather than left to ``_refits_swap``'s
         "the doctrine the fleet is flying" default: the MOTD host can legally
         point at a different doctrine than the Fleet tab, and a menu posted
-        from it must act on the doctrine it was built from."""
+        from it must act on the doctrine it was built from.
+
+        ``temp`` (the MOTD host) adds the "Create temporary fit" cascade."""
+        hooks = getattr(self, "_temp_fit_menu_hooks", None)
+        hooks = dict(hooks(doctrine)) if temp and hooks is not None else {}
+        state_of = hooks.pop("temp_state_of", None)
         return doctrine_refits.build_refit_menu(
             self.root,
-            doctrine_refits.menu_spec(doctrine, self.fittings.get_fit),
+            doctrine_refits.menu_spec(doctrine, self.fittings.get_fit,
+                                      temp_state_of=state_of),
             on_pick=lambda fit_id: self._refits_swap(fit_id, doctrine.id),
-            on_reset=lambda: self._refits_reset(doctrine.id))
+            on_reset=lambda: self._refits_reset(doctrine.id), **hooks)
 
-    def _post_refits_menu(self, doctrine, button):
+    def _post_refits_menu(self, doctrine, button, temp=False):
         """Build a FRESH menu and post it under ``button``.
 
         Minted per post (the active-refit glyphs and the reset entry's enabled
@@ -13339,8 +13365,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         which owns the ``<Unmap>`` teardown — the intel-menu leak pattern."""
         if doctrine is None or button is None:
             return
-        doctrine_refits.post_menu_under(self._build_refits_menu(doctrine),
-                                        button)
+        doctrine_refits.post_menu_under(
+            self._build_refits_menu(doctrine, temp=temp), button)
 
     def _post_fleet_refits_menu(self):
         """Fleet tab: resolve the doctrine AT POST TIME (the combo may have
@@ -13351,7 +13377,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _post_motd_refits_menu(self):
         """MOTD sub-tab: the COMPOSER's doctrine, not the fleet's."""
         self._post_refits_menu(self._motd_selected_doctrine(),
-                               getattr(self, "_motd_refits_btn", None))
+                               getattr(self, "_motd_refits_btn", None),
+                               temp=True)
 
     def _build_member_seed_target_row(self, parent, doctrine, mem):
         """Compact per-fit seed-target editor for one doctrine member row.
@@ -13631,6 +13658,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         self.fittings.delete_doctrine(doctrine_id)
         self.fittings.save()
+        temp_fit_wiring.notify(self, "library_change")
         if getattr(self, "_ping_store", None) is not None:  # its ping entry goes too
             self._ping_doctrine_changed("drop_doctrine", doctrine_id)
         if self._doctrine_selected_id == doctrine_id:
@@ -14004,6 +14032,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 return
         self.fittings.remove_fit_from_doctrine(doctrine_id, fit_id)
         self.fittings.save()
+        temp_fit_wiring.notify(self, "library_change")
         self._refresh_doctrine_list()
         self._refresh_fit_list(self._fit_search_var.get())
         self._show_doctrine_detail(doctrine_id)
@@ -15098,7 +15127,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             rev = self.fittings.revision()
         except Exception:
             rev = None
-        key = (getattr(doctrine, "id", None), rev)
+        # Temporary fits are the map's SECOND input (they win, the active
+        # pill included), so the memo also keys on the session generation.
+        temps = getattr(self, "_temp_fits", None)
+        key = (getattr(doctrine, "id", None), rev,
+               getattr(temps, "generation", None))
         if getattr(self, "_motd_refit_key", None) != key:
             # Build into a LOCAL first and publish key+map together: assigning
             # the key up front would, on a raising build, leave a key claiming a
@@ -15108,11 +15141,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # simply tries again.
             try:
                 table = self._motd_build_refit_map(doctrine)
+                overlay = getattr(self, "_temp_fit_overlay", None)
+                claimed = (overlay(doctrine, table) if overlay is not None
+                           else frozenset())
             except Exception:
                 log.exception("[motd] refit map build failed")
                 return None
             self._motd_refit_key = key
             self._motd_refit_map = table
+            self._motd_refit_temp = claimed
         table = getattr(self, "_motd_refit_map", None)
         if not table:
             return None
@@ -15197,6 +15234,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         else:
             def refit_active(dna):
                 return refit_seam(dna, doctrine)
+        temp_seam = getattr(self, "_motd_follows_temp", None)
+
+        def follows_temp(dna):
+            return bool(temp_seam(dna, doctrine)) if temp_seam else False
         return motd_doc.ResolveContext(
             selected_doctrine=doctrine,
             fits_by_tag=fits_by_tag,
@@ -15208,6 +15249,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             fc_selected=fc_selected,
             legacy_fits=self._motd_loaded_fits,
             refit_active=refit_active,
+            follows_temp=follows_temp,
         )
 
     def _motd_resolve_token_label(self, run):
@@ -18709,7 +18751,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                   fit_sim_panel.ammo_choice(label, ammo_types)),
             daemon=True).start()
 
-    def _fit_sim_worker(self, gen, parsed, tier, disciplines, ammo):
+    def _fit_sim_worker(self, gen, parsed, tier, disciplines, ammo,
+                        reply=None):
         """Simulate ONE fit. WORKER THREAD.
 
         ``dogma_data.load()`` lives here and nowhere else on this path (the
@@ -18729,6 +18772,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except Exception:
             log.debug("[fit-sim] simulate failed", exc_info=True)
             stats, reason = None, "simulation failed"
+        if reply is not None:       # a temporary-fit window's StatsRequest
+            self._post_ui(reply, stats, reason)
+            return
         self._post_ui(self._fit_sim_apply, gen, stats, reason)
 
     def _fit_sim_apply(self, gen, stats, reason):
@@ -18909,6 +18955,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         self.fittings.delete_fit(fit_id)   # cascades doctrine membership
         self.fittings.save()
+        temp_fit_wiring.notify(self, "library_change")
         if self._fit_selected_id == fit_id:
             self._fit_selected_id = None
         self._refresh_fit_list(self._fit_search_var.get())
@@ -18956,6 +19003,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 "This also removes them from any doctrine.", parent=getattr(self, "root", None)):
             return
         self.fittings.delete_fits([fid for fid, _ in fits])  # N cascades + ONE save
+        temp_fit_wiring.notify(self, "library_change")
         self._fit_selected_id = None
         self._refresh_fit_list(self._fit_search_var.get())
         self._show_fit_detail(None)
@@ -26499,6 +26547,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except Exception:
             log.exception("[refit] resolving a chat command failed")
             return
+        if getattr(resolution, "kind", "") == "noop":
+            # Never reaches _refits_swap/_refits_reset, yet D10 ends the slot's
+            # (or, for a reset, the doctrine's) temporary fit.
+            temp_fit_wiring.notify(self, "chat_noop",
+                                   getattr(doctrine, "id", None), cmd,
+                                   resolution)
         self._refit_apply_resolution(
             resolution, client_rect, getattr(doctrine, "id", None),
             str(getattr(doctrine, "name", "") or ""))
@@ -36256,6 +36310,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # the HUD relevance gate.
                     self._last_polled_fleet_id = fleet_id if info else None
                     self._last_polled_fleet_is_boss = polled_is_boss
+                    # A definite answer only: temporary fits end with the fleet.
+                    self._post_ui(temp_fit_wiring.notify, self,
+                                  "fleet_answer", fleet_id if info else None)
                     if polled_is_boss:
                         members, m_status = self.esi_auth.get_fleet_members_ex(
                             fleet_id=fleet_id)
@@ -37158,6 +37215,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             disarm_link=self._motd_disarm_link,
             inflight=lambda: getattr(self, "_motd_autopush_inflight", False),
             on_motd_set=self._motd_record_manual_push,   # the new baseline
+            on_done=lambda res: temp_fit_wiring.notify(self, "disband", res),
             status=lambda text: self._screenshot_link.config(text=text,
                                                              fg=FG_DIM))
 

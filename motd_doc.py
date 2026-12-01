@@ -116,6 +116,10 @@ class ResolveContext:
     # template's hand-placed pill FOLLOWS the FC's refit swap without the stored
     # document ever being mutated (templates stay literal on disk).
     refit_active: Callable[[str], "tuple | None"] = lambda dna: None
+    # Temporary fits (plan 2026-11-30, D7): True when ``refit_active`` answers
+    # this pill's DNA with a TEMPORARY fit, so the chip tooltip can say so.
+    # The emitted link is unchanged (``refit_active`` already carries it).
+    follows_temp: Callable[[str], bool] = lambda dna: False
 
 
 @dataclass
@@ -189,6 +193,17 @@ def _refit_substitute(dna: str, name: str, ctx: ResolveContext):
     if not isinstance(sub_dna, str) or not sub_dna:
         return dna, name
     return sub_dna, (sub_name if isinstance(sub_name, str) and sub_name else name)
+
+
+_ARROW = chr(0x2192)
+
+
+def _follows_temp(dna, ctx: ResolveContext) -> bool:
+    """``ctx.follows_temp(dna)``, total: a raising provider reads False."""
+    try:
+        return bool(ctx.follows_temp(dna))
+    except Exception:
+        return False
 
 
 def _finalize_fit(dna: str, name: str, ctx: ResolveContext):
@@ -629,7 +644,11 @@ def token_label(tok: TokenRun, ctx: ResolveContext) -> TokenLabel:
         target_parsed = parsed if sub[0] == dna else ctx.parse_fit(sub[0])
         if not is_valid_dna(ctx.canonical_dna(sub[0], target_parsed)):
             return TokenLabel(_ellip(name), False, no_link, delta)
-        if sub != (dna, name):
+        if _follows_temp(dna, ctx):
+            # A temporary fit holds the pill's slot: the link is the temp
+            # fit under the base fit's name (D7); only this tooltip says so.
+            tip = f"follows the temporary fit {_ARROW} {sub[1]}"
+        elif sub != (dna, name):
             # The pill is LITERAL on disk but its link resolves to the slot's
             # ACTIVE refit (§13), so the tooltip must not name a fit the MOTD
             # will not contain. The LABEL stays the saved name (the document did
