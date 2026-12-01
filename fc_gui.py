@@ -18795,6 +18795,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             panel.set_unavailable(reason)
         else:
             panel.set_result(stats)
+        self._fit_edit_restore_scroll()     # a move's scroll position
 
     def _on_fit_sim_option_change(self, fit):
         """Persist the tier/discipline/ammo pick, then recompute. Tk thread.

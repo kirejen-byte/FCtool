@@ -88,6 +88,10 @@ BANDWIDTH_TIP = ("Drone bandwidth is shown for information only; it never "
                  "blocks a move.")
 
 UNDO_LABEL = "Undo"
+#: Ctrl+Z, also with Caps Lock on (keysym ``Z``), as the library pane binds.
+UNDO_SEQUENCES = ("<Control-z>", "<Control-Z>")
+#: Tk's ``event.state`` Shift bit: Ctrl+Shift+Z is not undo.
+SHIFT_MASK = 0x1
 SAVE_LABEL = "Save as refit" + _ELLIPSIS
 DISCARD_LABEL = "Discard"
 CLOSE_LABEL = "Close"
@@ -292,9 +296,10 @@ class TempFitWindow:
     Expiry is one-way: there is no un-expire.  A new temporary fit for the
     slot gets a NEW window from the host.
 
-    Keys: ``Ctrl+Z`` (``<Control-z>`` only, outside text fields) undoes, the
-    same chord the library pane binds; ``Ctrl+Shift+Z`` is deliberately left
-    alone there and here.
+    Keys: ``Ctrl+Z`` (``<Control-z>``, and ``<Control-Z>`` for Caps Lock;
+    outside text fields) undoes, the same chords the library pane binds;
+    ``Ctrl+Shift+Z`` (the Shift bit) is deliberately left alone there and
+    here.
     """
 
     def __init__(self, master, temp, *, hull_name: str, index,
@@ -349,7 +354,8 @@ class TempFitWindow:
             self._build()
             self.win.protocol("WM_DELETE_WINDOW", self.hide)
             self.win.bind("<MouseWheel>", self._on_wheel, add="+")
-            self.win.bind("<Control-z>", self._on_ctrl_z, add="+")
+            for sequence in UNDO_SEQUENCES:
+                self.win.bind(sequence, self._on_ctrl_z, add="+")
             self.win.bind("<Destroy>", self._on_win_destroy, add="+")
             size = self._size_window()
             center_over(self.win, master, size=size, hide=restore is None)
@@ -974,8 +980,11 @@ class TempFitWindow:
         return "break"
 
     def _on_ctrl_z(self, event=None):
-        """``<Control-z>`` only (the library pane's chord); a text field keeps
-        its own Ctrl+Z."""
+        """``<Control-z>`` / ``<Control-Z>`` (Caps Lock), the library pane's
+        chords; a set Shift bit (Ctrl+Shift+Z) is left alone, and a text field
+        keeps its own Ctrl+Z."""
+        if getattr(event, "state", 0) & SHIFT_MASK:
+            return None
         if isinstance(getattr(event, "widget", None), (tk.Entry, tk.Spinbox)):
             return None
         self.undo()

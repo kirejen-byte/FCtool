@@ -17,11 +17,15 @@ State the host creates in ``__init__``
 ``_fit_edit_loading``   a dogma-load worker is in flight (one at a time)
 ``_refit_change_after`` ``{doctrine_id: after id}`` of :meth:`_refit_change_soon`
 
+``_fit_edit_scroll_keep`` (``fit_id``, pixel top) remembered by a move until the
+                        stats land; set by this module, not ``__init__``
+
 What it needs from its host
 ---------------------------
 ``root``, ``fittings``, ``type_catalog``, ``_post_ui``, ``_show_fit_detail``,
 ``_render_eft``, ``_after_refit_change``, ``_market_marked_line``,
-``_FIT_SLOT_ORDER`` / ``_FIT_SLOT_LABELS``, ``_fit_detail_canvas`` (optional).
+``_FIT_SLOT_ORDER`` / ``_FIT_SLOT_LABELS``, ``_fit_detail_canvas`` (optional),
+and a call to :meth:`_fit_edit_restore_scroll` from ``_fit_sim_apply``.
 
 Rules
 -----
@@ -49,6 +53,10 @@ log = logging.getLogger(__name__)
 UNAVAILABLE_STATUS = "Fitting data unavailable"
 #: The refit chain's settle time after the last edit (owner plan, 2.0 s).
 REFIT_CHANGE_DELAY_MS = 2000
+#: Ctrl+Z, also with Caps Lock on (keysym ``Z``); a set Shift bit is skipped.
+UNDO_SEQUENCES = ("<Control-z>", "<Control-Z>")
+#: Tk's ``event.state`` Shift bit.
+SHIFT_MASK = 0x1
 
 
 class FitEditWiringMixin:
@@ -59,6 +67,7 @@ class FitEditWiringMixin:
         """Called by ``_show_fit_detail`` right after it clears the pane: the
         old view is gone, so nothing may act on it any more."""
         self._fit_edit_view = self._fit_edit_fit_id = None
+        self._fit_edit_scroll_keep = None
 
     def _fit_edit_render(self, parent, fit, comp_map):
         """Build the slot / drone / cargo rows of ``fit`` inside ``parent``.
@@ -79,8 +88,15 @@ class FitEditWiringMixin:
             view.set_undo(True, lambda: self._fit_edit_undo_move(fit.id))
         if not ready and not self._fit_edit_loading:
             self._fit_edit_loading = True
-            threading.Thread(target=self._fit_edit_ensure_dogma, args=(),
-                             daemon=True).start()
+            try:
+                threading.Thread(target=self._fit_edit_ensure_dogma, args=(),
+                                 daemon=True).start()
+            except Exception:
+                # No worker means no answer: a latch left True would keep
+                # every later render from ever trying again.
+                self._fit_edit_loading = False
+                log.debug("[fit-edit] dogma loader did not start",
+                          exc_info=True)
         return view
 
     def _fit_edit_ensure_dogma(self):
@@ -170,6 +186,7 @@ class FitEditWiringMixin:
         if parsed.ship_type_id != fit.hull_type_id:
             self._fit_edit_undo.clear(fit_id)
             if self._fit_edit_view is not None:
+                self._fit_edit_view.set_undo(False)   # nothing left to undo
                 self._fit_edit_view.set_status(
                     "Undo history cleared: the fit's hull changed.",
                     error=True)
@@ -177,25 +194,38 @@ class FitEditWiringMixin:
         fit.parsed, fit.dna, fit.raw_text = parsed, dna, raw_text
         self._fit_edit_persist(fit, "Move undone.")
 
-    def _fit_edit_undo_key(self, _event=None):
-        """Ctrl+Z on the detail canvas or the fits list."""
+    def _fit_edit_undo_key(self, event=None):
+        """Ctrl+Z on the detail canvas or the fits list. Caps Lock turns the
+        keysym into ``Z``, so both cases are bound; Ctrl+Shift+Z (the Shift
+        bit, either case) is left alone on purpose."""
+        if event is not None and getattr(event, "state", 0) & SHIFT_MASK:
+            return None
         self._fit_edit_undo_move(self._fit_edit_fit_id)
         return "break"
 
     def _fit_edit_bind_undo_keys(self, *widgets):
-        """Ctrl+Z (not Ctrl+Shift+Z) undoes a move while ``widgets`` have the
-        focus; an accepted move gives the detail canvas the focus."""
+        """Ctrl+Z undoes a move while ``widgets`` have the focus (with or
+        without Caps Lock; never Ctrl+Shift+Z); an accepted move gives the
+        detail canvas the focus."""
         for widget in widgets:
-            widget.bind("<Control-z>", self._fit_edit_undo_key)
+            for sequence in UNDO_SEQUENCES:
+                widget.bind(sequence, self._fit_edit_undo_key, add="+")
 
     def _fit_edit_persist(self, fit, status):
         """THE writer of a move and its undo: save, rebuild the pane ONCE (no
         list refresh: a move changes no list column, and the refresh's
         re-select would rebuild the pane again and wipe ``status``), then the
-        debounced refit chain of every doctrine whose slot holds the fit."""
+        debounced refit chain of every doctrine whose slot holds the fit.
+
+        The rebuilt stats block is one "computing..." line, so the shorter
+        pane clamps the scroll up; the pixel top is kept and restored when the
+        stats land (:meth:`_fit_edit_restore_scroll`)."""
+        top = self._fit_edit_scroll_top()
         self.fittings.update_fit(fit)
         self.fittings.save()
         self._show_fit_detail(fit.id)
+        if top is not None and self._fit_edit_fit_id == fit.id:
+            self._fit_edit_scroll_keep = (fit.id, top)
         for doc in self.fittings.list_doctrines():
             if any(fit.id in slot_fit_ids(m) for m in doc.members):
                 self._refit_change_soon(doc.id)
@@ -204,6 +234,36 @@ class FitEditWiringMixin:
         try:
             self._fit_detail_canvas.focus_set()   # Ctrl+Z right after a drop
         except (AttributeError, tk.TclError):
+            pass
+
+    def _fit_edit_scroll_top(self):
+        """The detail canvas's pixel top, or ``None`` without a canvas."""
+        try:
+            return self._fit_detail_canvas.canvasy(0)
+        except (AttributeError, tk.TclError):
+            return None
+
+    def _fit_edit_restore_scroll(self):
+        """Called by ``_fit_sim_apply`` once the stats block is painted: put
+        the pane back at the pixel top a move left it at. Only for the fit
+        the move rebuilt (a new selection clears the keep) and only once."""
+        keep = getattr(self, "_fit_edit_scroll_keep", None)
+        self._fit_edit_scroll_keep = None
+        if not keep or keep[0] != self._fit_edit_fit_id:
+            return
+        canvas = getattr(self, "_fit_detail_canvas", None)
+        if canvas is None:
+            return
+        try:
+            canvas.update_idletasks()      # the block's new height, now
+            region = canvas.bbox("all")
+            if not region:
+                return
+            canvas.configure(scrollregion=region)
+            height = region[3] - region[1]
+            if height > 0:
+                canvas.yview_moveto((keep[1] - region[1]) / height)
+        except tk.TclError:
             pass
 
     # -- the debounced refit chain (shared with temporary-fit edits) ----------------
