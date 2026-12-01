@@ -762,7 +762,7 @@ class TempFitWindow:
         :data:`MOVED_STATUS`."""
         row = self._row_at(src)
         type_id = getattr(row, "type_id", 0) or src.type_id
-        what = self._name(type_id, getattr(row, "name", None))
+        what = getattr(row, "name", None) or self._name(type_id)
         if src.kind in ("cargo", "drone"):
             what += f" x{getattr(row, 'quantity', src.quantity)}"
         action = None
@@ -778,7 +778,7 @@ class TempFitWindow:
                 charge = False
             old = self._row_at(dst)
             if not charge and old is not None:
-                old_name = self._name(old.type_id, old.name)
+                old_name = old.name or self._name(old.type_id)
                 action = f"Replaced {old_name} with {what}."
         if action is None:
             return "; ".join(notes) or MOVED_STATUS
