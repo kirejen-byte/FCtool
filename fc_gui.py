@@ -838,6 +838,10 @@ def _motd_link_initial_state(config) -> bool:
 # is retried on the next tick, and only this many CONSECUTIVE failures disarm.
 _MOTD_AUTOPUSH_MAX_FAILURES = 5
 
+# The chat ``refit`` push waits at most this long (worker thread) for a quiet
+# temp-fit Set or an autopush PUT already in flight, so its PUT lands last.
+_MOTD_REFIT_WRITER_WAIT_S = 15.0
+
 # A logi/cap channel whose id could not be read from the chat logs is asked
 # again after this many seconds (a hit is kept for the session).
 _MOTD_CHANNEL_MISS_RETRY_S = 120
@@ -26855,7 +26859,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
           raises a messagebox on failure, both of which are modal dialogs on
           top of a live fight. The failure surface here is the status label and
           the toast line. No _auto_select_fleet_doctrine either -- this push
-          did not come from the FC deciding to broadcast a doctrine.
+          did not come from the FC deciding to broadcast a doctrine. The
+          worker first waits (at most _MOTD_REFIT_WRITER_WAIT_S) for a quiet
+          temp-fit Set or an autopush PUT already in flight, so a PUT carrying
+          an ended temp fit cannot land after this one.
 
         Tk thread only (it reads the composer's widgets); the PUT is the
         worker's."""
@@ -26892,9 +26899,23 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         fleet_id = self._motd_fleet_id
         self._motd_set_fleet_status("Setting MOTD...", FG_ACCENT)
 
+        def writer_out():
+            # Plain bools, read on the worker: a quiet temp-fit Set or an
+            # autopush PUT already dispatched may still land.
+            return bool(getattr(self, "_motd_quiet_inflight", False)
+                        or getattr(self, "_motd_autopush_inflight", False))
+
         def worker():
             ok = False
             try:
+                # This PUT must land LAST: wait (bounded) for another MOTD
+                # writer already out, then push anyway.
+                if not disband_dialog.wait_clear(
+                        writer_out, _MOTD_REFIT_WRITER_WAIT_S,
+                        clock=time.monotonic, sleep=time.sleep):
+                    log.warning("[refit] another MOTD push was still in "
+                                "flight after %.0f s - pushing anyway",
+                                _MOTD_REFIT_WRITER_WAIT_S)
                 ok = auth.set_fleet_motd(fleet_id, markup)
             except Exception as e:
                 log.debug("[refit] MOTD push failed: %s", e)

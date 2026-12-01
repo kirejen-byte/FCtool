@@ -67,7 +67,9 @@ Rules
   OFF: "Set as fleet MOTD" in its QUIET form (``_set_fleet_motd(quiet=True)``)
   - every refusal or failure is a status line, never a modal dialog. One
   quiet push at a time: a request while a quiet or auto-update push is out
-  is queued (latest wins) and re-run from that push's done (``motd_idle``).
+  is queued (latest wins; a Close replacing a queued Discard can no longer
+  veto it) and re-run from that push's done (``motd_idle``) - unless the
+  fleet poll saw another fleet meanwhile.
   Expiry, ``destroy``, a discard of an ENDED fit and FCTool close never reach
   it.
 * ``dogma_data.load()`` runs only in ``_temp_fit_build_index`` (a worker,
@@ -131,6 +133,22 @@ def ended_line(count):
         return ""
     return (CHAT_ENDED_ONE if count == 1
             else CHAT_ENDED_MANY.format(count=count))
+
+
+def _never_vetoes(check):
+    """Is a queued user push UNCONDITIONAL (no ``check``, i.e. a Discard, or
+    one wrapped by :func:`_no_veto`)?"""
+    return check is None or getattr(check, "never_vetoes", False)
+
+
+def _no_veto(check):
+    """``check`` still runs (a Close records the DNA it sends) but never
+    vetoes: a request replacing a queued Discard must still push."""
+    def wrapped():
+        check()
+        return True
+    wrapped.never_vetoes = True
+    return wrapped
 
 
 def notify(host, event, *args):
@@ -395,7 +413,9 @@ class TempFitWiringMixin:
         window's baseline (:meth:`_temp_fit_close_baselines`: nothing new to
         send). The baseline moves to the DNA a push actually carried, and
         only once it is CONFIRMED (``on_done(True)``) - for this window still
-        (a rebuilt window under the same key keeps its own seed): a refused,
+        (a rebuilt window under the same key keeps its own seed) and only
+        while the baseline is still the one it saw at dispatch (a late success
+        never overwrites a newer one): a refused,
         queued-then-superseded or failed push leaves it, so the next Close
         retries. ``check`` runs at (re)dispatch time, so a Close queued
         behind another push records the DNA it really sent. Returns True
@@ -409,16 +429,21 @@ class TempFitWiringMixin:
             return False
         window = self._temp_fit_windows.get(key)
         sent = []
+        seen = []                   # the baseline at (re)dispatch time
 
         def still_live():
             current = session.get(key)
             if current is None or not current.is_live:
                 return False
             sent[:] = [current.dna]
+            seen[:] = [baselines.get(key)]
             return True
 
         def done(ok):
+            # A late success never overwrites a NEWER baseline (one set
+            # while this push was out, e.g. a linked hand-off).
             if (ok and sent and key in baselines
+                    and baselines.get(key) == seen[0]
                     and self._temp_fit_windows.get(key) is window):
                 baselines[key] = sent[0]
         return self._temp_fit_user_push(key.doctrine_id, "edited",
@@ -450,7 +475,9 @@ class TempFitWiringMixin:
         composer), so the composer shows the change at once. SINGLE FLIGHT:
         while a quiet push (``_motd_quiet_inflight``) or an auto-update PUT
         is out, the request is QUEUED instead (``_temp_fit_quiet_pending``,
-        latest wins, a superseded request's ``on_done`` never runs; status
+        latest wins, a superseded request's ``on_done`` never runs, one that
+        replaces a queued Discard keeps its ``check`` only to record the DNA
+        - it can no longer veto; the polled fleet id is kept with it; status
         line "MOTD push queued") and :meth:`_temp_fit_on_motd_idle` re-runs
         this whole method from that push's done - gates, composition and
         ``check`` again; a fleet-chat form push owns the MOTD, so that one
@@ -506,7 +533,15 @@ class TempFitWiringMixin:
         if busy == "form":
             return refuse("another MOTD push is in flight")
         if busy is not None:
-            self._temp_fit_quiet_pending = (doctrine_id, what, check, on_done)
+            previous = getattr(self, "_temp_fit_quiet_pending", None)
+            if (previous is not None and _never_vetoes(previous[2])
+                    and not _never_vetoes(check)):
+                # It replaces an unconditional request (a Discard): its own
+                # check may no longer veto, or that push would be lost.
+                check = _no_veto(check)
+            self._temp_fit_quiet_pending = (
+                doctrine_id, what, check, on_done,
+                getattr(self, "_last_polled_fleet_id", None))
             self._temp_fit_status(f"Temporary fit {what} - MOTD push queued "
                                   "(another MOTD push is in flight).")
             return True
@@ -546,13 +581,19 @@ class TempFitWiringMixin:
         by re-running :meth:`_temp_fit_user_push` from the top - its gates
         (composer doctrine, Disband running, FC auth), composition and
         ``check`` are re-asked NOW. Still busy (another writer is out):
-        stays queued for that writer's done."""
+        stays queued for that writer's done. The fleet poll saw another
+        fleet (``_last_polled_fleet_id``) since it was queued: dropped with
+        a status line, its ``on_done`` never runs."""
         pending = getattr(self, "_temp_fit_quiet_pending", None)
         if pending is None or self._temp_fit_push_busy() in ("quiet",
                                                              "autopush"):
             return
         self._temp_fit_quiet_pending = None
-        doctrine_id, what, check, on_done = pending
+        doctrine_id, what, check, on_done, fleet_id = pending
+        if getattr(self, "_last_polled_fleet_id", None) != fleet_id:
+            self._temp_fit_status(
+                f"Temporary fit {what} - MOTD not pushed (fleet changed).")
+            return
         self._temp_fit_user_push(doctrine_id, what, check=check,
                                  on_done=on_done)
 

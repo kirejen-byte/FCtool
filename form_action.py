@@ -37,11 +37,12 @@ Load-bearing invariants, each a place this feature could be silently wrong:
   (``_motd_record_manual_push``) -- EXCEPT after a timed-out autopush wait
   (below). A retry whose markup the armed link already pushed in the meantime
   skips its PUT.
-* **The form's PUT is the LAST one.** fc_gui's gate only stops NEW autopushes;
-  one already dispatched can still land. So the worker first waits (up to
-  ``AUTOPUSH_WAIT_S``, polling the plain ``_motd_autopush_inflight`` bool, no
+* **The form's PUT is the LAST one.** fc_gui's gate only stops NEW MOTD
+  pushes; one already dispatched (auto-update or a quiet temp-fit Set) can
+  still land. So the worker first waits (up to ``AUTOPUSH_WAIT_S``, polling
+  the plain ``_motd_autopush_inflight`` / ``_motd_quiet_inflight`` bools, no
   Tk) for it to report back, then sends. If that wait TIMES OUT the late
-  autopush PUT may still land after the form's, so a success then does NOT
+  PUT may still land after the form's, so a success then does NOT
   record the baseline as synced: with the link armed it clears
   ``_motd_last_pushed_markup`` instead, and the link re-pushes the current
   markup on its next tick after the late PUT reports back. Likewise only ONE
@@ -420,8 +421,9 @@ class FormController:
         deadline = self._clock() + AUTOPUSH_WAIT_S
         while inflight():
             if self._clock() >= deadline:
-                log.warning("[form] an auto-update MOTD push was still in "
-                            "flight after %.0f s - pushing anyway",
+                log.warning("[form] an MOTD push (auto-update or a quiet "
+                            "Set) was still in flight after %.0f s - "
+                            "pushing anyway",
                             AUTOPUSH_WAIT_S)
                 return False
             self._sleep(_POLL_S)
