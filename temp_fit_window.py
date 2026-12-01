@@ -34,6 +34,10 @@ Owner decisions this module keeps:
 * Review Focus 5 -- built with ``dogma_ready=False`` the rows render inert
   with the loading line, nothing can be added, the bars read ``--``;
   :meth:`set_dogma_ready` ``(True)`` re-renders live and paints the bars.
+* The host REFUSES an edit by raising from ``on_change``; expiry is one-way
+  (a new temporary fit gets a new window); with the simulator switched off
+  (``fit_sim_panel.settings`` "enabled" False) there is no stats panel and no
+  request is ever sent.
 
 House rules (``docs/agents/map/facts.md``): a plain NON-MODAL ``Toplevel``
 placed with ``ui_helpers.center_over`` (dialogs open centred over the main
@@ -45,6 +49,7 @@ from __future__ import annotations
 
 import logging
 import tkinter as tk
+import weakref
 from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Callable
@@ -114,9 +119,15 @@ _ATTR_FIGHTER_CAPACITY = 2055
 _FONT = ("Consolas", 9)
 _FONT_BOLD = ("Consolas", 9, "bold")
 _TITLE_FONT = ("Consolas", 11, "bold")
-#: The layout column is this many average characters wide (a launcher with
-#: its charge: "Heavy Missile Launcher II, Scourge Fury Heavy Missile").
-_CENTRE_CHARS = 46
+#: The layout column is at least this many average characters wide.  Compact
+#: rows put a weapon's charge on its own indented line
+#: (``fit_edit_view.compact_module_text``), so the widest line is one NAME:
+#: every charge (<= 44 + the 2-char indent), a charge stack in cargo
+#: ("<44 chars> x10000"), 99 % of modules (<= 49; only a few officer modules
+#: reach 58).  The column is elastic beyond that.
+_CENTRE_CHARS = 52
+#: The browser's columns when it is narrower than all six (Group and m3 go).
+NARROW_BROWSER_COLUMNS = ("name", "slot", "cpu", "pg")
 _BAR_HEIGHT = 6
 #: Default window height (px at tk scaling 1.33) when the screen has room.
 _DEFAULT_HEIGHT = 700
@@ -140,7 +151,8 @@ class StatsRequest:
     its worker and calls the request back ON THE TK THREAD: ``request(stats)``
     with a ``FitStats``, or ``request(None, reason)``.  A superseded request,
     or one answered after the window was destroyed, is dropped; calling it
-    never raises."""
+    never raises.  It holds only a WEAK reference to the window, so a request
+    parked in the host's worker queue never keeps a closed window alive."""
 
     __slots__ = ("tier", "disciplines", "ammo", "_window", "_gen")
 
@@ -149,19 +161,20 @@ class StatsRequest:
         self.tier = tier
         self.disciplines = disciplines
         self.ammo = ammo
-        self._window = window
+        self._window = weakref.ref(window)
         self._gen = gen
 
     @property
     def current(self) -> bool:
-        w = self._window
+        w = self._window()
         return (w is not None and not w._destroyed
+                and w.stats_panel is not None
                 and self._gen == w._stats_gen)
 
     def __call__(self, stats=None, reason: str = "") -> None:
         if not self.current:
             return
-        panel = self._window.stats_panel
+        panel = self._window().stats_panel
         try:
             if stats is None:
                 panel.set_unavailable(str(reason or ""))
@@ -257,17 +270,31 @@ class TempFitWindow:
     ``index``             a built ``fit_item_search.SearchIndex`` or None
                           (``Loading items...`` until :meth:`set_index`).
     ``name_of``           ``type_id -> name | None`` (Tk-thread safe: no ESI).
-    ``on_change(parsed)`` every accepted edit and every undo, the NEW fit.
+    ``on_change(parsed)`` every accepted edit and every undo, with the NEW fit,
+                          BEFORE the window commits it.  **To refuse the edit
+                          the host RAISES** (e.g. the session says the fit has
+                          expired): the window then commits nothing and shows
+                          :data:`CHANGE_FAILED`.  The host may call
+                          :meth:`refresh` from inside ``on_change``; that echo
+                          is absorbed (no second render).
     ``on_save_as_refit()`` / ``on_discard()``  the two buttons (the host asks
                           for the refit name; Discard asks nothing).
     ``request_stats(parsed, request)``  see :class:`StatsRequest`.
     ``dogma_ready``       whether ``dogma_data`` is loaded.
     ``group_name_of``     ``group_id -> name | None`` for maxGroupFitted
                           refusals (optional).
-    ``stats_settings``    optional ``(tier, disciplines, ammo_mode)`` -- or
-                          ``fit_sim_panel.settings(config)``'s 4-tuple -- to
-                          seed the readout's pickers; defaults otherwise.  The
-                          pickers are per window and never persisted.
+    ``stats_settings``    optional ``fit_sim_panel.settings(config)`` 4-tuple
+                          ``(enabled, tier, disciplines, ammo_mode)`` (or the
+                          3-tuple without ``enabled``).  ``enabled`` False =
+                          the simulator is off: no stats panel, no requests.
+                          The pickers are per window and never persisted.
+
+    Expiry is one-way: there is no un-expire.  A new temporary fit for the
+    slot gets a NEW window from the host.
+
+    Keys: ``Ctrl+Z`` (``<Control-z>`` only, outside text fields) undoes, the
+    same chord the library pane binds; ``Ctrl+Shift+Z`` is deliberately left
+    alone there and here.
     """
 
     def __init__(self, master, temp, *, hull_name: str, index,
@@ -292,14 +319,21 @@ class TempFitWindow:
         self._expired: str | None = None
         self._destroyed = False
         self._parsed: ParsedFit = temp.parsed
-        self._rev = 0
         self._budgets = None
+        #: The MoveResult that produced the fit shown (or a seed built from
+        #: ``budgets(parsed)``) -- handed to ``try_move`` as ``previous``.
+        self._last_result = None
         self._fits_cache = None
         self._stats_gen = 0
+        self._in_change = False
+        self._echo_expired: str | None = None
+        self._browser_full_w = 0
+        self._browser_narrow = False
         self._undo = fit_edit.UndoStack(limit=20)
         self._index = index               # handed to the browser in _build
 
-        tier, disciplines, ammo = self._seed_settings(stats_settings)
+        enabled, tier, disciplines, ammo = self._seed_settings(stats_settings)
+        self._stats_enabled = enabled
         self._default_ammo = ammo
 
         bg = ui_theme.BG_DARK
@@ -323,8 +357,7 @@ class TempFitWindow:
             if restore is not None:
                 restore()
 
-        if self._dogma_ready:
-            self._budgets = self._safe_budgets(self._parsed)
+        self._seed_result()
         self._paint_bars()
         self._refresh_buttons()
         self._request_stats()
@@ -333,13 +366,15 @@ class TempFitWindow:
 
     # -- construction --------------------------------------------------------------
     @staticmethod
-    def _seed_settings(settings) -> tuple[str, str, str]:
+    def _seed_settings(settings) -> tuple[bool, str, str, str]:
+        enabled = True
         tier = fit_sim_panel.DEFAULTS["sim_links_tier"]
         disciplines = fit_sim_panel.DEFAULTS["sim_links_disciplines"]
         ammo = fit_sim_panel.DEFAULTS["sim_ammo"]
         try:
             values = tuple(settings or ())
             if len(values) == 4:
+                enabled = bool(values[0])
                 values = values[1:]
             if len(values) == 3:
                 t, d, a = (str(v) for v in values)
@@ -349,7 +384,7 @@ class TempFitWindow:
                 ammo = a if a in fit_sim_stats.AMMO_MODES else ammo
         except TypeError:
             pass
-        return tier, disciplines, ammo
+        return enabled, tier, disciplines, ammo
 
     def _build(self) -> None:
         bg = ui_theme.BG_DARK
@@ -397,7 +432,10 @@ class TempFitWindow:
         body = tk.Frame(win, bg=bg)
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=_MARGIN)
         body.grid_rowconfigure(0, weight=1)
+        # Browser and layout share any extra width; the right column keeps
+        # its requested width.
         body.grid_columnconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=1)
         self._body = body
 
         # -- left: the item browser ----------------------------------------------
@@ -406,7 +444,7 @@ class TempFitWindow:
 
         # -- centre: the layout in a scrollable canvas ----------------------------
         centre = tk.Frame(body, bg=bg)
-        centre.grid(row=0, column=1, sticky="ns", padx=(6, 6))
+        centre.grid(row=0, column=1, sticky="nsew", padx=(6, 6))
         width = tkfont.Font(root=self.win, font=_FONT).measure("0")
         width = width * _CENTRE_CHARS
         self._canvas = tk.Canvas(centre, bg=bg, highlightthickness=0, bd=0,
@@ -425,7 +463,7 @@ class TempFitWindow:
         self.view = FitLayoutView(
             self._inner, self._parsed, slot_order=SLOT_ORDER,
             slot_labels=SLOT_LABELS, mark_line=self._mark_line,
-            on_move=self._on_move, dogma_ready=self._live_ready(),
+            on_move=self._on_move, dogma_ready=self._dogma_ready,
             name_of=self._name_of, compact=True,
             group_name_of=self._group_name_of)
         self.view.frame.pack(fill=tk.X)
@@ -436,6 +474,7 @@ class TempFitWindow:
                                       fits_for=self.fits_for,
                                       controller=self.view.controller)
         self.browser.frame.pack(fill=tk.BOTH, expand=True)
+        left.bind("<Configure>", self._on_left_configure, add="+")
 
         # -- right: resource bars over the stats readout -------------------------
         right = tk.Frame(body, bg=ui_theme.BG_PANEL)
@@ -447,20 +486,31 @@ class TempFitWindow:
             bar = ResourceBar(bars, label, unit, blocking)
             bar.frame.pack(fill=tk.X, pady=(0, 4))
             self.bars.append(bar)
-        self.stats_panel = fit_sim_panel.FitStatsPanel(
-            right, tier_var=self._tier_var,
-            disciplines_var=self._disciplines_var, ammo_var=self._ammo_var,
-            on_change=self._request_stats)
-        self.stats_panel.frame.pack(side=tk.TOP, fill=tk.X, padx=6,
-                                    pady=(4, 6))
+        self.stats_panel = None
+        if self._stats_enabled:
+            self.stats_panel = fit_sim_panel.FitStatsPanel(
+                right, tier_var=self._tier_var,
+                disciplines_var=self._disciplines_var,
+                ammo_var=self._ammo_var, on_change=self._request_stats)
+            self.stats_panel.frame.pack(side=tk.TOP, fill=tk.X, padx=6,
+                                        pady=(4, 6))
         self.columns = (left, centre, right)
 
     def _size_window(self) -> tuple[int, int]:
         """Minimum size = what the three columns, the header and the button
-        row request; the first size is that width and a comfortable height,
-        both clamped to the monitor the window opens on."""
+        row request, measured with the ammo box at its WIDEST
+        (``fit_sim_panel.AMMO_COMBO_MAX_CHARS``) so a long charge name offered
+        later never pushes a column off; the first size is that width and a
+        comfortable height, both clamped to the monitor the window opens on."""
         win = self.win
+        if self.stats_panel is not None:
+            try:
+                self.stats_panel.ammo_combo.configure(
+                    width=fit_sim_panel.AMMO_COMBO_MAX_CHARS)
+            except tk.TclError:
+                pass
         win.update_idletasks()
+        self._browser_full_w = int(self.columns[0].winfo_reqwidth())
         min_w = int(win.winfo_reqwidth())
         min_h = int(win.winfo_reqheight())
         area = parent_work_area(win, self.master)
@@ -488,6 +538,10 @@ class TempFitWindow:
     def expired(self) -> str | None:
         return self._expired
 
+    @property
+    def stats_enabled(self) -> bool:
+        return self._stats_enabled
+
     def show(self) -> None:
         """Bring the window back (D6 re-opens it): deiconify + lift + focus."""
         if self._destroyed:
@@ -500,7 +554,8 @@ class TempFitWindow:
             pass
 
     def hide(self) -> None:
-        """``Close`` and the window-manager close: hide, never discard (D8)."""
+        """``Close`` and the window-manager close: hide, never discard (D8).
+        A drag in flight is cancelled first (no orphan ghost)."""
         if self._destroyed:
             return
         try:
@@ -514,23 +569,28 @@ class TempFitWindow:
 
     def refresh(self, temp) -> None:
         """Adopt the host's current ``TempFit``.  Re-renders only when its fit
-        differs from the one shown (the host echoing an edit back costs
-        nothing); an expired ``temp`` expires the window."""
+        differs from the one shown, so the host echoing an edit back costs
+        nothing -- and an echo from INSIDE ``on_change`` is absorbed entirely
+        (the window commits that edit itself right after).  An expired
+        ``temp`` expires the window (one-way)."""
         if self._destroyed or temp is None:
             return
         self._temp = temp
+        reason = getattr(temp, "expired", None)
+        if self._in_change:
+            if reason:
+                self._echo_expired = str(reason)
+            return
         parsed = getattr(temp, "parsed", None)
         if parsed is not None and parsed != self._parsed:
-            budgets = (self._safe_budgets(parsed) if self._dogma_ready
-                       else None)
-            self._set_parsed(parsed, budgets)
-        reason = getattr(temp, "expired", None)
+            self._set_parsed(parsed)
         if reason and self._expired is None:
             self.mark_expired(reason)
 
     def mark_expired(self, reason) -> None:
         """D8: banner, editing off (drags, adds, Undo and Discard), while
-        ``Save as refit...`` and ``Close`` keep working."""
+        ``Save as refit...`` and ``Close`` keep working.  The rows stay as
+        they are (the view is LOCKED, not re-rendered), so nothing jumps."""
         if self._destroyed:
             return
         self._expired = str(reason or "ended")
@@ -543,8 +603,7 @@ class TempFitWindow:
         except tk.TclError:
             pass
         self._fits_cache = None
-        self.view.controller.cancel()
-        self.view.update_fit(self._parsed, False)
+        self.view.set_locked(True)
         self.view.set_status(EXPIRED_STATUS, error=False)
         self._refresh_buttons()
 
@@ -560,9 +619,8 @@ class TempFitWindow:
             return
         self._dogma_ready = bool(ready)
         self._fits_cache = None
-        self._budgets = (self._safe_budgets(self._parsed)
-                         if self._dogma_ready else None)
-        self.view.update_fit(self._parsed, self._live_ready())
+        self._seed_result()
+        self.view.update_fit(self._parsed, self._dogma_ready)
         if self._expired is None:
             self.view.set_status("", error=False)
         self._paint_bars()
@@ -572,23 +630,21 @@ class TempFitWindow:
 
     def undo(self) -> None:
         """Pop the last edit and re-apply the older fit through the accepted
-        path (the host's ``on_change`` sees it)."""
+        path (the host's ``on_change`` sees it, and may refuse it)."""
         if self._destroyed or not self._editable():
             return
         key = self._temp.key
         parsed = self._undo.pop(key)
         if parsed is None:
             return
-        try:
-            self._on_change(parsed)
-        except Exception:
-            log.exception("temp fit window: on_change failed on undo")
+        if not self._call_on_change(parsed):
             self._undo.push(key, parsed)
-            self.view.set_status(CHANGE_FAILED, error=True)
+            self._after_change()
             return
-        self._set_parsed(parsed, self._safe_budgets(parsed))
+        self._set_parsed(parsed)
         self.view.set_status(UNDONE_STATUS, error=False)
         self._refresh_buttons()
+        self._after_change()
 
     def destroy(self) -> None:
         """Tear the window down.  Idempotent; late stats answers are dropped."""
@@ -607,22 +663,25 @@ class TempFitWindow:
 
     def fits_for(self):
         """The browser's "fits this ship" predicate for the fit shown, or None
-        while the dogma table is not loaded (or the fit expired).  Built once
-        per fit revision; every type's answer is cached for that revision (a
-        Modules listing asks ~3,351 times on the Tk thread).  Cargo-only items
-        (charges, implants and boosters, deployables, anything not a module /
-        drone / fighter / subsystem) and types the table does not carry are
-        always True."""
+        while the dogma table is not loaded (or the fit expired).  The
+        predicate depends on the hull and its subsystems only, so it is built
+        once per ``(ship_type_id, subsystems)``; every type's answer is cached
+        inside it (a Modules listing asks ~3,351 times on the Tk thread).
+        Cargo-only items (charges, implants and boosters, deployables,
+        anything not a module / drone / fighter / subsystem) and types the
+        table does not carry are always True."""
         if not self._live_ready() or not dogma_data.is_loaded():
             return None
+        parsed = self._parsed
+        key = (parsed.ship_type_id, tuple(parsed.subsystems or ()))
         cached = self._fits_cache
-        if cached is not None and cached[0] == self._rev:
+        if cached is not None and cached[0] == key:
             return cached[1]
         try:
-            predicate = _fits_predicate(self._parsed)
+            predicate = _fits_predicate(parsed)
         except dogma_data.DogmaUnavailable:
             return None
-        self._fits_cache = (self._rev, predicate)
+        self._fits_cache = (key, predicate)
         return predicate
 
     # -- moves ---------------------------------------------------------------------
@@ -636,12 +695,13 @@ class TempFitWindow:
         """One ``fit_edit.try_move`` on the fit shown; None when the table is
         not loaded (the loading line then shows)."""
         try:
-            # ``before`` = the budgets of the fit shown (kept current on every
-            # change), so try_move evaluates only the moved fit.
+            # ``previous`` = the result that produced the fit shown (or the
+            # seed built from its budgets): try_move reuses its after_budgets
+            # only when ``previous.after is parsed``, saving one evaluation.
             return fit_edit.try_move(self._parsed, src, dst,
                                      name_of=self._name_of,
                                      group_name_of=self._group_name_of,
-                                     before=self._budgets)
+                                     previous=self._last_result)
         except dogma_data.DogmaUnavailable:
             self.view.set_status(LOADING_STATUS, error=False)
             return None
@@ -707,31 +767,65 @@ class TempFitWindow:
             status = "; ".join(result.notes) + "; " + status
         self._accept(result, status)
 
+    def _call_on_change(self, parsed: ParsedFit) -> bool:
+        """The host's ``on_change``; False (and the failure status) when it
+        raised -- the host's way to refuse an edit."""
+        self._in_change = True
+        try:
+            self._on_change(parsed)
+        except Exception:
+            log.exception("temp fit window: on_change refused the edit")
+            self.view.set_status(CHANGE_FAILED, error=True)
+            return False
+        finally:
+            self._in_change = False
+        return True
+
+    def _after_change(self) -> None:
+        """Apply an expiry the host reported from inside ``on_change``."""
+        reason, self._echo_expired = self._echo_expired, None
+        if reason and self._expired is None:
+            self.mark_expired(reason)
+
     def _accept(self, result, status: str) -> None:
         """The ONE accepted-edit path: host first, then undo + re-render."""
         old = self._parsed
-        after = result.after
-        try:
-            self._on_change(after)
-        except Exception:
-            log.exception("temp fit window: on_change failed")
-            self.view.set_status(CHANGE_FAILED, error=True)
+        if not self._call_on_change(result.after):
+            self._after_change()
             return
         self._undo.push(self._temp.key, old)
-        self._set_parsed(after, result.after_budgets)
+        self._set_parsed(result.after, result)
         self.view.set_status(status, error=False)
         self._refresh_buttons()
+        self._after_change()
 
-    def _set_parsed(self, parsed: ParsedFit, budgets) -> None:
+    def _set_parsed(self, parsed: ParsedFit, result=None) -> None:
+        """Show ``parsed``.  ``result`` = the accepted MoveResult that produced
+        it (its budgets are reused); otherwise the budgets are computed."""
         self._parsed = parsed
-        self._rev += 1
-        self._fits_cache = None
-        self._budgets = budgets
-        self.view.update_fit(parsed, self._live_ready())
+        if result is not None:
+            self._last_result = result
+            self._budgets = result.after_budgets
+        else:
+            self._seed_result()
+        self.view.update_fit(parsed, self._dogma_ready)
         self._paint_bars()
+        self.browser.flush_query()
         self._request_stats()
 
     # -- bars and stats --------------------------------------------------------------
+    def _seed_result(self) -> None:
+        """Budgets of the fit shown, and the ``previous`` seed for the next
+        ``try_move`` (``MoveResult(True, parsed, (), (), b, b)``).  None of
+        either while the table is not loaded."""
+        budgets = None
+        if self._dogma_ready:
+            budgets = self._safe_budgets(self._parsed)
+        self._budgets = budgets
+        self._last_result = (
+            fit_edit.MoveResult(True, self._parsed, (), (), budgets, budgets)
+            if budgets is not None else None)
+
     def _safe_budgets(self, parsed):
         try:
             return fit_edit.budgets(parsed)
@@ -747,8 +841,9 @@ class TempFitWindow:
             bar.set(getattr(budgets, field) if budgets is not None else None)
 
     def _request_stats(self) -> None:
-        """Ask the host for stats of the fit shown (``StatsRequest``)."""
-        if self._destroyed:
+        """Ask the host for stats of the fit shown (``StatsRequest``).  Never
+        while the simulator is switched off."""
+        if self._destroyed or self.stats_panel is None:
             return
         self._stats_gen += 1
         panel = self.stats_panel
@@ -825,7 +920,26 @@ class TempFitWindow:
         except tk.TclError:
             bg = ui_theme.BG_DARK
         return tk.Label(parent, text=text, font=_FONT, bg=bg,
-                        fg=ui_theme.FG_TEXT, anchor=tk.W)
+                        fg=ui_theme.FG_TEXT, anchor=tk.W, justify=tk.LEFT)
+
+    def _on_left_configure(self, event) -> None:
+        """A browser column narrower than its six columns hides Group and m3
+        (Name keeps the room); they come back once the column is wide enough
+        again.  Hiding only ever SHRINKS the column's request, so the column
+        cannot flip back and forth."""
+        full = self._browser_full_w
+        if full <= 1:
+            return
+        width = int(event.width)
+        narrow = width < full - 1
+        if narrow == self._browser_narrow:
+            return
+        self._browser_narrow = narrow
+        try:
+            self.browser.tree.configure(
+                displaycolumns=NARROW_BROWSER_COLUMNS if narrow else ("#all",))
+        except tk.TclError:
+            pass
 
     def _on_inner_configure(self, _event=None) -> None:
         try:
@@ -860,8 +974,10 @@ class TempFitWindow:
         return "break"
 
     def _on_ctrl_z(self, event=None):
+        """``<Control-z>`` only (the library pane's chord); a text field keeps
+        its own Ctrl+Z."""
         if isinstance(getattr(event, "widget", None), (tk.Entry, tk.Spinbox)):
-            return None                    # a text field's own Ctrl+Z
+            return None
         self.undo()
         return "break"
 

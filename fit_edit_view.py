@@ -89,6 +89,24 @@ def module_text(module) -> str:
     return text
 
 
+#: Indent of a charge's own line under its weapon (compact rows).
+CHARGE_INDENT = "  "
+
+
+def compact_module_text(module) -> str:
+    """What a compact row SHOWS for a fitted module: the charge on its own
+    indented line under the module (``Name /offline`` then ``  Charge``), so a
+    narrow column never clips a charge name.  The row's identity text
+    (:attr:`RowInfo.text`, the drag ghost) stays :func:`module_text`."""
+    text = module.name or f"Type {module.type_id}"
+    if module.offline:
+        text += " /offline"
+    if module.charge_type_id is not None:
+        charge = module.charge_name or f"Type {module.charge_type_id}"
+        text += "\n" + CHARGE_INDENT + charge
+    return text
+
+
 def stack_text(stack) -> str:
     """A drone or cargo row's text: ``Name xN``."""
     return f"{stack.name or f'Type {stack.type_id}'} x{stack.quantity}"
@@ -173,8 +191,9 @@ class DragController:
         implicit grab), so it carries this controller's tag until the drag
         ends.  The caller applies its own threshold first and stops handling
         motion once this returns True.  False = the view is inert (dogma table
-        not loaded, or torn down)."""
-        if self._torn_down or not self._view._live:
+        not loaded, locked by :meth:`FitLayoutView.set_locked`, or torn
+        down)."""
+        if self._torn_down or not self._view._draggable:
             return False
         self.cancel()
         widget = event.widget
@@ -240,7 +259,7 @@ class DragController:
 
     # -- event handlers ------------------------------------------------------------
     def _on_press(self, event):
-        if self._torn_down or self._dragging or not self._view._live:
+        if self._torn_down or self._dragging or not self._view._draggable:
             return None
         found = self._row_of(event.widget)
         if found is None or not found[2]:
@@ -499,6 +518,7 @@ class FitLayoutView:
         self._name_of = name_of
         self._group_name_of = group_name_of
         self._live = False
+        self._locked = False
         self._destroyed = False
         self._dragging = False
         self._base_status = ("", False)
@@ -522,6 +542,13 @@ class FitLayoutView:
             status_row, text="x\nx", font=_FONT, bg=bg, fg=ui_theme.FG_DIM,
             anchor=tk.NW, justify=tk.LEFT,
             wraplength=300 if self.compact else 380)
+        if self.compact:
+            # The pop-out's column is elastic: the line wraps at whatever
+            # width the label is GIVEN (width=1 keeps a long message from
+            # widening the column instead).
+            self._status_label.configure(width=1)
+            self._status_label.bind("<Configure>", self._on_status_configure,
+                                    add="+")
         # A two-line strut: the line never shrinks below two lines, so the
         # one-line idle hint and a two-line message stand at the same height.
         self._status_strut = tk.Frame(
@@ -554,6 +581,24 @@ class FitLayoutView:
         notice while the dogma table is not loaded)."""
         self._base_status = (text or "", bool(error))
         self._refresh_status()
+
+    @property
+    def locked(self) -> bool:
+        return self._locked
+
+    def set_locked(self, locked: bool) -> None:
+        """Lock (or unlock) editing WITHOUT re-rendering: the rows -- empty
+        slots included -- stay exactly where they are, any drag in flight is
+        cancelled, and new drags (rows or :meth:`DragController.
+        begin_external`) are inert while locked.  The pop-out locks an
+        expired temporary fit this way, so the layout does not jump."""
+        self._locked = bool(locked)
+        if self._locked:
+            self.controller.cancel()
+
+    @property
+    def _draggable(self) -> bool:
+        return self._live and not self._locked
 
     def set_undo(self, enabled: bool, command=None) -> None:
         """Show (with ``command``) or hide the ``Undo move`` button."""
@@ -688,7 +733,9 @@ class FitLayoutView:
         self._header(self._label_for(rack))
         for i, module in enumerate(modules):
             self._item_row(Pos("slot", rack, i, module.type_id),
-                           module.type_id, module_text(module))
+                           module.type_id, module_text(module),
+                           display=(compact_module_text(module)
+                                    if self.compact else None))
         for _ in range(free):
             self._plain_row(Pos("empty", rack), empty_slot_text(rack))
 
@@ -716,9 +763,14 @@ class FitLayoutView:
                                                 padx=self._pad + 2)
         self._register(holder, pos, text, source=False, target=True)
 
-    def _item_row(self, pos: Pos | None, type_id: int, text: str) -> None:
+    def _item_row(self, pos: Pos | None, type_id: int, text: str, *,
+                  display: str | None = None) -> None:
+        """One item row.  ``text`` is the row's identity (``RowInfo.text``,
+        the drag ghost); ``display`` -- when given -- is what ``mark_line``
+        draws instead (compact weapon rows: the charge on its own line)."""
         holder = self._holder(0)
-        widget = self._mark_line(holder, type_id, text)
+        widget = self._mark_line(holder, type_id,
+                                 text if display is None else display)
         if isinstance(widget, tk.Misc):
             try:
                 if not widget.winfo_manager():
@@ -808,6 +860,14 @@ class FitLayoutView:
             text, fg = IDLE_HINT, ui_theme.FG_DIM
         try:
             self._status_label.configure(text=text, fg=fg)
+        except tk.TclError:
+            pass
+
+    def _on_status_configure(self, event) -> None:
+        """Compact mode: wrap the status line at the label's real width."""
+        try:
+            self._status_label.configure(
+                wraplength=max(40, int(event.width) - 4))
         except tk.TclError:
             pass
 
