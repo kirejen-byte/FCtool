@@ -7,7 +7,9 @@ out:
 * the item browser (:class:`fit_item_browser.FitItemBrowser`): search, pills,
   double-click / ``Return`` to add, drag a hit onto the layout;
 * the slot layout (:class:`fit_edit_view.FitLayoutView`, ``compact=True``) in
-  a scrollable canvas: drag rows between slots, cargo and the drone bay;
+  a scrollable canvas: drag rows between slots, cargo and the drone bay, or
+  right-click an item row for ``Remove`` / ``Move to cargo``
+  (:data:`CONTEXT_ENTRIES`, each one ``_on_move`` -- the drag's own path);
 * the resource bars (CPU, Powergrid, Calibration, Cargo, Drone bay,
   Bandwidth) above the stats readout (:class:`fit_sim_panel.FitStatsPanel`);
 
@@ -92,6 +94,17 @@ UNDO_LABEL = "Undo"
 SAVE_LABEL = "Save as refit" + _ELLIPSIS
 DISCARD_LABEL = "Discard"
 CLOSE_LABEL = "Close"
+
+REMOVE_LABEL = "Remove"
+TO_CARGO_LABEL = "Move to cargo"
+#: The right-click menu of an item row, per row kind: ``(label, destination
+#: kind)``.  Each entry is ONE ``_on_move(src, Pos(<kind>))`` -- the drag's own
+#: path (try_move checks, undo, ``on_change``, status).
+CONTEXT_ENTRIES = {
+    "slot": ((REMOVE_LABEL, "trash"), (TO_CARGO_LABEL, "hold")),
+    "drone": ((REMOVE_LABEL, "trash"), (TO_CARGO_LABEL, "hold")),
+    "cargo": ((REMOVE_LABEL, "trash"),),
+}
 
 SLOT_ORDER = ("high", "med", "low", "rig", "subsystem", "service")
 SLOT_LABELS = {"high": "High Slots", "med": "Mid Slots", "low": "Low Slots",
@@ -333,6 +346,9 @@ class TempFitWindow:
         self._browser_narrow = False
         self._undo = fit_edit.UndoStack(limit=20)
         self._index = index               # handed to the browser in _build
+        #: The ONE right-click menu (a child of the window, refilled per
+        #: right-click), None until the first one.
+        self.context_menu: tk.Menu | None = None
 
         enabled, tier, disciplines, ammo = self._seed_settings(stats_settings)
         self._stats_enabled = enabled
@@ -468,7 +484,7 @@ class TempFitWindow:
             slot_labels=SLOT_LABELS, mark_line=self._mark_line,
             on_move=self._on_move, dogma_ready=self._dogma_ready,
             name_of=self._name_of, compact=True,
-            group_name_of=self._group_name_of)
+            group_name_of=self._group_name_of, on_context=self._on_context)
         self.view.frame.pack(fill=tk.X)
 
         # The browser is built after the view so it can take its controller.
@@ -771,6 +787,60 @@ class TempFitWindow:
         if result.notes:
             status = "; ".join(result.notes) + "; " + status
         self._accept(result, status)
+
+    def _on_context(self, src: Pos, event) -> None:
+        """A right-click on an item row (``FitLayoutView(on_context=)``):
+        post the row kind's :data:`CONTEXT_ENTRIES`.  No menu while editing
+        is off (expired, table not loaded) or a drag is in flight.  No grab:
+        ``tk_popup`` only, and the one menu is refilled, never re-created."""
+        entries = CONTEXT_ENTRIES.get(src.kind)
+        if (not entries or self._destroyed or not self._live_ready()
+                or self.view.controller.active):
+            return
+        menu = self._fresh_context_menu()
+        if menu is None:
+            return
+        shown = self._parsed
+        for label, kind in entries:
+            menu.add_command(
+                label=label,
+                command=lambda dst=Pos(kind): self._context_move(shown, src,
+                                                                 dst))
+        try:
+            menu.tk_popup(int(event.x_root), int(event.y_root))
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _fresh_context_menu(self):
+        """The window's one right-click menu, emptied (its entries' Tcl
+        commands go with them) and themed from ``ui_theme`` at call time.  A
+        child of the window, so it dies with it."""
+        menu = self.context_menu
+        try:
+            if menu is None or not menu.winfo_exists():
+                menu = self.context_menu = tk.Menu(self.win, tearoff=0)
+            else:
+                menu.delete(0, tk.END)
+            menu.configure(bg=ui_theme.BG_PANEL, fg=ui_theme.FG_TEXT,
+                           activebackground=ui_theme.FG_ACCENT,
+                           activeforeground=ui_theme.BG_DARK)
+        except tk.TclError:
+            return None
+        return menu
+
+    def _context_move(self, shown: ParsedFit, src: Pos, dst: Pos) -> None:
+        """A menu entry: the drag's single path, ``_on_move(src, dst)`` --
+        dropped when the fit changed since the menu was posted (``src``
+        indexes THAT fit), editing went off, or a drag started."""
+        if (self._destroyed or self._parsed is not shown
+                or not self._live_ready() or self.view.controller.active):
+            return
+        self._on_move(src, dst)            # LAST: it re-renders the view
 
     def _call_on_change(self, parsed: ParsedFit) -> bool:
         """The host's ``on_change``; False (and the failure status) when it

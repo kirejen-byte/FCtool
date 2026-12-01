@@ -183,6 +183,9 @@ class DragController:
                              ("<KeyPress-Escape>", self._on_escape)):
             # Registered on the view's frame (freed with it); bound on the tag.
             frame._bind(("bind", self.tag), seq, handler, None)
+        if view._on_context is not None:     # opt-in: the temp-fit pop-out
+            frame._bind(("bind", self.tag), "<Button-3>",
+                        self._on_context_click, None)
         frame.bindtags((self.tag,) + tuple(frame.bindtags()))
 
     # -- public ----------------------------------------------------------------
@@ -310,6 +313,23 @@ class DragController:
             return None
         self._end()
         return "break"
+
+    def _on_context_click(self, event):
+        """``<Button-3>`` on an item row (a fitted module, a drone or a cargo
+        stack -- the rows a drag can start from): hand its ``Pos`` to the
+        view's ``on_context``.  Inert on every other row, while a press or a
+        drag is in flight (the drag carries on), and while the view is not
+        draggable (table not loaded, locked).  Never ``"break"``: other
+        bindings on the row still run."""
+        if (self._torn_down or self._press is not None or self._dragging
+                or not self._view._draggable):
+            return None
+        found = self._row_of(event.widget)
+        callback = self._view._on_context
+        if found is None or not found[2] or callback is None:
+            return None
+        callback(found[1], event)
+        return None
 
     # -- drag mechanics --------------------------------------------------------------
     def _start(self, text: str) -> None:
@@ -500,6 +520,12 @@ class FitLayoutView:
     :meth:`set_status` / :meth:`update_fit`.  ``name_of(type_id)`` names
     subsystems and ``new`` items (rows carry their own names);
     ``group_name_of`` names ``maxGroupFitted`` groups in hover problems.
+    ``on_context(pos, event)`` (OPT-IN; only the temporary-fit pop-out passes
+    it) receives a right-click (``<Button-3>``) on an item row -- a fitted
+    module, a drone or a cargo stack -- with the row's ``Pos`` and the Tk
+    event (its ``x_root`` / ``y_root`` place a menu).  Never called on empty
+    slots, headers or static rows, during a press or drag, or while the view
+    is inert; without it the rows get no right-click binding at all.
 
     The view is a plain frame and never scrolls itself: a host that needs
     scrolling wraps :attr:`frame` in its own canvas.  :meth:`update_fit`
@@ -514,6 +540,7 @@ class FitLayoutView:
                  dogma_ready: bool, name_of: Callable[[int], str | None],
                  compact: bool = False,
                  group_name_of: Callable[[int], str | None] | None = None,
+                 on_context: Callable[[Pos, object], None] | None = None,
                  ) -> None:
         self.parsed = parsed
         self.dogma_ready = bool(dogma_ready)
@@ -524,6 +551,7 @@ class FitLayoutView:
         self._on_move = on_move
         self._name_of = name_of
         self._group_name_of = group_name_of
+        self._on_context = on_context
         self._live = False
         self._locked = False
         self._destroyed = False
