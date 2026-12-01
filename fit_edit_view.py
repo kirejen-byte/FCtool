@@ -59,6 +59,12 @@ TRASH_HINT = "Release to remove it from the fit."
 CARGO_EMPTY_TEXT = "(empty " + chr(0x2014) + " drop items here)"
 DRONES_EMPTY_TEXT = "(empty " + chr(0x2014) + " drop drones here)"
 
+#: Ctrl+Z, also with Caps Lock on (keysym ``Z``). Both hosts (the library
+#: pane and the temporary-fit pop-out) bind these for their undo key.
+UNDO_SEQUENCES = ("<Control-z>", "<Control-Z>")
+#: Tk's ``event.state`` Shift bit: Ctrl+Shift+Z (either case) is not undo.
+SHIFT_MASK = 0x1
+
 # Ghost offset from the pointer: far enough that ``winfo_containing`` at the
 # pointer never lands on the ghost itself.
 _GHOST_DX = 14

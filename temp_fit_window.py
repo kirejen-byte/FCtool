@@ -61,7 +61,8 @@ import fit_sim_panel
 import fit_sim_stats
 import ui_theme
 from fit_edit import RACKS, Pos
-from fit_edit_view import LOADING_STATUS, FitLayoutView
+from fit_edit_view import (LOADING_STATUS, SHIFT_MASK, UNDO_SEQUENCES,
+                           FitLayoutView)
 from fit_item_browser import FitItemBrowser
 from fit_models import ParsedFit
 from ui_helpers import (attach_tooltip, begin_hidden, center_over,
@@ -88,10 +89,6 @@ BANDWIDTH_TIP = ("Drone bandwidth is shown for information only; it never "
                  "blocks a move.")
 
 UNDO_LABEL = "Undo"
-#: Ctrl+Z, also with Caps Lock on (keysym ``Z``), as the library pane binds.
-UNDO_SEQUENCES = ("<Control-z>", "<Control-Z>")
-#: Tk's ``event.state`` Shift bit: Ctrl+Shift+Z is not undo.
-SHIFT_MASK = 0x1
 SAVE_LABEL = "Save as refit" + _ELLIPSIS
 DISCARD_LABEL = "Discard"
 CLOSE_LABEL = "Close"

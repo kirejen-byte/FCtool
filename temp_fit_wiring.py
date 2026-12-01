@@ -41,10 +41,12 @@ Rules
   runs the refresh + push path a real swap from that source runs (the swap's
   ``_after_refit_change``; for a chat no-op :meth:`_temp_fit_chat_ended`), so
   the fleet stops linking the dead fit. Fleet answer, disband and library
-  changes still never push.
+  changes still never push on their own: with auto-update on, the autopush
+  loop sends the changed text on its next tick; after Disband the link is off.
 * An ENDED temp fit stays in the session (its window hidden, never popped
-  up) until a new Create on its slot, Discard, Save as refit or FCTool close;
-  the MOTD menu offers "Open ended temporary fit..." for it.
+  up) until a new Create on its slot, Save as refit or FCTool close (Discard
+  is off on an ended window, D8); the MOTD menu offers "Open ended temporary
+  fit..." for it.
 * Edits are pushed through the shared per-doctrine debouncer
   (``_refit_change_soon``): a burst of edits is ONE auto-push.
 * ``dogma_data.load()`` runs only in ``_temp_fit_build_index`` (a worker,
@@ -85,6 +87,21 @@ UNAVAILABLE_STATUS = "Fitting data unavailable"
 #: The chat ``refit`` toast line when a no-op line ended temp fits (M1).
 CHAT_ENDED_ONE = "Temporary fit ended"
 CHAT_ENDED_MANY = "Temporary fits ended ({count})"
+
+
+def ended_line(count):
+    """The chat ``refit`` toast line for ``count`` ended temp fits; ""
+    (dropped by the toast) when none ended. fc_gui's chat swap / reset
+    toasts pass the count ``_refits_swap`` / ``_refits_reset`` leave in
+    ``_refits_temp_ended``; the no-op path passes the hook's answer."""
+    try:
+        count = int(count or 0)
+    except (TypeError, ValueError):
+        return ""
+    if count <= 0:
+        return ""
+    return (CHAT_ENDED_ONE if count == 1
+            else CHAT_ENDED_MANY.format(count=count))
 
 
 def notify(host, event, *args):
@@ -302,13 +319,20 @@ class TempFitWiringMixin:
     # -- the item search index ----------------------------------------------------------
     def _temp_fit_ensure_index(self):
         """Build the browser's search index once, on a worker, after the
-        dogma table loads (one worker at a time)."""
+        dogma table loads (one worker at a time). A worker that does not
+        start releases the latch (the next show retries) and never raises
+        into ``_temp_fit_create``, whose MOTD refresh and status still run."""
         if (getattr(self, "_temp_fit_index", None) is not None
                 or getattr(self, "_temp_fit_index_loading", False)):
             return
         self._temp_fit_index_loading = True
-        threading.Thread(target=self._temp_fit_build_index, args=(),
-                         daemon=True).start()
+        try:
+            threading.Thread(target=self._temp_fit_build_index, args=(),
+                             daemon=True).start()
+        except Exception:
+            self._temp_fit_index_loading = False
+            log.warning("[temp-fit] item index worker did not start",
+                        exc_info=True)
 
     def _temp_fit_build_index(self):
         """WORKER THREAD: decode the dogma table, then index the bundled
@@ -462,9 +486,7 @@ class TempFitWiringMixin:
         refit chain, then ``_motd_push_after_refit``) so the fleet stops
         linking the dead fit. Returns the toast's extra lines."""
         self._after_refit_change(doctrine_id)
-        ended = (CHAT_ENDED_ONE if count == 1
-                 else CHAT_ENDED_MANY.format(count=count))
-        return [ended, self._motd_push_after_refit(doctrine_id)]
+        return [ended_line(count), self._motd_push_after_refit(doctrine_id)]
 
     def _temp_fit_on_library_change(self):
         """A delete / removal moved the library: a temp fit whose slot or base

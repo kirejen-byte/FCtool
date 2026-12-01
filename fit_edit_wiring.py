@@ -17,7 +17,8 @@ State the host creates in ``__init__``
 ``_fit_edit_loading``   a dogma-load worker is in flight (one at a time)
 ``_refit_change_after`` ``{doctrine_id: after id}`` of :meth:`_refit_change_soon`
 
-``_fit_edit_scroll_keep`` (``fit_id``, pixel top) remembered by a move until the
+``_fit_edit_scroll_keep`` (``fit_id``, pixel top to restore, pixel top right
+                        after the rebuild) remembered by a move until the
                         stats land; set by this module, not ``__init__``
 
 What it needs from its host
@@ -45,6 +46,9 @@ import fit_dna
 import fit_edit
 import fit_edit_view
 import overview_templates
+# The undo key (with Caps Lock) and its Shift exclusion, shared with the
+# temporary-fit window: defined once, in fit_edit_view.
+from fit_edit_view import SHIFT_MASK, UNDO_SEQUENCES
 from fittings_store import slot_fit_ids
 
 log = logging.getLogger(__name__)
@@ -53,10 +57,9 @@ log = logging.getLogger(__name__)
 UNAVAILABLE_STATUS = "Fitting data unavailable"
 #: The refit chain's settle time after the last edit (owner plan, 2.0 s).
 REFIT_CHANGE_DELAY_MS = 2000
-#: Ctrl+Z, also with Caps Lock on (keysym ``Z``); a set Shift bit is skipped.
-UNDO_SEQUENCES = ("<Control-z>", "<Control-Z>")
-#: Tk's ``event.state`` Shift bit.
-SHIFT_MASK = 0x1
+#: How far (pixels) the view may differ from the post-rebuild top and still
+#: count as "not moved" (canvas coordinates are floats).
+SCROLL_SLACK_PX = 0.5
 
 
 class FitEditWiringMixin:
@@ -219,13 +222,22 @@ class FitEditWiringMixin:
 
         The rebuilt stats block is one "computing..." line, so the shorter
         pane clamps the scroll up; the pixel top is kept and restored when the
-        stats land (:meth:`_fit_edit_restore_scroll`)."""
+        stats land (:meth:`_fit_edit_restore_scroll`). A second persist before
+        those stats (a fast double undo) still sees the CLAMPED view: while
+        the view has not moved since the first rebuild, the first keep's top
+        is carried over instead of re-read."""
         top = self._fit_edit_scroll_top()
+        pending = getattr(self, "_fit_edit_scroll_keep", None)
+        if (pending and top is not None and pending[0] == fit.id
+                and abs(top - pending[2]) <= SCROLL_SLACK_PX):
+            top = pending[1]
         self.fittings.update_fit(fit)
         self.fittings.save()
         self._show_fit_detail(fit.id)
         if top is not None and self._fit_edit_fit_id == fit.id:
-            self._fit_edit_scroll_keep = (fit.id, top)
+            settled = self._fit_edit_settled_top()
+            if settled is not None:
+                self._fit_edit_scroll_keep = (fit.id, top, settled)
         for doc in self.fittings.list_doctrines():
             if any(fit.id in slot_fit_ids(m) for m in doc.members):
                 self._refit_change_soon(doc.id)
@@ -243,10 +255,21 @@ class FitEditWiringMixin:
         except (AttributeError, tk.TclError):
             return None
 
+    def _fit_edit_settled_top(self):
+        """The detail canvas's pixel top once the rebuilt pane is laid out
+        (the clamp happens in idle geometry work), or ``None``."""
+        try:
+            self._fit_detail_canvas.update_idletasks()
+            return self._fit_detail_canvas.canvasy(0)
+        except (AttributeError, tk.TclError):
+            return None
+
     def _fit_edit_restore_scroll(self):
         """Called by ``_fit_sim_apply`` once the stats block is painted: put
         the pane back at the pixel top a move left it at. Only for the fit
-        the move rebuilt (a new selection clears the keep) and only once."""
+        the move rebuilt (a new selection clears the keep), only once, and
+        only while the view is still where the rebuild left it: a user scroll
+        (or anything else that moved it) in between is never yanked back."""
         keep = getattr(self, "_fit_edit_scroll_keep", None)
         self._fit_edit_scroll_keep = None
         if not keep or keep[0] != self._fit_edit_fit_id:
@@ -255,6 +278,8 @@ class FitEditWiringMixin:
         if canvas is None:
             return
         try:
+            if abs(canvas.canvasy(0) - keep[2]) > SCROLL_SLACK_PX:
+                return                     # moved since the rebuild: leave it
             canvas.update_idletasks()      # the block's new height, now
             region = canvas.bbox("all")
             if not region:

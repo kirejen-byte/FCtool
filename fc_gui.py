@@ -13185,15 +13185,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         Exception: a re-pick that ENDED a temporary fit (D10) is a real
         change for the MOTD -- the fleet is still linking the dead temp fit --
-        so it runs the refresh chain (no save) and returns True.
+        so it runs the refresh chain (no save) and returns True. How many it
+        ended is left in ``_refits_temp_ended`` for the chat toast.
         """
+        self._refits_temp_ended = 0
         if doctrine_id is None:
             doctrine = self._active_fleet_doctrine()
             if doctrine is None:
                 return False
             doctrine_id = doctrine.id
         # D10: any pick ends the slot's temporary fit, even a no-change re-pick.
-        ended = bool(temp_fit_wiring.notify(self, "pick", doctrine_id, fit_id))
+        ended = self._refits_temp_ended = int(
+            temp_fit_wiring.notify(self, "pick", doctrine_id, fit_id) or 0)
         mem = self.fittings.find_member(doctrine_id, fit_id)
         already = mem is not None and getattr(mem, "fit_id", None) == fit_id
         ok = self.fittings.set_active_refit(doctrine_id, fit_id)
@@ -13202,19 +13205,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self.fittings.save()
         if changed or ended:
             self._after_refit_change(doctrine_id)
-        return changed or ended
+        return bool(changed or ended)
 
     def _refits_reset(self, doctrine_id=None):
         """Return every slot of the doctrine to its DEFAULT refit (the form-up
         reset). Returns the store's changed-slot COUNT; 0 means nothing moved,
         and then nothing is saved -- and nothing refreshes unless the reset
-        ended a temporary fit (D10), which runs the refresh chain."""
+        ended a temporary fit (D10), which runs the refresh chain. How many
+        it ended is left in ``_refits_temp_ended`` for the chat toast."""
+        self._refits_temp_ended = 0
         if doctrine_id is None:
             doctrine = self._active_fleet_doctrine()
             if doctrine is None:
                 return 0
             doctrine_id = doctrine.id
-        ended = temp_fit_wiring.notify(self, "reset", doctrine_id)  # D10
+        ended = self._refits_temp_ended = int(
+            temp_fit_wiring.notify(self, "reset", doctrine_id) or 0)  # D10
         changed = self.fittings.reset_refits(doctrine_id)
         if changed:
             self.fittings.save()
@@ -18970,6 +18976,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._fit_selected_id = None
         self._refresh_fit_list(self._fit_search_var.get())
         self._show_fit_detail(None)
+        # The cascade may have taken a doctrine's last slot (MOTD button).
+        self._refits_update_buttons()
 
     def _delete_selected_fits(self):
         """Delete every fit currently selected in the library tree.
@@ -19017,6 +19025,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._fit_selected_id = None
         self._refresh_fit_list(self._fit_search_var.get())
         self._show_fit_detail(None)
+        # The cascades may have taken a doctrine's last slot (MOTD button).
+        self._refits_update_buttons()
 
     def _save_fit_to_ingame(self, fit_id):
         """Push a fit to the primary character's in-game Fittings via ESI."""
@@ -26601,16 +26611,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         try:
             kind = getattr(res, "kind", "")
             message = getattr(res, "message", "") or ""
+            # A swap / reset that ALSO ended temp fits says so (D10): the
+            # count is the one _refits_swap / _refits_reset leave behind.
+            self._refits_temp_ended = 0
             if kind == "swap":
-                lines = [message]
-                if self._refits_swap(getattr(res, "fit_id", None), doctrine_id):
+                swapped = self._refits_swap(getattr(res, "fit_id", None),
+                                            doctrine_id)
+                ended = temp_fit_wiring.ended_line(
+                    getattr(self, "_refits_temp_ended", 0))
+                lines = [message] + ([ended] if ended else [])
+                if swapped:
                     lines.append(self._motd_push_after_refit(doctrine_id))
                 self._refit_show_toast(lines, (), client_rect, title=title)
                 return
             if kind == "reset":
                 changed = self._refits_reset(doctrine_id)
-                lines = [f"Refits reset to defaults ({changed})"]
-                if changed:
+                ended = getattr(self, "_refits_temp_ended", 0)
+                line = temp_fit_wiring.ended_line(ended)
+                lines = [f"Refits reset to defaults ({changed})"] + (
+                    [line] if line else [])
+                if changed or line:
                     lines.append(self._motd_push_after_refit(doctrine_id))
                 self._refit_show_toast(lines, (), client_rect, title=title)
                 return
