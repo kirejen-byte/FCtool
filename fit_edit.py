@@ -79,16 +79,15 @@ ATTR_POWER = 30                 # power (a module's need)
 ATTR_CPU_OUTPUT = 48            # cpuOutput (the ship's total)
 ATTR_POWER_OUTPUT = 11          # powerOutput (the ship's total)
 ATTR_UPGRADE_COST = 1153        # upgradeCost (a rig's calibration)
-ATTR_CAPACITY = 38              # capacity: the HULL's cargo (on a module it is
-                                # the charge capacity -- never read there)
+ATTR_CAPACITY = 38              # capacity: the HULL's cargo; on a module the
+                                # charge capacity (:func:`_can_load`)
 ATTR_VOLUME = 161               # volume (modules carry their PACKAGED volume)
 ATTR_DRONE_CAPACITY = 283       # droneCapacity (the bay)
 ATTR_DRONE_BANDWIDTH = 1271     # droneBandwidth (the ship's total)
 ATTR_DRONE_BANDWIDTH_USED = 1272  # droneBandwidthUsed (per drone)
 #: The holds D4 merges into the ONE cargo hold: the cargo itself (MODIFIED, so
 #: an expanded cargohold counts) plus the bays a capital / black-ops EFT's
-#: cargo section also fills.  Each reads 0 when the hull (or the table) lacks
-#: it -- ``specialFuelBayCapacity`` 1549 may postdate the bundled table.
+#: cargo section also fills.  Each reads 0 when the hull lacks it.
 ATTR_FUEL_BAY = 1549            # specialFuelBayCapacity
 ATTR_AMMO_HOLD = 1573           # specialAmmoHoldCapacity
 ATTR_FLEET_HANGAR = 912         # fleetHangarCapacity
@@ -113,6 +112,11 @@ EFFECT_HI_POWER = 12
 EFFECT_MED_POWER = 13
 EFFECT_RIG_SLOT = 2663
 EFFECT_SUBSYSTEM = 3772
+#: What a hull effect writes to set ``maxGroupFitted`` on a whole group (the
+#: FAX effect 8029: ``shipID`` / LocationGroupModifier / postAssign 1544 on
+#: group 76 from the hull's attr 793).  The modules carry no value of their own.
+_FUNC_LOCATION_GROUP = "LocationGroupModifier"
+_OP_POST_ASSIGN = 7
 
 #: Slot effect -> rack, in the order :func:`rack_of` tests them.
 _RACK_EFFECTS = ((EFFECT_HI_POWER, "high"), (EFFECT_MED_POWER, "med"),
@@ -220,6 +224,27 @@ def rack_of(type_id: int) -> str | None:
     return None
 
 
+def _can_load(module_type_id: int, charge_type_id: int) -> bool:
+    """Can this module LOAD this charge?  The stats engine's own loadability
+    test (charge group + size + category, :func:`fit_sim_stats._weapon_accepts`
+    -- not changed here: its Tk-thread timings are pinned) AND the charge's
+    ``volume`` fits the module's ``capacity``, as EVE refuses a Cap Booster
+    3200 in a Medium Capacitor Booster.  The volume test is skipped when
+    either attribute is absent (the table cannot say).  Needs the table."""
+    if not fit_sim_stats._weapon_accepts(module_type_id, charge_type_id):
+        return False
+    capacity = _attrs(module_type_id).get(ATTR_CAPACITY)
+    volume = _attrs(charge_type_id).get(ATTR_VOLUME)
+    if capacity is None or volume is None:
+        return True
+    return float(volume) <= float(capacity)
+
+
+def _article(name: str) -> str:
+    """``"an"`` before a vowel (Apostle, Eos, Ishtar), else ``"a"``."""
+    return "an" if name[:1].lower() in ("a", "e", "i", "o", "u") else "a"
+
+
 # -- moves -----------------------------------------------------------------------
 def _label(name: str | None, type_id: int, name_of=None) -> str:
     """A row's display name: its own, else ``name_of``'s, else the id."""
@@ -310,7 +335,7 @@ def _replace_in_slot(after: ParsedFit, at: int, type_id: int, name: str,
     if old.charge_type_id is not None:
         charge = _label(old.charge_name, old.charge_type_id, name_of)
         label = _label(name, type_id, name_of)
-        if fit_sim_stats._weapon_accepts(type_id, old.charge_type_id):
+        if _can_load(type_id, old.charge_type_id):
             incoming.charge_type_id = old.charge_type_id
             incoming.charge_name = old.charge_name
             notes.append(f"{charge} loaded into {label}")
@@ -445,6 +470,28 @@ def _bump(found: dict, key: tuple, amount: float, message: str) -> None:
     found[key] = (measure + amount, message)
 
 
+def _hull_group_limits(hull_id: int) -> dict:
+    """``{group_id: limit}`` the HULL forces on a whole group: every hull
+    effect row that postAssigns ``maxGroupFitted`` (1544) to a group of the
+    ship location, valued at the hull's own modifying attribute.  Today that is
+    the six force auxiliaries' effect 8029 (one capacitor booster).  A hull
+    value of 0 imposes nothing (the modules' own limit, if any, then holds)."""
+    forced: dict = {}
+    hull = _attrs(hull_id)
+    for effect_id in _effects(hull_id):
+        definition = dogma_data.effect(effect_id)
+        for modifier in (definition.modifiers if definition else ()):
+            if (modifier.domain == "shipID"
+                    and modifier.func == _FUNC_LOCATION_GROUP
+                    and modifier.modified_attr == ATTR_MAX_GROUP_FITTED
+                    and modifier.operation == _OP_POST_ASSIGN
+                    and modifier.group_id is not None):
+                limit = int(_attr(hull, modifier.modifying_attr))
+                if limit > 0:
+                    forced[int(modifier.group_id)] = limit
+    return forced
+
+
 def _measure_problems(parsed: ParsedFit, name_of, group_name_of) -> dict:
     """Every static problem in ``parsed`` as ``{key: (measure, message)}``, in
     the order the fit presents them.  A measure is a count (offending modules,
@@ -459,6 +506,7 @@ def _measure_problems(parsed: ParsedFit, name_of, group_name_of) -> dict:
     group_count: dict = {}
     group_limit: dict = {}
     group_label: dict = {}
+    group_first: dict = {}
     type_count: dict = {}
     type_limit: dict = {}
     type_label: dict = {}
@@ -492,15 +540,16 @@ def _measure_problems(parsed: ParsedFit, name_of, group_name_of) -> dict:
         if (groups or types) and hull_group not in groups \
                 and hull_id not in types:
             _bump(found, ("hull", type_id), 1,
-                  f"{name} cannot be fitted to a {hull_name}")
+                  f"{name} cannot be fitted to {_article(hull_name)} "
+                  f"{hull_name}")
         charge_id = module.charge_type_id
-        if charge_id is not None and \
-                not fit_sim_stats._weapon_accepts(type_id, charge_id):
+        if charge_id is not None and not _can_load(type_id, charge_id):
             charge = _label(module.charge_name, charge_id, name_of)
             _bump(found, ("charge", type_id, charge_id), 1,
                   f"{name} cannot use {charge}")
         group_id = _group(type_id)
         group_count[group_id] = group_count.get(group_id, 0) + 1
+        group_first.setdefault(group_id, name)
         limit = int(_attr(attrs, ATTR_MAX_GROUP_FITTED))
         if limit > 0 and (group_id not in group_limit
                           or limit < group_limit[group_id]):
@@ -523,12 +572,13 @@ def _measure_problems(parsed: ParsedFit, name_of, group_name_of) -> dict:
         if used > total:
             _bump(found, ("hardpoint", kind), used - total,
                   f"no free {kind} hardpoint")
-    for group_id, limit in group_limit.items():
-        if group_count[group_id] > limit:
+    forced = _hull_group_limits(hull_id)
+    for group_id, count in group_count.items():
+        limit = forced.get(group_id, group_limit.get(group_id, 0))
+        if limit > 0 and count > limit:
             label = (group_name_of(group_id) if group_name_of else None) \
-                or group_label[group_id]
-            _bump(found, ("max_group", group_id),
-                  group_count[group_id] - limit,
+                or group_label.get(group_id) or group_first[group_id]
+            _bump(found, ("max_group", group_id), count - limit,
                   f"only {limit} {label} can be fitted")
     for type_id, limit in type_limit.items():
         if type_count[type_id] > limit:
@@ -611,22 +661,26 @@ def budgets(parsed: ParsedFit) -> FitBudgets:
     * CPU / powergrid: the MODIFIED ``cpu`` / ``power`` of every module that is
       not offline, against the ship's MODIFIED ``cpuOutput`` / ``powerOutput``
       (so CPU Management, a co-processor or a reactor control unit count, and
-      an offline co-processor does not);
-    * calibration: every module's ``upgradeCost`` (only rigs carry one)
-      against the hull's ``upgradeCapacity``;
+      an offline co-processor does not).  A Tech III cruiser's subsystems are
+      evaluated (``fit_sim.build_fit(..., subsystems=True)``), so their
+      ``cpuOutput`` / ``powerOutput`` / drone bay / bandwidth bonuses reach
+      the totals; subsystems use no CPU or powergrid and are never summed;
+    * calibration: every module's ``upgradeCost`` (only rigs carry one), an
+      offline one included (EVE cannot offline a rig), against the hull's
+      ``upgradeCapacity``;
     * cargo (D4: one hold): ``volume x quantity`` of every cargo row except
       fighters, against the ship's MODIFIED ``capacity`` (an expanded
       cargohold counts) PLUS its fuel bay, ammo hold and fleet hangar
       (:data:`CARGO_HOLD_ATTRS`) -- a capital's EFT cargo carries its fuel;
     * drone bay: ``volume x quantity`` of every drone row except fighters,
       against ``droneCapacity``;
-    * bandwidth: ``droneBandwidthUsed`` of the drones that can be in space at
-      once (``maxActiveDrones``, taken greedily in fit order, the way the stats
-      readout launches them) against ``droneBandwidth``.
+    * bandwidth: ``droneBandwidthUsed`` of the drone stacks counted greedily
+      in fit order, capped at ``maxActiveDrones`` units in all, against
+      ``droneBandwidth`` (fighter stacks skipped).  Informational only.
 
     Unknown types are skipped by the engine and weigh nothing.  Raises
     ``dogma_data.DogmaUnavailable`` while the table is not loaded."""
-    fit = fit_sim.evaluate(fit_sim.build_fit(parsed))
+    fit = fit_sim.evaluate(fit_sim.build_fit(parsed, subsystems=True))
     ship = fit.ship
     cpu = pg = calibration = 0.0
     for item in fit.modules:
@@ -639,6 +693,8 @@ def budgets(parsed: ParsedFit) -> FitBudgets:
     slots_left = fit_sim_stats._max_active_drones(fit)
     bandwidth = 0.0
     for drone in fit.drones:
+        if drone.category_id == CATEGORY_FIGHTER:
+            continue
         active = max(0, min(drone.quantity, slots_left))
         slots_left -= active
         bandwidth += active * fit_sim.attr(drone, ATTR_DRONE_BANDWIDTH_USED)
@@ -706,6 +762,8 @@ class MoveResult(NamedTuple):
 
 def try_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
              name_of: Callable[[int], str | None] | None = None,
+             group_name_of: Callable[[int], str | None] | None = None,
+             before: FitBudgets | None = None,
              ) -> MoveResult:
     """Should this move be allowed?  Applies it (:func:`apply_move`), then
     collects the static rule problems (:func:`static_problems`) followed by the
@@ -713,15 +771,21 @@ def try_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
 
     Never raises for a bad pair: ``apply_move``'s ``ValueError`` becomes
     ``ok=False`` with its text as the one problem.  ``name_of`` reaches both
-    ``apply_move`` and ``static_problems``.  ``parsed`` is never mutated.
+    ``apply_move`` and ``static_problems``; ``group_name_of`` reaches
+    ``static_problems`` (it names a ``maxGroupFitted`` group).  ``before`` is
+    ``budgets(parsed)`` when the caller already holds it (the previous move's
+    ``after_budgets``): it is trusted as given and saves one engine
+    evaluation; None computes it.  ``parsed`` is never mutated.
     ``dogma_data.DogmaUnavailable`` propagates (the views render inert)."""
-    before = budgets(parsed)
+    if before is None:
+        before = budgets(parsed)
     try:
         after, notes = apply_move(parsed, src, dst, name_of=name_of)
     except ValueError as exc:
         return MoveResult(ok=False, after=None, problems=(str(exc),),
                           notes=(), before=before, after_budgets=None)
-    problems = static_problems(parsed, after, name_of=name_of)
+    problems = static_problems(parsed, after, name_of=name_of,
+                               group_name_of=group_name_of)
     after_budgets = budgets(after)
     problems.extend(budget_problems(before, after_budgets))
     return MoveResult(ok=not problems, after=after, problems=tuple(problems),
