@@ -13182,6 +13182,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         and a toast line for a library that did not change. Saving is gated the
         same way: a save there would dirty the library and invalidate every
         ``revision()``-keyed memo for nothing.
+
+        Exception: a re-pick that ENDED a temporary fit (D10) is a real
+        change for the MOTD -- the fleet is still linking the dead temp fit --
+        so it runs the refresh chain (no save) and returns True.
         """
         if doctrine_id is None:
             doctrine = self._active_fleet_doctrine()
@@ -13189,29 +13193,32 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 return False
             doctrine_id = doctrine.id
         # D10: any pick ends the slot's temporary fit, even a no-change re-pick.
-        temp_fit_wiring.notify(self, "pick", doctrine_id, fit_id)
+        ended = bool(temp_fit_wiring.notify(self, "pick", doctrine_id, fit_id))
         mem = self.fittings.find_member(doctrine_id, fit_id)
         already = mem is not None and getattr(mem, "fit_id", None) == fit_id
         ok = self.fittings.set_active_refit(doctrine_id, fit_id)
         changed = bool(ok and not already)
         if changed:
             self.fittings.save()
+        if changed or ended:
             self._after_refit_change(doctrine_id)
-        return changed
+        return changed or ended
 
     def _refits_reset(self, doctrine_id=None):
         """Return every slot of the doctrine to its DEFAULT refit (the form-up
         reset). Returns the store's changed-slot COUNT; 0 means nothing moved,
-        and then nothing is saved and nothing refreshes."""
+        and then nothing is saved -- and nothing refreshes unless the reset
+        ended a temporary fit (D10), which runs the refresh chain."""
         if doctrine_id is None:
             doctrine = self._active_fleet_doctrine()
             if doctrine is None:
                 return 0
             doctrine_id = doctrine.id
-        temp_fit_wiring.notify(self, "reset", doctrine_id)    # D10, every slot
+        ended = temp_fit_wiring.notify(self, "reset", doctrine_id)  # D10
         changed = self.fittings.reset_refits(doctrine_id)
         if changed:
             self.fittings.save()
+        if changed or ended:
             self._after_refit_change(doctrine_id)
         return changed
 
@@ -14036,6 +14043,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._refresh_doctrine_list()
         self._refresh_fit_list(self._fit_search_var.get())
         self._show_doctrine_detail(doctrine_id)
+        # The MOTD button shows for any slot: the last one may just have gone.
+        self._refits_update_buttons()
 
     def _add_fit_to_doctrine_from_fit(self, fit_id):
         """Cross-link from the Fittings detail pane: pick a doctrine (excluding
@@ -26548,18 +26557,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except Exception:
             log.exception("[refit] resolving a chat command failed")
             return
+        ended = 0
         if getattr(resolution, "kind", "") == "noop":
             # Never reaches _refits_swap/_refits_reset, yet D10 ends the slot's
             # (or, for a reset, the doctrine's) temporary fit.
-            temp_fit_wiring.notify(self, "chat_noop",
-                                   getattr(doctrine, "id", None), cmd,
-                                   resolution)
+            ended = temp_fit_wiring.notify(self, "chat_noop",
+                                           getattr(doctrine, "id", None), cmd,
+                                           resolution) or 0
         self._refit_apply_resolution(
             resolution, client_rect, getattr(doctrine, "id", None),
-            str(getattr(doctrine, "name", "") or ""))
+            str(getattr(doctrine, "name", "") or ""), temp_ended=ended)
 
     def _refit_apply_resolution(self, res, client_rect, doctrine_id,
-                                doctrine_name=""):
+                                doctrine_name="", temp_ended=0):
         """Tk thread: carry out ONE Resolution and report it over the client.
 
         Tk-thread ONLY — it writes the store, re-renders panes through
@@ -26583,7 +26593,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         combo, the composer, whatever the Doctrines pane shows), so a bare
         "Refit: Muninn → Muninn AC" does not say WHICH library row moved —
         and after the selector divergence found in review, saying so is the
-        point."""
+        point.
+
+        ``temp_ended`` = how many temp fits a ``noop`` line ended (D10); such
+        a noop takes the swap's refresh + push path (temp_fit_wiring)."""
         title = f"Refit ({doctrine_name})" if doctrine_name else "Refit"
         try:
             kind = getattr(res, "kind", "")
@@ -26609,8 +26622,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         res, fit_id, client_rect, doctrine_id, doctrine_name),
                     title=title)
                 return
-            # noop / error / anything unknown: say so, change nothing.
-            self._refit_show_toast([message], (), client_rect, title=title)
+            # noop / error / anything unknown: say so, change nothing -- unless
+            # the noop ended temp fits (``temp_ended``): then the swap path.
+            lines = [message]
+            if temp_ended:
+                lines += self._temp_fit_chat_ended(doctrine_id, temp_ended)
+            self._refit_show_toast(lines, (), client_rect, title=title)
         except Exception:
             log.exception("[refit] applying a %r resolution failed",
                           getattr(res, "kind", ""))

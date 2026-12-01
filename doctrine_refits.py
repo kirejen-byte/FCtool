@@ -54,7 +54,9 @@ RESET_LABEL = "Reset refits to defaults"
 TEMP_CREATE_LABEL = "Create temporary fit"
 TEMP_EDIT_LABEL = "Edit temporary fit" + chr(0x2026)
 TEMP_DISCARD_LABEL = "Discard temporary fit"
+TEMP_OPEN_ENDED_LABEL = "Open ended temporary fit" + chr(0x2026)
 TEMP_LIVE = "live"
+TEMP_EXPIRED = "expired"
 _MIDDOT = chr(0x00B7)
 
 # Mirrors ``refit_command.MIN_HULL_PREFIX_LEN`` (same reasoning: below this a
@@ -103,13 +105,17 @@ class TempSlotSpec:
     refits). ``slot_fit_id`` is the slot's default fit id (``refits[0]``, or
     ``fit_id`` for a plain member) -- the host re-resolves it, it never keys
     anything. ``live`` = a live temporary fit holds the slot, so the cascade
-    offers Edit / Discard instead of the fits. ``entries`` is ``(fit_id,
-    label, active)``, default first (the refit numbering of ``SlotSpec``).
+    offers Edit / Discard instead of the fits. ``expired`` = no live one, but
+    an ENDED temporary fit is still held for the slot, so the cascade offers
+    "Open ended temporary fit..." above the fits (its window can still "Save
+    as refit"). ``entries`` is ``(fit_id, label, active)``, default first (the
+    refit numbering of ``SlotSpec``).
     """
     label: str
     slot_fit_id: str
     live: bool
     entries: tuple[tuple[str, str, bool], ...]
+    expired: bool = False
 
 
 @dataclass(frozen=True)
@@ -332,7 +338,8 @@ def _slot_labels(members, get_fit) -> list[str]:
 def _temp_slots(doctrine, get_fit, temp_state_of) -> tuple[TempSlotSpec, ...]:
     """The temporary-fit cascade: every slot with a fit, in member order.
     ``temp_state_of(member)`` answers ``TEMP_LIVE`` for a slot a live
-    temporary fit holds; anything else (a raise included) means "none"."""
+    temporary fit holds, ``TEMP_EXPIRED`` for one holding only an ended one;
+    anything else (a raise included) means "none"."""
     members = [m for m in _members(doctrine)
                if str(getattr(m, "fit_id", "") or "")]
     out = []
@@ -348,11 +355,12 @@ def _temp_slots(doctrine, get_fit, temp_state_of) -> tuple[TempSlotSpec, ...]:
             entries = ((active_id,
                         _fit_label(active_id, _get(get_fit, active_id)), True),)
         try:
-            live = temp_state_of(member) == TEMP_LIVE
+            state = temp_state_of(member)
         except Exception:
-            live = False
+            state = None
         out.append(TempSlotSpec(label=label, slot_fit_id=entries[0][0],
-                                live=live, entries=entries))
+                                live=state == TEMP_LIVE, entries=entries,
+                                expired=state == TEMP_EXPIRED))
     return tuple(out)
 
 
@@ -726,10 +734,17 @@ def _add_temp_cascade(menu, spec, on_temp_create, on_temp_open,
     active one accented, like the refit cascades) and a pick calls
     ``on_temp_create(slot_fit_id, fit_id)``; a slot WITH one offers
     "Edit temporary fit..." (``on_temp_open(slot_fit_id)``) and "Discard
-    temporary fit" (``on_temp_discard(slot_fit_id)``) instead."""
+    temporary fit" (``on_temp_discard(slot_fit_id)``) instead. A slot holding
+    only an ENDED one gets "Open ended temporary fit..." (``on_temp_open``)
+    above its fits; picking a fit there still creates a new one."""
     cascade = _make_menu(menu)
     for slot in spec.temp_slots:
         sub = _make_menu(cascade)
+        if not slot.live and getattr(slot, "expired", False):
+            sub.add_command(
+                label=TEMP_OPEN_ENDED_LABEL,
+                command=lambda s=slot.slot_fit_id: _call(on_temp_open, s))
+            sub.add_separator()
         if slot.live:
             sub.add_command(
                 label=TEMP_EDIT_LABEL,

@@ -620,8 +620,10 @@ class TempFitWindow:
 
     def set_dogma_ready(self, ready: bool) -> None:
         """The dogma table finished loading (or went away): re-render, repaint
-        the bars, re-run the browser's query and ask for stats again."""
-        if self._destroyed:
+        the bars, re-run the browser's query and ask for stats again.  A call
+        that changes nothing is a no-op: a live window keeps its status line,
+        its browser selection and any drag in flight."""
+        if self._destroyed or bool(ready) == self._dogma_ready:
             return
         self._dogma_ready = bool(ready)
         self._fits_cache = None
@@ -807,7 +809,11 @@ class TempFitWindow:
 
     def _set_parsed(self, parsed: ParsedFit, result=None) -> None:
         """Show ``parsed``.  ``result`` = the accepted MoveResult that produced
-        it (its budgets are reused); otherwise the budgets are computed."""
+        it (its budgets are reused); otherwise the budgets are computed.
+        The browser is NOT re-queried: its "fits this ship" filter depends on
+        the hull and subsystems only, which no edit here changes, and a
+        refill would drop its selection (Return-to-add would stop working
+        after the first add).  ``set_dogma_ready`` / ``set_index`` re-query."""
         self._parsed = parsed
         if result is not None:
             self._last_result = result
@@ -816,7 +822,6 @@ class TempFitWindow:
             self._seed_result()
         self.view.update_fit(parsed, self._dogma_ready)
         self._paint_bars()
-        self.browser.flush_query()
         self._request_stats()
 
     # -- bars and stats --------------------------------------------------------------

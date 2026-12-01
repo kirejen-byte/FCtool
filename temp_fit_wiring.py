@@ -27,6 +27,7 @@ What it needs from its host
 ``_fit_edit_local_name`` / ``_fit_edit_group_name``, ``_motd_fit_compact_label``,
 ``_canonical_fit_dna``, ``_motd_selected_doctrine``, ``_rebuild_motd_preview``,
 ``_motd_maybe_autopush``, ``_motd_refit_active``, ``_motd_set_fleet_status``,
+``_motd_push_after_refit`` (chat no-op that ended a temp fit),
 ``_last_polled_fleet_id``.
 
 Rules
@@ -35,6 +36,15 @@ Rules
   composer's tray and preview only. After Disband Fleet the only thing keeping
   the "Fleet is over" MOTD up is the auto-update link being OFF; nothing here
   calls ``_motd_maybe_autopush`` on expiry or touches the link.
+* The one exception is a USER pick (chip, menu, reset, chat ``refit``) that
+  ended a temp fit: the pick hooks return how many they ended, and fc_gui then
+  runs the refresh + push path a real swap from that source runs (the swap's
+  ``_after_refit_change``; for a chat no-op :meth:`_temp_fit_chat_ended`), so
+  the fleet stops linking the dead fit. Fleet answer, disband and library
+  changes still never push.
+* An ENDED temp fit stays in the session (its window hidden, never popped
+  up) until a new Create on its slot, Discard, Save as refit or FCTool close;
+  the MOTD menu offers "Open ended temporary fit..." for it.
 * Edits are pushed through the shared per-doctrine debouncer
   (``_refit_change_soon``): a burst of edits is ONE auto-push.
 * ``dogma_data.load()`` runs only in ``_temp_fit_build_index`` (a worker,
@@ -60,7 +70,7 @@ import temp_fit_window
 import temp_fits
 import ui_theme
 from app_path import resolve_data_file
-from doctrine_refits import TEMP_LIVE
+from doctrine_refits import TEMP_EXPIRED, TEMP_LIVE
 from fit_models import Fit
 from fittings_store import slot_fit_ids
 from ui_helpers import make_modal
@@ -72,21 +82,26 @@ EDITED_SUFFIX = " (edited)"
 SAVE_TITLE = "Save temporary fit as refit"
 SAVE_PROMPT = "Name of the new refit:"
 UNAVAILABLE_STATUS = "Fitting data unavailable"
+#: The chat ``refit`` toast line when a no-op line ended temp fits (M1).
+CHAT_ENDED_ONE = "Temporary fit ended"
+CHAT_ENDED_MANY = "Temporary fits ended ({count})"
 
 
 def notify(host, event, *args):
-    """fc_gui's ONE way into this module: run ``host._temp_fit_on_<event>``.
-
-    A no-op on a host without the method (a test host grafting a few real
-    methods), and it never raises: the call sites sit right after a store
-    mutation that already committed, or on the poll / disband path."""
+    """fc_gui's ONE way into this module: run ``host._temp_fit_on_<event>``
+    and return its answer (the pick hooks answer how many temp fits they
+    ended). None on a host without the method (a test host grafting a few
+    real methods), and it never raises (None then too): the call sites sit
+    right after a store mutation that already committed, or on the poll /
+    disband path."""
     method = getattr(host, "_temp_fit_on_" + event, None)
     if method is None:
-        return
+        return None
     try:
-        method(*args)
+        return method(*args)
     except Exception:
         log.exception("[temp-fit] %s hook failed", event)
+        return None
 
 
 class TempFitWiringMixin:
@@ -131,13 +146,17 @@ class TempFitWiringMixin:
         ``on_temp_*`` callbacks for ``build_refit_menu``, all bound to
         ``doctrine``. Create vs Edit is decided by ``session.find`` +
         ``is_live``, never by comparing keys (a slot can hold an expired temp
-        fit under an old key AND a live one)."""
+        fit under an old key AND a live one). A slot holding only an ENDED
+        one answers ``TEMP_EXPIRED`` ("Open ended temporary fit..." above
+        the Create entries: its edits stay reachable for Save as refit)."""
         doctrine_id = getattr(doctrine, "id", None)
 
         def state_of(member):
             temp = self._temp_fit_find(doctrine_id,
                                        getattr(member, "fit_id", None))
-            return TEMP_LIVE if temp is not None and temp.is_live else None
+            if temp is None:
+                return None
+            return TEMP_LIVE if temp.is_live else TEMP_EXPIRED
 
         return {
             "temp_state_of": state_of,
@@ -191,7 +210,9 @@ class TempFitWiringMixin:
         return temp
 
     def _temp_fit_open(self, doctrine_id, slot_fit_id):
-        """"Edit temporary fit...": raise the slot's window (D6)."""
+        """"Edit temporary fit..." / "Open ended temporary fit...": raise the
+        slot's window (D6), rebuilt if it is gone; an ended one opens with
+        its banner (only Save as refit + Close)."""
         temp = self._temp_fit_find(doctrine_id, slot_fit_id)
         if temp is None:
             self._temp_fit_status("That slot has no temporary fit.",
@@ -369,10 +390,13 @@ class TempFitWiringMixin:
     # -- expiry hooks (reached through notify) -----------------------------------------
     def _temp_fit_expired(self, keys):
         """Every key that just expired: its window shows the banner (D8),
-        then each doctrine's composer refreshes WITHOUT a push."""
+        then each doctrine's composer refreshes WITHOUT a push. Returns how
+        many expired. A hidden window stays hidden (no pop-up over the game
+        at fleet end): the MOTD menu reaches it again."""
         session = self._temp_fit_session()
+        keys = list(keys or ())
         doctrines = []
-        for key in keys or ():
+        for key in keys:
             temp = session.get(key) if session is not None else None
             window = self._temp_fit_windows.get(key)
             if window is not None and temp is not None:
@@ -384,6 +408,7 @@ class TempFitWiringMixin:
                 doctrines.append(key.doctrine_id)
         for doctrine_id in doctrines:
             self._temp_fit_motd_refresh(doctrine_id, push=False)
+        return len(keys)
 
     def _temp_fit_on_fleet_answer(self, fleet_id):
         """The primary's fleet poll gave a DEFINITE answer (D11)."""
@@ -401,28 +426,45 @@ class TempFitWiringMixin:
 
     def _temp_fit_on_pick(self, doctrine_id, fit_id):
         """A fit was picked for a slot (chip, menu, chat swap), D10: even a
-        re-pick of the active fit ends that slot's temp fit."""
+        re-pick of the active fit ends that slot's temp fit. Returns how many
+        ended: non-zero makes fc_gui treat the pick as a real change (M1)."""
         session = self._temp_fit_session()
-        if session is not None and doctrine_id and fit_id:
-            self._temp_fit_expired(session.on_slot_pick(
-                doctrine_id, fit_id, self.fittings.find_member))
+        if session is None or not doctrine_id or not fit_id:
+            return 0
+        return self._temp_fit_expired(session.on_slot_pick(
+            doctrine_id, fit_id, self.fittings.find_member))
 
     def _temp_fit_on_reset(self, doctrine_id):
         """Reset to defaults (menu, chat, ``form``): the doctrine's temp fits
-        end, every slot."""
+        end, every slot. Returns how many ended (see ``_temp_fit_on_pick``)."""
         session = self._temp_fit_session()
-        if session is not None and doctrine_id:
-            self._temp_fit_expired(session.on_reset(doctrine_id))
+        if session is None or not doctrine_id:
+            return 0
+        return self._temp_fit_expired(session.on_reset(doctrine_id))
 
     def _temp_fit_on_chat_noop(self, doctrine_id, command, resolution):
         """The chat ``refit`` command resolved to a NO-OP, which never reaches
         ``_refits_swap`` / ``_refits_reset``: a reset ends the doctrine's temp
-        fits; a re-pick of the active fit ends that slot's (D10)."""
+        fits; a re-pick of the active fit ends that slot's (D10). Only a line
+        that names exactly ONE fit is a pick: an ambiguous line whose every
+        match was already active (``refit 1`` at defaults) ends nothing.
+        Returns how many ended (fc_gui then runs
+        :meth:`_temp_fit_chat_ended`)."""
         if getattr(command, "reset", False):
-            self._temp_fit_on_reset(doctrine_id)
-            return
-        for fit_id in getattr(resolution, "repicked", ()) or ():
-            self._temp_fit_on_pick(doctrine_id, fit_id)
+            return self._temp_fit_on_reset(doctrine_id)
+        repicked = tuple(getattr(resolution, "repicked", ()) or ())
+        if len(repicked) != 1:
+            return 0
+        return self._temp_fit_on_pick(doctrine_id, repicked[0])
+
+    def _temp_fit_chat_ended(self, doctrine_id, count):
+        """A chat no-op ended ``count`` temp fits: run the chat SWAP path (the
+        refit chain, then ``_motd_push_after_refit``) so the fleet stops
+        linking the dead fit. Returns the toast's extra lines."""
+        self._after_refit_change(doctrine_id)
+        ended = (CHAT_ENDED_ONE if count == 1
+                 else CHAT_ENDED_MANY.format(count=count))
+        return [ended, self._motd_push_after_refit(doctrine_id)]
 
     def _temp_fit_on_library_change(self):
         """A delete / removal moved the library: a temp fit whose slot or base
@@ -478,11 +520,19 @@ class TempFitWiringMixin:
         doctrine_id = key.doctrine_id
         new_id = self.fittings.add_fit(fit)
         member = session.slot_of(temp, self.fittings.find_member)
-        slotted = False
-        if member is not None:
-            slot_id = slot_fit_ids(member)[0]
-            if self.fittings.add_refit(doctrine_id, slot_id, new_id):
-                slotted = self.fittings.set_active_refit(doctrine_id, new_id)
+        if member is None:
+            outcome = (f"Saved '{name}' to the library (its doctrine slot "
+                       "is gone).")
+        elif not self.fittings.add_refit(doctrine_id, slot_fit_ids(member)[0],
+                                         new_id):
+            outcome = (f"Saved '{name}' to the library (its doctrine slot "
+                       "did not accept it as a refit).")
+        elif not self.fittings.set_active_refit(doctrine_id, new_id):
+            outcome = (f"Saved '{name}' as a refit (it could not be made "
+                       "the active one).")
+        else:
+            outcome = None
+        slotted = outcome is None
         self.fittings.save()
         session.discard(key)
         self._temp_fit_close_window(key)
@@ -491,8 +541,7 @@ class TempFitWiringMixin:
         if refresh is not None:
             refresh()
         self._temp_fit_status(
-            f"Saved '{name}' as the active refit." if slotted else
-            f"Saved '{name}' to the library (its doctrine slot is gone).",
+            outcome or f"Saved '{name}' as the active refit.",
             error=not slotted)
         return slotted
 
