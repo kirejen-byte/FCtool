@@ -38,10 +38,11 @@ Load-bearing invariants, each a place this feature could be silently wrong:
   (below). A retry whose markup the armed link already pushed in the meantime
   skips its PUT.
 * **The form's PUT is the LAST one.** fc_gui's gate only stops NEW MOTD
-  pushes; one already dispatched (auto-update or a quiet temp-fit Set) can
-  still land. So the worker first waits (up to ``AUTOPUSH_WAIT_S``, polling
-  the plain ``_motd_autopush_inflight`` / ``_motd_quiet_inflight`` bools, no
-  Tk) for it to report back, then sends. If that wait TIMES OUT the late
+  pushes; one already dispatched (auto-update, a quiet temp-fit Set or a
+  chat refit push) can still land. So the worker first waits (up to
+  ``AUTOPUSH_WAIT_S``, polling the plain ``_motd_autopush_inflight`` /
+  ``_motd_quiet_inflight`` / ``_motd_refit_inflight`` bools, no Tk) for it
+  to report back, then sends. If that wait TIMES OUT the late
   PUT may still land after the form's, so a success then does NOT
   record the baseline as synced: with the link armed it clears
   ``_motd_last_pushed_markup`` instead, and the link re-pushes the current
@@ -408,21 +409,23 @@ class FormController:
 
         Reads only the plain ``_motd_autopush_inflight`` /
         ``_motd_quiet_inflight`` (a temp-fit Close / Discard "Set as fleet
-        MOTD") bools (no Tk); no NEW autopush can start meanwhile (fc_gui's
+        MOTD") / ``_motd_refit_inflight`` (a chat refit push) bools (no Tk);
+        no NEW autopush can start meanwhile (fc_gui's
         gate reads ``push_inflight``, and the temp-fit push refuses while it
         is set). True = clear; on a timeout it logs and the push proceeds
         anyway."""
         def inflight():
             return bool(getattr(self.host, "_motd_autopush_inflight", False)
-                        or getattr(self.host, "_motd_quiet_inflight", False))
+                        or getattr(self.host, "_motd_quiet_inflight", False)
+                        or getattr(self.host, "_motd_refit_inflight", False))
 
         if not inflight():
             return True
         deadline = self._clock() + AUTOPUSH_WAIT_S
         while inflight():
             if self._clock() >= deadline:
-                log.warning("[form] an MOTD push (auto-update or a quiet "
-                            "Set) was still in flight after %.0f s - "
+                log.warning("[form] an MOTD push (auto-update, a quiet "
+                            "Set or a refit) was still in flight after %.0f s - "
                             "pushing anyway",
                             AUTOPUSH_WAIT_S)
                 return False

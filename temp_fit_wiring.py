@@ -32,9 +32,10 @@ What it needs from its host
 ``quiet=True, on_done=`` form), ``_motd_output_markup``,
 ``_motd_selected_fc_auth``, ``esi_auth``, ``_disband_flow`` (its ``busy``),
 ``_refit_change_cancel`` (fit_edit_wiring); the in-flight bools
-``_motd_quiet_inflight`` / ``_motd_autopush_inflight`` and
-``_form_controller.push_inflight``; fc_gui notifies ``motd_idle`` from the
-``_done`` of a quiet Set and of an autopush.
+``_motd_quiet_inflight`` / ``_motd_refit_inflight`` /
+``_motd_autopush_inflight`` and ``_form_controller.push_inflight``; fc_gui
+notifies ``motd_idle`` from the ``_done`` of a quiet Set, of a chat refit
+push and of an autopush.
 ``_temp_fit_close_dna`` (``{TempKey: dna}``) is created on first use, and
 ``_temp_fit_quiet_pending`` (the ONE queued user push, latest wins) on the
 first queue.
@@ -473,12 +474,13 @@ class TempFitWiringMixin:
         Auto-update OFF: flush to ONE push: cancel the pending debounce, run
         the chain it owed without its autopush (or just re-resolve the
         composer), so the composer shows the change at once. SINGLE FLIGHT:
-        while a quiet push (``_motd_quiet_inflight``) or an auto-update PUT
-        is out, the request is QUEUED instead (``_temp_fit_quiet_pending``,
-        latest wins, a superseded request's ``on_done`` never runs, one that
-        replaces a queued Discard keeps its ``check`` only to record the DNA
-        - it can no longer veto; the polled fleet id is kept with it; status
-        line "MOTD push queued") and :meth:`_temp_fit_on_motd_idle` re-runs
+        while a quiet push (``_motd_quiet_inflight``), a chat refit push
+        (``_motd_refit_inflight``) or an auto-update PUT is out, the request
+        is QUEUED instead (``_temp_fit_quiet_pending``, latest wins, a
+        superseded request's ``on_done`` never runs, one that replaces a
+        queued Discard of the same doctrine keeps its ``check`` only to
+        record the DNA - it can no longer veto; the polled fleet id is
+        kept with it; status line "MOTD push queued") and :meth:`_temp_fit_on_motd_idle` re-runs
         this whole method from that push's done - gates, composition and
         ``check`` again; a fleet-chat form push owns the MOTD, so that one
         refuses. Then compose, ask ``check()`` (the caller's last word;
@@ -534,10 +536,12 @@ class TempFitWiringMixin:
             return refuse("another MOTD push is in flight")
         if busy is not None:
             previous = getattr(self, "_temp_fit_quiet_pending", None)
-            if (previous is not None and _never_vetoes(previous[2])
+            if (previous is not None and previous[0] == doctrine_id
+                    and _never_vetoes(previous[2])
                     and not _never_vetoes(check)):
-                # It replaces an unconditional request (a Discard): its own
-                # check may no longer veto, or that push would be lost.
+                # It replaces an unconditional request (a Discard) of the
+                # SAME doctrine: its own check may no longer veto, or that
+                # push would be lost.
                 check = _no_veto(check)
             self._temp_fit_quiet_pending = (
                 doctrine_id, what, check, on_done,
@@ -564,9 +568,11 @@ class TempFitWiringMixin:
 
     def _temp_fit_push_busy(self):
         """Which MOTD writer is out (plain bools, Tk thread): "quiet" (a
-        quiet "Set as fleet MOTD"), "autopush", "form" (a fleet-chat form
-        push) or None."""
-        if getattr(self, "_motd_quiet_inflight", False):
+        quiet "Set as fleet MOTD", or a chat refit push - a request queues
+        behind either and goes out from its ``motd_idle``), "autopush",
+        "form" (a fleet-chat form push) or None."""
+        if getattr(self, "_motd_quiet_inflight", False) or \
+                getattr(self, "_motd_refit_inflight", False):
             return "quiet"
         if getattr(self, "_motd_autopush_inflight", False):
             return "autopush"

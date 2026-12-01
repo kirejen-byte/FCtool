@@ -14710,6 +14710,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._motd_autopush_failures = 0      # consecutive transient failures
         self._motd_autopush_inflight = False  # one autopush worker at a time
         self._motd_quiet_inflight = False     # a quiet (temp-fit) Set is out
+        self._motd_refit_inflight = False     # a chat refit push is out
         self._motd_baseline_gen = 0           # bumped by Clear seed / manual push
         self._motd_preview_sig = None         # what the preview shows (gate)
 
@@ -17788,7 +17789,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         # So does a quiet temp-fit "Set as fleet MOTD" until its _done (its
         # success becomes the baseline; the next tick compares against it).
-        if getattr(self, "_motd_quiet_inflight", False):
+        # Likewise a chat refit push until its _done.
+        if getattr(self, "_motd_quiet_inflight", False) or \
+                getattr(self, "_motd_refit_inflight", False):
             return
         auth = self._motd_selected_fc_auth() or self.esi_auth
         if auth is None or not auth.is_authenticated:
@@ -26862,7 +26865,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
           did not come from the FC deciding to broadcast a doctrine. The
           worker first waits (at most _MOTD_REFIT_WRITER_WAIT_S) for a quiet
           temp-fit Set or an autopush PUT already in flight, so a PUT carrying
-          an ended temp fit cannot land after this one.
+          an ended temp fit normally lands before this one (after the wait
+          times out it may still land after). From dispatch to its _done it
+          holds _motd_refit_inflight: a temp-fit push arriving meanwhile is
+          queued behind it (motd_idle drains it), and the autopush tick,
+          Disband Fleet and the form command wait on it.
 
         Tk thread only (it reads the composer's widgets); the PUT is the
         worker's."""
@@ -26901,7 +26908,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         def writer_out():
             # Plain bools, read on the worker: a quiet temp-fit Set or an
-            # autopush PUT already dispatched may still land.
+            # autopush PUT already dispatched may still land. Never this
+            # push's own _motd_refit_inflight (it would wait on itself).
             return bool(getattr(self, "_motd_quiet_inflight", False)
                         or getattr(self, "_motd_autopush_inflight", False))
 
@@ -26921,19 +26929,38 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 log.debug("[refit] MOTD push failed: %s", e)
             self._post_ui(_done, ok)
 
-        def _done(ok):
-            if ok:
-                # Keeps the auto-update link's baseline honest: if the FC arms
-                # it later, an unchanged markup must read as already-synced.
-                self._motd_last_pushed_markup = markup
-                # An autopush PUT still in flight must not overwrite this baseline.
-                self._motd_baseline_gen = getattr(self, "_motd_baseline_gen", 0) + 1
-                self._motd_set_fleet_status("MOTD set successfully (204).",
-                                            FG_GREEN)
-            else:
-                self._motd_set_fleet_status("Failed to set MOTD.", FG_RED)
+        def _release():
+            # The refit latch opens, then a temp-fit push queued behind this
+            # one goes out (motd_idle) and lands after it.
+            self._motd_refit_inflight = False
+            temp_fit_wiring.notify(self, "motd_idle")
 
-        threading.Thread(target=worker, daemon=True).start()
+        def _done(ok):
+            try:
+                if ok:
+                    # Keeps the auto-update link's baseline honest: if the FC
+                    # arms it later, an unchanged markup must read as
+                    # already-synced.
+                    self._motd_last_pushed_markup = markup
+                    # An autopush PUT still in flight must not overwrite this
+                    # baseline.
+                    self._motd_baseline_gen = getattr(
+                        self, "_motd_baseline_gen", 0) + 1
+                    self._motd_set_fleet_status("MOTD set successfully (204).",
+                                                FG_GREEN)
+                else:
+                    self._motd_set_fleet_status("Failed to set MOTD.", FG_RED)
+            finally:
+                _release()
+
+        self._motd_refit_inflight = True
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            log.exception("[refit] MOTD push worker did not start")
+            _release()              # a thread that never started never clears it
+            self._motd_set_fleet_status("Failed to set MOTD.", FG_RED)
+            return "(MOTD not pushed - push did not start)"
         return "MOTD push requested"
 
     def _motd_set_fleet_status(self, text, colour):
@@ -37399,7 +37426,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         "info": FG_ACCENT}.get(tone, FG_RED)),
             disarm_link=self._motd_disarm_link,
             inflight=lambda: (getattr(self, "_motd_autopush_inflight", False)
-                              or getattr(self, "_motd_quiet_inflight", False)),
+                              or getattr(self, "_motd_quiet_inflight", False)
+                              or getattr(self, "_motd_refit_inflight", False)),
             on_motd_set=self._motd_record_manual_push,   # the new baseline
             on_done=lambda res: temp_fit_wiring.notify(self, "disband", res),
             status=lambda text: self._screenshot_link.config(text=text,
