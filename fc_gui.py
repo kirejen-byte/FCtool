@@ -135,10 +135,10 @@ import doctrine_refits
 import dogma_data
 import fit_sim_stats
 import fit_sim_panel
-# Drag-and-drop fit rearranging in the Fittings detail pane (pure engine +
-# Tk view); fc_gui keeps the persist / undo wiring (_fit_edit_*).
+# Drag-and-drop fit rearranging in the Fittings detail pane:
+# FitEditWiringMixin (a base of FCToolGUI) persists; fit_edit is the engine.
 import fit_edit
-import fit_edit_view
+import fit_edit_wiring
 import fleet_stats
 import pyfa_import
 import motd_builder
@@ -1419,7 +1419,8 @@ def _preview_alert_border(peak_hex, started, now, steady):
 _MOTD_NO_INFO = object()   # "fleet could not be re-resolved" marker (set-MOTD push)
 
 
-class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
+class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
+               fit_edit_wiring.FitEditWiringMixin):
     def __init__(self):
         _apply_dpi_awareness(_read_overlay_dpi_pref())
         self.root = tk.Tk()
@@ -1615,13 +1616,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
         self._fit_sim_ammo_var = tk.StringVar(
             value=fit_sim_panel.ammo_label(
                 fit_sim_panel.DEFAULTS["sim_ammo"]))
-        # Detail-pane drag-and-drop (fit_edit_view): session-only undo per fit
-        # id, the view on screen and its fit, and the render generation that
-        # drops a stale dogma-load re-render (a newer fit shown wins).
+        # Detail-pane drag-and-drop (fit_edit_wiring documents each field).
         self._fit_edit_undo = fit_edit.UndoStack()
         self._fit_edit_view = None
         self._fit_edit_fit_id = None
-        self._fit_edit_gen = 0
+        self._fit_edit_loading = False
+        self._refit_change_after = {}
         # Per-section ship-type expand state, keyed by id(content_frame) -> set of
         # open type_ids. Lets _populate_role_section preserve user expansions
         # across its frequent destroy/recreate rebuilds (every fleet poll and
@@ -18274,12 +18274,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
         def _on_canvas_config(event):
             detail_canvas.itemconfig(_detail_win, width=event.width)
         detail_canvas.bind("<Configure>", _on_canvas_config)
-        # Ctrl+Z undoes the last drag-and-drop move of the fit shown (an
-        # accepted move gives the canvas the focus, see _fit_edit_commit).
+        # Ctrl+Z undoes the shown fit's last drag-and-drop move.
         self._fit_detail_canvas = detail_canvas
-        for seq in ("<Control-z>", "<Control-Z>"):
-            detail_canvas.bind(seq, lambda _e: self._fit_edit_undo_move(
-                self._fit_edit_fit_id) or "break")
+        self._fit_edit_bind_undo_keys(detail_canvas, self._fit_tree)
 
         # Populate.
         self._refresh_fit_list()
@@ -18566,8 +18563,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
         """Render the selected fit: hull/name header, slot-grouped read-only
         module list, drones/cargo, notes, doctrine membership, and actions."""
         self._clear_fit_detail()
-        self._fit_edit_gen += 1            # any pending dogma re-render is stale
-        self._fit_edit_view = self._fit_edit_fit_id = None
+        self._fit_edit_begin_render()
         parent = self._fit_detail
 
         if not fit_id:
@@ -18649,25 +18645,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
                                            pady=(0, 6))
             self._fit_sim_request(fit)
 
-        # Slot / drone / cargo rows + drag-and-drop (fit_edit_view; drops go
-        # to _fit_edit_on_move). Inert until a worker has loaded the table.
-        ready = dogma_data.is_loaded()
-        view = self._fit_edit_view = fit_edit_view.FitLayoutView(
-            parent, fit.parsed, slot_order=self._FIT_SLOT_ORDER,
-            slot_labels=self._FIT_SLOT_LABELS,
-            mark_line=lambda row, tid, text: self._market_marked_line(
-                row, tid, text, comp_map),
-            on_move=lambda src, dst: self._fit_edit_on_move(fit.id, src, dst),
-            dogma_ready=ready, name_of=self._fit_edit_local_name,
-            group_name_of=self._fit_edit_group_name)
-        view.frame.pack(anchor=tk.W, fill=tk.X)
-        self._fit_edit_fit_id = fit.id
-        if self._fit_edit_undo.depth(fit.id):
-            view.set_undo(True, lambda: self._fit_edit_undo_move(fit.id))
-        if not ready:
-            threading.Thread(target=self._fit_edit_ensure_dogma,
-                             args=(self._fit_edit_gen, fit.id),
-                             daemon=True).start()
+        # Slot / drone / cargo rows + drag-and-drop (fit_edit_wiring).
+        self._fit_edit_render(parent, fit, comp_map)
 
         # Notes.
         if (fit.notes or "").strip():
@@ -18692,101 +18671,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
             tk.Label(parent, text="  (not in any doctrine)",
                      font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL).pack(
                          anchor=tk.W, padx=14)
-
-    # -- Drag-and-drop fit rearranging (engine: fit_edit, UI: fit_edit_view) --
-
-    def _fit_edit_ensure_dogma(self, gen, fit_id):
-        """Decode the dogma table for the detail pane's drag-and-drop. WORKER
-        THREAD (``load`` is idempotent and lock-guarded)."""
-        dogma_data.load()
-        self._post_ui(self._fit_edit_dogma_ready, gen, fit_id)
-
-    def _fit_edit_dogma_ready(self, gen, fit_id):
-        """Re-render the SAME fit's rows live once the table is loaded. Tk
-        thread; a newer render (another fit, or this one again) bumped the
-        generation and wins. A failed load leaves the rows inert."""
-        view = self._fit_edit_view
-        fit = self.fittings.get_fit(fit_id)
-        if (gen != self._fit_edit_gen or view is None or fit is None
-                or not dogma_data.is_loaded()):
-            return
-        view.update_fit(fit.parsed, True)
-
-    def _fit_edit_local_name(self, type_id):
-        """Catalog name from the bundled table + disk cache only: the view
-        calls this on the Tk thread, where ``resolve_name``'s ESI fallback
-        could block."""
-        entry = getattr(self.type_catalog, "_by_id", {}).get(type_id) or {}
-        name = entry.get("n")
-        return name if isinstance(name, str) and name else None
-
-    def _fit_edit_group_name(self, group_id):
-        """SDE group name for a ``maxGroupFitted`` refusal; the bundled
-        ``inv_groups.json`` (~100 KB) is read once, on first use."""
-        groups = getattr(self, "_fit_edit_groups", None)
-        if groups is None:
-            try:
-                groups = overview_templates.load_tables()[0]
-            except Exception:
-                log.debug("[fit-edit] inv_groups.json unreadable", exc_info=True)
-                groups = {}
-            self._fit_edit_groups = groups
-        row = groups.get(str(group_id))
-        return row.get("name") if isinstance(row, dict) else None
-
-    def _fit_edit_on_move(self, fit_id, src, dst):
-        """One drop in the detail pane. ``fit_edit.try_move`` judges it (Tk
-        thread, ~25 ms); only an accepted move is written, through
-        ``_fit_edit_commit``. A refusal or a dropped table writes nothing."""
-        fit = self.fittings.get_fit(fit_id)
-        view = self._fit_edit_view
-        if fit is None or view is None:
-            return
-        try:
-            result = fit_edit.try_move(fit.parsed, src, dst,
-                                       name_of=self._fit_edit_local_name)
-        except dogma_data.DogmaUnavailable:
-            view.set_status(fit_edit_view.LOADING_STATUS, error=False)
-            return
-        if not result.ok:
-            view.set_status("; ".join(result.problems), error=True)
-            return
-        self._fit_edit_undo.push(fit_id, fit.parsed)
-        self._fit_edit_commit(fit, result.after,
-                              "; ".join(result.notes) or "Moved.")
-
-    def _fit_edit_undo_move(self, fit_id):
-        """Undo the last drag-and-drop move of ``fit_id`` (button / Ctrl+Z);
-        restores through the same persist path. Nothing to undo = no-op."""
-        fit = self.fittings.get_fit(fit_id) if fit_id else None
-        parsed = self._fit_edit_undo.pop(fit_id) if fit is not None else None
-        if parsed is not None:
-            self._fit_edit_commit(fit, parsed, "Move undone.")
-
-    def _fit_edit_commit(self, fit, parsed, status):
-        """THE persist path of a move and its undo: parsed -> dna (old dna
-        kept on failure, as ``_replace_fit_text``) -> raw_text re-rendered
-        AFTER parsed (Copy EFT returns raw_text) -> save -> list + pane ->
-        the refit chain of every doctrine flying the fit (MOTD follows)."""
-        fit.parsed = parsed
-        try:
-            fit.dna = fit_dna.to_dna(parsed, self.type_catalog)
-        except Exception:
-            log.debug("[fit-edit] to_dna failed; dna kept", exc_info=True)
-        fit.raw_text = self._render_eft(fit)
-        self.fittings.update_fit(fit)
-        self.fittings.save()
-        self._refresh_fit_list(self._fit_search_var.get())
-        self._show_fit_detail(fit.id)
-        for doc in self.fittings.list_doctrines():
-            if any(fit.id in _slot_fit_ids(m) for m in doc.members):
-                self._after_refit_change(doc.id)
-        if self._fit_edit_view is not None:
-            self._fit_edit_view.set_status(status, error=False)
-        try:
-            self._fit_detail_canvas.focus_set()   # Ctrl+Z right after a drop
-        except (AttributeError, tk.TclError):
-            pass
 
     # ── Fit stats simulator wiring (engine: fit_sim_stats, UI: fit_sim_panel) ─
 
@@ -18903,6 +18787,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
         fit.name = new_name
         self.fittings.update_fit(fit)
         self.fittings.save()
+        self._fit_edit_undo.clear(fit_id)   # snapshots carry the old EFT name
         self._refresh_fit_list(self._fit_search_var.get())
         self._show_fit_detail(fit_id)
 
@@ -18940,6 +18825,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin):
             fit.hull_name = parsed.ship_name or fit.hull_name
             self.fittings.update_fit(fit)
             self.fittings.save()
+            self._fit_edit_undo.clear(fit_id)   # never undo into another hull
             self._refresh_fit_list(self._fit_search_var.get())
             self._show_fit_detail(fit_id)
             if warnings:
@@ -41782,6 +41668,10 @@ $bmp.Dispose()
                 store.save()
         except Exception:
             log.exception("[INFRA] store save at shutdown failed")
+        try:
+            self._refit_change_cancel_all()     # debounced refit chains
+        except Exception:
+            log.debug("[fit-edit] refit chain cancel failed", exc_info=True)
         self._stop_monitoring()
         # Stop the region-map prewarm's ESI fan-out. Unlike every thread we
         # start ourselves, ThreadPoolExecutor workers are NON-daemon, and
