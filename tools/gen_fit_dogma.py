@@ -25,7 +25,9 @@ FILTER (spec Appendix A.4 -- the recipe that measured 199.5 KiB):
 
 A type's ``a`` list carries only kept attributes whose value DIFFERS from the
 attribute default, so the table stores the type's own values and the reader
-fills defaults from ``attrs``.  A type's ``mg`` key (``metaGroupID``: 1 Tech I,
+fills defaults from ``attrs``.  ``capacity`` and ``volume`` are ``types.jsonl``
+FIELDS in this SDE, not dogma rows, so they are injected into that list (see
+:data:`TYPE_FIELD_ATTRS`).  A type's ``mg`` key (``metaGroupID``: 1 Tech I,
 2 Tech II, 4 faction, ...) is likewise OPTIONAL -- the SDE publishes one for
 only a minority of types, and a type without one is simply left without the key
 (``dogma_data.type_meta`` reads that as 0).  A type's ``f`` key (the owning
@@ -239,7 +241,53 @@ ATTR_WHITELIST_NAMES = (
     # isotope (866) and the type a module burns per cycle (713: strontium for
     # siege / triage, heavy water for an industrial core).
     "jumpDriveConsumptionType", "consumptionType",
+    # fitting rules (fit drag-drop editor, 2026-11-30): READ by the editor's
+    # static checks, so the whitelist must keep them.  Slot counts and
+    # calibration on the hull; rig size; per-type fit limits; the T3 subsystem
+    # slot + hardpoint modifiers.  cpuOutput / powerOutput / maxGroupFitted /
+    # maxGroupOnline already arrive via modifier references -- listed as a belt.
+    "hiSlots", "medSlots", "lowSlots", "rigSlots",
+    "upgradeCapacity", "upgradeCost", "rigSize",
+    "maxTypeFitted", "maxGroupFitted", "maxGroupOnline",
+    "cpuOutput", "powerOutput",
+    "subSystemSlot", "fitsToShipType",
+    "hiSlotModifier", "medSlotModifier", "lowSlotModifier",
+    "turretHardPointModifier", "launcherHardPointModifier",
+    # ship restrictions.  MEASURED on build 3693310: groups are zero-padded
+    # 01..20, types are NOT (1..12), and the ids are scattered (1298..5948).
+    "canFitShipGroup01", "canFitShipGroup02", "canFitShipGroup03",
+    "canFitShipGroup04", "canFitShipGroup05", "canFitShipGroup06",
+    "canFitShipGroup07", "canFitShipGroup08", "canFitShipGroup09",
+    "canFitShipGroup10", "canFitShipGroup11", "canFitShipGroup12",
+    "canFitShipGroup13", "canFitShipGroup14", "canFitShipGroup15",
+    "canFitShipGroup16", "canFitShipGroup17", "canFitShipGroup18",
+    "canFitShipGroup19", "canFitShipGroup20",
+    "canFitShipType1", "canFitShipType2", "canFitShipType3", "canFitShipType4",
+    "canFitShipType5", "canFitShipType6", "canFitShipType7", "canFitShipType8",
+    "canFitShipType9", "canFitShipType10", "canFitShipType11", "canFitShipType12",
 )
+
+#: Attribute NAME -> the ``types.jsonl`` field that carries its value.  In the
+#: JSONL SDE these are type FIELDS, not dogma rows (MEASURED, build 3693310: no
+#: kept type has a typeDogma row for ``capacity`` 38, and only six non-kept
+#: debris types carry ``volume`` 161), so without injection both attributes
+#: would be whitelisted yet empty on every real row.  Injected only where the
+#: type's own dogma rows lack the attribute (a dogma value always wins) and
+#: only if the attribute is kept; a default-valued result is omitted like any
+#: other.  ``volume`` for a MODULE prefers ``packagedVolume``: see
+#: :data:`PACKAGED_VOLUME_CATEGORY_IDS`.
+TYPE_FIELD_ATTRS = (
+    ("capacity", "capacity"),
+    ("volume", "volume"),
+)
+
+#: Categories whose ``volume`` is the PACKAGED one.  A module sitting in a
+#: cargo hold is packaged; the SDE publishes ``packagedVolume`` on every type
+#: that has a ``volume`` and the two differ, among kept modules, only for the
+#: 244 capital-class ones (4000 m3 assembled vs 1000 packaged, build 3693310).
+#: Ships keep their assembled volume (Drake 252,000 vs 15,000 packaged) -- the
+#: editor never puts a ship in a hold.
+PACKAGED_VOLUME_CATEGORY_IDS = frozenset({7})
 
 
 class TypeIndex(NamedTuple):
@@ -252,6 +300,7 @@ class TypeIndex(NamedTuple):
     burst_modules: set   # group 1770
     burst_charges: set   # groups 1769/1772/1773/1774
     mindlinks: set       # category 20, name contains "Mindlink"
+    fields: dict         # type_id -> {attr NAME: value} for TYPE_FIELD_ATTRS
 
 
 # --------------------------------------------------------------------------
@@ -319,7 +368,7 @@ def index_types(lines: Iterable, group_categories: dict) -> TypeIndex:
     (measured, builds 3494416 and 3693310), so a charge that has none is
     classified from its name (:func:`charge_faction_from_name`) instead of
     being lost."""
-    group, category, meta, faction = {}, {}, {}, {}
+    group, category, meta, faction, fields = {}, {}, {}, {}, {}
     skills, burst_modules, burst_charges, mindlinks = set(), set(), set(), set()
     for rec in iter_jsonl(lines):
         tid = rec.get("_key")
@@ -329,6 +378,9 @@ def index_types(lines: Iterable, group_categories: dict) -> TypeIndex:
         cid = group_categories.get(gid, 0)
         group[tid] = gid
         category[tid] = cid
+        own = type_field_values(rec, cid)
+        if own:
+            fields[tid] = own
         mgid = rec.get("metaGroupID")
         if isinstance(mgid, int) and not isinstance(mgid, bool) and mgid:
             meta[tid] = mgid
@@ -351,7 +403,30 @@ def index_types(lines: Iterable, group_categories: dict) -> TypeIndex:
         if cid == IMPLANT_CATEGORY_ID and MINDLINK_NAME_NEEDLE in _en(rec.get("name")).lower():
             mindlinks.add(tid)
     return TypeIndex(group, category, meta, faction, skills, burst_modules,
-                     burst_charges, mindlinks)
+                     burst_charges, mindlinks, fields)
+
+
+def _number(value):
+    """A real (non-bool) int/float as float, else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def type_field_values(rec: dict, category_id: int) -> dict:
+    """``{attr NAME: value}`` for the :data:`TYPE_FIELD_ATTRS` a ``types.jsonl``
+    record carries.  ``volume`` is the ``packagedVolume`` for the categories in
+    :data:`PACKAGED_VOLUME_CATEGORY_IDS` when the SDE publishes one."""
+    out = {}
+    for attr_name, field in TYPE_FIELD_ATTRS:
+        value = _number(rec.get(field))
+        if attr_name == "volume" and category_id in PACKAGED_VOLUME_CATEGORY_IDS:
+            packaged = _number(rec.get("packagedVolume"))
+            if packaged is not None:
+                value = packaged
+        if value is not None:
+            out[attr_name] = value
+    return out
 
 
 def select_types(index: TypeIndex, fit_type_ids: Iterable[int]) -> frozenset:
@@ -697,9 +772,20 @@ def build_table(*, groups_lines, types_lines, type_dogma_lines, effects_lines,
         _name, default, stackable, high_is_good = attributes[aid]
         out_attrs[str(aid)] = [default, 1 if stackable else 0, 1 if high_is_good else 0]
 
+    attr_ids_by_name = {info[0]: aid for aid, info in attributes.items()}
+    field_attr_ids = {name: attr_ids_by_name[name] for name, _field in TYPE_FIELD_ATTRS
+                      if attr_ids_by_name.get(name) in kept_attrs}
+
     out_types = {}
     for tid in sorted(kept_types):
         own_attrs, effect_ids = type_dogma.get(tid, ({}, ()))
+        injected = index.fields.get(tid)
+        if injected and field_attr_ids:
+            own_attrs = dict(own_attrs)
+            for name, value in injected.items():
+                aid = field_attr_ids.get(name)
+                if aid is not None and aid not in own_attrs:   # a dogma row wins
+                    own_attrs[aid] = value
         flat = []
         for aid in sorted(own_attrs):
             if aid not in kept_attrs:
