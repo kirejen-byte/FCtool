@@ -321,10 +321,14 @@ def _load_charge(module: ParsedModule, type_id: int, name: str, notes: list,
 
 
 def _replace_in_slot(after: ParsedFit, at: int, type_id: int, name: str,
-                     notes: list, name_of) -> None:
-    """ONE unit of ``type_id`` takes slot ``at``, online; the displaced module
-    goes to the cargo (merged).  D2: the incoming module keeps the displaced
-    one's charge iff it can load it, otherwise the charge is dropped."""
+                     notes: list, name_of, *, keep_displaced: bool) -> None:
+    """ONE unit of ``type_id`` takes slot ``at``, online.  The displaced module
+    goes to the cargo (merged) when ``keep_displaced`` -- a swap with a cargo
+    stack -- and is discarded otherwise: a ``new`` item from the browser
+    REPLACES the module, as in pyfa (pushing it into the hold made every
+    replace on a full hold a cargo refusal).  D2: the incoming module keeps
+    the displaced one's charge iff it can load it, otherwise the charge is
+    dropped."""
     old = after.modules[at]
     incoming = ParsedModule(type_id=type_id, name=name, slot=old.slot)
     if old.charge_type_id is not None:
@@ -337,18 +341,20 @@ def _replace_in_slot(after: ParsedFit, at: int, type_id: int, name: str,
         else:
             notes.append(f"{charge} dropped: {label} cannot use it")
     after.modules[at] = incoming
-    _merge(after.cargo, CargoStack, old.type_id, old.name, 1)
+    if keep_displaced:
+        _merge(after.cargo, CargoStack, old.type_id, old.name, 1)
 
 
 def _into_slot(after: ParsedFit, at: int, type_id: int, name: str,
-               notes: list, name_of) -> bool:
+               notes: list, name_of, *, keep_displaced: bool) -> bool:
     """Drop one ``type_id`` onto slot ``at``. True when it was a charge that got
     LOADED (nothing displaced, the source not consumed), False when it took
-    the slot."""
+    the slot (``keep_displaced``: see :func:`_replace_in_slot`)."""
     if _category(type_id) == fit_sim.CATEGORY_CHARGE:
         _load_charge(after.modules[at], type_id, name, notes, name_of)
         return True
-    _replace_in_slot(after, at, type_id, name, notes, name_of)
+    _replace_in_slot(after, at, type_id, name, notes, name_of,
+                     keep_displaced=keep_displaced)
     return False
 
 
@@ -357,6 +363,10 @@ def apply_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
                ) -> tuple[ParsedFit, tuple[str, ...]]:
     """Apply one move. Returns ``(new_fit, notes)``; ``parsed`` is never
     mutated.  ``notes`` names every charge loaded, dropped or unloaded (D2).
+
+    A module dropped onto a fitted module takes its slot: from the cargo it
+    is a SWAP (the displaced module goes to the cargo), a ``new`` item
+    REPLACES it (the displaced module is discarded, as in pyfa).
 
     Raises ``ValueError`` for a structurally impossible pair: an unknown kind,
     a target-only kind as the source (or the reverse), an index or rack that
@@ -411,7 +421,7 @@ def apply_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
             loaded = False
             if target == "slot":
                 loaded = _into_slot(after, dst_at, stack.type_id, stack.name,
-                                    notes, name_of)
+                                    notes, name_of, keep_displaced=True)
             else:
                 _append_to_rack(after.modules, ParsedModule(
                     type_id=stack.type_id, name=stack.name, slot=dst.rack))
@@ -445,7 +455,8 @@ def apply_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
         if target == "trash":
             raise ValueError("a new item cannot go in the trash")
         if target == "slot":
-            _into_slot(after, dst_at, src.type_id, name, notes, name_of)
+            _into_slot(after, dst_at, src.type_id, name, notes, name_of,
+                       keep_displaced=False)
         elif target == "empty":
             _append_to_rack(after.modules, ParsedModule(
                 type_id=src.type_id, name=name, slot=dst.rack))
