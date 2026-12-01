@@ -10,19 +10,23 @@ Ranking (case-insensitive, curly apostrophes folded to ``'``; every
 whitespace token must be a substring of the name or of the group name -- a
 token never spans the two):
 
-* tier 0 -- the name, leading quote characters ignored, starts with the whole
-  (normalised) query;
+* tier 0 -- the name starts with the whole (normalised) query, leading quote
+  characters ignored on BOTH (``'notos`` and ``notos`` both reach
+  ``'Notos' ...``);
 * tier 1 -- some word of the name starts with a piece of a token (names and
   tokens split on the same non-alphanumeric boundaries, so ``auto-targeting``
   reaches the word ``auto``);
 * tier 2 -- substring matches only (including group-name-only matches).
 
 Inside a tier: meta group Tech I (1), then Tech II (2), then faction (4), then
-everything else; then the name.  Text queries return at most ``limit`` hits.
+everything else; then the name without its leading quotes (so ``'Arbalest'``
+sorts among the A's, after ``Abyssal``).  Text queries return at most
+``limit`` hits.
 
 An empty query with a category filter lists the WHOLE filtered set (``limit``
 does not apply) by group name, then name; an empty query WITHOUT a filter
-lists nothing (the browser never dumps the catalog).
+lists nothing (the browser never dumps the catalog).  A blank string filter
+is no filter.
 
 Searchable categories: those behind the :data:`CATEGORY_FILTERS` pills, plus
 -- only while no pill is active -- boosters (category 20, group 303) and
@@ -71,7 +75,8 @@ _META_RANK = MappingProxyType({1: 0, 2: 1, 4: 2})
 _META_OTHER = 3
 
 #: Curly single quotes fold to the ASCII apostrophe (names and queries).
-_QUOTE_FOLD = str.maketrans(chr(0x2018) + chr(0x2019), "''")
+_QUOTE_FOLD = MappingProxyType(
+    str.maketrans(chr(0x2018) + chr(0x2019), "''"))
 _LEADING_QUOTES = "'\""
 
 _WORD_SPLIT = re.compile(r"[^0-9a-z]+")
@@ -208,7 +213,7 @@ class SearchIndex:
                 meta_rank=_META_RANK.get(meta, _META_OTHER),
                 filters=_filters_of(category, slot),
             ))
-        entries.sort(key=lambda e: (e.hit.group_name.lower(), e.name_l,
+        entries.sort(key=lambda e: (e.hit.group_name.lower(), e.lead_l,
                                     e.hit.type_id))
         return cls(tuple(entries))
 
@@ -217,11 +222,11 @@ class SearchIndex:
               limit: int = 200) -> list[Hit]:
         """Ranked hits for ``text`` (see the module docstring).  ``filters``
         names :data:`CATEGORY_FILTERS` keys (their union; an unknown name
-        matches nothing; a bare string is one name).  ``fits(type_id)`` drops
+        matches nothing; a bare string is one name, a blank one none).  ``fits(type_id)`` drops
         hits after ranking (a raise = does not fit).  ``limit`` caps text
         queries only: the empty-text filtered listing is always complete."""
         if isinstance(filters, str):
-            filters = (filters,)
+            filters = (filters,) if filters.strip() else ()
         tokens = _fold(text or "").split()
         wanted = frozenset(filters or ())
         if not tokens:
@@ -237,6 +242,7 @@ class SearchIndex:
         if wanted:
             pool = [e for e in pool if not e.filters.isdisjoint(wanted)]
         whole = " ".join(tokens)
+        whole = whole.lstrip(_LEADING_QUOTES) or whole
         pieces = tuple(p for tok in tokens for p in _WORD_SPLIT.split(tok) if p)
         scored = []
         for e in pool:
@@ -249,7 +255,7 @@ class SearchIndex:
                 tier = 1
             else:
                 tier = 2
-            scored.append((tier, e.meta_rank, e.name_l, e.hit.type_id, e))
+            scored.append((tier, e.meta_rank, e.lead_l, e.hit.type_id, e))
         scored.sort(key=lambda s: s[:4])
         out: list[Hit] = []
         for s in scored:
