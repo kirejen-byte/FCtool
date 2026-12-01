@@ -28,7 +28,10 @@ What it needs from its host
 ``_canonical_fit_dna``, ``_motd_selected_doctrine``, ``_rebuild_motd_preview``,
 ``_motd_maybe_autopush``, ``_motd_refit_active``, ``_motd_set_fleet_status``,
 ``_motd_push_after_refit`` (chat no-op that ended a temp fit),
-``_last_polled_fleet_id``.
+``_last_polled_fleet_id``; for the close push ``_set_fleet_motd``,
+``_motd_output_markup``, ``_motd_selected_fc_auth``, ``esi_auth``,
+``_refit_change_cancel`` (fit_edit_wiring).
+``_temp_fit_close_dna`` (``{TempKey: dna}``) is created on first use.
 
 Rules
 -----
@@ -49,6 +52,10 @@ Rules
   fit..." for it.
 * Edits are pushed through the shared per-doctrine debouncer
   (``_refit_change_soon``): a burst of edits is ONE auto-push.
+* The USER closing the window of a LIVE, changed temp fit pushes through
+  "Set as fleet MOTD" (``_set_fleet_motd``) whatever the Auto-update box
+  says (owner request 2026-12-01; see :meth:`_temp_fit_window_closed`).
+  Discard, expiry, ``destroy`` and FCTool close never reach it.
 * ``dogma_data.load()`` runs only in ``_temp_fit_build_index`` (a worker,
   listed in ``tests/test_no_worker_after.py::WORKER_METHODS``); stats go
   through the existing ``_fit_sim_worker``.
@@ -286,8 +293,10 @@ class TempFitWiringMixin:
             on_discard=lambda: self._temp_fit_discard(key),
             request_stats=self._temp_fit_request_stats,
             dogma_ready=dogma_data.is_loaded(),
-            stats_settings=fit_sim_panel.settings(self.config))
+            stats_settings=fit_sim_panel.settings(self.config),
+            on_close=lambda: self._temp_fit_window_closed(key))
         self._temp_fit_windows[key] = window
+        self._temp_fit_close_baselines()[key] = temp.dna
         window.win.bind(
             "<Destroy>",
             lambda event, w=window: self._temp_fit_window_gone(key, w, event),
@@ -301,14 +310,101 @@ class TempFitWiringMixin:
             return
         if self._temp_fit_windows.get(key) is window:
             self._temp_fit_windows.pop(key, None)
+            self._temp_fit_close_baselines().pop(key, None)
 
     def _temp_fit_close_window(self, key):
+        self._temp_fit_close_baselines().pop(key, None)
         window = self._temp_fit_windows.pop(key, None)
         if window is not None:
             try:
                 window.destroy()
             except Exception:
                 log.debug("[temp-fit] window destroy failed", exc_info=True)
+
+    def _temp_fit_close_baselines(self):
+        """``{TempKey: dna}``: the fit each open window's MOTD last carried
+        (at window build, then at each close push). Created on first use."""
+        baselines = getattr(self, "_temp_fit_close_dna", None)
+        if baselines is None:
+            baselines = self._temp_fit_close_dna = {}
+        return baselines
+
+    def _temp_fit_window_closed(self, key):
+        """The USER closed ``key``'s window (``Close`` / the title-bar X; the
+        window hid itself first). Pushes the composer's MOTD exactly as the
+        "Set as fleet MOTD" button does (``_set_fleet_motd``: its status
+        line, its manual-push record, never the Auto-update box), whatever
+        the Auto-update box says - but only when that makes sense:
+
+        * the temp fit is still LIVE (expired / discarded never push from
+          here, Review Focus 1);
+        * its DNA differs from the window's baseline (untouched since the
+          window opened or the last close push: nothing to send);
+        * the composer shows its doctrine (else the composed MOTD does not
+          carry it; debug log);
+        * the FC is the fleet boss with an authenticated character (else a
+          status line - never the button's warning box on a close);
+        * no auto-update PUT is in flight (that loop re-checks on its next
+          tick).
+
+        Then flush to ONE push: cancel the doctrine's pending debounce, run
+        the chain it owed without its autopush (or just re-resolve the
+        composer), and skip when the built markup is what was last pushed.
+        Returns True when the push was handed to ``_set_fleet_motd``."""
+        session = self._temp_fit_session()
+        temp = session.get(key) if session is not None else None
+        if temp is None or not temp.is_live:
+            return False
+        baselines = self._temp_fit_close_baselines()
+        if baselines.get(key) == temp.dna:
+            return False
+        doctrine_id = key.doctrine_id
+        selected = None
+        if getattr(self, "_motd_doctrine_var", None) is not None:
+            try:
+                selected = self._motd_selected_doctrine()
+            except Exception:
+                selected = None
+        if selected is None or getattr(selected, "id", None) != doctrine_id:
+            log.debug("[temp-fit] close: the MOTD composer shows another "
+                      "doctrine - not pushed")
+            return False
+        auth = None
+        if (getattr(self, "_motd_is_boss", False)
+                and getattr(self, "_motd_fleet_id", None)):
+            try:
+                auth = self._motd_selected_fc_auth() or self.esi_auth
+            except Exception:
+                auth = None
+        if auth is None or not getattr(auth, "is_authenticated", False):
+            self._temp_fit_status(
+                "Temporary fit edited - MOTD not pushed (not fleet boss).")
+            return False
+        if getattr(self, "_motd_autopush_inflight", False):
+            log.debug("[temp-fit] close: an auto-update push is in flight")
+            return False
+        if self._refit_change_cancel(doctrine_id):
+            self._after_refit_change(doctrine_id, push=False)
+        else:
+            self._temp_fit_motd_refresh(doctrine_id, push=False)
+        temp = session.get(key)
+        if temp is None or not temp.is_live:
+            return False
+        try:
+            markup = self._motd_output_markup()[0]
+        except Exception:
+            log.exception("[temp-fit] close: composing the MOTD failed")
+            return False
+        baselines[key] = temp.dna
+        if markup == getattr(self, "_motd_last_pushed_markup", None):
+            return False
+        try:
+            self._set_fleet_motd()
+        except Exception as exc:
+            log.exception("[temp-fit] close: Set as fleet MOTD failed")
+            self._temp_fit_status(f"MOTD not pushed: {exc}", error=True)
+            return False
+        return True
 
     def _temp_fit_on_change(self, key, parsed):
         """Every accepted edit. ``update`` RAISES to refuse (expired / unknown

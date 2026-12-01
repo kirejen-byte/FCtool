@@ -294,6 +294,10 @@ class TempFitWindow:
                           is absorbed (no second render).
     ``on_save_as_refit()`` / ``on_discard()``  the two buttons (the host asks
                           for the refit name; Discard asks nothing).
+    ``on_close()``        optional: the USER closed the window (``Close`` or
+                          the title-bar X), called right AFTER the hide (the
+                          host pushes the MOTD). Never from :meth:`hide`,
+                          :meth:`destroy` or Discard; a raise is logged.
     ``request_stats(parsed, request)``  see :class:`StatsRequest`.
     ``dogma_ready``       whether ``dogma_data`` is loaded.
     ``group_name_of``     ``group_id -> name | None`` for maxGroupFitted
@@ -321,8 +325,10 @@ class TempFitWindow:
                  request_stats: Callable[[ParsedFit, Callable], None],
                  dogma_ready: bool,
                  group_name_of: Callable[[int], str | None] | None = None,
-                 stats_settings=None) -> None:
+                 stats_settings=None,
+                 on_close: Callable[[], None] | None = None) -> None:
         self.master = master
+        self._on_close = on_close
         self._temp = temp
         self._hull_name = str(hull_name or "")
         self._name_of = name_of
@@ -366,7 +372,7 @@ class TempFitWindow:
             self._ammo_var = tk.StringVar(
                 master=self.win, value=fit_sim_panel.ammo_label(ammo))
             self._build()
-            self.win.protocol("WM_DELETE_WINDOW", self.hide)
+            self.win.protocol("WM_DELETE_WINDOW", self.close)
             self.win.bind("<MouseWheel>", self._on_wheel, add="+")
             for sequence in UNDO_SEQUENCES:
                 self.win.bind(sequence, self._on_ctrl_z, add="+")
@@ -441,7 +447,7 @@ class TempFitWindow:
                                          command=self._discard_clicked)
         self.close_button = ttk.Button(bottom, text=CLOSE_LABEL,
                                        style="Dark.TButton",
-                                       command=self.hide)
+                                       command=self.close)
         self.undo_button.pack(side=tk.LEFT)
         self.close_button.pack(side=tk.RIGHT)
         self.discard_button.pack(side=tk.RIGHT, padx=(0, 6))
@@ -573,8 +579,22 @@ class TempFitWindow:
         except tk.TclError:
             pass
 
+    def close(self) -> None:
+        """The USER's close (``Close`` and the title-bar X): :meth:`hide`,
+        then the host's ``on_close``. The hide always happens first, so a
+        raising ``on_close`` (logged) cannot keep the window up."""
+        if self._destroyed:
+            return
+        self.hide()
+        if self._on_close is None:
+            return
+        try:
+            self._on_close()
+        except Exception:
+            log.exception("temp fit window: on_close failed")
+
     def hide(self) -> None:
-        """``Close`` and the window-manager close: hide, never discard (D8).
+        """Hide, never discard (D8); :meth:`close` is the user's way here.
         A drag in flight is cancelled first (no orphan ghost)."""
         if self._destroyed:
             return

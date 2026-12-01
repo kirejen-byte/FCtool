@@ -312,6 +312,20 @@ class FitEditWiringMixin:
         self._refit_change_after.pop(doctrine_id, None)
         self._after_refit_change(doctrine_id)
 
+    def _refit_change_cancel(self, doctrine_id):
+        """Drop ``doctrine_id``'s pending chain (it did NOT run); True when
+        one was pending. The temp-fit close push uses it to make its push
+        the only one, then runs the owed chain itself with ``push=False``."""
+        pending = getattr(self, "_refit_change_after", None) or {}
+        after_id = pending.pop(doctrine_id, None)
+        if after_id is None:
+            return False
+        try:
+            self.root.after_cancel(after_id)
+        except tk.TclError:
+            pass
+        return True
+
     def _refit_change_cancel_all(self):
         """Drop every pending chain (the close path). Idempotent."""
         pending = getattr(self, "_refit_change_after", None) or {}

@@ -13242,8 +13242,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         self._refresh_fit_list(var.get())
 
-    def _after_refit_change(self, doctrine_id):
+    def _after_refit_change(self, doctrine_id, *, push=True):
         """THE post-mutation refresh chain for a refit change (spec §7.4).
+        ``push=False`` skips step (d) only (the temporary-fit window's close
+        pushes through "Set as fleet MOTD" right after it).
 
         Called after every refit mutation + ``save()``, by every surface. The
         steps, and why the omitted ones are omitted:
@@ -13296,7 +13298,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if getattr(self, "_motd_preview", None) is not None:
                 self._rebuild_motd_preview()
             # (d) Auto-update link armed → push (no-op on unchanged markup).
-            if getattr(self, "_motd_link_enabled", False):
+            if push and getattr(self, "_motd_link_enabled", False):
                 self._motd_maybe_autopush()
 
         # (f) Both ``Refits ▾`` buttons: a mutation can have added the
