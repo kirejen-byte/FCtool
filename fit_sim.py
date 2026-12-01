@@ -73,7 +73,10 @@ they touch a specific fit:
   no arithmetic for, not a gap in what the fit models, so they are never
   reported (see :func:`_skippable_modifier`);
 * T3 subsystems and cargo (which is where the parser puts implants) are not
-  evaluated -- subsystems are recorded as unmodeled, cargo is ignored.  Implants
+  evaluated -- subsystems are recorded as unmodeled, cargo is ignored.  (The
+  fit editor's budgets opt IN with ``build_fit(parsed, subsystems=True)``,
+  which builds them as active ship-located items; the stats readout never
+  does, so its numbers and its "subsystem" partial stay as they were.)  Implants
   reach the engine through ``build_fit(parsed, implants=[...])`` instead, from a
   caller that knows which ones the pilot is wearing;
 * implants (category 20) do not stack-penalise: rule 7 is implemented as
@@ -344,6 +347,9 @@ class FitState:
     #: Deliberately NOT in ``unmodeled``: they say nothing about the fit, and
     #: they would bury its own gaps (7 on that same Drake).
     unmodeled_skill_effects: set = field(default_factory=set)
+    #: T3 subsystems as items -- EMPTY unless ``build_fit(..., subsystems=True)``
+    #: built them.  Ship-located (after the drones), never in ``modules``.
+    subsystems: list[Item] = field(default_factory=list)
 
     @property
     def charges(self) -> list[Item]:
@@ -357,6 +363,7 @@ class FitState:
             if mod_item.charge is not None:
                 items.append(mod_item.charge)
         items.extend(self.drones)
+        items.extend(self.subsystems)
         items.extend(self.implants)
         items.extend(self.skill_items)
         if self.character is not None:
@@ -365,13 +372,14 @@ class FitState:
 
     def ship_location(self) -> list[Item]:
         """Rule 4: the ship location holds the ship, its modules, their charges
-        and the drones."""
+        and the drones (plus the subsystems, when they were built)."""
         items = [self.ship]
         for mod_item in self.modules:
             items.append(mod_item)
             if mod_item.charge is not None:
                 items.append(mod_item.charge)
         items.extend(self.drones)
+        items.extend(self.subsystems)
         return items
 
     def char_location(self) -> list[Item]:
@@ -743,7 +751,8 @@ def _reset_prototypes_for_tests() -> None:
         _SKILL_GATE = None
 
 
-def build_fit(parsed: ParsedFit, *, implants: Sequence[int] = ()) -> FitState:
+def build_fit(parsed: ParsedFit, *, implants: Sequence[int] = (),
+              subsystems: bool = False) -> FitState:
     """Turn a parsed fit into an unevaluated :class:`FitState` at All-V skills.
 
     Rule 2: a module's charge becomes its own item, linked both ways
@@ -760,6 +769,17 @@ def build_fit(parsed: ParsedFit, *, implants: Sequence[int] = ()) -> FitState:
     character-LOCATED items (rule 4), so a Mindlink's ``shipID`` modifiers reach
     the hull's modules exactly like a skill's do.  ``parsed.cargo`` is still
     ignored -- what is in the hold is not fitted.
+
+    ``subsystems`` (keyword-only, default OFF): when True, each of
+    ``parsed.subsystems`` becomes an ACTIVE item in the SHIP location
+    (:attr:`FitState.subsystems`, after the drones; not stack-penalised -- the
+    category is neither module nor drone), so a Tech III cruiser's subsystem
+    bonuses reach the hull (``cpuOutput`` / ``powerOutput`` / drone bay /
+    bandwidth adds, the core's powergrid %), and the skills its subsystems
+    require pass the skill gate.  Nothing is then recorded as an "unmodeled
+    subsystem".  Off, subsystems are recorded as unmodeled and build nothing
+    -- the stats readout's behaviour, byte-identical to before the option
+    existed.  The fit editor's budgets are the one caller that turns it on.
 
     Rule 10: unknown or corrupt module / charge / drone / implant types are
     recorded in ``unmodeled`` and skipped.  An unusable HULL cannot be skipped --
@@ -806,7 +826,14 @@ def build_fit(parsed: ParsedFit, *, implants: Sequence[int] = ()) -> FitState:
         if item is not None:
             implant_items.append(item)
 
+    subsystem_items: list[Item] = []
     for subsystem_id in (parsed.subsystems or ()):
+        if subsystems:
+            item = _make_item(subsystem_id, state=STATE_ACTIVE, quantity=1,
+                              unmodeled=unmodeled, seen=seen)
+            if item is not None:
+                subsystem_items.append(item)
+            continue
         _record(unmodeled, seen, ("subsystem", subsystem_id),
                 f"unmodeled subsystem {subsystem_id}")
 
@@ -815,13 +842,15 @@ def build_fit(parsed: ParsedFit, *, implants: Sequence[int] = ()) -> FitState:
     skill_gaps = set(gaps)
     if _SKILL_GATE_ENABLED:
         # The gate needs the ship LOCATION, which is exactly what has been
-        # built so far: the ship, its modules, their charges and the drones.
+        # built so far: the ship, its modules, their charges, the drones and
+        # (only when built) the subsystems.
         ship_items = [ship]
         for module_item in modules:
             ship_items.append(module_item)
             if module_item.charge is not None:
                 ship_items.append(module_item.charge)
         ship_items.extend(drones)
+        ship_items.extend(subsystem_items)
         prototypes = _gated_prototypes(prototypes, gate, ship_items,
                                        skill_gaps)
     skill_items = [_clone_skill_item(p) for p in prototypes]
@@ -831,7 +860,8 @@ def build_fit(parsed: ParsedFit, *, implants: Sequence[int] = ()) -> FitState:
                     skills=dict(levels), unmodeled=unmodeled,
                     character=character, skill_items=skill_items,
                     implants=implant_items, unmodeled_keys=seen,
-                    unmodeled_skill_effects=skill_gaps)
+                    unmodeled_skill_effects=skill_gaps,
+                    subsystems=subsystem_items)
 
 
 # ===========================================================================
