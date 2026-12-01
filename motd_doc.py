@@ -666,8 +666,11 @@ def token_label(tok: TokenRun, ctx: ResolveContext) -> TokenLabel:
         if _follows_temp(dna, ctx):
             # A temporary fit holds the pill's slot: the link is the temp
             # fit's DNA under the pill's OWN label (D7: the substitute name is
-            # blank, so sub[1] is that label); only this tooltip says so.
-            tip = f"follows the temporary fit {_ARROW} {sub[1]}"
+            # blank, so sub[1] is that label); only this tooltip says so, and
+            # it names the temp fit (``refit_name``), the label only as the
+            # fallback.
+            temp_name = _refit_name(dna, ctx) or sub[1]
+            tip = f"follows the temporary fit {_ARROW} {temp_name}"
         elif sub != (dna, name):
             # The pill is LITERAL on disk but its link resolves to the slot's
             # ACTIVE refit (§13), so the tooltip must not name a fit the MOTD

@@ -15163,8 +15163,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 names = {}
                 table = self._motd_build_refit_map(doctrine, names)
                 overlay = getattr(self, "_temp_fit_overlay", None)
-                claimed = (overlay(doctrine, table) if overlay is not None
-                           else frozenset())
+                claimed = (overlay(doctrine, table, names)
+                           if overlay is not None else frozenset())
             except Exception:
                 log.exception("[motd] refit map build failed")
                 return None
@@ -15187,7 +15187,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _motd_refit_active_name(self, dna, doctrine=None):
         """``ResolveContext.refit_name``: the ACTIVE refit's library name for a
-        pill :meth:`_motd_refit_active` substitutes, else "".
+        pill :meth:`_motd_refit_active` substitutes - or, when a temporary fit
+        answers the pill, that temp fit's name (``_temp_fit_overlay`` writes it
+        into the same names memo) - else "".
 
         Tooltip only ("follows the active refit -> <name>"): the link itself
         keeps the pill's label, so this is how the FC still sees WHICH refit is
@@ -17498,35 +17500,68 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         color = FG_GREEN if is_boss else (FG_YELLOW if fleet_id else FG_DIM)
         self._motd_fleet_status.config(text=msg, fg=color)
 
-    def _set_fleet_motd(self):
+    def _set_fleet_motd(self, *, quiet=False, on_done=None):
         """Write the composed MOTD to the active FC's fleet (boss-only).
 
         Gated on the resolved boss flag; if the markup is over budget, confirms
         first. The PUT runs on a daemon thread; 204 -> success, anything else ->
-        an error (403 not-boss / over-length truncation surfaced)."""
-        if not self._motd_is_boss or not self._motd_fleet_id:
+        an error (403 not-boss / over-length truncation surfaced).
+
+        ``quiet=True`` (a USER temp-fit Close / Discard, maybe mid-fight - the
+        no-modal-dialogs rule of :meth:`_motd_push_after_refit`) is the SAME
+        path with every dialog replaced by a status line "MOTD not pushed
+        ...": no cached-boss pre-check (the worker re-resolves the fleet and
+        the boss anyway; a "could not ask" falls back to the stored fleet id
+        only while the cached flag says boss), no authenticated FC -> refused,
+        over budget -> refused (never the confirm), not boss / not in a fleet
+        / ESI failure -> status line, never the error box. Success is the
+        button's: status, ``_auto_select_fleet_doctrine``,
+        ``_motd_record_manual_push``. ``on_done(ok)`` (Tk thread) is called
+        once a dispatched worker reports back; a refusal before dispatch
+        never calls it. Returns True when the worker was dispatched."""
+        root = getattr(self, "root", None)
+
+        def refuse(text):
+            label = getattr(self, "_motd_fleet_status", None)
+            if label is not None:
+                try:
+                    label.config(text="MOTD not pushed - " + text,
+                                 fg=FG_YELLOW)
+                except tk.TclError:
+                    pass
+            return False
+
+        if not quiet and (not self._motd_is_boss or not self._motd_fleet_id):
             messagebox.showwarning(
                 "Cannot set MOTD",
                 "The selected FC character must be the current fleet boss. "
-                "Use 'Refresh fleet' after forming/joining a fleet.", parent=getattr(self, "root", None))
-            return
+                "Use 'Refresh fleet' after forming/joining a fleet.", parent=root)
+            return False
         auth = self._motd_selected_fc_auth() or self.esi_auth
         if auth is None or not auth.is_authenticated:
+            if quiet:
+                return refuse("no authenticated FC character selected.")
             messagebox.showwarning("Cannot set MOTD",
-                                   "No authenticated FC character selected.", parent=getattr(self, "root", None))
-            return
+                                   "No authenticated FC character selected.", parent=root)
+            return False
 
         markup, _compacted = self._motd_output_markup()
         length = motd_builder.estimate_length(markup)
         budget = self._motd_budget()
         if length >= budget:
+            # Quiet: the same ceiling autopush refuses at - nobody is there
+            # to answer a confirm dialog.
+            if quiet:
+                return refuse(f"over budget ({length} of {budget} chars).")
             if not messagebox.askyesno(
                     "Over budget",
                     f"This MOTD is {length} chars (budget {budget}). The "
-                    f"server may truncate it. Set it anyway?", parent=getattr(self, "root", None)):
-                return
+                    f"server may truncate it. Set it anyway?", parent=root):
+                return False
 
         fleet_id = self._motd_fleet_id
+        if quiet and not getattr(self, "_motd_is_boss", False):
+            fleet_id = None        # a stale "not boss" id is no fallback
         self._motd_fleet_status.config(text="Setting MOTD...", fg=FG_ACCENT)
 
         pushed_doctrine = ""
@@ -17578,6 +17613,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                                 self._apply_motd_fleet_status, fresh, True,
                                 "You are the fleet boss " + chr(0x2014)
                                 + " Set is enabled.")
+                elif not push_fid:
+                    # Quiet only (the button never dispatches without a
+                    # stored boss fleet): could not ask, nothing to fall
+                    # back to.
+                    err = "could not read the fleet status."
                 if err is not None:
                     self._post_ui(_done, False, err, None, "")
                     return
@@ -17601,6 +17641,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # that is the owner's remembered choice (see
                 # _motd_link_initial_state).
                 self._motd_record_manual_push(markup)
+            elif quiet:
+                why = err or ((f"ESI {status}: " if status else "")
+                              + _describe_write_failure(status, edetail))
+                self._motd_fleet_status.config(
+                    text="MOTD not pushed - " + why, fg=FG_RED)
             else:
                 detail = (f"\n\n{err}" if err else
                           "\n\n" + _describe_write_failure(status, edetail))
@@ -17608,9 +17653,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     text=("Failed to set MOTD"
                           + (f" (ESI {status})." if status else ".")), fg=FG_RED)
                 messagebox.showerror("Set MOTD failed",
-                                     f"Could not set the fleet MOTD.{detail}", parent=getattr(self, "root", None))
+                                     f"Could not set the fleet MOTD.{detail}", parent=root)
+            if on_done is not None:
+                try:
+                    on_done(bool(ok))
+                except Exception:
+                    log.exception("[motd] set-MOTD on_done failed")
 
         threading.Thread(target=worker, daemon=True).start()
+        return True
 
     def _motd_record_manual_push(self, markup):
         """Record a successful manual "Set as fleet MOTD" push. Main-thread only.
