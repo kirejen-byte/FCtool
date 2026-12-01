@@ -12,7 +12,8 @@ The view is THIN: it renders and routes.  Every fitting question goes to
 ``fit_edit`` -- ``hull_slots`` for the empty rows, ``apply_move`` +
 ``static_problems`` to tint the row under the pointer while dragging (green: the
 static rules pass, red: they fail and the first problem shows in the status
-line).  Budgets (``try_move``, ~25 ms) are never computed on hover; the HOST
+line).  The row under the pointer gets a 2 px ring: :data:`ok_ring` (the theme
+accent, distinct from the green header text) or the theme red.  Budgets (``try_move``, ~25 ms) are never computed on hover; the HOST
 calls ``try_move`` from ``on_move`` and reports the verdict back through
 :meth:`FitLayoutView.set_status`.
 
@@ -64,6 +65,13 @@ _GHOST_DY = 10
 
 _FONT = ("Consolas", 9)
 _FONT_BOLD = ("Consolas", 9, "bold")
+_RING_PX = 2          # every row's ring, tinted or not (no reflow on hover)
+
+
+def ok_ring() -> str:
+    """The hover ring of a drop the static rules accept (read at use time,
+    so it follows the palette)."""
+    return ui_theme.FG_ACCENT
 
 
 def empty_slot_text(rack: str) -> str:
@@ -96,9 +104,21 @@ class RowInfo(NamedTuple):
     target: bool               # accepts a drop
 
 
-def _same_place(a: Pos, b: Pos) -> bool:
-    return (a.kind in ("slot", "cargo", "drone") and a.kind == b.kind
-            and a.rack == b.rack and a.index == b.index)
+def _silent(src: Pos, dst: Pos) -> bool:
+    """A drop that is no move at all: a module onto itself, cargo onto the
+    hold it is in (a cargo row, the header, the placeholder), a drone onto
+    its own bay, a new item onto the trash (the browser it came from).  No
+    ring, no status; a release there cancels."""
+    if src.kind == "slot":
+        return (dst.kind == "slot" and dst.rack == src.rack
+                and dst.index == src.index)
+    if src.kind == "cargo":
+        return dst.kind in ("cargo", "hold")
+    if src.kind == "drone":
+        return dst.kind in ("drone", "bay")
+    if src.kind == "new":
+        return dst.kind == "trash"
+    return False
 
 
 class DragController:
@@ -108,11 +128,13 @@ class DragController:
     :data:`DRAG_THRESHOLD_PX` starts the drag (a ghost ``Toplevel`` follows the
     pointer); the row under the pointer is tinted green or red; release on a
     target calls the view's ``on_move(src, dst)``, release anywhere else or
-    ``Escape`` cancels.  A target whose move ``fit_edit.apply_move`` calls
-    structurally impossible (a drone onto a slot, a fitted module onto the
-    drone bay) is a REFUSAL: red tint, the ``ValueError`` text in the status,
-    and a release there cancels (``on_move`` is not called) -- so the user
-    gets a reason either way, as for the same item coming from the cargo."""
+    ``Escape`` cancels.  A drop into the container the item is already in
+    (see :func:`_silent`) is no target at all.  A cross-container move that
+    ``fit_edit.apply_move`` calls structurally impossible (a drone onto a
+    slot, a fitted module onto the drone bay) is a REFUSAL: red ring, the
+    ``ValueError`` text in the status, and a release there cancels
+    (``on_move`` is not called) -- so the user gets a reason either way, as
+    for the same item coming from the cargo."""
 
     def __init__(self, view: "FitLayoutView") -> None:
         self._view = view
@@ -247,6 +269,9 @@ class DragController:
             self._press = None            # a click: nothing to do
             return None
         src = self._press[0]
+        # The ghost trails the LAST motion: a fast release can land on it,
+        # so it goes BEFORE the hit test.
+        self._drop_ghost()
         hover = self._evaluate(int(event.x_root), int(event.y_root))
         self._end()
         if hover is not None and not hover[4]:
@@ -290,14 +315,11 @@ class DragController:
         if hover is None:
             self._view._show_drag_status(None)
             return
-        _key, holder, dst, problems, refused = hover
-        if dst.kind == "trash":                 # a foreign widget: no tint
-            if refused:
-                self._view._show_drag_status(problems[0], error=True)
-            else:
-                self._view._show_drag_status(TRASH_HINT, error=False)
+        _key, holder, dst, problems, _refused = hover
+        if dst.kind == "trash" and not problems:  # a foreign widget: no ring
+            self._view._show_drag_status(TRASH_HINT, error=False)
             return
-        self._tint(holder, ui_theme.FG_RED if problems else ui_theme.FG_GREEN)
+        self._tint(holder, ui_theme.FG_RED if problems else ok_ring())
         if problems:
             self._view._show_drag_status(problems[0], error=True)
         else:
@@ -310,12 +332,7 @@ class DragController:
         self._dragging = False
         self._hover = None
         self._untint()
-        ghost, self.ghost = self.ghost, None
-        if ghost is not None:
-            try:
-                ghost.destroy()
-            except tk.TclError:
-                pass
+        self._drop_ghost()
         if external is not None:
             try:
                 tags = tuple(external.bindtags())
@@ -332,6 +349,14 @@ class DragController:
                 pass
         if was_dragging and not self._torn_down:
             self._view._drag_ended()
+
+    def _drop_ghost(self) -> None:
+        ghost, self.ghost = self.ghost, None
+        if ghost is not None:
+            try:
+                ghost.destroy()
+            except tk.TclError:
+                pass
 
     def _create_ghost(self, text: str):
         """The drag ghost: a borderless, slightly transparent label that
@@ -420,7 +445,7 @@ class DragController:
             return None
         holder, dst = hit
         src = self._press[0]
-        if _same_place(src, dst):
+        if _silent(src, dst):
             return None
         key = (str(holder), dst)
         if self._hover is not None and self._hover[0] == key:
@@ -451,8 +476,12 @@ class FitLayoutView:
     ``group_name_of`` names ``maxGroupFitted`` groups in hover problems.
 
     The view is a plain frame and never scrolls itself: a host that needs
-    scrolling wraps :attr:`frame` in its own canvas, and :meth:`update_fit`
-    keeps that canvas's position."""
+    scrolling wraps :attr:`frame` in its own canvas.  :meth:`update_fit`
+    re-renders INSIDE the same frame, so Tk keeps that canvas's pixel origin.
+
+    The status line above the rows is at least two lines tall and its height
+    is frozen for the length of a drag, so a wrapping hover message never
+    moves the rows under the pointer."""
 
     def __init__(self, parent, parsed: ParsedFit, *, slot_order, slot_labels,
                  mark_line: Callable, on_move: Callable[[Pos, Pos], None],
@@ -488,10 +517,17 @@ class FitLayoutView:
         status_row = tk.Frame(self.frame, bg=bg)
         status_row.pack(fill=tk.X, padx=self._pad, pady=(2 if self.compact
                                                          else 4, 0))
+        self._status_row = status_row
         self._status_label = tk.Label(
-            status_row, text="", font=_FONT, bg=bg, fg=ui_theme.FG_DIM,
-            anchor=tk.W, justify=tk.LEFT,
+            status_row, text="x\nx", font=_FONT, bg=bg, fg=ui_theme.FG_DIM,
+            anchor=tk.NW, justify=tk.LEFT,
             wraplength=300 if self.compact else 380)
+        # A two-line strut: the line never shrinks below two lines, so the
+        # one-line idle hint and a two-line message stand at the same height.
+        self._status_strut = tk.Frame(
+            status_row, bg=bg, width=1,
+            height=self._status_label.winfo_reqheight())
+        self._status_strut.pack(side=tk.LEFT)
         self._status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._undo_button = ttk.Button(status_row, text="Undo move",
                                        style="Dark.TButton",
@@ -525,34 +561,25 @@ class FitLayoutView:
             return
         if enabled:
             self._undo_command = command
-            self._undo_button.pack(side=tk.RIGHT, padx=(6, 0))
+            # Packed BEFORE the label, so a long status cannot crowd it out.
+            self._undo_button.pack(side=tk.RIGHT, padx=(6, 0),
+                                   before=self._status_label)
         else:
             self._undo_command = None
             self._undo_button.pack_forget()
 
     def update_fit(self, parsed: ParsedFit, dogma_ready: bool) -> None:
-        """Re-render in place for ``parsed`` (any drag in flight is cancelled),
-        keeping the enclosing canvas's scroll position."""
+        """Re-render in place for ``parsed`` (any drag in flight is cancelled).
+
+        The rows are rebuilt inside the SAME frame in one Tk callback, so an
+        enclosing canvas keeps its pixel origin by itself; restoring a scroll
+        FRACTION would jump whenever the row count changes."""
         if self._destroyed:
             return
-        canvas = self._scroll_canvas()
-        first = None
-        if canvas is not None:
-            try:
-                first = canvas.yview()[0]
-            except tk.TclError:
-                canvas = None
         self.parsed = parsed
         self.dogma_ready = bool(dogma_ready)
         self._render()
         self._refresh_status()
-        if canvas is not None:
-            try:
-                self.frame.update_idletasks()
-                if abs(canvas.yview()[0] - first) > 1e-9:
-                    canvas.yview_moveto(first)
-            except tk.TclError:
-                pass
 
     def destroy(self) -> None:
         """Tear down the drag machinery and the frame.  Idempotent."""
@@ -595,15 +622,7 @@ class FitLayoutView:
             if slot in RACKS:
                 self._render_rack(slot, by_rack[slot], hull)
             elif slot == "subsystem":
-                subs = list(parsed.subsystems or ())
-                mods = by_slot.get(slot) or []
-                if not subs and not mods:
-                    continue
-                self._header(self._label_for(slot))
-                for module in mods:
-                    self._item_row(None, module.type_id, module_text(module))
-                for type_id in subs:
-                    self._item_row(None, type_id, self._name(type_id))
+                self._render_subsystems(by_slot.get(slot) or [])
             else:
                 mods = by_slot.get(slot) or []
                 if mods:
@@ -611,6 +630,9 @@ class FitLayoutView:
                     for module in mods:
                         self._item_row(None, module.type_id,
                                        module_text(module))
+        if "subsystem" not in shown:      # D5 rows are never dropped
+            shown.add("subsystem")
+            self._render_subsystems(by_slot.get("subsystem") or [])
         other = [m for rack in RACKS if rack not in shown
                  for m in by_rack[rack]]
         other += [m for slot, mods in by_slot.items() if slot not in shown
@@ -620,13 +642,14 @@ class FitLayoutView:
             for module in other:
                 self._item_row(None, module.type_id, module_text(module))
 
-        self._header("Drones", Pos("bay"))
-        for i, stack in enumerate(parsed.drones):
-            self._item_row(Pos("drone", index=i, type_id=stack.type_id,
-                               quantity=stack.quantity),
-                           stack.type_id, stack_text(stack))
-        if not parsed.drones:
-            self._plain_row(Pos("bay"), DRONES_EMPTY_TEXT)
+        if parsed.drones or self._has_drone_bay():
+            self._header("Drones", Pos("bay"))
+            for i, stack in enumerate(parsed.drones):
+                self._item_row(Pos("drone", index=i, type_id=stack.type_id,
+                                   quantity=stack.quantity),
+                               stack.type_id, stack_text(stack))
+            if not parsed.drones:
+                self._plain_row(Pos("bay"), DRONES_EMPTY_TEXT)
         self._header("Cargo", Pos("hold"))
         for i, stack in enumerate(parsed.cargo):
             self._item_row(Pos("cargo", index=i, type_id=stack.type_id,
@@ -634,6 +657,27 @@ class FitLayoutView:
                            stack.type_id, stack_text(stack))
         if not parsed.cargo:
             self._plain_row(Pos("hold"), CARGO_EMPTY_TEXT)
+
+    def _render_subsystems(self, modules: list) -> None:
+        subs = list(self.parsed.subsystems or ())
+        if not subs and not modules:
+            return
+        self._header(self._label_for("subsystem"))
+        for module in modules:
+            self._item_row(None, module.type_id, module_text(module))
+        for type_id in subs:
+            self._item_row(None, type_id, self._name(type_id))
+
+    def _has_drone_bay(self) -> bool:
+        """True when the hull has a drone bay (``droneCapacity`` > 0).  False
+        while the table is not loaded: the rows are inert then anyway."""
+        if not self._live:
+            return False
+        try:
+            attrs = dogma_data.type_attrs(self.parsed.ship_type_id)
+        except (KeyError, ValueError, dogma_data.DogmaUnavailable):
+            return False
+        return float(attrs.get(fit_edit.ATTR_DRONE_CAPACITY) or 0) > 0
 
     def _render_rack(self, rack: str, modules: list, hull) -> None:
         free = 0
@@ -652,7 +696,8 @@ class FitLayoutView:
         return self._slot_labels.get(slot, slot.title())
 
     def _holder(self, pady) -> tk.Frame:
-        holder = tk.Frame(self._body, bg=self._bg, highlightthickness=1,
+        holder = tk.Frame(self._body, bg=self._bg,
+                          highlightthickness=_RING_PX,
                           highlightbackground=self._bg,
                           highlightcolor=self._bg)
         holder.pack(fill=tk.X, anchor=tk.W, pady=pady)
@@ -702,14 +747,6 @@ class FitLayoutView:
     def _row_text(self, holder) -> str:
         return self._texts.get(str(holder), "")
 
-    def _scroll_canvas(self):
-        widget = self.frame.master
-        while widget is not None:
-            if isinstance(widget, tk.Canvas):
-                return widget
-            widget = widget.master
-        return None
-
     def _undo(self) -> None:
         if self._undo_command is not None:
             self._undo_command()
@@ -718,11 +755,38 @@ class FitLayoutView:
     def _drag_started(self) -> None:
         self._dragging = True
         self._drag_status = None
+        self._freeze_status_row()
+        if self._base_status[1]:          # an old refusal belongs to no drag
+            self._base_status = ("", False)
+        self._refresh_status()
 
     def _drag_ended(self) -> None:
         self._dragging = False
         self._drag_status = None
         self._refresh_status()
+        self._thaw_status_row()
+
+    def _freeze_status_row(self) -> None:
+        """Pin the status row at its current size for the drag: hover
+        messages may wrap, the rows below must not move."""
+        row = self._status_row
+        try:
+            row.update_idletasks()
+            height = row.winfo_height()
+            if height <= 1:
+                height = row.winfo_reqheight()
+            row.configure(width=row.winfo_reqwidth(), height=height)
+            row.pack_propagate(False)
+        except tk.TclError:
+            pass
+
+    def _thaw_status_row(self) -> None:
+        row = self._status_row
+        try:
+            row.pack_propagate(True)
+            row.configure(width=0, height=0)
+        except tk.TclError:
+            pass
 
     def _show_drag_status(self, text, *, error: bool = False) -> None:
         """A hover verdict while dragging; None falls back to the base line."""
