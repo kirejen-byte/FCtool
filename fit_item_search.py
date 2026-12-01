@@ -6,20 +6,32 @@ The host hands :meth:`SearchIndex.build` the bundled type catalog rows
 the group-name table, once, on a worker thread.  :meth:`SearchIndex.query` then
 answers each keystroke from that in-memory index.
 
-Ranking (case-insensitive; every whitespace token must be a substring of the
-name or of the group name):
+Ranking (case-insensitive, curly apostrophes folded to ``'``; every
+whitespace token must be a substring of the name or of the group name -- a
+token never spans the two):
 
-* tier 0 -- the name starts with the whole (normalised) query;
-* tier 1 -- some word of the name starts with one of the tokens;
-* tier 2 -- substring matches only.
+* tier 0 -- the name, leading quote characters ignored, starts with the whole
+  (normalised) query;
+* tier 1 -- some word of the name starts with a piece of a token (names and
+  tokens split on the same non-alphanumeric boundaries, so ``auto-targeting``
+  reaches the word ``auto``);
+* tier 2 -- substring matches only (including group-name-only matches).
 
 Inside a tier: meta group Tech I (1), then Tech II (2), then faction (4), then
-everything else; then the name.  An empty query with a category filter lists
-the whole filtered set by group name, then name; an empty query WITHOUT a
-filter lists nothing (the browser never dumps the catalog).
+everything else; then the name.  Text queries return at most ``limit`` hits.
+
+An empty query with a category filter lists the WHOLE filtered set (``limit``
+does not apply) by group name, then name; an empty query WITHOUT a filter
+lists nothing (the browser never dumps the catalog).
+
+Searchable categories: those behind the :data:`CATEGORY_FILTERS` pills, plus
+-- only while no pill is active -- boosters (category 20, group 303) and
+deployables (category 22), so doctrine cargo such as a mobile depot can be
+found.  Ships and implants are never hits.
 
 The optional ``fits`` predicate (the host's "fits this ship" rule) runs AFTER
-ranking and lazily -- only until ``limit`` hits survive.
+ranking and lazily -- only until ``limit`` hits survive.  A predicate that
+raises counts as "does not fit" for that hit.
 
 Pure by design: no GUI toolkit, no network, no file I/O, no module-level
 mutable state.  The index is immutable once built and is safe to hand from the
@@ -44,16 +56,23 @@ CATEGORY_FILTERS: Mapping[str, tuple[int, ...]] = MappingProxyType({
     "Subsystems": (32,),
 })
 
-#: Categories the browser can show at all; ships, implants, deployables and
-#: anything else in the catalog are never hits.
+#: Categories behind the pills.
 _SEARCHABLE = frozenset(c for cats in CATEGORY_FILTERS.values() for c in cats)
+
+#: Searchable only while no pill is active (they belong to no pill): every
+#: deployable (category 22), and the Booster group (303) of category 20 --
+#: the rest of category 20 is implants, which stay out, as do ships (6).
+_DEPLOYABLE_CATEGORY = 22
+_BOOSTER_CATEGORY = 20
+_BOOSTER_GROUPS = frozenset({303})
 
 #: metaGroupID -> tie-break rank (T1, T2, faction first; the rest after).
 _META_RANK = MappingProxyType({1: 0, 2: 1, 4: 2})
 _META_OTHER = 3
 
-#: Row keys that, when present and falsy, mark an unpublished type.
-_PUBLISHED_KEYS = ("pub", "p", "published")
+#: Curly single quotes fold to the ASCII apostrophe (names and queries).
+_QUOTE_FOLD = str.maketrans(chr(0x2018) + chr(0x2019), "''")
+_LEADING_QUOTES = "'\""
 
 _WORD_SPLIT = re.compile(r"[^0-9a-z]+")
 
@@ -67,11 +86,30 @@ class Hit(NamedTuple):
     meta: int
 
 
+def _fold(text: str) -> str:
+    return text.lower().translate(_QUOTE_FOLD)
+
+
+def _is_searchable(category: int | None, group_id: int | None) -> bool:
+    return (category in _SEARCHABLE
+            or category == _DEPLOYABLE_CATEGORY
+            or (category == _BOOSTER_CATEGORY
+                and group_id in _BOOSTER_GROUPS))
+
+
+def _fits_safely(fits: Callable[[int], bool], type_id: int) -> bool:
+    try:
+        return bool(fits(type_id))
+    except Exception:
+        return False
+
+
 class _Entry(NamedTuple):
     hit: Hit
-    name_l: str
-    hay: str                      # name + "\n" + group name, lowercased
-    words: tuple[str, ...]        # the name's words, lowercased
+    name_l: str                   # folded name
+    lead_l: str                   # folded name, leading quotes stripped
+    hay: str                      # folded name + "\n" + folded group name
+    words: tuple[str, ...]        # the folded name's words
     meta_rank: int
     filters: frozenset            # CATEGORY_FILTERS keys this entry belongs to
 
@@ -133,10 +171,11 @@ class SearchIndex:
               meta_of: Callable[[int], int] = lambda t: 0) -> "SearchIndex":
         """Index ``rows`` (``(type_id, row)`` pairs -- ``fit_types.json``
         ``.items()`` works as is; str ids are coerced).  Rows that are
-        malformed, unpublished, nameless or outside the searchable categories
-        are skipped.  ``meta_of(type_id)`` supplies the metaGroupID
-        (``dogma_data.type_meta`` once the dogma table is loaded); a raise or a
-        non-integer answer counts as 0."""
+        malformed, nameless or outside the searchable categories are skipped
+        (the catalog generator emits published types only).
+        ``meta_of(type_id)`` supplies the metaGroupID (``dogma_data.type_meta``
+        once the dogma table is loaded); a raise or a non-integer answer
+        counts as 0."""
         groups = _group_table(group_names)
         entries = []
         for raw_id, row in rows:
@@ -144,9 +183,8 @@ class SearchIndex:
             if type_id is None or not isinstance(row, Mapping):
                 continue
             category = _as_int(row.get("c"))
-            if category not in _SEARCHABLE:
-                continue
-            if any(k in row and not row[k] for k in _PUBLISHED_KEYS):
+            gid = _as_int(row.get("g"))
+            if not _is_searchable(category, gid):
                 continue
             name = row.get("n")
             if not isinstance(name, str) or not name.strip():
@@ -154,18 +192,18 @@ class SearchIndex:
             name = name.strip()
             slot = row.get("s")
             slot = slot if isinstance(slot, str) and slot else None
-            gid = _as_int(row.get("g"))
             group_name = groups.get(gid, "") if gid is not None else ""
             try:
                 meta = _as_int(meta_of(type_id)) or 0
             except Exception:
                 meta = 0
-            name_l = name.lower()
+            name_l = _fold(name)
             hit = Hit(type_id, name, group_name, category, slot, meta)
             entries.append(_Entry(
                 hit=hit,
                 name_l=name_l,
-                hay=name_l + "\n" + group_name.lower(),
+                lead_l=name_l.lstrip(_LEADING_QUOTES),
+                hay=name_l + "\n" + _fold(group_name),
                 words=tuple(w for w in _WORD_SPLIT.split(name_l) if w),
                 meta_rank=_META_RANK.get(meta, _META_OTHER),
                 filters=_filters_of(category, slot),
@@ -179,39 +217,46 @@ class SearchIndex:
               limit: int = 200) -> list[Hit]:
         """Ranked hits for ``text`` (see the module docstring).  ``filters``
         names :data:`CATEGORY_FILTERS` keys (their union; an unknown name
-        matches nothing).  ``fits(type_id)`` drops hits after ranking."""
-        if limit <= 0:
-            return []
-        tokens = (text or "").lower().split()
+        matches nothing; a bare string is one name).  ``fits(type_id)`` drops
+        hits after ranking (a raise = does not fit).  ``limit`` caps text
+        queries only: the empty-text filtered listing is always complete."""
+        if isinstance(filters, str):
+            filters = (filters,)
+        tokens = _fold(text or "").split()
         wanted = frozenset(filters or ())
-        pool = self._entries
-        if wanted:
-            pool = [e for e in pool if not e.filters.isdisjoint(wanted)]
         if not tokens:
             if not wanted:
                 return []
-            ranked = pool                     # already group-then-name
-        else:
-            whole = " ".join(tokens)
-            scored = []
-            for e in pool:
-                hay = e.hay
-                if not all(tok in hay for tok in tokens):
-                    continue
-                if e.name_l.startswith(whole):
-                    tier = 0
-                elif any(w.startswith(tok) for w in e.words for tok in tokens):
-                    tier = 1
-                else:
-                    tier = 2
-                scored.append((tier, e.meta_rank, e.name_l, e.hit.type_id, e))
-            scored.sort(key=lambda s: s[:4])
-            ranked = [s[4] for s in scored]
-        out: list[Hit] = []
-        for e in ranked:
-            if fits is not None and not fits(e.hit.type_id):
+            # Already group-then-name; the whole filtered set, no limit.
+            return [e.hit for e in self._entries
+                    if not e.filters.isdisjoint(wanted)
+                    and (fits is None or _fits_safely(fits, e.hit.type_id))]
+        if limit <= 0:
+            return []
+        pool = self._entries
+        if wanted:
+            pool = [e for e in pool if not e.filters.isdisjoint(wanted)]
+        whole = " ".join(tokens)
+        pieces = tuple(p for tok in tokens for p in _WORD_SPLIT.split(tok) if p)
+        scored = []
+        for e in pool:
+            hay = e.hay
+            if not all(tok in hay for tok in tokens):
                 continue
-            out.append(e.hit)
+            if e.lead_l.startswith(whole):
+                tier = 0
+            elif any(w.startswith(p) for w in e.words for p in pieces):
+                tier = 1
+            else:
+                tier = 2
+            scored.append((tier, e.meta_rank, e.name_l, e.hit.type_id, e))
+        scored.sort(key=lambda s: s[:4])
+        out: list[Hit] = []
+        for s in scored:
+            hit = s[4].hit
+            if fits is not None and not _fits_safely(fits, hit.type_id):
+                continue
+            out.append(hit)
             if len(out) >= limit:
                 break
         return out
