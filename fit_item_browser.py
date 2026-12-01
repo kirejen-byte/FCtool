@@ -45,8 +45,14 @@ Quantities: 1 for modules, drones, fighters, subsystems, boosters and
 deployables, 100 for charges; each category remembers its last valid value for
 the life of the panel.  The category follows the selected hit, or the active
 pill when a pill is picked.  A value TYPED since the last category switch
-survives the next switch (and becomes that category's value too), so "type
-500, double-click a charge" adds 500.  Reading the box: a number above
+survives the next switch (and becomes that category's value too) only between
+cargo-only categories -- charges, drones, fighters, boosters, deployables -- so
+"type 500, double-click a charge" adds 500.  A typed value never crosses into
+or out of a FITTED category (modules, rigs, subsystems): a module add uses the
+module category's own value (1 unless typed while a module was selected), so a
+charge quantity never becomes 500 modules through the host's cargo fallback.
+A value typed before any row or pill picked a category carries anywhere.
+Reading the box: a number above
 1,000,000 counts as 1,000,000; anything else that is not a whole number of at
 least 1 counts as the category's remembered value.
 
@@ -101,7 +107,10 @@ _CHARGE_CATEGORY = 8
 _DEFAULT_QTY = {_CHARGE_CATEGORY: 100}       # every other category: 1
 _MODULE_CATEGORY = 7
 #: Categories whose CPU / PG read "0" (not blank) once the table is loaded.
+#: A typed quantity never carries into or out of these (modules, subsystems).
 _FITTED_CATEGORIES = frozenset({7, 32})
+#: The quantity box's category before any row or pill picked one.
+_NO_CATEGORY = 0
 
 # Dogma attribute ids (SDE dogmaAttributes) for the number columns.
 _ATTR_CPU = 50
@@ -140,6 +149,16 @@ _FILL_SCRIPT = ("{w rows} {foreach {iid vals} $rows "
 def default_quantity(category_id: int) -> int:
     """The starting quantity for a category (100 charges, 1 everything else)."""
     return _DEFAULT_QTY.get(category_id, 1)
+
+
+def typed_quantity_carries(from_category: int, to_category: int) -> bool:
+    """True when a value typed under ``from_category`` may carry over to
+    ``to_category``: from "no category yet" it carries anywhere; otherwise
+    only when neither side is a fitted category (modules, subsystems)."""
+    if from_category == _NO_CATEGORY:
+        return True
+    return (from_category not in _FITTED_CATEGORIES
+            and to_category not in _FITTED_CATEGORIES)
 
 
 def parse_quantity(text) -> int | None:
@@ -226,7 +245,7 @@ class FitItemBrowser:
         self._row_cache: dict[tuple[int, bool], tuple[str, ...]] = {}
         self.active_pill: str | None = None
         self._qty_memory: dict[int, int] = {}
-        self._qty_category = _MODULE_CATEGORY
+        self._qty_category = _NO_CATEGORY
         self._qty_setting = False
         self._qty_typed = False     # typed since the last category switch
         self._press = None          # (hit, x_root, y_root, handled) or None
@@ -588,14 +607,16 @@ class FitItemBrowser:
 
     def _use_quantity_category(self, category_id: int) -> None:
         """Switch the box to ``category_id``.  A valid value typed since the
-        last switch stays in the box and is remembered for the new category;
-        otherwise the box shows that category's remembered value."""
+        last switch stays in the box and is remembered for the new category
+        when :func:`typed_quantity_carries` allows it; otherwise the box shows
+        that category's remembered value."""
         if category_id == self._qty_category:
             return
+        previous = self._qty_category
         self._qty_category = category_id
         typed = self._qty_typed
         self._qty_typed = False
-        if typed:
+        if typed and typed_quantity_carries(previous, category_id):
             value = parse_quantity(self.quantity_var.get())
             if value is not None:
                 self._qty_memory[category_id] = value

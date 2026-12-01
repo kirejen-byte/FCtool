@@ -13,8 +13,9 @@ The view is THIN: it renders and routes.  Every fitting question goes to
 ``static_problems`` to tint the row under the pointer while dragging (green: the
 static rules pass, red: they fail and the first problem shows in the status
 line).  The row under the pointer gets a 2 px ring: :data:`ok_ring` (the theme
-accent, distinct from the green header text) or the theme red.  Budgets (``try_move``, ~25 ms) are never computed on hover; the HOST
-calls ``try_move`` from ``on_move`` and reports the verdict back through
+accent, distinct from the green header text) or the theme red.  Budgets
+(``try_move``, ~25 ms) are never computed on hover; the HOST calls
+``try_move`` from ``on_move`` and reports the verdict back through
 :meth:`FitLayoutView.set_status`.
 
 Two hosts use it: the library detail pane (``mark_line`` draws a row with its
@@ -714,15 +715,26 @@ class FitLayoutView:
             self._item_row(None, type_id, self._name(type_id))
 
     def _has_drone_bay(self) -> bool:
-        """True when the hull has a drone bay (``droneCapacity`` > 0).  False
-        while the table is not loaded: the rows are inert then anyway."""
+        """True when the fit has a drone bay: the hull's ``droneCapacity``
+        plus every fitted subsystem's own (a Tech III cruiser's bay comes from
+        a subsystem -- effect 3799 adds it to the ship) is above 0.  The same
+        sum ``fit_edit.budgets`` reaches, read straight from the table (one
+        dict lookup per type, not a fit evaluation).  False while the table is
+        not loaded: the rows are inert then, and the header shows only when
+        drones are present."""
         if not self._live:
             return False
-        try:
-            attrs = dogma_data.type_attrs(self.parsed.ship_type_id)
-        except (KeyError, ValueError, dogma_data.DogmaUnavailable):
-            return False
-        return float(attrs.get(fit_edit.ATTR_DRONE_CAPACITY) or 0) > 0
+        total = 0.0
+        for type_id in (self.parsed.ship_type_id,
+                        *(self.parsed.subsystems or ())):
+            try:
+                attrs = dogma_data.type_attrs(type_id)
+            except (KeyError, ValueError):
+                continue
+            except dogma_data.DogmaUnavailable:
+                return False
+            total += float(attrs.get(fit_edit.ATTR_DRONE_CAPACITY) or 0)
+        return total > 0
 
     def _render_rack(self, rack: str, modules: list, hull) -> None:
         free = 0
