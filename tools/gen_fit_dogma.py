@@ -283,7 +283,7 @@ ATTR_WHITELIST_NAMES = (
 #: would be whitelisted yet empty on every real row.  Injected only where the
 #: type's own dogma rows lack the attribute (a dogma value always wins) and
 #: only if the attribute is kept; a default-valued result is omitted like any
-#: other.  ``volume`` for a MODULE prefers ``packagedVolume``: see
+#: other.  ``volume`` for a ship or module prefers ``packagedVolume``: see
 #: :data:`PACKAGED_VOLUME_CATEGORY_IDS`.
 TYPE_FIELD_ATTRS = (
     ("capacity", "capacity"),
