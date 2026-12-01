@@ -16,8 +16,13 @@ This module answers two questions about such a move, and nothing else:
   ("don't make it worse"): a problem is reported only when the move made it
   WORSE than it was before, so a fit imported already broken stays editable.
 
-Budgets (CPU, powergrid, calibration, cargo and drone-bay volume) are NOT here;
-they need the engine's evaluation and live beside ``try_move``.
+On top of those two, :func:`budgets` reads the fit's all-V resource budgets
+(CPU, powergrid, calibration, cargo and drone-bay volume, drone bandwidth) from
+ONE engine evaluation, and :func:`try_move` is the single question the views
+ask: apply the move, collect the static problems, compare the budgets before
+and after (D3 again: only an overflow the move CREATES or ENLARGES refuses it),
+and answer with a :class:`MoveResult`.  :class:`UndoStack` holds the session's
+per-fit undo history (owner decision D1).
 
 Positions.  ``Pos.kind`` is one of
 
@@ -40,8 +45,9 @@ what an unloaded table means (the views render the fit inert).
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
-from typing import Callable, NamedTuple
+from typing import Callable, Hashable, NamedTuple
 
 import dogma_data
 import fit_sim
@@ -67,6 +73,30 @@ ATTR_MED_SLOT_MOD = 1375        # medSlotModifier
 ATTR_LOW_SLOT_MOD = 1376        # lowSlotModifier
 ATTR_TURRET_MOD = 1368          # turretHardPointModifier
 ATTR_LAUNCHER_MOD = 1369        # launcherHardPointModifier
+# budgets
+ATTR_CPU = 50                   # cpu (a module's need)
+ATTR_POWER = 30                 # power (a module's need)
+ATTR_CPU_OUTPUT = 48            # cpuOutput (the ship's total)
+ATTR_POWER_OUTPUT = 11          # powerOutput (the ship's total)
+ATTR_UPGRADE_COST = 1153        # upgradeCost (a rig's calibration)
+ATTR_CAPACITY = 38              # capacity: the HULL's cargo (on a module it is
+                                # the charge capacity -- never read there)
+ATTR_VOLUME = 161               # volume (modules carry their PACKAGED volume)
+ATTR_DRONE_CAPACITY = 283       # droneCapacity (the bay)
+ATTR_DRONE_BANDWIDTH = 1271     # droneBandwidth (the ship's total)
+ATTR_DRONE_BANDWIDTH_USED = 1272  # droneBandwidthUsed (per drone)
+#: The holds D4 merges into the ONE cargo hold: the cargo itself (MODIFIED, so
+#: an expanded cargohold counts) plus the bays a capital / black-ops EFT's
+#: cargo section also fills.  Each reads 0 when the hull (or the table) lacks
+#: it -- ``specialFuelBayCapacity`` 1549 may postdate the bundled table.
+ATTR_FUEL_BAY = 1549            # specialFuelBayCapacity
+ATTR_AMMO_HOLD = 1573           # specialAmmoHoldCapacity
+ATTR_FLEET_HANGAR = 912         # fleetHangarCapacity
+CARGO_HOLD_ATTRS = (ATTR_CAPACITY, ATTR_FUEL_BAY, ATTR_AMMO_HOLD,
+                    ATTR_FLEET_HANGAR)
+#: Fighters live in the fighter bay, which Step 1 does not budget: they never
+#: count against the cargo hold or the drone bay.
+CATEGORY_FIGHTER = 87
 
 #: ``canFitShipGroup01`` .. ``canFitShipGroup20`` -- NON-contiguous ids (the
 #: names are zero-padded in the SDE; measured on build 3693310).
@@ -537,3 +567,202 @@ def static_problems(before: ParsedFit, after: ParsedFit, *,
         if measure > old.get(key, (0, ""))[0] and message not in out:
             out.append(message)
     return out
+
+
+# -- budgets -----------------------------------------------------------------------
+class Budget(NamedTuple):
+    """One resource: how much the fit uses of how much the hull offers."""
+    used: float
+    total: float
+
+    @property
+    def over(self) -> bool:
+        """Over iff ``round(used, 2) > round(total, 2)`` -- the readout shows two
+        decimals, so a sub-display overflow is float noise, not a problem."""
+        return round(self.used, 2) > round(self.total, 2)
+
+
+class FitBudgets(NamedTuple):
+    """The fit's all-V budgets.  ``bandwidth`` is informational only (D4): it is
+    shown, never a reason to refuse a move."""
+    cpu: Budget
+    pg: Budget
+    calibration: Budget
+    cargo: Budget
+    drone_bay: Budget
+    bandwidth: Budget
+
+
+def _stack_volume(rows) -> float:
+    """Sum of ``volume x quantity`` over cargo or drone rows, from the table
+    (packaged volumes for modules and ships).  An unknown type weighs nothing;
+    a fighter is skipped (it lives in the fighter bay, not budgeted here)."""
+    total = 0.0
+    for row in rows:
+        if _category(row.type_id) == CATEGORY_FIGHTER:
+            continue
+        total += _attr(_attrs(row.type_id), ATTR_VOLUME) * row.quantity
+    return total
+
+
+def budgets(parsed: ParsedFit) -> FitBudgets:
+    """The fit's budgets at All-V skills, from ONE engine evaluation.
+
+    * CPU / powergrid: the MODIFIED ``cpu`` / ``power`` of every module that is
+      not offline, against the ship's MODIFIED ``cpuOutput`` / ``powerOutput``
+      (so CPU Management, a co-processor or a reactor control unit count, and
+      an offline co-processor does not);
+    * calibration: every module's ``upgradeCost`` (only rigs carry one)
+      against the hull's ``upgradeCapacity``;
+    * cargo (D4: one hold): ``volume x quantity`` of every cargo row except
+      fighters, against the ship's MODIFIED ``capacity`` (an expanded
+      cargohold counts) PLUS its fuel bay, ammo hold and fleet hangar
+      (:data:`CARGO_HOLD_ATTRS`) -- a capital's EFT cargo carries its fuel;
+    * drone bay: ``volume x quantity`` of every drone row except fighters,
+      against ``droneCapacity``;
+    * bandwidth: ``droneBandwidthUsed`` of the drones that can be in space at
+      once (``maxActiveDrones``, taken greedily in fit order, the way the stats
+      readout launches them) against ``droneBandwidth``.
+
+    Unknown types are skipped by the engine and weigh nothing.  Raises
+    ``dogma_data.DogmaUnavailable`` while the table is not loaded."""
+    fit = fit_sim.evaluate(fit_sim.build_fit(parsed))
+    ship = fit.ship
+    cpu = pg = calibration = 0.0
+    for item in fit.modules:
+        calibration += fit_sim.attr(item, ATTR_UPGRADE_COST)
+        if item.state == fit_sim.STATE_OFFLINE:
+            continue
+        cpu += fit_sim.attr(item, ATTR_CPU)
+        pg += fit_sim.attr(item, ATTR_POWER)
+
+    slots_left = fit_sim_stats._max_active_drones(fit)
+    bandwidth = 0.0
+    for drone in fit.drones:
+        active = max(0, min(drone.quantity, slots_left))
+        slots_left -= active
+        bandwidth += active * fit_sim.attr(drone, ATTR_DRONE_BANDWIDTH_USED)
+
+    return FitBudgets(
+        cpu=Budget(cpu, fit_sim.attr(ship, ATTR_CPU_OUTPUT)),
+        pg=Budget(pg, fit_sim.attr(ship, ATTR_POWER_OUTPUT)),
+        calibration=Budget(calibration, fit_sim.attr(ship, ATTR_CALIBRATION)),
+        cargo=Budget(_stack_volume(parsed.cargo),
+                     sum(fit_sim.attr(ship, a) for a in CARGO_HOLD_ATTRS)),
+        drone_bay=Budget(_stack_volume(parsed.drones),
+                         fit_sim.attr(ship, ATTR_DRONE_CAPACITY)),
+        bandwidth=Budget(bandwidth, fit_sim.attr(ship, ATTR_DRONE_BANDWIDTH)))
+
+
+#: ``(field, message prefix, unit suffix)`` of every BLOCKING budget, in the
+#: order problems are reported.  ``bandwidth`` is deliberately absent (D4).
+_BUDGET_MESSAGES = (
+    ("cpu", "not enough CPU", " tf"),
+    ("pg", "not enough powergrid", " MW"),
+    ("calibration", "not enough calibration", ""),
+    ("cargo", "not enough cargo space", " m3"),
+    ("drone_bay", "not enough drone bay space", " m3"),
+)
+
+
+def _overflow(budget: Budget) -> float:
+    """How far over, at the display precision (<= 0 when not over)."""
+    return round(round(budget.used, 2) - round(budget.total, 2), 2)
+
+
+def budget_problems(before: FitBudgets, after: FitBudgets) -> list[str]:
+    """The blocking budgets ``after`` overflows WORSE than ``before`` (D3): an
+    overflow the move created, or one it made larger.  A fit imported already
+    over stays editable by every move that does not add to the overflow."""
+    out = []
+    for field, prefix, unit in _BUDGET_MESSAGES:
+        new = getattr(after, field)
+        if not new.over:
+            continue
+        old = getattr(before, field)
+        if old.over and _overflow(new) <= _overflow(old):
+            continue
+        out.append(f"{prefix}: {new.used:.2f} / {new.total:.2f}{unit}")
+    return out
+
+
+# -- try_move ------------------------------------------------------------------------
+class MoveResult(NamedTuple):
+    """The verdict on one move.
+
+    ``ok`` is True iff ``problems`` is empty.  ``after`` is the moved fit
+    whenever the pair was structurally possible -- also when the move is
+    refused, so a view can preview it -- and None only for a structurally
+    impossible pair, whose ``ValueError`` text is then the one problem.
+    ``before`` / ``after_budgets`` are the budgets either side (the latter
+    None exactly when ``after`` is)."""
+    ok: bool
+    after: ParsedFit | None
+    problems: tuple[str, ...]
+    notes: tuple[str, ...]
+    before: FitBudgets
+    after_budgets: FitBudgets | None
+
+
+def try_move(parsed: ParsedFit, src: Pos, dst: Pos, *,
+             name_of: Callable[[int], str | None] | None = None,
+             ) -> MoveResult:
+    """Should this move be allowed?  Applies it (:func:`apply_move`), then
+    collects the static rule problems (:func:`static_problems`) followed by the
+    blocking budget problems (:func:`budget_problems`), both D3-aware.
+
+    Never raises for a bad pair: ``apply_move``'s ``ValueError`` becomes
+    ``ok=False`` with its text as the one problem.  ``name_of`` reaches both
+    ``apply_move`` and ``static_problems``.  ``parsed`` is never mutated.
+    ``dogma_data.DogmaUnavailable`` propagates (the views render inert)."""
+    before = budgets(parsed)
+    try:
+        after, notes = apply_move(parsed, src, dst, name_of=name_of)
+    except ValueError as exc:
+        return MoveResult(ok=False, after=None, problems=(str(exc),),
+                          notes=(), before=before, after_budgets=None)
+    problems = static_problems(parsed, after, name_of=name_of)
+    after_budgets = budgets(after)
+    problems.extend(budget_problems(before, after_budgets))
+    return MoveResult(ok=not problems, after=after, problems=tuple(problems),
+                      notes=tuple(notes), before=before,
+                      after_budgets=after_budgets)
+
+
+# -- undo ----------------------------------------------------------------------------
+class UndoStack:
+    """Per-key undo history (owner decision D1): ``limit`` fits deep per key,
+    the oldest dropped first.  A key is any hashable -- a library fit id or a
+    temporary-fit key.  Instance state only (session-scoped, never persisted).
+
+    The stack stores the fit objects it is given, not copies: callers replace
+    ``fit.parsed`` with :func:`try_move`'s NEW fit rather than mutating the
+    old one, so the stored object stays as it was."""
+
+    def __init__(self, limit: int = 20):
+        if int(limit) < 1:
+            raise ValueError("an undo stack needs a limit of at least 1")
+        self.limit = int(limit)
+        self._stacks: dict = {}
+
+    def push(self, key: Hashable, parsed: ParsedFit) -> None:
+        stack = self._stacks.get(key)
+        if stack is None:
+            stack = self._stacks[key] = collections.deque(maxlen=self.limit)
+        stack.append(parsed)
+
+    def pop(self, key: Hashable) -> ParsedFit | None:
+        """The most recent fit pushed under ``key``, or None when empty."""
+        stack = self._stacks.get(key)
+        if not stack:
+            return None
+        parsed = stack.pop()
+        if not stack:
+            del self._stacks[key]
+        return parsed
+
+    def depth(self, key: Hashable) -> int:
+        return len(self._stacks.get(key) or ())
+
+    def clear(self, key: Hashable) -> None:
+        self._stacks.pop(key, None)
