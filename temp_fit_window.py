@@ -124,6 +124,7 @@ RESOURCES = (
 
 # Category ids (SDE) the "fits this ship" predicate decides on.
 _CAT_MODULE = 7
+_CAT_CHARGE = 8
 _CAT_DRONE = 18
 _CAT_SUBSYSTEM = 32
 _CAT_FIGHTER = 87
@@ -737,7 +738,51 @@ class TempFitWindow:
         if not result.ok:
             self.view.set_status("; ".join(result.problems), error=True)
             return
-        self._accept(result, "; ".join(result.notes) or MOVED_STATUS)
+        # Read the rows off the fit shown BEFORE ``_accept`` replaces it.
+        self._accept(result, self._move_status(src, dst, result.notes))
+
+    def _row_at(self, pos: Pos):
+        """The module / stack ``pos`` addresses in the fit shown, else None."""
+        parsed = self._parsed
+        try:
+            if pos.kind == "slot":
+                rack = [m for m in parsed.modules if m.slot == pos.rack]
+                return rack[pos.index] if pos.index >= 0 else None
+            if pos.kind in ("cargo", "drone"):
+                rows = parsed.cargo if pos.kind == "cargo" else parsed.drones
+                return rows[pos.index] if pos.index >= 0 else None
+        except (IndexError, TypeError, AttributeError):
+            pass
+        return None
+
+    def _move_status(self, src: Pos, dst: Pos, notes) -> str:
+        """The status line of an accepted move: the D2 charge notes FIRST
+        (as in ``_on_add``), then what the move did -- "Removed X.", "Moved X
+        to cargo.", "Replaced X with Y." -- else the notes alone or
+        :data:`MOVED_STATUS`."""
+        row = self._row_at(src)
+        type_id = getattr(row, "type_id", 0) or src.type_id
+        what = self._name(type_id, getattr(row, "name", None))
+        if src.kind in ("cargo", "drone"):
+            what += f" x{getattr(row, 'quantity', src.quantity)}"
+        action = None
+        if dst.kind == "trash":
+            action = f"Removed {what}."
+        elif dst.kind in ("hold", "cargo") and src.kind != "new":
+            action = f"Moved {what} to cargo."
+        elif src.kind == "new" and dst.kind == "slot":
+            try:
+                charge = (dogma_data.has_type(src.type_id) and
+                          dogma_data.type_category(src.type_id) == _CAT_CHARGE)
+            except (dogma_data.DogmaUnavailable, KeyError):
+                charge = False
+            old = self._row_at(dst)
+            if not charge and old is not None:
+                old_name = self._name(old.type_id, old.name)
+                action = f"Replaced {old_name} with {what}."
+        if action is None:
+            return "; ".join(notes) or MOVED_STATUS
+        return "; ".join((*notes, action))
 
     def _on_add(self, type_id: int, quantity: int) -> None:
         """Double-click / Return in the browser: the first empty slot of the
@@ -984,12 +1029,12 @@ class TempFitWindow:
             log.exception("temp fit window: on_discard failed")
 
     # -- small helpers -------------------------------------------------------------------
-    def _name(self, type_id: int) -> str:
+    def _name(self, type_id: int, fallback: str | None = None) -> str:
         try:
             name = self._name_of(type_id) if self._name_of else None
         except Exception:
             name = None
-        return name or f"Type {type_id}"
+        return name or fallback or f"Type {type_id}"
 
     def _mark_line(self, parent, _type_id, text):
         """The pop-out's plain row (no market marks)."""
