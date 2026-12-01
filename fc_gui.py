@@ -13195,8 +13195,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 return False
             doctrine_id = doctrine.id
         # D10: any pick ends the slot's temporary fit, even a no-change re-pick.
-        ended = self._refits_temp_ended = int(
-            temp_fit_wiring.notify(self, "pick", doctrine_id, fit_id) or 0)
+        ended = self._refits_temp_ended = temp_fit_wiring.ended_count(
+            temp_fit_wiring.notify(self, "pick", doctrine_id, fit_id))
         mem = self.fittings.find_member(doctrine_id, fit_id)
         already = mem is not None and getattr(mem, "fit_id", None) == fit_id
         ok = self.fittings.set_active_refit(doctrine_id, fit_id)
@@ -13219,8 +13219,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if doctrine is None:
                 return 0
             doctrine_id = doctrine.id
-        ended = self._refits_temp_ended = int(
-            temp_fit_wiring.notify(self, "reset", doctrine_id) or 0)  # D10
+        ended = self._refits_temp_ended = temp_fit_wiring.ended_count(
+            temp_fit_wiring.notify(self, "reset", doctrine_id))  # D10
         changed = self.fittings.reset_refits(doctrine_id)
         if changed:
             self.fittings.save()

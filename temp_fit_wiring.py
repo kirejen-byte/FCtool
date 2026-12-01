@@ -89,6 +89,14 @@ CHAT_ENDED_ONE = "Temporary fit ended"
 CHAT_ENDED_MANY = "Temporary fits ended ({count})"
 
 
+def ended_count(value):
+    """A hook answer as an ended-fit count: anything not a number is 0."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def ended_line(count):
     """The chat ``refit`` toast line for ``count`` ended temp fits; ""
     (dropped by the toast) when none ended. fc_gui's chat swap / reset
