@@ -109,8 +109,10 @@ class DragController:
     pointer); the row under the pointer is tinted green or red; release on a
     target calls the view's ``on_move(src, dst)``, release anywhere else or
     ``Escape`` cancels.  A target whose move ``fit_edit.apply_move`` calls
-    structurally impossible (a drone onto a slot, cargo onto the hold) is not
-    a target at all: no tint, no status, a release there cancels."""
+    structurally impossible (a drone onto a slot, a fitted module onto the
+    drone bay) is a REFUSAL: red tint, the ``ValueError`` text in the status,
+    and a release there cancels (``on_move`` is not called) -- so the user
+    gets a reason either way, as for the same item coming from the cargo."""
 
     def __init__(self, view: "FitLayoutView") -> None:
         self._view = view
@@ -122,7 +124,7 @@ class DragController:
         self._press: tuple[Pos, int, int, str] | None = None
         self._dragging = False
         self.ghost: tk.Toplevel | None = None
-        self._hover = None          # (key, holder, dst, problems) or None
+        self._hover = None  # (key, holder, dst, problems, refused) or None
         self._tinted: tk.Widget | None = None
         self._external: tk.Widget | None = None
         self._prev_focus = None
@@ -247,7 +249,7 @@ class DragController:
         src = self._press[0]
         hover = self._evaluate(int(event.x_root), int(event.y_root))
         self._end()
-        if hover is not None:
+        if hover is not None and not hover[4]:
             # LAST: the host may re-render (destroy this view) inside on_move.
             self._view._on_move(src, hover[2])
         return None
@@ -288,9 +290,12 @@ class DragController:
         if hover is None:
             self._view._show_drag_status(None)
             return
-        _key, holder, dst, problems = hover
-        if dst.kind == "trash":
-            self._view._show_drag_status(TRASH_HINT, error=False)
+        _key, holder, dst, problems, refused = hover
+        if dst.kind == "trash":                 # a foreign widget: no tint
+            if refused:
+                self._view._show_drag_status(problems[0], error=True)
+            else:
+                self._view._show_drag_status(TRASH_HINT, error=False)
             return
         self._tint(holder, ui_theme.FG_RED if problems else ui_theme.FG_GREEN)
         if problems:
@@ -403,9 +408,11 @@ class DragController:
         return None
 
     def _evaluate(self, x: int, y: int):
-        """``(key, holder, dst, problems)`` for the target under the pointer,
-        or None when there is no target or the move is structurally
-        impossible.  Static rules only -- budgets are the host's business."""
+        """``(key, holder, dst, problems, refused)`` for the target under the
+        pointer, or None when there is none (or the table went away).
+        ``refused`` = ``apply_move`` called the pair structurally impossible;
+        ``problems`` then holds its message.  Static rules only -- budgets are
+        the host's business."""
         if self._press is None:
             return None
         hit = self._target_at(x, y)
@@ -425,9 +432,11 @@ class DragController:
             problems = fit_edit.static_problems(
                 view.parsed, after, name_of=view._name_of,
                 group_name_of=view._group_name_of)
-        except (ValueError, dogma_data.DogmaUnavailable):
+        except ValueError as exc:
+            return key, holder, dst, (str(exc),), True
+        except dogma_data.DogmaUnavailable:
             return None
-        return key, holder, dst, tuple(problems)
+        return key, holder, dst, tuple(problems), False
 
 
 class FitLayoutView:
