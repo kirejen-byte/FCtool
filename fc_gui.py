@@ -14710,7 +14710,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._motd_autopush_failures = 0      # consecutive transient failures
         self._motd_autopush_inflight = False  # one autopush worker at a time
         self._motd_quiet_inflight = False     # a quiet (temp-fit) Set is out
-        self._motd_refit_inflight = False     # a chat refit push is out
+        self._motd_refit_inflight = 0         # count of chat refit pushes out
         self._motd_baseline_gen = 0           # bumped by Clear seed / manual push
         self._motd_preview_sig = None         # what the preview shows (gate)
 
@@ -26932,8 +26932,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         def _release():
             # The refit latch opens, then a temp-fit push queued behind this
             # one goes out (motd_idle) and lands after it.
-            self._motd_refit_inflight = False
-            temp_fit_wiring.notify(self, "motd_idle")
+            # A COUNT: two overlapping refit pushes must not share one bool,
+            # so motd_idle fires only when the last one in flight lands.
+            n = max(0, int(getattr(self, "_motd_refit_inflight", 0) or 0) - 1)
+            self._motd_refit_inflight = n
+            if n == 0:
+                temp_fit_wiring.notify(self, "motd_idle")
 
         def _done(ok):
             try:
@@ -26953,7 +26957,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             finally:
                 _release()
 
-        self._motd_refit_inflight = True
+        self._motd_refit_inflight = int(
+            getattr(self, "_motd_refit_inflight", 0) or 0) + 1
         try:
             threading.Thread(target=worker, daemon=True).start()
         except Exception:
