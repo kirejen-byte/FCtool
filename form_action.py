@@ -405,11 +405,15 @@ class FormController:
         """WORKER thread: wait (at most ``AUTOPUSH_WAIT_S``) for an autopush
         PUT already in flight to report back, so the form's PUT lands LAST.
 
-        Reads only the plain ``_motd_autopush_inflight`` bool (no Tk); no NEW
-        autopush can start meanwhile (fc_gui's gate reads ``push_inflight``).
-        True = clear; on a timeout it logs and the push proceeds anyway."""
+        Reads only the plain ``_motd_autopush_inflight`` /
+        ``_motd_quiet_inflight`` (a temp-fit Close / Discard "Set as fleet
+        MOTD") bools (no Tk); no NEW autopush can start meanwhile (fc_gui's
+        gate reads ``push_inflight``, and the temp-fit push refuses while it
+        is set). True = clear; on a timeout it logs and the push proceeds
+        anyway."""
         def inflight():
-            return bool(getattr(self.host, "_motd_autopush_inflight", False))
+            return bool(getattr(self.host, "_motd_autopush_inflight", False)
+                        or getattr(self.host, "_motd_quiet_inflight", False))
 
         if not inflight():
             return True

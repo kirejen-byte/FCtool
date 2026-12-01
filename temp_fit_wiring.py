@@ -31,8 +31,13 @@ What it needs from its host
 ``_last_polled_fleet_id``; for the close push ``_set_fleet_motd`` (its
 ``quiet=True, on_done=`` form), ``_motd_output_markup``,
 ``_motd_selected_fc_auth``, ``esi_auth``, ``_disband_flow`` (its ``busy``),
-``_refit_change_cancel`` (fit_edit_wiring).
-``_temp_fit_close_dna`` (``{TempKey: dna}``) is created on first use.
+``_refit_change_cancel`` (fit_edit_wiring); the in-flight bools
+``_motd_quiet_inflight`` / ``_motd_autopush_inflight`` and
+``_form_controller.push_inflight``; fc_gui notifies ``motd_idle`` from the
+``_done`` of a quiet Set and of an autopush.
+``_temp_fit_close_dna`` (``{TempKey: dna}``) is created on first use, and
+``_temp_fit_quiet_pending`` (the ONE queued user push, latest wins) on the
+first queue.
 
 Rules
 -----
@@ -60,7 +65,9 @@ Rules
   or the MOTD menu (owner decision 2026-12-01; :meth:`_temp_fit_discard`).
   Auto-update ON: the normal chain WITH push (autopush's rules apply).
   OFF: "Set as fleet MOTD" in its QUIET form (``_set_fleet_motd(quiet=True)``)
-  - every refusal or failure is a status line, never a modal dialog.
+  - every refusal or failure is a status line, never a modal dialog. One
+  quiet push at a time: a request while a quiet or auto-update push is out
+  is queued (latest wins) and re-run from that push's done (``motd_idle``).
   Expiry, ``destroy``, a discard of an ENDED fit and FCTool close never reach
   it.
 * ``dogma_data.load()`` runs only in ``_temp_fit_build_index`` (a worker,
@@ -290,10 +297,14 @@ class TempFitWiringMixin:
             return
         if self._temp_fit_user_push(doctrine_id, "discarded"):
             return
+        # Refused by the Disband gate: the chain must not autopush over
+        # "Fleet is over" either (the status line said "not pushed").
+        push = not getattr(getattr(self, "_disband_flow", None), "busy",
+                           False)
         if self._refit_change_cancel(doctrine_id):
-            self._after_refit_change(doctrine_id)
+            self._after_refit_change(doctrine_id, push=push)
         else:
-            self._temp_fit_motd_refresh(doctrine_id, push=True)
+            self._temp_fit_motd_refresh(doctrine_id, push=push)
 
     # -- the window -----------------------------------------------------------------
     def _temp_fit_show(self, temp):
@@ -367,8 +378,10 @@ class TempFitWiringMixin:
         at window build the slot's PRE-temp active fit
         (:meth:`_temp_fit_slot_dna`: a temp fit made from another refit and
         closed untouched still pushes; edited back to the active fit it does
-        not), then the DNA of each dispatched close push. Created on first
-        use."""
+        not), then the DNA of each CONFIRMED close push (its worker's
+        ``on_done(True)``; linked, the hand-off to the auto-update chain).
+        A refused, superseded or failed push never moves it. Created on
+        first use."""
         baselines = getattr(self, "_temp_fit_close_dna", None)
         if baselines is None:
             baselines = self._temp_fit_close_dna = {}
@@ -380,18 +393,21 @@ class TempFitWiringMixin:
         - but only while the temp fit is still LIVE (expired / discarded
         never push from here, Review Focus 1) and its DNA differs from the
         window's baseline (:meth:`_temp_fit_close_baselines`: nothing new to
-        send). The baseline moves to the pushed DNA only when a push was
-        actually dispatched, and moves back when a quiet push then fails on
-        its worker: a refused or failed push leaves it, so the next Close
-        retries. Returns True when a push was dispatched."""
+        send). The baseline moves to the DNA a push actually carried, and
+        only once it is CONFIRMED (``on_done(True)``) - for this window still
+        (a rebuilt window under the same key keeps its own seed): a refused,
+        queued-then-superseded or failed push leaves it, so the next Close
+        retries. ``check`` runs at (re)dispatch time, so a Close queued
+        behind another push records the DNA it really sent. Returns True
+        when a push was dispatched or queued."""
         session = self._temp_fit_session()
         temp = session.get(key) if session is not None else None
         if temp is None or not temp.is_live:
             return False
         baselines = self._temp_fit_close_baselines()
-        before = baselines.get(key)
-        if before == temp.dna:
+        if baselines.get(key) == temp.dna:
             return False
+        window = self._temp_fit_windows.get(key)
         sent = []
 
         def still_live():
@@ -402,14 +418,11 @@ class TempFitWiringMixin:
             return True
 
         def done(ok):
-            if (not ok and sent and key in baselines
-                    and baselines[key] == sent[0]):
-                baselines[key] = before
-        pushed = self._temp_fit_user_push(key.doctrine_id, "edited",
-                                          check=still_live, on_done=done)
-        if pushed and sent and key in baselines:
-            baselines[key] = sent[0]
-        return pushed
+            if (ok and sent and key in baselines
+                    and self._temp_fit_windows.get(key) is window):
+                baselines[key] = sent[0]
+        return self._temp_fit_user_push(key.doctrine_id, "edited",
+                                        check=still_live, on_done=done)
 
     def _temp_fit_user_push(self, doctrine_id, what, *, check=None,
                             on_done=None):
@@ -429,21 +442,30 @@ class TempFitWiringMixin:
         Auto-update ON: never a manual push - the doctrine's pending
         debounce is flushed through the normal chain WITH push
         (``_after_refit_change`` / ``_temp_fit_motd_refresh(push=True)``), so
-        autopush's in-flight, budget and staging rules apply.
+        autopush's in-flight, budget and staging rules apply; ``check()``
+        then ``on_done(True)`` (the link owns delivery and retries).
 
-        Auto-update OFF: skipped while an auto-update PUT is in flight; then
-        flush to ONE push: cancel the pending debounce, run the chain it owed
-        without its autopush (or just re-resolve the composer), compose, ask
-        ``check()`` (the caller's last word; False aborts), skip when the
-        markup is what was last pushed, and send it QUIETLY through "Set as
-        fleet MOTD" (``_set_fleet_motd(quiet=True)``: its fleet/boss
-        re-resolve, status line and manual-push record, but no warning,
-        confirm or error box - no modal dialogs on top of a live fight);
-        ``on_done(ok)`` is its worker's answer.
+        Auto-update OFF: flush to ONE push: cancel the pending debounce, run
+        the chain it owed without its autopush (or just re-resolve the
+        composer), so the composer shows the change at once. SINGLE FLIGHT:
+        while a quiet push (``_motd_quiet_inflight``) or an auto-update PUT
+        is out, the request is QUEUED instead (``_temp_fit_quiet_pending``,
+        latest wins, a superseded request's ``on_done`` never runs; status
+        line "MOTD push queued") and :meth:`_temp_fit_on_motd_idle` re-runs
+        this whole method from that push's done - gates, composition and
+        ``check`` again; a fleet-chat form push owns the MOTD, so that one
+        refuses. Then compose, ask ``check()`` (the caller's last word;
+        False aborts), skip when the markup is what was last pushed, and
+        send it QUIETLY through "Set as fleet MOTD"
+        (``_set_fleet_motd(quiet=True)``: its fleet/boss re-resolve, status
+        line and manual-push record, but no warning, confirm or error box -
+        no modal dialogs on top of a live fight); ``on_done(ok)`` is its
+        worker's answer.
 
         System endings (fleet end, disband, library deletes, expiry,
-        shutdown) never reach this (Review Focus 1). Returns True when a push
-        was dispatched (or, linked, handed to the chain)."""
+        shutdown) never reach this (Review Focus 1); a Disband that ran
+        drops a queued request. Returns True when a push was dispatched or
+        queued (or, linked, handed to the chain)."""
         def refuse(why):
             self._temp_fit_status(
                 f"Temporary fit {what} - MOTD not pushed ({why}).")
@@ -472,14 +494,23 @@ class TempFitWiringMixin:
                 self._after_refit_change(doctrine_id)
             else:
                 self._temp_fit_motd_refresh(doctrine_id, push=True)
-            return check() if check is not None else True
-        if getattr(self, "_motd_autopush_inflight", False):
-            log.debug("[temp-fit] %s: an auto-update push is in flight", what)
-            return False
+            handed = check() if check is not None else True
+            if handed and on_done is not None:
+                on_done(True)
+            return handed
         if self._refit_change_cancel(doctrine_id):
             self._after_refit_change(doctrine_id, push=False)
         else:
             self._temp_fit_motd_refresh(doctrine_id, push=False)
+        busy = self._temp_fit_push_busy()
+        if busy == "form":
+            return refuse("another MOTD push is in flight")
+        if busy is not None:
+            self._temp_fit_quiet_pending = (doctrine_id, what, check, on_done)
+            self._temp_fit_status(f"Temporary fit {what} - MOTD push queued "
+                                  "(another MOTD push is in flight).")
+            return True
+        self._temp_fit_quiet_pending = None       # this one is the latest
         try:
             markup = self._motd_output_markup()[0]
         except Exception:
@@ -495,6 +526,35 @@ class TempFitWiringMixin:
             log.exception("[temp-fit] %s: Set as fleet MOTD failed", what)
             self._temp_fit_status(f"MOTD not pushed: {exc}", error=True)
             return False
+
+    def _temp_fit_push_busy(self):
+        """Which MOTD writer is out (plain bools, Tk thread): "quiet" (a
+        quiet "Set as fleet MOTD"), "autopush", "form" (a fleet-chat form
+        push) or None."""
+        if getattr(self, "_motd_quiet_inflight", False):
+            return "quiet"
+        if getattr(self, "_motd_autopush_inflight", False):
+            return "autopush"
+        if getattr(getattr(self, "_form_controller", None), "push_inflight",
+                   False):
+            return "form"
+        return None
+
+    def _temp_fit_on_motd_idle(self):
+        """A quiet or auto-update MOTD push reported back (fc_gui's ``_done``
+        of either, after its latch cleared): send the queued request, if any,
+        by re-running :meth:`_temp_fit_user_push` from the top - its gates
+        (composer doctrine, Disband running, FC auth), composition and
+        ``check`` are re-asked NOW. Still busy (another writer is out):
+        stays queued for that writer's done."""
+        pending = getattr(self, "_temp_fit_quiet_pending", None)
+        if pending is None or self._temp_fit_push_busy() in ("quiet",
+                                                             "autopush"):
+            return
+        self._temp_fit_quiet_pending = None
+        doctrine_id, what, check, on_done = pending
+        self._temp_fit_user_push(doctrine_id, what, check=check,
+                                 on_done=on_done)
 
     def _temp_fit_on_change(self, key, parsed):
         """Every accepted edit. ``update`` RAISES to refuse (expired / unknown
@@ -647,7 +707,11 @@ class TempFitWiringMixin:
     def _temp_fit_on_disband(self, res):
         """Disband Fleet finished a run (``res`` None = the run failed and
         the fleet is not over). The link is already off (DisbandFlow._go);
-        this never pushes and never touches it."""
+        this never pushes and never touches it. A run that ended the fleet
+        also drops a queued Close / Discard push (it must never land over
+        "Fleet is over")."""
+        if res is not None:
+            self._temp_fit_quiet_pending = None
         session = self._temp_fit_session()
         if session is not None and res is not None:
             self._temp_fit_expired(session.on_disband())

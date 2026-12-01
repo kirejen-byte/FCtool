@@ -14705,6 +14705,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._motd_link_state = "group_import"
         self._motd_autopush_failures = 0      # consecutive transient failures
         self._motd_autopush_inflight = False  # one autopush worker at a time
+        self._motd_quiet_inflight = False     # a quiet (temp-fit) Set is out
         self._motd_baseline_gen = 0           # bumped by Clear seed / manual push
         self._motd_preview_sig = None         # what the preview shows (gate)
 
@@ -17517,8 +17518,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         / ESI failure -> status line, never the error box. Success is the
         button's: status, ``_auto_select_fleet_doctrine``,
         ``_motd_record_manual_push``. ``on_done(ok)`` (Tk thread) is called
-        once a dispatched worker reports back; a refusal before dispatch
-        never calls it. Returns True when the worker was dispatched."""
+        once a dispatched worker reports back (from a ``finally``: a raising
+        status step cannot skip it); a refusal before dispatch never calls
+        it. A quiet dispatch holds ``_motd_quiet_inflight`` until then (the
+        single-flight latch: temp_fit_wiring queues behind it, autopush,
+        Disband and the form command wait for it). Returns True when the
+        worker was dispatched."""
         root = getattr(self, "root", None)
 
         def refuse(text):
@@ -17632,6 +17637,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._post_ui(_done, ok, err, status, edetail)
 
         def _done(ok, err, status=None, edetail=""):
+            try:
+                _settle(ok, err, status, edetail)
+            finally:
+                # Always, even when a status step raised: the quiet latch
+                # opens, on_done runs exactly once, then a temp-fit push
+                # queued behind this one goes out (motd_idle).
+                if quiet:
+                    self._motd_quiet_inflight = False
+                if on_done is not None:
+                    try:
+                        on_done(bool(ok))
+                    except Exception:
+                        log.exception("[motd] set-MOTD on_done failed")
+                temp_fit_wiring.notify(self, "motd_idle")
+
+        def _settle(ok, err, status, edetail):
             if ok:
                 self._motd_fleet_status.config(
                     text="MOTD set successfully (204).", fg=FG_GREEN)
@@ -17642,10 +17663,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # _motd_link_initial_state).
                 self._motd_record_manual_push(markup)
             elif quiet:
-                why = err or ((f"ESI {status}: " if status else "")
-                              + _describe_write_failure(status, edetail))
+                # describe_write_failure already starts "ESI <status>: " and
+                # puts ESI's detail after a blank line: one status-label line.
+                why = err or _describe_write_failure(status, edetail)
                 self._motd_fleet_status.config(
-                    text="MOTD not pushed - " + why, fg=FG_RED)
+                    text="MOTD not pushed - " + " ".join(str(why).split()),
+                    fg=FG_RED)
             else:
                 detail = (f"\n\n{err}" if err else
                           "\n\n" + _describe_write_failure(status, edetail))
@@ -17654,13 +17677,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                           + (f" (ESI {status})." if status else ".")), fg=FG_RED)
                 messagebox.showerror("Set MOTD failed",
                                      f"Could not set the fleet MOTD.{detail}", parent=root)
-            if on_done is not None:
-                try:
-                    on_done(bool(ok))
-                except Exception:
-                    log.exception("[motd] set-MOTD on_done failed")
 
-        threading.Thread(target=worker, daemon=True).start()
+        # Single flight for the quiet (temp-fit) push: set from dispatch to
+        # _done; temp_fit_wiring queues a push arriving meanwhile, and the
+        # autopush tick, Disband Fleet and the form command wait on it.
+        if quiet:
+            self._motd_quiet_inflight = True
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            if quiet:               # a thread that never started never clears it
+                self._motd_quiet_inflight = False
+            raise
         return True
 
     def _motd_record_manual_push(self, markup):
@@ -17754,6 +17782,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if getattr(getattr(self, "_form_controller", None),
                    "push_inflight", False):
             return
+        # So does a quiet temp-fit "Set as fleet MOTD" until its _done (its
+        # success becomes the baseline; the next tick compares against it).
+        if getattr(self, "_motd_quiet_inflight", False):
+            return
         auth = self._motd_selected_fc_auth() or self.esi_auth
         if auth is None or not auth.is_authenticated:
             return
@@ -17823,6 +17855,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 self._post_ui(_done, ok, reason, markup)
 
         def _done(ok, reason, pushed):
+            try:
+                _settle(ok, reason, pushed)
+            finally:
+                # A temp-fit push queued behind this PUT goes out now.
+                temp_fit_wiring.notify(self, "motd_idle")
+
+        def _settle(ok, reason, pushed):
             import time
             self._motd_autopush_inflight = False
             if reason == "quiet":
@@ -37338,7 +37377,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 accent={"ok": FG_GREEN, "warn": FG_YELLOW,
                         "info": FG_ACCENT}.get(tone, FG_RED)),
             disarm_link=self._motd_disarm_link,
-            inflight=lambda: getattr(self, "_motd_autopush_inflight", False),
+            inflight=lambda: (getattr(self, "_motd_autopush_inflight", False)
+                              or getattr(self, "_motd_quiet_inflight", False)),
             on_motd_set=self._motd_record_manual_push,   # the new baseline
             on_done=lambda res: temp_fit_wiring.notify(self, "disband", res),
             status=lambda text: self._screenshot_link.config(text=text,
