@@ -97,7 +97,7 @@ class TempFit:
 
     key: TempKey
     base_fit_id: str
-    name: str                      # captured at creation (D7)
+    name: str                      # captured at creation (D7); never a MOTD label
     parsed: ParsedFit              # a private deep copy, never the library's
     dna: str
     bound_fleet_id: int | None     # None until the first fleet answer (D11)
@@ -315,9 +315,14 @@ class TempFitSession:
     # -- MOTD -------------------------------------------------------------------
     def substitutions(self, doctrine, canonical: Canonical,
                       find_member: FindMember) -> dict[str, tuple[str, str]]:
-        """``{canonical dna: (temp dna, name)}`` for ``doctrine``'s live temp
+        """``{canonical dna: (temp dna, "")}`` for ``doctrine``'s live temp
         fits: EVERY fit of the slot (``slot_fit_ids``, the active included)
-        maps to the temp fit, under its captured name (D7).
+        maps to the temp fit's DNA.
+
+        The name is deliberately BLANK (D7, owner 2026-12-01): only the DNA
+        changes, so ``motd_doc._refit_substitute`` keeps the pill's own label
+        (the generic one, e.g. the hull "Machariel") -- never the temp fit's
+        library name, which stays the window / Save-as-refit name.
 
         Tolerates a missing doctrine, a vanished slot and a canonical provider
         that returns None or raises (that fit simply contributes nothing)."""
@@ -331,7 +336,7 @@ class TempFitSession:
             state, member = self._member_of(temp, find_member)
             if state != _FOUND:
                 continue
-            target = (temp.dna, temp.name)
+            target = (temp.dna, "")
             for fit_id in slot_fit_ids(member):
                 try:
                     canon = canonical(fit_id)

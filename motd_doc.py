@@ -118,7 +118,8 @@ class ResolveContext:
     refit_active: Callable[[str], "tuple | None"] = lambda dna: None
     # Temporary fits (plan 2026-11-30, D7): True when ``refit_active`` answers
     # this pill's DNA with a TEMPORARY fit, so the chip tooltip can say so.
-    # The emitted link is unchanged (``refit_active`` already carries it).
+    # The emitted link is unchanged (``refit_active`` already carries it): a
+    # temp substitute's name is BLANK, so the pill keeps its own label.
     follows_temp: Callable[[str], bool] = lambda dna: False
 
 
@@ -646,7 +647,8 @@ def token_label(tok: TokenRun, ctx: ResolveContext) -> TokenLabel:
             return TokenLabel(_ellip(name), False, no_link, delta)
         if _follows_temp(dna, ctx):
             # A temporary fit holds the pill's slot: the link is the temp
-            # fit under the base fit's name (D7); only this tooltip says so.
+            # fit's DNA under the pill's OWN label (D7: the substitute name is
+            # blank, so sub[1] is that label); only this tooltip says so.
             tip = f"follows the temporary fit {_ARROW} {sub[1]}"
         elif sub != (dna, name):
             # The pill is LITERAL on disk but its link resolves to the slot's
