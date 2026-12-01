@@ -251,10 +251,11 @@ GENERATOR_SHORT_DEFAULT = "Cyno"
 #
 # This is NOT a hand-picked "probably cyno-ish" list: it is the SDE's own
 # fitting restriction, read off the three generators' ``canFitShipGroupNN`` and
-# ``canFitShipTypeNN`` attributes (those attributes are FILTERED OUT of the
-# bundled ``fit_dogma.json.gz``, so they were read from ``tools/_cache/sde.zip``
-# at review time). Every hull below can actually mount a cynosural field
-# generator, and every hull NOT below cannot — so a group that merely sounds
+# ``canFitShipTypeNN`` attributes (read from the SDE zip at review time; since
+# 2026-11-30 the bundled ``fit_dogma.json.gz`` carries them too, but this table
+# stays a baked list -- the watch does not derive it at runtime). Every hull
+# below can actually mount a cynosural field generator, and every hull NOT
+# below cannot — so a group that merely sounds
 # cyno-capable (Combat Recon, Mining Barge, Exhumer, Capital Industrial,
 # Industrial Command, the T1 Frigate group at large) is deliberately absent:
 # 66 hulls that cannot fit any of the three modules. The one exception is the

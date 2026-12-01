@@ -58,8 +58,12 @@ reader, and its docstring is authoritative.  Compact separators, gzip level 9,
 atomic temp+replace write.
 
 Usage:
-  py -3.12 tools/gen_fit_dogma.py --sde-zip tools/_cache/sde.zip
-  py -3.12 tools/gen_fit_dogma.py --download
+  py -3.12 tools/gen_fit_dogma.py --sde-zip tools/_cache/sde-3693310.zip
+  py -3.12 tools/gen_fit_dogma.py --download    # fetches the LATEST SDE into
+                                                # tools/_cache/sde.zip
+
+  The shipped table is built from SDE 3693310 (``sde-3693310.zip``);
+  ``tools/_cache/sde.zip`` is an OLDER build and cannot reproduce it.
 
 Exit codes: 0 ok, 2 a size budget was exceeded (the file is still written so the
 breach can be inspected) or an override gate tripped -- an untriaged
@@ -253,6 +257,11 @@ ATTR_WHITELIST_NAMES = (
     "subSystemSlot", "fitsToShipType",
     "hiSlotModifier", "medSlotModifier", "lowSlotModifier",
     "turretHardPointModifier", "launcherHardPointModifier",
+    # holds: the editor merges the fuel bay into the one cargo budget (D4).
+    # specialAmmoHoldCapacity / fleetHangarCapacity / fighterCapacity already
+    # arrive via modifier references -- listed as a belt.
+    "specialFuelBayCapacity", "specialAmmoHoldCapacity",
+    "fleetHangarCapacity", "fighterCapacity",
     # ship restrictions.  MEASURED on build 3693310: groups are zero-padded
     # 01..20, types are NOT (1..12), and the ids are scattered (1298..5948).
     "canFitShipGroup01", "canFitShipGroup02", "canFitShipGroup03",
@@ -281,13 +290,15 @@ TYPE_FIELD_ATTRS = (
     ("volume", "volume"),
 )
 
-#: Categories whose ``volume`` is the PACKAGED one.  A module sitting in a
-#: cargo hold is packaged; the SDE publishes ``packagedVolume`` on every type
-#: that has a ``volume`` and the two differ, among kept modules, only for the
-#: 244 capital-class ones (4000 m3 assembled vs 1000 packaged, build 3693310).
-#: Ships keep their assembled volume (Drake 252,000 vs 15,000 packaged) -- the
-#: editor never puts a ship in a hold.
-PACKAGED_VOLUME_CATEGORY_IDS = frozenset({7})
+#: Categories whose ``volume`` is the PACKAGED one: ships (6) and modules (7).
+#: The SDE publishes ``packagedVolume`` on every type that has a ``volume``;
+#: among kept types the two differ only for ships (all 430; e.g. Drake 252,000
+#: assembled vs 15,000 packaged) and 244 capital-class modules (e.g. 4000 m3
+#: assembled vs 1000 packaged, build 3693310).  An assembled ship can never sit
+#: in a cargo hold, so an EFT cargo line naming a ship means a packaged one.  A
+#: module unfitted in game stays ASSEMBLED until it is repackaged; the editor
+#: treats EFT cargo as packaged.  Nothing in the app reads a ship's own 161.
+PACKAGED_VOLUME_CATEGORY_IDS = frozenset({6, 7})
 
 
 class TypeIndex(NamedTuple):
