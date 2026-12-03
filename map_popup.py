@@ -22,14 +22,15 @@ House rules, shared with ``client_toast`` (read its docstring for the why):
   FCPreview tile app-wide, and stealing focus from the client is the one thing
   a window over a live game must not do. It never touches the EVE hwnd either;
   it only receives the client's rect.
-* Teardown is ``shutdown_nowait`` and nothing else: the map's normal hide path
-  joins its worker threads (up to ~6 s) on the Tk thread.
+* Teardown is ``shutdown_nowait``, then (after the window is destroyed)
+  ``dispose``: never the map's normal hide path, which joins its worker
+  threads (up to ~6 s) on the Tk thread.
 * Tk-thread only. Workers marshal via the host's ``_post_ui``.
 
-Idle auto-close: any mouse input on the popup (press, drag motion, wheel)
-pushes the deadline out. The map's own canvas handlers return "break", so an
-``add="+"`` binding on the canvas would never run after them; instead the
-popup inserts its OWN bindtag FIRST in the bindtags of every widget in the
+Idle auto-close: any mouse input on the popup (press, hover or drag motion,
+wheel) pushes the deadline out. The map's own canvas handlers return "break",
+so an ``add="+"`` binding on the canvas would never run after them; instead
+the popup inserts its OWN bindtag FIRST in the bindtags of every widget in the
 window (the canvas included). Its callbacks return None, so the map's handlers
 still run after them.
 """
@@ -50,6 +51,9 @@ DEFAULT_FRAC = 0.4
 #: Size bounds in px at the 96-dpi baseline; scaled by ``dpi_scale``.
 MIN_WH = (520, 380)
 MAX_WH = (1100, 800)
+#: Ceiling on the dpi scale ``popup_rect`` accepts (Windows tops out at 500 %
+#: = 5.0; anything past this is junk, and an unbounded one overflows).
+MAX_DPI_SCALE = 8.0
 #: Idle auto-close default in seconds (owner decision D2: 2 min).
 IDLE_CLOSE_S = 120.0
 #: The close button's glyph (heavy multiplication X).
@@ -125,7 +129,7 @@ def popup_rect(client_rect, frac=DEFAULT_FRAC, min_wh=MIN_WH, max_wh=MAX_WH,
     cw, ch = right - left, bottom - top
     if cw <= 0 or ch <= 0:
         return None
-    k = _finite_positive(dpi_scale, 1.0)
+    k = min(_finite_positive(dpi_scale, 1.0), MAX_DPI_SCALE)
     f = min(_finite_positive(frac, DEFAULT_FRAC), 1.0)
     min_w, min_h = _finite_pair(min_wh, MIN_WH, k)
     max_w, max_h = _finite_pair(max_wh, MAX_WH, k)
@@ -286,17 +290,25 @@ class MapPopup:
         self._touch()
 
     def close(self):
-        """End the popup. Idempotent: cancels timers, ``shutdown_nowait`` the
-        map exactly once (never its joining hide path), destroys the window,
-        then ``on_closed()`` once."""
+        """End the popup. Idempotent, and the order is load-bearing: cancel
+        timers -> ``map.shutdown_nowait()`` (never its joining hide path) ->
+        destroy the window -> ``map.dispose()`` (releases the map's Tk
+        Variables / PhotoImages on THIS thread, so no finaliser runs Tcl on a
+        worker later) -> ``on_closed()``. Each step is guarded so a raising
+        one never skips the rest; each runs exactly once. Also reached from an
+        outside destroy (``<Destroy>`` on the Toplevel, e.g. root teardown)."""
         if self._closed:
             return
         self._closed = True
-        self._cancel(("_idle_after", "_retop_after", "_first_show_after"))
+        try:
+            self._cancel(("_idle_after", "_retop_after", "_first_show_after"))
+        except Exception:
+            log.exception("map_popup: timer cancel failed")
         self._drag = None
-        if self.map is not None:
+        m = self.map
+        if m is not None:
             try:
-                self.map.shutdown_nowait()
+                m.shutdown_nowait()
             except Exception:
                 log.exception("map_popup: shutdown_nowait failed")
         top = self.top
@@ -304,8 +316,13 @@ class MapPopup:
             self._unbind_tag(_INPUT_SEQUENCES + _FIRST_SHOW_SEQUENCES)
             try:
                 top.destroy()
-            except tk.TclError:
-                pass
+            except Exception:
+                log.exception("map_popup: destroy failed")
+        if m is not None:
+            try:
+                m.dispose()
+            except Exception:
+                log.exception("map_popup: dispose failed")
         cb = self._on_closed
         if cb is not None:
             try:
