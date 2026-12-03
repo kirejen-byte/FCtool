@@ -31,12 +31,16 @@ def _idle(raw) -> int:
     if isinstance(raw, bool):
         return DEFAULTS["idle_close_s"]
     try:
-        val = int(float(raw))
+        num = float(raw)
     except (TypeError, ValueError, OverflowError):
         return DEFAULTS["idle_close_s"]
-    if val < 0:
+    if num != num or num < 0:            # NaN or negative -> default
         return DEFAULTS["idle_close_s"]
-    return min(val, IDLE_CLOSE_MAX_S)
+    if num >= IDLE_CLOSE_MAX_S:          # includes inf
+        return IDLE_CLOSE_MAX_S
+    if num == 0:
+        return 0
+    return max(1, int(num))              # 0.5 must not become "never"
 
 
 def normalize_config(cfg) -> dict:
@@ -47,8 +51,7 @@ def normalize_config(cfg) -> dict:
     src = cfg if isinstance(cfg, dict) else {}
     out = dict(DEFAULTS)
     out["enabled"] = bool(src.get("enabled", DEFAULTS["enabled"]))
-    kw = src.get("keyword", DEFAULTS["keyword"])
-    out["keyword"] = kw.strip() if isinstance(kw, str) else DEFAULTS["keyword"]
+    out["keyword"] = str(src.get("keyword", DEFAULTS["keyword"]) or "").strip()
     out["idle_close_s"] = _idle(src.get("idle_close_s",
                                         DEFAULTS["idle_close_s"]))
     return out

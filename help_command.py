@@ -237,7 +237,9 @@ def build_lines(*, xup, role_letters, range_block, refit_block, form_block,
     but a BLANK one matches nothing (the guard in ``XUpCounter._is_xup`` /
     ``_is_fire``, not this module), so that line shows the
     default word and ``(off)`` too; an ABSENT word is just the default. The
-    footnote appears only when something is off. Every line is at most
+    footnote appears only when something is off. ``fcmap_block`` is the RAW
+    ``fcmap_command`` config dict for the fcmap row (``None`` omits the row).
+    Every line is at most
     ``MAX_LINE`` glyphs. Never raises on junk input."""
     xup = xup if isinstance(xup, dict) else {}
     trigger, trigger_off = _xup_word(xup, "trigger_word", "x")
