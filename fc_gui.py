@@ -7440,30 +7440,53 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """Copy to the clipboard, then set the in-game destination on every
         character the destination scope picks (destination_scope.py: primary
         only / all signed-in) on a WORKER. ``on_done(result)``, optional, runs
-        on the Tk thread when the ESI work lands."""
+        on the Tk thread when the ESI work lands.
+
+        The LAST request wins: every call (one with no target too) bumps
+        ``_dest_gen``; ``_dest_lock`` serialises the workers, an older one
+        stops before its next character, and its result is dropped."""
         self.root.clipboard_clear()
         self.root.clipboard_append(system_name)
         self.root.update()
+        self._dest_gen = gen = getattr(self, "_dest_gen", 0) + 1
+        if getattr(self, "_dest_lock", None) is None:     # made on the Tk thread
+            self._dest_lock = threading.Lock()
         scope = destination_scope.current(self)
         targets = destination_scope.current_targets(self, scope)
         if not targets:
-            print(f"[Nav] Copied to clipboard: {system_name}")
-            destination_scope.notify(on_done, destination_scope.Result(
-                system_name, scope=scope, error=destination_scope.NO_CHARACTER))
+            result = destination_scope.no_target_result(self, system_name, scope)
+            print(f"[Nav] {destination_scope.summary(result)}")
+            destination_scope.notify(on_done, result)
             return
         threading.Thread(target=self._set_destination_worker, daemon=True,
                          args=(system_name, targets, scope,
-                               getattr(self, "esi_auth", None), on_done)).start()
+                               getattr(self, "esi_auth", None), on_done,
+                               gen)).start()
 
-    def _set_destination_worker(self, system_name, targets, scope, primary, on_done):
-        """WORKER: system lookup + one set_waypoint per target, never Tk."""
-        result = destination_scope.run(system_name, targets, search_system,
-                                       primary=primary, scope=scope)
-        self._post_ui(self._set_destination_done, result, on_done)
+    def _set_destination_worker(self, system_name, targets, scope, primary,
+                                on_done, gen):
+        """WORKER: system lookup + one set_waypoint per target, never Tk.
+        One at a time (``_dest_lock``); a request superseded while it waited
+        never touches ESI, one superseded mid-way stops before the next
+        character (destination_scope.run's ``is_current``)."""
+        def is_current():
+            return gen == self._dest_gen
+        with self._dest_lock:
+            if not is_current():
+                print(f"[Nav] Destination {system_name} superseded before it ran")
+                return
+            result = destination_scope.run(system_name, targets, search_system,
+                                           primary=primary, scope=scope,
+                                           is_current=is_current)
+            self._post_ui(self._set_destination_done, result, on_done, gen)
 
-    def _set_destination_done(self, result, on_done=None):
+    def _set_destination_done(self, result, on_done=None, gen=None):
         """Tk thread: log, draw the map route (Task 35; the rule lives in
-        destination_scope.should_push_route), then the caller's callback."""
+        destination_scope.should_push_route), then the caller's callback.
+        A result a later request superseded is logged only."""
+        if gen is not None and gen != getattr(self, "_dest_gen", gen):
+            print(f"[Nav] superseded: {destination_scope.summary(result)}")
+            return
         print(f"[Nav] {destination_scope.summary(result)}")
         if destination_scope.should_push_route(result):
             self._push_route_destination_to_map(result.system_id)
@@ -8152,7 +8175,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         destination_scope.make_scope_arrow(       # destination scope dropdown
             self._wh_waypoint_frame, destination_scope.ensure_var(self)
         ).pack(side=tk.LEFT, padx=(0, 8))
-        show = lambda r: destination_scope.show_status(self, r)  # noqa: E731
 
         # Build waypoints as (system, arrival_type) where arrival_type
         # indicates HOW you arrive at this system (gate, wh, or start)
@@ -8185,7 +8207,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 font=("Consolas", 9, "bold"), fg=fg, bg=BG_ENTRY,
                 activebackground=BG_SELECT, activeforeground=FG_WHITE,
                 borderwidth=1, relief=tk.RIDGE, cursor="hand2",
-                command=lambda s=system: self._set_destination_or_copy(s, on_done=show),
+                # interim "Setting destination X..." now, the summary later
+                command=lambda s=system: destination_scope.set_with_status(self, s),
             )
             btn.pack(side=tk.LEFT, padx=1)
 
@@ -39909,7 +39932,7 @@ $bmp.Dispose()
 
     def _intel_system_menu(self, event, system_name: str):
         """Right-click context menu on a system span; reuses the EXACT legacy
-        card actions. Items: Set destination (boss) / Copy name / Open in
+        card actions. Items: Set destination (+ its scope cascade) / Copy name / Open in
         Dotlan / Navigate WH route / Titan bridge. D-scan is NOT here -- the
         legacy 'D-Scan' action (self._open_url(report.dscan_url)) is
         per-message, so it is exposed as a clickable dscan span instead (see
@@ -39923,10 +39946,14 @@ $bmp.Dispose()
         guaranteed to have run yet at that point, so destroying right away
         can race a live command invocation and swallow the click."""
         menu = tk.Menu(self.root, tearoff=0, bg=BG_PANEL, fg=FG_TEXT)
-        # Set destination — boss-gated copy/destination helper.
+        # Set destination: labelled by the shared destination scope (primary
+        # only / all characters), + the "Set destination for" cascade, as on
+        # the star map. Both die with the menu (<Unmap> below).
+        scope_var = destination_scope.ensure_var(self)
         menu.add_command(
-            label="Set destination (boss)",
+            label=destination_scope.item_label(destination_scope.current(self)),
             command=lambda: self._set_destination_or_copy(system_name))
+        destination_scope.add_scope_cascade(menu, scope_var)
         menu.add_command(
             label="Copy name",
             command=lambda: (self.root.clipboard_clear(),

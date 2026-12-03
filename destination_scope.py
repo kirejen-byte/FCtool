@@ -22,6 +22,12 @@ primary's waypoint call succeeded. When the primary was NOT a target (not
 signed in, "all" mode) any success pushes it, so the map still shows where
 the fleet is headed. A primary that was asked and FAILED never pushes: its
 client has no such destination and the line would lie.
+
+Last request wins: fc_gui bumps a generation on EVERY request (one with no
+target too) and serialises the workers with one lock; ``run`` /
+``set_destination`` take an ``is_current()`` predicate and stop before the
+next character once a later request exists, and the stale result never
+reaches the status line or the map route.
 """
 from __future__ import annotations
 
@@ -53,6 +59,7 @@ BUTTON_TEXT = "Set Destination"
 
 # Result.error values
 NO_CHARACTER = "no_character"
+PRIMARY_SIGNED_OUT = "primary_signed_out"   # "primary" scope, only alts signed in
 UNKNOWN_SYSTEM = "unknown_system"
 
 _FAILED_NAMES_SHOWN = 3
@@ -124,6 +131,15 @@ def targets(primary, accounts, scope) -> list:
     return out
 
 
+def no_target_error(primary, accounts, scope) -> str:
+    """Why ``targets`` came back empty: ``PRIMARY_SIGNED_OUT`` when the scope
+    is "primary" and only other characters are signed in, else
+    ``NO_CHARACTER``."""
+    if normalize(scope) == PRIMARY and targets(primary, accounts, ALL):
+        return PRIMARY_SIGNED_OUT
+    return NO_CHARACTER
+
+
 @dataclass
 class Result:
     """What one set-destination request did (built on the worker)."""
@@ -134,23 +150,34 @@ class Result:
     failed: list = field(default_factory=list)      # character names
     primary_ok: bool = False
     primary_targeted: bool = False
-    error: str = ""                                 # "" / NO_CHARACTER / UNKNOWN_SYSTEM
+    error: str = ""     # "" / NO_CHARACTER / PRIMARY_SIGNED_OUT / UNKNOWN_SYSTEM
+    superseded: bool = False    # a later request stopped this one part-way
 
     @property
     def attempted(self) -> int:
         return len(self.succeeded) + len(self.failed)
 
 
+def _still_current(is_current) -> bool:
+    return is_current is None or bool(is_current())
+
+
 def set_destination(targets, system_id, *, primary=None, system_name="",
-                    scope=DEFAULT) -> Result:
+                    scope=DEFAULT, is_current=None) -> Result:
     """``set_waypoint(system_id, clear_other=True)`` on every target.
 
     WORKER-THREAD code: ESI only, never Tk. One target's failure or
-    exception never stops the others.
+    exception never stops the others. ``is_current()``, optional, is asked
+    before EVERY target: once it answers False a later request has
+    superseded this one, so the loop stops (``Result.superseded``) and the
+    later request owns the remaining characters.
     """
     res = Result(system_name=system_name, scope=normalize(scope),
                  system_id=system_id)
     for acct in targets or ():
+        if not _still_current(is_current):
+            res.superseded = True
+            break
         is_primary = _same_char(acct, primary)
         if is_primary:
             res.primary_targeted = True
@@ -165,12 +192,16 @@ def set_destination(targets, system_id, *, primary=None, system_name="",
     return res
 
 
-def run(system_name, targets, lookup, *, primary=None, scope=DEFAULT) -> Result:
+def run(system_name, targets, lookup, *, primary=None, scope=DEFAULT,
+        is_current=None) -> Result:
     """Resolve ``system_name`` with ``lookup`` (``jump_range.search_system``,
-    which may hit ESI) and set it on every target. WORKER-THREAD code."""
+    which may hit ESI) and set it on every target. WORKER-THREAD code.
+    ``is_current`` as in ``set_destination``; also asked before the lookup."""
     scope = normalize(scope)
     if not targets:
         return Result(system_name=system_name, scope=scope, error=NO_CHARACTER)
+    if not _still_current(is_current):
+        return Result(system_name=system_name, scope=scope, superseded=True)
     try:
         sid = lookup(system_name)
     except Exception as exc:
@@ -179,7 +210,8 @@ def run(system_name, targets, lookup, *, primary=None, scope=DEFAULT) -> Result:
     if not sid:
         return Result(system_name=system_name, scope=scope, error=UNKNOWN_SYSTEM)
     return set_destination(targets, sid, primary=primary,
-                           system_name=system_name, scope=scope)
+                           system_name=system_name, scope=scope,
+                           is_current=is_current)
 
 
 def summary(result: Result) -> str:
@@ -188,6 +220,8 @@ def summary(result: Result) -> str:
     name = result.system_name
     if result.error == NO_CHARACTER:
         return f"Copied {name} - no signed-in character"
+    if result.error == PRIMARY_SIGNED_OUT:
+        return f"Copied {name} - the primary character is not signed in"
     if result.error == UNKNOWN_SYSTEM:
         return f"{name}: system not found - copied to clipboard"
     failed = list(result.failed)
@@ -267,6 +301,14 @@ def current_targets(host, scope=None) -> list:
     return targets(getattr(host, "esi_auth", None),
                    getattr(host, "esi_accounts", None) or [],
                    current(host) if scope is None else scope)
+
+
+def no_target_result(host, system_name, scope) -> Result:
+    """The Result of a request with no target (clipboard copy only)."""
+    scope = normalize(scope)
+    error = no_target_error(getattr(host, "esi_auth", None),
+                            getattr(host, "esi_accounts", None) or [], scope)
+    return Result(system_name, scope=scope, error=error)
 
 
 def persist(host, scope) -> None:
@@ -429,13 +471,23 @@ def _status(host, text, fg) -> None:
 def show_status(host, result: Result) -> None:
     """Completion callback for Navigation-tab callers: the summary goes to
     the tab's status label, coloured by outcome."""
-    if result.error or not result.succeeded:
-        fg = ui_theme.FG_RED if result.error != NO_CHARACTER else ui_theme.FG_ORANGE
+    if result.error in (NO_CHARACTER, PRIMARY_SIGNED_OUT):
+        fg = ui_theme.FG_ORANGE                 # copied only
+    elif result.error or not result.succeeded:
+        fg = ui_theme.FG_RED
     elif result.failed:
         fg = ui_theme.FG_ORANGE
     else:
         fg = ui_theme.FG_GREEN
     _status(host, summary(result), fg)
+
+
+def set_with_status(host, name) -> None:
+    """A Navigation-tab click (the "Set Destination" button, a waypoint
+    button): "Setting destination X..." at once, the summary when the worker
+    lands (``show_status``)."""
+    _status(host, f"Setting destination {name}...", ui_theme.FG_DIM)
+    host._set_destination_or_copy(name, on_done=lambda r: show_status(host, r))
 
 
 def nav_set_destination(host) -> None:
@@ -449,5 +501,4 @@ def nav_set_destination(host) -> None:
         else:
             _status(host, "Enter a destination system", ui_theme.FG_ORANGE)
         return
-    _status(host, f"Setting destination {name}...", ui_theme.FG_DIM)
-    host._set_destination_or_copy(name, on_done=lambda r: show_status(host, r))
+    set_with_status(host, name)

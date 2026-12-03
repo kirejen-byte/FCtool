@@ -670,7 +670,8 @@ class MapTabState:
         self.own_system_id = None
         # --- destination route overlay (Task 35, SESSION-scoped, not persisted) --
         # route_dest: the tool-set destination system id (pushed by fc_gui's
-        # _set_destination_or_copy after a successful ESI set_waypoint).
+        # _set_destination_done once the set-destination worker's ESI
+        # set_waypoint succeeded; destination_scope.should_push_route).
         # route_path: the resolved ordered system-id path origin..dest from the
         # Ansiblex-aware BFS, or None when unrouted / cleared.
         self.route_dest = None
@@ -1997,9 +1998,10 @@ class MapTab:
     # ---- destination route overlay (Task 35) ----------------------------------
     def set_route_destination(self, system_id) -> None:
         """Set (or replace) the travel-route destination and re-solve the route
-        overlay from the tracked character's current location. Called by fc_gui
-        after a successful in-tool 'Set destination' (ESI set_waypoint) -- a Tk
-        menu/bind handler, so it runs on the main thread. A new destination
+        overlay from the tracked character's current location. Called by fc_gui's
+        _set_destination_done after a successful in-tool 'Set destination' (ESI
+        set_waypoint on a worker) -- it runs from the _post_ui drain, so still on
+        the main thread. A new destination
         REPLACES any prior one; the route is session-scoped (never persisted).
         ``None`` clears."""
         if system_id is None:
@@ -2748,13 +2750,10 @@ class MapTab:
         """Open the Chars ▾ role menu just under its microbutton. Mirrors the
         sov-legend anchoring; grab_release matches the app's other tk_popup menus."""
         menu = self._build_chars_menu()
-        try:
-            btn = self._chars_menu_btn
-            x = btn.winfo_rootx()
-            y = btn.winfo_rooty() + btn.winfo_height() + 2
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
+        btn = self._chars_menu_btn
+        x = btn.winfo_rootx()
+        y = btn.winfo_rooty() + btn.winfo_height() + 2
+        self._post_throwaway_menu(menu, x, y)       # minted per post: tear down
 
     # ---- intel pulse layer (Task 31) ------------------------------------------
     def add_intel_pulse(self, system_id_or_name, now=None) -> None:
@@ -5036,7 +5035,21 @@ class MapTab:
         sid = self.state.hover_hit(event.x, event.y) if self.renderer else None
         menu = (self._build_system_menu(sid) if sid is not None
                 else self._build_empty_menu())
-        menu.tk_popup(event.x_root, event.y_root)
+        self._post_throwaway_menu(menu, event.x_root, event.y_root)
+
+    @staticmethod
+    def _post_throwaway_menu(menu, x, y) -> None:
+        """Post a menu built for this one popup and destroy it (with its
+        cascades and their radio/check traces) after use - fc_gui's
+        ``_intel_system_menu`` cure. The destroy hangs off ``<Unmap>`` and is
+        DEFERRED 100 ms: an inline destroy races Tk's idle-scheduled command
+        dispatch and swallows the click. Armed BEFORE the popup; the grab is
+        released in a ``finally``. Never pass a long-lived menu."""
+        menu.bind("<Unmap>", lambda _e: menu.after(100, menu.destroy))
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
 
     def _make_menu(self, parent) -> tk.Menu:
         """Factory for EVERY map context menu AND cascade so they all carry the
