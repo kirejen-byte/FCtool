@@ -7445,15 +7445,20 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         The LAST request wins: every call (one with no target too) bumps
         ``_dest_gen``; ``_dest_lock`` serialises the workers, an older one
-        stops before its next character, and its result is dropped."""
-        self.root.clipboard_clear()
-        self.root.clipboard_append(system_name)
-        self.root.update()
+        stops before its next character, and its result reaches ``on_done``
+        marked ``superseded`` (no map route).
+
+        The request number, scope and targets are taken BEFORE ``update()``:
+        a click queued while Tk was busy runs INSIDE that ``update()``, so it
+        must get the higher number - it also wrote the clipboard last."""
         self._dest_gen = gen = getattr(self, "_dest_gen", 0) + 1
         if getattr(self, "_dest_lock", None) is None:     # made on the Tk thread
             self._dest_lock = threading.Lock()
         scope = destination_scope.current(self)
         targets = destination_scope.current_targets(self, scope)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(system_name)
+        self.root.update()
         if not targets:
             result = destination_scope.no_target_result(self, system_name, scope)
             print(f"[Nav] {destination_scope.summary(result)}")
@@ -7469,24 +7474,29 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """WORKER: system lookup + one set_waypoint per target, never Tk.
         One at a time (``_dest_lock``); a request superseded while it waited
         never touches ESI, one superseded mid-way stops before the next
-        character (destination_scope.run's ``is_current``)."""
+        character (destination_scope.run's ``is_current``). Either way the
+        result is posted, so the caller's ``on_done`` always runs."""
         def is_current():
             return gen == self._dest_gen
         with self._dest_lock:
-            if not is_current():
-                print(f"[Nav] Destination {system_name} superseded before it ran")
-                return
-            result = destination_scope.run(system_name, targets, search_system,
-                                           primary=primary, scope=scope,
-                                           is_current=is_current)
+            if is_current():
+                result = destination_scope.run(
+                    system_name, targets, search_system, primary=primary,
+                    scope=scope, is_current=is_current)
+            else:
+                result = destination_scope.Result(system_name, scope=scope,
+                                                  superseded=True)
             self._post_ui(self._set_destination_done, result, on_done, gen)
 
     def _set_destination_done(self, result, on_done=None, gen=None):
         """Tk thread: log, draw the map route (Task 35; the rule lives in
         destination_scope.should_push_route), then the caller's callback.
-        A result a later request superseded is logged only."""
+        A result a later request superseded never draws the route; its
+        ``on_done`` still runs, with ``result.superseded`` set."""
         if gen is not None and gen != getattr(self, "_dest_gen", gen):
+            result.superseded = True
             print(f"[Nav] superseded: {destination_scope.summary(result)}")
+            destination_scope.notify(on_done, result)
             return
         print(f"[Nav] {destination_scope.summary(result)}")
         if destination_scope.should_push_route(result):

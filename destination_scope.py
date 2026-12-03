@@ -26,8 +26,9 @@ client has no such destination and the line would lie.
 Last request wins: fc_gui bumps a generation on EVERY request (one with no
 target too) and serialises the workers with one lock; ``run`` /
 ``set_destination`` take an ``is_current()`` predicate and stop before the
-next character once a later request exists, and the stale result never
-reaches the status line or the map route.
+next character once a later request exists. A stale result never pushes the
+map route; it still reaches its caller's ``on_done`` marked ``superseded``
+(``show_status`` then only clears its own "Setting destination..." text).
 """
 from __future__ import annotations
 
@@ -468,9 +469,30 @@ def _status(host, text, fg) -> None:
         pass
 
 
+def pending_text(name) -> str:
+    """The interim status a Navigation-tab click shows until its result."""
+    return f"Setting destination {name}..."
+
+
+def _status_text(host):
+    label = getattr(host, "_wh_status_label", None)
+    try:
+        return str(label.cget("text"))
+    except Exception:
+        return None
+
+
 def show_status(host, result: Result) -> None:
     """Completion callback for Navigation-tab callers: the summary goes to
-    the tab's status label, coloured by outcome."""
+    the tab's status label, coloured by outcome. A SUPERSEDED result only
+    replaces its own interim text (the label may already belong to the newer
+    request, whose result can arrive in any order): a newer request with no
+    status of its own (map / intel menu) must not leave it stuck."""
+    if result.superseded:
+        if _status_text(host) == pending_text(result.system_name):
+            _status(host, f"Destination {result.system_name} replaced by a "
+                          "newer request", ui_theme.FG_DIM)
+        return
     if result.error in (NO_CHARACTER, PRIMARY_SIGNED_OUT):
         fg = ui_theme.FG_ORANGE                 # copied only
     elif result.error or not result.succeeded:
@@ -486,7 +508,7 @@ def set_with_status(host, name) -> None:
     """A Navigation-tab click (the "Set Destination" button, a waypoint
     button): "Setting destination X..." at once, the summary when the worker
     lands (``show_status``)."""
-    _status(host, f"Setting destination {name}...", ui_theme.FG_DIM)
+    _status(host, pending_text(name), ui_theme.FG_DIM)
     host._set_destination_or_copy(name, on_done=lambda r: show_status(host, r))
 
 
