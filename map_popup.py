@@ -60,9 +60,48 @@ CLOSE_GLYPH = chr(0x2715)
 FIRST_SHOW_FALLBACK_MS = 750
 _FIRST_SHOW_SEQUENCES = ("<Map>", "<Configure>")
 
-#: The mouse events that count as "input" for the idle timer.
-_INPUT_SEQUENCES = ("<ButtonPress>", "<B1-Motion>", "<B2-Motion>",
-                    "<B3-Motion>", "<MouseWheel>")
+#: The mouse events that count as "input" for the idle timer. ``<Motion>``
+#: covers hover AND drags (Tk matches a binding whose modifiers are a subset
+#: of the event's, so a button-held motion matches it too).
+_INPUT_SEQUENCES = ("<ButtonPress>", "<Motion>", "<MouseWheel>")
+#: Upper bound on the idle auto-close, seconds (a typo'd 10**9 must not mean
+#: "never"; 0 is the way to say that).
+MAX_IDLE_S = 3600.0
+
+
+def idle_seconds(value):
+    """The idle auto-close in seconds from a caller/config value. Total:
+    junk, NaN and inf -> ``IDLE_CLOSE_S``; <= 0 -> 0.0 (never); anything above
+    ``MAX_IDLE_S`` (a huge int included, which ``float()`` overflows on) ->
+    ``MAX_IDLE_S``."""
+    if isinstance(value, bool):
+        return IDLE_CLOSE_S
+    if isinstance(value, int):
+        if value <= 0:
+            return 0.0
+        if value >= MAX_IDLE_S:
+            return MAX_IDLE_S
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return IDLE_CLOSE_S
+    if not math.isfinite(f):
+        return IDLE_CLOSE_S
+    if f <= 0:
+        return 0.0
+    return min(f, MAX_IDLE_S)
+
+
+def _finite_pair(pair, default, k):
+    """``pair`` scaled by ``k`` as two positive ints; ``default`` (scaled) for
+    junk, NaN, inf or a non-positive member."""
+    try:
+        a, b = (float(v) * k for v in pair)
+        if all(math.isfinite(v) and v > 0 for v in (a, b)):
+            return int(round(a)), int(round(b))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return int(round(default[0] * k)), int(round(default[1] * k))
 
 
 def popup_rect(client_rect, frac=DEFAULT_FRAC, min_wh=MIN_WH, max_wh=MAX_WH,
@@ -76,34 +115,36 @@ def popup_rect(client_rect, frac=DEFAULT_FRAC, min_wh=MIN_WH, max_wh=MAX_WH,
     larger than the client itself; the box is centred in the client.
 
     Returns None for a missing, junk or degenerate rect (width or height
-    <= 0). Pure; never raises."""
+    <= 0, or an edge that is NaN / inf). Junk ``frac`` / ``dpi_scale`` /
+    bounds fall back to the defaults; ``frac`` is clamped into (0, 1]. Pure;
+    never raises."""
     try:
         left, top, right, bottom = (int(v) for v in client_rect)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     cw, ch = right - left, bottom - top
     if cw <= 0 or ch <= 0:
         return None
+    k = _finite_positive(dpi_scale, 1.0)
+    f = min(_finite_positive(frac, DEFAULT_FRAC), 1.0)
+    min_w, min_h = _finite_pair(min_wh, MIN_WH, k)
+    max_w, max_h = _finite_pair(max_wh, MAX_WH, k)
     try:
-        k = float(dpi_scale)
-        f = float(frac)
-    except (TypeError, ValueError):
-        k, f = 1.0, DEFAULT_FRAC
-    if not math.isfinite(k) or k <= 0:
-        k = 1.0
-    if not math.isfinite(f) or f <= 0:
-        f = DEFAULT_FRAC
-    try:
-        min_w, min_h = (int(round(float(v) * k)) for v in min_wh)
-        max_w, max_h = (int(round(float(v) * k)) for v in max_wh)
-    except (TypeError, ValueError):
-        min_w, min_h = (int(round(v * k)) for v in MIN_WH)
-        max_w, max_h = (int(round(v * k)) for v in MAX_WH)
-    w = min(max(int(round(cw * f)), min_w), max_w)
-    h = min(max(int(round(ch * f)), min_h), max_h)
+        w = min(max(int(round(cw * f)), min_w), max_w)
+        h = min(max(int(round(ch * f)), min_h), max_h)
+    except (ValueError, OverflowError):    # cw * f past float range
+        w, h = max_w, max_h
     w = max(1, min(w, cw))
     h = max(1, min(h, ch))
     return (left + (cw - w) // 2, top + (ch - h) // 2, w, h)
+
+
+def _finite_positive(value, default):
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if math.isfinite(v) and v > 0 else default
 
 
 class MapPopup:
@@ -123,11 +164,7 @@ class MapPopup:
         self._win32 = win32
         self._make_map = make_map
         self._on_closed = on_closed
-        try:
-            idle = float(idle_close_s)
-        except (TypeError, ValueError):
-            idle = IDLE_CLOSE_S
-        self._idle_s = idle if math.isfinite(idle) and idle > 0 else 0.0
+        self._idle_s = idle_seconds(idle_close_s)
         #: Set by the caller (which character's client this sits over); the
         #: popup only stores it.
         self.owner_key = None
@@ -208,9 +245,10 @@ class MapPopup:
         # the first show is driven by those events: the input bindtag also
         # carries <Map>/<Configure>, with a timed fallback.
         try:
-            for seq in _FIRST_SHOW_SEQUENCES:
-                self.top.bind_class(self._input_tag, seq,
-                                    self._maybe_first_show)
+            self._bind_tag(_FIRST_SHOW_SEQUENCES, self._maybe_first_show)
+        except tk.TclError:
+            pass
+        try:
             self._first_show_after = self.top.after(
                 FIRST_SHOW_FALLBACK_MS,
                 lambda: self._maybe_first_show(force=True))
@@ -230,6 +268,7 @@ class MapPopup:
             self.show(client_rect, region_id, own_system_id, title)
             return
         self._set_title(title)
+        self._drag = None       # a drag in flight would snap back afterwards
         rect = popup_rect(client_rect, dpi_scale=dpi_scale(self.top))
         if rect is not None:
             self._place(rect)
@@ -262,11 +301,7 @@ class MapPopup:
                 log.exception("map_popup: shutdown_nowait failed")
         top = self.top
         if top is not None:
-            for seq in _INPUT_SEQUENCES + _FIRST_SHOW_SEQUENCES:
-                try:
-                    top.unbind_class(self._input_tag, seq)
-                except tk.TclError:
-                    pass
+            self._unbind_tag(_INPUT_SEQUENCES + _FIRST_SHOW_SEQUENCES)
             try:
                 top.destroy()
             except tk.TclError:
@@ -325,8 +360,10 @@ class MapPopup:
         # every descendant through the bindtags, hence the widget check.
         top.bind("<Destroy>", self._on_destroy, add="+")
 
-        for seq in _INPUT_SEQUENCES:
-            top.bind_class(self._input_tag, seq, self._on_input)
+        try:
+            self._bind_tag(_INPUT_SEQUENCES, self._on_input)
+        except tk.TclError:
+            log.exception("map_popup: input bindtag failed")
 
         try:
             self.map = self._make_map(body)
@@ -349,6 +386,25 @@ class MapPopup:
         return True
 
     # -- internals -----------------------------------------------------------
+    def _bind_tag(self, sequences, fn):
+        """Bind ``fn`` (called with no arguments) to ``sequences`` on the
+        popup's input tag. The Tcl command is registered on the popup's OWN
+        Toplevel, so Tk deletes it with the window -- ``bind_class`` would
+        register it on the ROOT, where it (and, through the bound method, this
+        popup and its whole map) would live for the rest of the session. The
+        script ignores the callback's result: these handlers never break."""
+        cmd = self.top.register(fn)
+        for seq in sequences:
+            self.top.tk.call("bind", self._input_tag, seq, cmd)
+
+    def _unbind_tag(self, sequences):
+        """Blank the tag's scripts (the commands die with the Toplevel)."""
+        for seq in sequences:
+            try:
+                self.top.tk.call("bind", self._input_tag, seq, "")
+            except (tk.TclError, AttributeError):
+                pass
+
     def _restyle(self):
         try:
             self._win32.exclude_from_alt_tab(self._hwnd)
@@ -422,11 +478,7 @@ class MapPopup:
                 return
         self._map_shown = True
         self._cancel(("_first_show_after",))
-        for seq in _FIRST_SHOW_SEQUENCES:
-            try:
-                self.top.unbind_class(self._input_tag, seq)
-            except tk.TclError:
-                pass
+        self._unbind_tag(_FIRST_SHOW_SEQUENCES)
         self._call_map("on_shown")
         pending, self._pending_frame = self._pending_frame, None
         if pending is not None:
