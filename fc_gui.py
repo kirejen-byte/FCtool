@@ -385,6 +385,7 @@ from ui_helpers import (make_modal, attach_tooltip, update_tooltip,
                         relift_topmost_tooltips, center_over,
                         make_glyph_button, normalize_hex_color,
                         make_color_swatch, make_split_button, ARROW_GLYPH)
+import ui_helpers   # ui_helpers.post_throwaway_menu (context-menu lifetime)
 
 # Update awareness. app_version owns the released version string (and the one
 # tag parser); update_check owns the single GitHub /releases/latest call and the
@@ -13429,7 +13430,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         Minted per post (the active-refit glyphs and the reset entry's enabled
         state are read at post time) and destroyed by ``post_menu_under``,
-        which owns the ``<Unmap>`` teardown — the intel-menu leak pattern."""
+        which owns the teardown (``ui_helpers.post_throwaway_menu``)."""
         if doctrine is None or button is None:
             return
         doctrine_refits.post_menu_under(
@@ -18752,15 +18753,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         Isolated behind this seam so headless tests can stub the actual popup —
         ``tk_popup`` grabs the pointer and enters Tk's menu loop, which a test
-        must not trigger. Destroy is deferred off ``<Unmap>`` (fires once Tk
-        unposts the menu) rather than immediately after ``tk_popup`` returns,
-        matching the intel/system menus: an immediate destroy can race Tk's
-        idle-scheduled command invocation and swallow the click."""
-        menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-        try:
-            menu.tk_popup(x_root, y_root)
-        finally:
-            menu.grab_release()
+        must not trigger. Every caller builds the menu fresh per post, so
+        ``ui_helpers.post_throwaway_menu`` owns its lifetime (the next
+        throwaway post destroys it; on win32 ``<Unmap>`` never fires)."""
+        ui_helpers.post_throwaway_menu(menu, x_root, y_root)
 
     def _on_fit_tree_right_click(self, event):
         """``<Button-3>`` on the fits tree: select the row under the cursor
@@ -35862,10 +35858,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             command=lambda: self._restore_default_preset(index),
             state=(tk.NORMAL if self._default_preset_overridden(index)
                    else tk.DISABLED))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        ui_helpers.post_throwaway_menu(menu, event.x_root, event.y_root)
 
     def _prompt_role_preset(self, initial, validate=None):
         """Modal edit dialog for one role preset.
@@ -36824,12 +36817,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         def show_menu(event=None):
             menu = build_menu()
-            try:
-                x = gear_btn.winfo_rootx()
-                y = gear_btn.winfo_rooty() + gear_btn.winfo_height()
-                menu.tk_popup(x, y)
-            finally:
-                menu.grab_release()
+            x = gear_btn.winfo_rootx()
+            y = gear_btn.winfo_rooty() + gear_btn.winfo_height()
+            ui_helpers.post_throwaway_menu(menu, x, y)   # built per click
 
         gear_btn.bind("<Button-1>", show_menu)
 
@@ -39938,17 +39928,15 @@ $bmp.Dispose()
         per-message, so it is exposed as a clickable dscan span instead (see
         _bind_dscan_span), not as a system-menu item.
 
-        E6a: the menu is destroyed after use instead of being leaked on every
-        right-click. Destroy is scheduled off the menu's <Unmap> event (fires
-        once Tk unposts the menu after a selection or dismissal) with a short
-        after() delay, NOT immediately after tk_popup() returns -- Tk invokes
-        the clicked entry's command via an idle callback that is not
-        guaranteed to have run yet at that point, so destroying right away
-        can race a live command invocation and swallow the click."""
+        E6a: the menu is built per right-click and must not leak, so
+        ui_helpers.post_throwaway_menu owns its lifetime: the next throwaway
+        post destroys it. (On win32 <Unmap> never fires for a tk_popup menu,
+        and the clicked command runs from a queued message AFTER tk_popup
+        returns, so neither an <Unmap> nor an immediate destroy works.)"""
         menu = tk.Menu(self.root, tearoff=0, bg=BG_PANEL, fg=FG_TEXT)
         # Set destination: labelled by the shared destination scope (primary
         # only / all characters), + the "Set destination for" cascade, as on
-        # the star map. Both die with the menu (<Unmap> below).
+        # the star map. Both die with the menu (post_throwaway_menu below).
         scope_var = destination_scope.ensure_var(self)
         menu.add_command(
             label=destination_scope.item_label(destination_scope.current(self)),
@@ -39971,11 +39959,7 @@ $bmp.Dispose()
         menu.add_command(
             label="Titan bridge",
             command=lambda: self._navigate_jump_range(system_name))
-        menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        ui_helpers.post_throwaway_menu(menu, event.x_root, event.y_root)
 
     def _intel_jump_to_bottom(self):
         self._intel_log.see("end")
@@ -40422,11 +40406,10 @@ $bmp.Dispose()
             # E6b: build the row's context menu lazily on right-click instead
             # of eagerly for every row rendered (most rows are never
             # right-clicked) -- and destroy it after use rather than leaking
-            # it. Destroy is scheduled off <Unmap> (fires once Tk unposts the
-            # menu) with a short after() delay, matching _intel_system_menu's
-            # pattern: an immediate destroy right after tk_popup() returns can
-            # race Tk's idle-scheduled command invocation and swallow the
-            # click. `n` binds this row's system name at definition time;
+            # it: ui_helpers.post_throwaway_menu destroys it at the next
+            # throwaway post (see _intel_system_menu: on win32 <Unmap> never
+            # fires and the command runs after tk_popup returns).
+            # `n` binds this row's system name at definition time;
             # event.widget (not the loop's `sys_label`) is used as the menu's
             # master so the closure can't pick up a later row's label.
             def _show_row_menu(event, n=sys_name):
@@ -40436,11 +40419,7 @@ $bmp.Dispose()
                                  command=lambda: self._set_destination_or_copy(n))
                 menu.add_command(label=f"Copy \"{n}\"",
                                  command=lambda: (self.root.clipboard_clear(), self.root.clipboard_append(n)))
-                menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-                try:
-                    menu.tk_popup(event.x_root, event.y_root)
-                finally:
-                    menu.grab_release()
+                ui_helpers.post_throwaway_menu(menu, event.x_root, event.y_root)
 
             sys_label.bind("<Button-3>", _show_row_menu)
             sys_label.bind("<Button-1>", lambda e, n=sys_name: self._set_destination_or_copy(n))

@@ -29,6 +29,7 @@ import map_camera as mc
 import map_data
 import map_overlays as mo
 import map_render as mr
+import ui_helpers
 
 ZOOM_STEP = 1.15
 SETTLE_MS = 120.0
@@ -5039,17 +5040,11 @@ class MapTab:
 
     @staticmethod
     def _post_throwaway_menu(menu, x, y) -> None:
-        """Post a menu built for this one popup and destroy it (with its
-        cascades and their radio/check traces) after use - fc_gui's
-        ``_intel_system_menu`` cure. The destroy hangs off ``<Unmap>`` and is
-        DEFERRED 100 ms: an inline destroy races Tk's idle-scheduled command
-        dispatch and swallows the click. Armed BEFORE the popup; the grab is
-        released in a ``finally``. Never pass a long-lived menu."""
-        menu.bind("<Unmap>", lambda _e: menu.after(100, menu.destroy))
-        try:
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
+        """Post a menu built for this one popup; ``ui_helpers.
+        post_throwaway_menu`` owns its lifetime (the next throwaway post
+        destroys it with its cascades and their radio/check traces). Never
+        pass a long-lived menu."""
+        ui_helpers.post_throwaway_menu(menu, x, y)
 
     def _make_menu(self, parent) -> tk.Menu:
         """Factory for EVERY map context menu AND cascade so they all carry the

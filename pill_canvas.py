@@ -47,7 +47,7 @@ from ui_theme import (
     FG_TEXT, FG_DIM, FG_WHITE, FG_ACCENT, FG_GREEN, FG_RED, FG_YELLOW,
     BORDER_COLOR,
 )
-from ui_helpers import make_modal, attach_tooltip
+from ui_helpers import make_modal, attach_tooltip, post_throwaway_menu
 from autocomplete import AutocompleteEntry
 
 try:  # app_log is a leaf logger; degrade to a stdlib logger if unavailable.
@@ -97,18 +97,12 @@ def _post_menu_at(menu, x_root, y_root) -> None:
     one anchors under a button, so its shape does not fit a right-click menu; the
     teardown is the same, deliberately). The chip menu is built fresh on every
     right-click, so without a teardown each click leaked one Tk menu for the life
-    of the canvas. Two details are load-bearing, both from fc_gui's cured
-    ``_post_menu``: the destroy hangs off ``<Unmap>`` (fired when Tk unposts the
-    menu), is armed BEFORE the popup, and is DEFERRED 100 ms - an immediate
-    destroy races Tk's idle-scheduled command invocation and swallows the click;
-    and ``grab_release`` runs in a ``finally``, so a menu that fails to post never
-    leaves the pointer grabbed. Do NOT pass a long-lived menu.
+    of the canvas. The teardown is ``ui_helpers.post_throwaway_menu`` (the next
+    throwaway post destroys this menu; on win32 ``<Unmap>`` never fires for a
+    ``tk_popup`` menu), which also releases the grab in a ``finally``. Do NOT
+    pass a long-lived menu.
     """
-    menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-    try:
-        menu.tk_popup(x_root, y_root)
-    finally:
-        menu.grab_release()
+    post_throwaway_menu(menu, x_root, y_root)
 
 
 # -- emoji (the opt-in ``emoji=`` provider; see PillCanvas) ---------------------
