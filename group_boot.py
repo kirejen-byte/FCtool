@@ -258,7 +258,11 @@ def _another_fctool(result) -> bool:
     be refused by ``main()`` (it focuses that FCTool and leaves): it must not apply - nor
     wait for - a staged import first. The work stays staged; one log line. The probe
     (``single_instance.held_elsewhere``) never takes the lock and never waits; a probe that
-    fails is "no" - the start goes on exactly as it did before the lock existed."""
+    fails is "no" - the start goes on exactly as it did before the lock existed.
+
+    Accepted, deliberately (review N2): a start that lands while the holder is CLOSING is
+    not refused in the end (it waits for the lock and boots), but its staged work was
+    already skipped here - it is applied at the next start, never lost."""
     try:
         import single_instance
 

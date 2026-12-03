@@ -30,9 +30,10 @@ Restart hand-offs (``fc_gui.main``): the self-update relaunch (``self_update.
 relaunch_and_watch``, whose old process stays alive watching the new exe) and the plain
 restart (``app_restart.relaunch``) both run AFTER ``release()`` in ``main()``'s ``finally``.
 ``claim`` also polls for ``ACQUIRE_WAIT_S`` while the holder shows no window (still booting)
-and for ``CLOSING_WAIT_S`` while the holder says it is closing - ``FCToolGUI._on_close`` calls
-:func:`mark_closing` first, which sets the record's window to ``CLOSING_HWND`` - so a launch
-that lands during a close waits for the lock instead of focusing a window about to vanish
+and for ``CLOSING_WAIT_S`` while the holder says it is closing - ``FCToolGUI._on_close`` is wrapped
+in :func:`guard_close`, which calls :func:`mark_closing` first (the record's window becomes
+``CLOSING_HWND``) and :func:`unmark_closing` when a failed close leaves the window open - so
+a launch that lands during a close waits for the lock instead of focusing a window about to vanish
 and leaving nobody running. After focusing a live window it watches the holder for
 ``RECHECK_S`` (a close that began a moment after the record was read). A launch next to a
 running FCTool focuses it and leaves.
@@ -59,6 +60,7 @@ Stdlib + ctypes only; on a platform without Win32 every call is a no-op that "ac
 that is the backstop, not the plan.
 """
 
+import functools
 import logging
 import os
 import struct
@@ -253,7 +255,13 @@ def settle(stand_in=None, *, rounds=SETTLE_ROUNDS) -> bool:
     that won the lock died before that verdict: this start must not outlive it as a
     stand-in, so it claims again and, when it wins, boots - being the update's child, it
     then reports ``booted`` itself (a healthy update stays) or dies (the watcher rolls the
-    broken build back). At most ``rounds`` claims."""
+    broken build back). At most ``rounds`` claims.
+
+    Accepted, deliberately (review N3): when the user closes the winner before it reported
+    ``booted``, this start comes up in its place - rare, and one FCTool too many beats a
+    broken update kept or a healthy one rolled back. Accepted (review N5): the worst case
+    is ``rounds`` x (the claim's waits + the verdict wait), a few minutes of an invisible
+    process that ends on its own."""
     for _ in range(max(1, int(rounds))):
         try:
             if claim():
@@ -288,6 +296,48 @@ def mark_closing() -> None:
         log.debug("[single-instance] closing not published (%s: %s)", type(exc).__name__, exc)
 
 
+def unmark_closing(root) -> None:
+    """Undo :func:`mark_closing` after a close that FAILED with ``root`` still alive: the
+    record names the live window again (``0`` - "find it" - when its hwnd cannot be read),
+    so later launches focus it instead of waiting ``CLOSING_WAIT_S`` for a close that is
+    not happening. Nothing when the root is gone or this process holds no lock. Never
+    raises."""
+    try:
+        hold = _held
+        if hold is None or hold.record is None or root is None:
+            return
+        if not root.winfo_exists():
+            return
+    except Exception:
+        return
+    try:
+        hwnd = int(str(root.wm_frame()), 0)
+    except Exception:
+        hwnd = 0
+    try:
+        hold.api.set_window(hold.record, hwnd or 0)
+    except Exception as exc:
+        log.debug("[single-instance] closing not undone (%s: %s)", type(exc).__name__, exc)
+
+
+def guard_close(close):
+    """Decorator for the app's close method (``FCToolGUI._on_close``). Before the close
+    runs: :func:`mark_closing`. When the close RAISES and the instance's ``root`` still
+    exists - a failed close leaves the app open (``_restart_app`` re-raises on purpose, a
+    Tk protocol callback only reports it) - :func:`unmark_closing` puts the live window
+    back in the record before the exception goes on. It never swallows anything."""
+    @functools.wraps(close)
+    def closing(self, *args, **kwargs):
+        mark_closing()
+        try:
+            return close(self, *args, **kwargs)
+        except BaseException:
+            unmark_closing(getattr(self, "root", None))
+            raise
+
+    return closing
+
+
 def lock_gone(*, api=None) -> bool:
     """Has the lock's mutex vanished - every process that held a handle on it is gone?
     ``True`` ONLY when Windows answers "no such object"; a mutex that exists (also one an
@@ -306,15 +356,19 @@ def lock_gone(*, api=None) -> bool:
 
 def close_log_files() -> None:
     """Let go of every log FILE the root logger has open: flush and close the stream of each
-    ``logging.FileHandler`` and leave the handler in place - it opens its file again (append
-    mode) at its next record. A refused start calls it before it waits or shows its message
-    box, so the running FCTool can roll ``fctool.log`` over meanwhile. Never raises."""
+    APPEND-mode ``logging.FileHandler`` (``RotatingFileHandler`` included) and leave the
+    handler in place - it opens its file again (append mode) at its next record. A handler
+    of any other mode is left alone: reopening a ``"w"`` handler would truncate its file. A
+    refused start calls it before it waits or shows its message box, so the running FCTool
+    can roll ``fctool.log`` over meanwhile. Never raises."""
     try:
         handlers = list(logging.getLogger().handlers)
     except Exception:
         return
     for handler in handlers:
         if not isinstance(handler, logging.FileHandler):
+            continue
+        if not str(getattr(handler, "mode", "")).startswith("a"):
             continue
         try:
             handler.acquire()

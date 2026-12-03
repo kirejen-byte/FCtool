@@ -41932,14 +41932,12 @@ $bmp.Dispose()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
+    # guard_close: marks this FCTool "closing" first (a launch landing during
+    # the teardown waits for the lock instead of focusing a vanishing window)
+    # and undoes the mark when a failed close leaves the window open.
+    @single_instance.guard_close
     def _on_close(self):
         self._running = False
-        # A launch landing while this window tears down waits for the lock
-        # instead of focusing a window about to vanish (single_instance).
-        try:
-            single_instance.mark_closing()
-        except Exception:
-            pass
         # Save BEFORE anything is torn down. The map's camera / layer state is
         # otherwise persisted only when the Map tab is LEFT, so closing from
         # the map lost it (MAP-3). save_state(), never on_hidden(): on_hidden
