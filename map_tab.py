@@ -495,6 +495,41 @@ def _now_ms() -> float:
     return time.monotonic() * 1000.0
 
 
+def _find_tk_objects(obj) -> tuple[list, list]:
+    """(tk.Variables, tk.Images) reachable from ``obj``'s instance attributes,
+    directly or inside dict / list / tuple / set / frozenset containers (any
+    depth). Other objects are NOT descended into (widgets hold variables by Tcl
+    name only). Each object is reported once. MapTab.dispose's enumeration."""
+    tk_vars: list = []
+    images: list = []
+    seen: set[int] = set()
+    stack = list(vars(obj).values())
+    while stack:
+        val = stack.pop()
+        if id(val) in seen:
+            continue
+        seen.add(id(val))
+        if isinstance(val, tk.Variable):
+            tk_vars.append(val)
+        elif isinstance(val, tk.Image):
+            images.append(val)
+        elif isinstance(val, dict):
+            stack.extend(val.keys())
+            stack.extend(val.values())
+        elif isinstance(val, (list, tuple, set, frozenset)):
+            stack.extend(val)
+    return tk_vars, images
+
+
+def _drain(q) -> None:
+    """Empty a queue.Queue without blocking (drops held frames / results)."""
+    try:
+        while True:
+            q.get_nowait()
+    except queue.Empty:
+        pass
+
+
 def _outcode(px: float, py: float, x0: float, y0: float,
              x1: float, y1: float) -> int:
     """Cohen-Sutherland 4-bit region code of a point against a rect: bit 1 left of
@@ -1789,6 +1824,8 @@ class MapTab:
     _pending_region = None
     _framed_region = None
     _torn_down = False
+    _disposed = False
+    _dying_worker = None
 
     def _build_compact_controls(self) -> None:
         """Compact mode only: a small control strip (+ / - / Fit region) at the
@@ -1818,7 +1855,8 @@ class MapTab:
         strip.place(x=6, y=6, anchor="nw")
         self.status = tk.Label(self.canvas, text="", bg=t["bg"], fg=t["fg"],
                                anchor="w", font=("Segoe UI", 8))
-        self.status.place(x=6, rely=1.0, y=-4, anchor="sw")
+        # Not placed until set_status gives it text (an empty label would still
+        # draw a small box over the map).
 
     def _zoom_center(self, steps: int) -> None:
         """Zoom ``steps`` notches about the VIEWPORT CENTRE through the same path
@@ -1878,7 +1916,7 @@ class MapTab:
             return False
         try:
             rid = int(region_id)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self._pending_region = None
             return False
         model = self.state.model
@@ -1962,6 +2000,7 @@ class MapTab:
         self._applied_sig = None
         if worker is not None:
             self._req_q.put(None)            # sentinel -> _worker_loop returns
+            self._dying_worker = worker      # dispose() must not pull its queue
         self._ambient_stop.set()
         self._ambient_thread = None
         self._chars_stop.set()
@@ -1980,6 +2019,72 @@ class MapTab:
                 tip.destroy()
             except Exception:
                 pass
+
+    def dispose(self) -> None:
+        """Release every Tcl-backed Python object this tab owns, ON THE TK THREAD
+        (fcmap popup: call after shutdown_nowait() and after the host window is
+        destroyed). tkinter's Variable.__del__ / Image.__del__ call into Tcl; a
+        finaliser that later runs on a worker thread (cyclic GC can fire on any
+        thread) is marshalled to the Tk thread and blocks until that thread
+        services it -- a stall, or a deadlock when the Tk thread is waiting on
+        something that worker holds. So: unset each Variable here (exactly what
+        its __del__ would do) and null its interpreter handle, so any later
+        finaliser is a no-op on whatever thread; drop the frame PhotoImage the
+        same way; break the callback / provider cycles. Variables are found by
+        walking the instance's attributes and their dict/list/tuple/set
+        containers (_find_tk_objects), so a var added later is covered without a
+        list to maintain. Idempotent; safe before the first show; calls
+        shutdown_nowait() first if the host has not. Terminal."""
+        if self._disposed:
+            return
+        self._disposed = True
+        if not self._torn_down:
+            self.shutdown_nowait()
+        tk_vars, images = _find_tk_objects(self)
+        self._photo = None
+        for img in images:
+            try:
+                img.__del__()                # `image delete` while on the Tk thread
+            except Exception:
+                pass
+            img.name = None                  # -> a later Image.__del__ is a no-op
+        for var in tk_vars:
+            try:
+                var.__del__()                # unset + delete its trace commands
+            except Exception:
+                pass
+            var._tk = None                   # -> a later Variable.__del__ is a no-op
+        # Cycles (bound methods / closures over self). The render worker may
+        # still be finishing its last render after shutdown_nowait's sentinel:
+        # leave its renderer, cache and request queue alone until it has exited
+        # (swapping the queue would strand it on an empty one forever).
+        self.callbacks = {}
+        self._hover_providers = []
+        self._toolbar_tooltips = {}
+        _drain(self._result_q)
+        dying = self._dying_worker
+        if dying is None or not dying.is_alive():
+            self._dying_worker = None
+            _drain(self._req_q)
+            self.renderer = None
+            self._worker_cache = None
+
+    def set_status(self, text: str) -> None:
+        """Host-owned status line. Full mode: the toolbar's right-hand label
+        (the next crisp frame's "render N ms" replaces it, as before). Compact
+        mode: the place()d label at the canvas bottom-left, which crisp frames
+        never write; empty text hides it."""
+        text = "" if text is None else str(text)
+        lbl = self.status
+        try:
+            lbl.config(text=text)
+            if self._compact:
+                if text:
+                    lbl.place(x=6, rely=1.0, y=-4, anchor="sw")
+                else:
+                    lbl.place_forget()
+        except tk.TclError:
+            pass
 
     def _cancel_loop_timers(self) -> None:
         """Cancel the pending _tick and stall-sentinel after()s and reset their
@@ -2028,7 +2133,8 @@ class MapTab:
         if self.renderer is None:
             model = self._model_loader()
             self.state.attach_model(model)
-            self.state.restore_camera(self.cfg.get("camera") or {})
+            if not self._compact:    # fcmap popup: frames a region (or keeps
+                self.state.restore_camera(self.cfg.get("camera") or {})  # universe)
             self.renderer = mr.Renderer(model)
             self._wire_completions(model)       # first show only: fill autocomplete
         # (Re)start the render worker on every show. _start_worker is idempotent
@@ -3007,7 +3113,7 @@ class MapTab:
         sov-legend anchoring; grab_release matches the app's other tk_popup menus."""
         menu = self._build_chars_menu()
         try:
-            btn = self._chars_menu_btn or self.frame   # compact: no toolbar button
+            btn = self._chars_menu_btn
             x = btn.winfo_rootx()
             y = btn.winfo_rooty() + btn.winfo_height() + 2
             menu.tk_popup(x, y)
@@ -3723,10 +3829,13 @@ class MapTab:
         automatically; a per-widget ``<Destroy>`` handler would only add a
         ``self``-capturing Tcl command that Tk does NOT delete when a parent ROOT
         is torn down without per-child .destroy() -- leaking the MapTab (and its Tk
-        Variables) past the interpreter. That is harmless with the single
-        long-lived MapTab of production, but across a test that spins up many
-        tk.Tk() roots the retained Variables' late __del__ ("main thread is not in
-        main loop") corrupts a later interpreter. Dropping the bind removes the leak
+        Variables) past the interpreter. A retained Variable's late __del__ can
+        run on ANY thread (cyclic GC) and is then marshalled to the Tk thread: a
+        stall or a deadlock in production too, and across a test that spins up
+        many tk.Tk() roots it raises "main thread is not in main loop" and
+        corrupts a later interpreter. A MapTab that is torn down while the app
+        runs (the fcmap popup) must therefore call dispose(), which neutralises
+        every Variable on the Tk thread. Dropping the bind removes the leak
         with no behaviour loss (a live tip over a widget being destroyed dies with
         its parent, and the next _show/_hide_tooltip clears any stale state)."""
         if not text:
@@ -4570,7 +4679,8 @@ class MapTab:
         self._img_offset = (0.0, 0.0)
         if _c: _a3 = _c()
         self._applied_sig = sig          # this view is now on screen -> the worker
-        self.status.config(text=f"render {ms:.0f} ms")  # may suppress duplicates
+        if not self._compact:            # may suppress duplicates. Compact: the
+            self.status.config(text=f"render {ms:.0f} ms")  # host owns the line
         if _c: _a4 = _c()
         self._redraw_overlays()          # reproject Tk overlay items onto the fresh frame
         _m1 = time.perf_counter()        # apply work done -> close the M4 window, then sample
@@ -5336,6 +5446,12 @@ class MapTab:
         range_menu.add_separator()
         range_menu.add_command(label="Custom…",
                                command=lambda s=sid: self._menu_custom_range(s))
+        if self._compact:
+            # fcmap popup: "Custom..." opens a modal simpledialog (grabs input,
+            # needs typing) -- unusable in a non-activating popup. Drop it and
+            # its separator (the last two entries) after the fact.
+            range_menu.delete("end")
+            range_menu.delete("end")
         menu.add_cascade(label="Jump range from here", menu=range_menu)
         if self.state.range_overlay is not None:
             menu.add_command(label="Clear range overlay",
