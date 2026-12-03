@@ -41934,6 +41934,12 @@ $bmp.Dispose()
 
     def _on_close(self):
         self._running = False
+        # A launch landing while this window tears down waits for the lock
+        # instead of focusing a window about to vanish (single_instance).
+        try:
+            single_instance.mark_closing()
+        except Exception:
+            pass
         # Save BEFORE anything is torn down. The map's camera / layer state is
         # otherwise persisted only when the Map tab is LEFT, so closing from
         # the map lost it (MAP-3). save_state(), never on_hidden(): on_hidden
@@ -42088,21 +42094,15 @@ def main():
         except Exception:
             pass
     # One FCTool per logon session: a second launch focuses the running one
-    # (or says so in a native message box) and leaves without a window. Fails
-    # OPEN: a broken guard must never stop a normal launch.
+    # (or says so in a native message box) and leaves without a window. A
+    # refused update child first stands in until the update's verdict is in
+    # (group_boot.await_update_verdict). Fails OPEN: a broken guard must never
+    # stop a normal launch.
     try:
-        _first = single_instance.claim()
+        _first = single_instance.settle(group_boot.await_update_verdict)
     except Exception:
         _first = True
     if not _first:
-        # The updater's watched child reads as "crashed" if it leaves before the
-        # marker says booted: wait (read-only, bounded) for the verdict first.
-        try:
-            _verdict = group_boot.await_update_verdict()
-            if _verdict != "not_watched":
-                log.info("[single-instance] update child refused, verdict: %s", _verdict)
-        except Exception:
-            pass
         _hard_exit(0)
         return
     # The process ALWAYS ends via _hard_exit below, even when FCToolGUI() or

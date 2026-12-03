@@ -29,9 +29,18 @@ message still ends the launch - a second FCTool is the bug this module exists fo
 Restart hand-offs (``fc_gui.main``): the self-update relaunch (``self_update.
 relaunch_and_watch``, whose old process stays alive watching the new exe) and the plain
 restart (``app_restart.relaunch``) both run AFTER ``release()`` in ``main()``'s ``finally``.
-``claim`` also polls for ``ACQUIRE_WAIT_S`` while the holder shows no window - a holder that
-is tearing down (or still booting) - so a launch that races a release still wins, while a
-launch next to a running FCTool focuses it at once.
+``claim`` also polls for ``ACQUIRE_WAIT_S`` while the holder shows no window (still booting)
+and for ``CLOSING_WAIT_S`` while the holder says it is closing - ``FCToolGUI._on_close`` calls
+:func:`mark_closing` first, which sets the record's window to ``CLOSING_HWND`` - so a launch
+that lands during a close waits for the lock instead of focusing a window about to vanish
+and leaving nobody running. After focusing a live window it watches the holder for
+``RECHECK_S`` (a close that began a moment after the record was read). A launch next to a
+running FCTool focuses it and leaves.
+
+The update child (``fc_gui.main`` -> :func:`settle`): a refused start that the updater is
+watching stays alive (``group_boot.await_update_verdict``) until the update's verdict is
+in, and claims again - and boots - when the FCTool that won the lock dies first
+(:func:`lock_gone`): it never outlives the process it stands in for.
 
 Scoped locks (``SCOPE_ENV``, ``FCTOOL_INSTANCE_SCOPE``). When that environment variable holds
 a non-empty value, a sanitised copy of it is appended to BOTH object names (``names()``), so
@@ -65,6 +74,15 @@ MAPPING_NAME = "Local\\FCTool.SingleInstance.Owner"
 #: How long a launch keeps trying while the holder shows no window to focus.
 ACQUIRE_WAIT_S = 5.0
 POLL_S = 0.25
+#: How long a launch waits for a holder that said it is closing (``mark_closing``) to let go.
+#: A close that takes longer than this is a hung close: the user is told, Task Manager named.
+CLOSING_WAIT_S = 30.0
+#: After focusing the holder, how long a launch keeps an eye on it: a holder that starts to
+#: close (or lets go) in that moment is waited for, not left behind with nobody running.
+RECHECK_S = 1.0
+#: How often a refused start may claim again after the FCTool it stood in for died
+#: (:func:`settle`).
+SETTLE_ROUNDS = 3
 
 #: Set to a non-empty value to use a lock of its own (module docstring, "Scoped locks").
 SCOPE_ENV = "FCTOOL_INSTANCE_SCOPE"
@@ -80,6 +98,8 @@ TK_ROOT_CLASS = "TkTopLevel"
 
 _RECORD = struct.Struct("<IIQ")         # magic, pid, root hwnd
 _MAGIC = 0x46435449                     # "FCTI"
+#: The hwnd field while the holder is closing (``mark_closing``) - no window to focus.
+CLOSING_HWND = 0xFFFFFFFFFFFFFFFF
 
 _held = None                            # the live _Hold while this process owns the lock
 
@@ -131,10 +151,16 @@ def pick_window(pid, hint, windows):
 
 
 def claim(*, api=None, wait_s=None, poll_s=None, sleep=time.sleep, now=time.monotonic,
-          pid=None) -> bool:
+          pid=None, closing_wait_s=None, recheck_s=None) -> bool:
     """Take the session lock. ``True``: boot (we own it, or the guard failed open).
     ``False``: another FCTool runs and has been focused or announced - exit with code 0 and
-    create no window. Never raises and never waits longer than about ``wait_s``."""
+    create no window. Never raises.
+
+    The holder's record decides how long this waits. A window to focus: focus it, then
+    watch the holder for ``recheck_s`` - if it starts closing or lets go in that moment,
+    keep trying instead of leaving nobody running. A holder that is closing
+    (:func:`mark_closing`): no focus, wait up to ``closing_wait_s`` for it to let go. A
+    holder with no window yet (booting) or no record: ``wait_s``. Then the user is told."""
     global _held
     try:
         if api is None:
@@ -149,14 +175,20 @@ def claim(*, api=None, wait_s=None, poll_s=None, sleep=time.sleep, now=time.mono
         me = os.getpid() if pid is None else pid
         wait = ACQUIRE_WAIT_S if wait_s is None else max(0.0, float(wait_s))
         step = POLL_S if poll_s is None else max(0.01, float(poll_s))
+        closing_wait = (CLOSING_WAIT_S if closing_wait_s is None
+                        else max(0.0, float(closing_wait_s)))
+        recheck = RECHECK_S if recheck_s is None else max(0.0, float(recheck_s))
         deadline = now() + wait
-        tries = int(wait / step) + 2    # a stubbed clock that never moves cannot hang us
+        budget = int(wait / step) + 2   # a stubbed clock that never moves cannot hang us
     except Exception as exc:
         log.warning("[single-instance] guard skipped (%s: %s)", type(exc).__name__, exc)
         return True
 
     owner = None
-    for _ in range(tries):
+    extended = False
+    tries = 0
+    while tries < budget:
+        tries += 1
         try:
             mutex = api.take()
         except Exception as exc:
@@ -176,13 +208,25 @@ def claim(*, api=None, wait_s=None, poll_s=None, sleep=time.sleep, now=time.mono
             _held = _Hold(api, mutex, record)
             log.info("[single-instance] lock acquired (pid %s)", me)
             return True
-        owner, hwnd = _owner_window(api)
-        if hwnd:
+        owner, hwnd, closing = _owner_window(api)
+        if hwnd and not closing:
             log.info("[single-instance] already running -> focusing pid %s", owner)
-            if _focus(api, hwnd):
+            if not _focus(api, hwnd):
+                _tell(api)
                 return False
-            _tell(api)
-            return False
+            if _still_held(api, sleep, step, recheck):
+                return False
+            closing = True              # it began to close / let go: wait for it below
+        if closing and not extended:
+            extended = True
+            log.info("[single-instance] pid %s is closing -> waiting up to %.0f s for it",
+                     owner, closing_wait)
+            close_log_files()           # the closing FCTool may roll its log over
+            try:
+                deadline = max(deadline, now() + closing_wait)
+            except Exception:
+                pass
+            budget = max(budget, tries + int(closing_wait / step) + 2)
         try:
             if now() >= deadline:
                 break
@@ -197,6 +241,92 @@ def claim(*, api=None, wait_s=None, poll_s=None, sleep=time.sleep, now=time.mono
              "the user", owner if owner else "unknown")
     _tell(api)
     return False
+
+
+def settle(stand_in=None, *, rounds=SETTLE_ROUNDS) -> bool:
+    """``fc_gui.main()``'s whole guard: ``True`` - boot; ``False`` - leave with exit code 0
+    and no window. Never raises (anything unexpected from :func:`claim` fails OPEN).
+
+    A refused start lets go of its log files (:func:`close_log_files`) and then asks
+    ``stand_in()`` - ``group_boot.await_update_verdict``, which keeps the updater's watched
+    child alive until the update's verdict is in. ``"winner_gone"`` from it means the FCTool
+    that won the lock died before that verdict: this start must not outlive it as a
+    stand-in, so it claims again and, when it wins, boots - being the update's child, it
+    then reports ``booted`` itself (a healthy update stays) or dies (the watcher rolls the
+    broken build back). At most ``rounds`` claims."""
+    for _ in range(max(1, int(rounds))):
+        try:
+            if claim():
+                return True
+        except Exception:
+            return True
+        close_log_files()
+        try:
+            verdict = stand_in() if callable(stand_in) else "not_watched"
+        except Exception:
+            verdict = "error"
+        if verdict != "not_watched":
+            log.info("[single-instance] refused update child, verdict: %s", verdict)
+        if verdict != "winner_gone":
+            return False
+        log.info("[single-instance] the FCTool that won the lock is gone -> claiming again")
+    return False
+
+
+def mark_closing() -> None:
+    """Tell later launches that this FCTool is closing: the owner record's window becomes
+    ``CLOSING_HWND``, so a launch landing while the window tears down waits for the lock
+    (``CLOSING_WAIT_S``) instead of focusing a window about to vanish and leaving nobody
+    running. Call it first thing in the close path, on the Tk thread. Never raises; a no-op
+    without the lock or a record."""
+    try:
+        hold = _held
+        if hold is None or hold.record is None:
+            return
+        hold.api.set_window(hold.record, CLOSING_HWND)
+    except Exception as exc:
+        log.debug("[single-instance] closing not published (%s: %s)", type(exc).__name__, exc)
+
+
+def lock_gone(*, api=None) -> bool:
+    """Has the lock's mutex vanished - every process that held a handle on it is gone?
+    ``True`` ONLY when Windows answers "no such object"; a mutex that exists (also one an
+    elevated holder keeps from us), no Win32, and every failure are ``False``: the caller
+    (the update child standing in for the winner) must never leave on a guess. Never
+    raises, never logs, never creates or takes the mutex."""
+    try:
+        if api is None:
+            api = _default_api()
+        if api is None:
+            return False
+        return api.gone() is True
+    except Exception:
+        return False
+
+
+def close_log_files() -> None:
+    """Let go of every log FILE the root logger has open: flush and close the stream of each
+    ``logging.FileHandler`` and leave the handler in place - it opens its file again (append
+    mode) at its next record. A refused start calls it before it waits or shows its message
+    box, so the running FCTool can roll ``fctool.log`` over meanwhile. Never raises."""
+    try:
+        handlers = list(logging.getLogger().handlers)
+    except Exception:
+        return
+    for handler in handlers:
+        if not isinstance(handler, logging.FileHandler):
+            continue
+        try:
+            handler.acquire()
+            try:
+                stream, handler.stream = handler.stream, None
+                if stream is not None:
+                    stream.flush()
+                    stream.close()
+            finally:
+                handler.release()
+        except Exception:
+            pass
 
 
 def publish_window(root) -> None:
@@ -273,14 +403,16 @@ def names(environ=None):
 # -- helpers -------------------------------------------------------------------------------
 
 def _owner_window(api):
-    """``(owner pid or None, hwnd to focus or None)``; never raises."""
+    """``(owner pid or None, hwnd to focus or None, closing)``; never raises."""
     try:
         owner = api.read_owner()
     except Exception:
-        return None, None
+        return None, None, False
     if not owner:
-        return None, None
+        return None, None, False
     pid, hint = owner
+    if hint == CLOSING_HWND:
+        return pid, None, True
     if hint:
         # Published before the root's first map, the hint is Tk's inner child window: the
         # top-level wrapper it sits in now is the window to focus (module docstring).
@@ -289,9 +421,27 @@ def _owner_window(api):
         except Exception:
             pass
     try:
-        return pid, pick_window(pid, hint, api.windows_of(pid))
+        return pid, pick_window(pid, hint, api.windows_of(pid)), False
     except Exception:
-        return pid, None
+        return pid, None, False
+
+
+def _still_held(api, sleep, step, recheck) -> bool:
+    """After a focus: does the holder still hold, not closing, for ``recheck`` seconds?
+    ``False`` as soon as its record is gone or says closing. A record that cannot be read
+    counts as "still held" - the old answer, never a reason to boot a second FCTool."""
+    for _ in range(int(recheck / step)):
+        try:
+            sleep(step)
+        except Exception:
+            pass
+        try:
+            owner = api.read_owner()
+        except Exception:
+            continue
+        if not owner or owner[1] == CLOSING_HWND:
+            return False
+    return True
 
 
 def _focus(api, hwnd) -> bool:
@@ -302,6 +452,7 @@ def _focus(api, hwnd) -> bool:
 
 
 def _tell(api) -> None:
+    close_log_files()                   # the box may stay up for hours
     try:
         api.message_box(ALREADY_RUNNING_TEXT, TITLE)
     except Exception as exc:
@@ -339,6 +490,7 @@ _WAIT_ABANDONED = 0x80                  # its last owner died holding it: it is 
 _WAIT_TIMEOUT = 0x102                   # the ONLY answer that means "someone else owns it"
 _SYNCHRONIZE = 0x00100000
 _ERROR_ACCESS_DENIED = 5                # OpenMutexW: it exists, we may not open it
+_ERROR_FILE_NOT_FOUND = 2               # OpenMutexW: no such object - every holder is gone
 _GA_ROOT = 2
 _PAGE_READWRITE = 0x04
 _FILE_MAP_WRITE = 0x02
@@ -440,6 +592,15 @@ class Win32Api:
             self._k32.CloseHandle(handle)
             return True
         return self._ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+
+    def gone(self):
+        """``True`` only when the mutex does not exist (no process holds a handle on it).
+        Never creates it."""
+        handle = self._k32.OpenMutexW(_SYNCHRONIZE, False, self.mutex_name)
+        if handle:
+            self._k32.CloseHandle(handle)
+            return False
+        return self._ctypes.get_last_error() == _ERROR_FILE_NOT_FOUND
 
     def drop(self, handle):
         self._k32.ReleaseMutex(handle)

@@ -417,7 +417,8 @@ def _watcher_wait(watcher, wait_for_exit, met):
 _VERDICT_MARGIN_S = 5.0
 
 
-def await_update_verdict(*, now=None, sleep=None, wait_s=None, poll_s=0.5) -> str:
+def await_update_verdict(*, now=None, sleep=None, wait_s=None, poll_s=0.5,
+                         gone=None) -> str:
     """For a start that ``main()`` is about to send away (another FCTool holds the
     single-instance lock): stay alive while the updater may be watching THIS process.
 
@@ -430,7 +431,14 @@ def await_update_verdict(*, now=None, sleep=None, wait_s=None, poll_s=0.5) -> st
     ``self_update.RELAUNCH_WATCH_S`` + ``_VERDICT_MARGIN_S``, more than the watch has left)
     has passed. Any other start leaves at once.
 
-    -> ``"not_watched"`` | ``"settled"`` | ``"timeout"`` | ``"error"``, for the log.
+    It never outlives the process it stands in for (the rule of the updater's re-exec stub
+    and its ``child_died``): once the single-instance lock has vanished while the marker
+    still says ``launched`` - the winner died before ``booted`` - it answers
+    ``"winner_gone"`` and ``main()`` claims again and boots in its place
+    (``single_instance.settle``). ``gone()`` (default: ``single_instance.lock_gone``) is
+    ``True`` only on a positive "no such mutex"; a probe that fails counts as "still held".
+
+    -> ``"not_watched"`` | ``"settled"`` | ``"winner_gone"`` | ``"timeout"`` | ``"error"``.
     Never raises; bounded by poll count as well as by the clock."""
     try:
         if _update_watcher({"log": []}) is None:
@@ -445,11 +453,14 @@ def await_update_verdict(*, now=None, sleep=None, wait_s=None, poll_s=0.5) -> st
         watch = (self_update.RELAUNCH_WATCH_S + _VERDICT_MARGIN_S if wait_s is None
                  else max(0.0, float(wait_s)))
         step = max(0.01, float(poll_s))
+        vanished = gone if callable(gone) else _winner_gone
         start = clock()
         for _ in range(int(watch / step) + 2):
             marker = self_update.read_marker(path)
             if marker is None or marker.state != "launched":
                 return "settled"
+            if _true(vanished):
+                return "winner_gone"
             if clock() - start >= watch:
                 return "timeout"
             try:
@@ -459,6 +470,21 @@ def await_update_verdict(*, now=None, sleep=None, wait_s=None, poll_s=0.5) -> st
         return "timeout"
     except Exception:
         return "error"
+
+
+def _winner_gone() -> bool:
+    """``single_instance.lock_gone()``: has every holder of the lock gone away?"""
+    import single_instance
+
+    return single_instance.lock_gone()
+
+
+def _true(probe) -> bool:
+    """``probe() is True``; a probe that raises is ``False`` ("still held")."""
+    try:
+        return probe() is True
+    except Exception:
+        return False
 
 
 def _install_palette(root, theme, environ, result) -> str:
