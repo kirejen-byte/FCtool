@@ -224,7 +224,7 @@ def _help_usage(help_keyword) -> str:
 
 
 def build_lines(*, xup, role_letters, range_block, refit_block, form_block,
-                help_keyword) -> list[str]:
+                help_keyword, fcmap_block=None) -> list[str]:
     """The toast BODY lines (title and hint are separate), plain data in.
 
     ``xup``: ``{"trigger_word", "fire_word", "threshold"}``;
@@ -283,6 +283,15 @@ def build_lines(*, xup, role_letters, range_block, refit_block, form_block,
         lines.append(_row(
             f"{_keyword_or_default(fm, form_command.DEFAULTS)} <doctrine>",
             "set doctrine + push MOTD", fm_off))
+
+    if fcmap_block is not None:
+        import fcmap_command   # local: fcmap_command imports this module
+        fc = fcmap_command.normalize_config(fcmap_block)
+        fc_off = not fcmap_command.is_enabled(fcmap_block)
+        any_off |= fc_off
+        lines.append(_row(
+            _keyword_or_default(fc, fcmap_command.DEFAULTS),
+            "map over this client", fc_off))
 
     lines.append(_row(_help_usage(help_keyword), "this list"))
     if any_off:

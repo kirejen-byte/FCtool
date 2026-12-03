@@ -332,6 +332,14 @@ DEFAULT_CONFIG = {
         "enabled": True,            # MASTER GATE (opt-out)
         "keyword": "help fct",      # whole line, spaces optional; BLANK = off
     },
+    # Fleet-chat "fcmap" command (fcmap_command.py): opens a star-map popup over
+    # the typing character's client. Key-for-key mirror of
+    # fcmap_command.DEFAULTS (guarded by tests/test_default_config.py).
+    "fcmap_command": {
+        "enabled": True,            # MASTER GATE (opt-out)
+        "keyword": "fcmap",         # whole line; BLANK = off
+        "idle_close_s": 120,        # auto-close after idle seconds; 0 = never
+    },
     # Fleet loss tracking source (spike 2026-07-25-zkill-loss-source). The
     # capsule-transition detector in loss_tracker.py is FAST (~20-35s) but blind
     # to podded pilots (measured 26-43% of PvP ship losses) and does not run at
