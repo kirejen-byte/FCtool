@@ -42095,6 +42095,14 @@ def main():
     except Exception:
         _first = True
     if not _first:
+        # The updater's watched child reads as "crashed" if it leaves before the
+        # marker says booted: wait (read-only, bounded) for the verdict first.
+        try:
+            _verdict = group_boot.await_update_verdict()
+            if _verdict != "not_watched":
+                log.info("[single-instance] update child refused, verdict: %s", _verdict)
+        except Exception:
+            pass
         _hard_exit(0)
         return
     # The process ALWAYS ends via _hard_exit below, even when FCToolGUI() or

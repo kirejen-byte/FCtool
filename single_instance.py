@@ -13,11 +13,14 @@ The lock owner publishes ``(pid, root hwnd)`` in a small named shared-memory blo
 (``Local\\FCTool.SingleInstance.Owner``, paging-file backed). Shared memory and not a pid file
 beside the config because the scope is the session, not the folder: a file in ``app_dir()``
 is invisible to a copy installed somewhere else, and a file outlives a crash while the
-mapping dies with its last handle. The reader takes the published root hwnd when it is still
-a visible window of that pid, else the first visible, unowned, non-tool-window ``TkTopLevel``
-window of that pid (the preview tiles are tool windows), restores it when minimised and asks
-for the foreground. Anything that fails there ends in a native ``MessageBoxW`` ("FCTool is
-already running.") - no Tk window is ever created by the second process.
+mapping dies with its last handle. The reader takes the published root hwnd (resolved to its
+top-level ancestor at READ time: published before the root's first map, ``wm frame`` still
+names Tk's inner child window, and only the reader runs late enough to see the wrapper) when
+it is still a visible window of that pid, else the first visible, unowned, non-tool-window
+``TkTopLevel`` window of that pid (the preview tiles are tool windows), restores it when
+minimised and asks for the foreground. Anything that fails there ends in a native
+``MessageBoxW`` (``ALREADY_RUNNING_TEXT``) - no Tk window is ever created by the second
+process.
 
 Fail OPEN: an unexpected error while TAKING the lock lets the launch boot as before (and is
 logged). Once the lock is known to be held by someone else, a failure to focus or to show the
@@ -29,6 +32,17 @@ restart (``app_restart.relaunch``) both run AFTER ``release()`` in ``main()``'s 
 ``claim`` also polls for ``ACQUIRE_WAIT_S`` while the holder shows no window - a holder that
 is tearing down (or still booting) - so a launch that races a release still wins, while a
 launch next to a running FCTool focuses it at once.
+
+Scoped locks (``SCOPE_ENV``, ``FCTOOL_INSTANCE_SCOPE``). When that environment variable holds
+a non-empty value, a sanitised copy of it is appended to BOTH object names (``names()``), so
+the process meets only other processes with the same scope - never the owner's live FCTool.
+Release smokes of a frozen build and dev runs next to a live app set it; ``tests/conftest.py``
+sets it per test process. Unset or empty = the shipped names. The updater's and the plain
+restart's relaunches copy the environment, so a scoped app restarts into the same scope.
+
+The group boot hook asks :func:`held_elsewhere` - a probe that opens the existing mutex and
+reads the owner record, never takes the lock and never waits - so a launch that is about to
+be refused does not apply a staged group import first.
 
 Stdlib + ctypes only; on a platform without Win32 every call is a no-op that "acquires".
 ``release`` must run on the thread that called ``claim`` (a mutex is owned by a thread);
@@ -52,8 +66,15 @@ MAPPING_NAME = "Local\\FCTool.SingleInstance.Owner"
 ACQUIRE_WAIT_S = 5.0
 POLL_S = 0.25
 
+#: Set to a non-empty value to use a lock of its own (module docstring, "Scoped locks").
+SCOPE_ENV = "FCTOOL_INSTANCE_SCOPE"
+_SCOPE_MAX = 64                         # characters of the sanitised scope that are kept
+_SCOPE_JOIN = ".scope."                 # never equal to ".Owner": a scoped mutex name can
+                                        # never be the (unscoped) mapping name
+
 TITLE = "FCTool"
-ALREADY_RUNNING_TEXT = "FCTool is already running."
+ALREADY_RUNNING_TEXT = ("FCTool is already running. If you can't see it, end FCTool.exe in "
+                        "Task Manager.")
 
 TK_ROOT_CLASS = "TkTopLevel"
 
@@ -118,6 +139,9 @@ def claim(*, api=None, wait_s=None, poll_s=None, sleep=time.sleep, now=time.mono
     try:
         if api is None:
             api = _default_api()
+            if api is not None and _scope_suffix():
+                log.info("[single-instance] scoped lock %s (%s is set)", api.mutex_name,
+                         SCOPE_ENV)
         if api is None:
             return True                 # no Win32 here: nothing to guard
         if _held is not None:
@@ -145,6 +169,10 @@ def claim(*, api=None, wait_s=None, poll_s=None, sleep=time.sleep, now=time.mono
             except Exception as exc:
                 log.warning("[single-instance] owner record not published (%s: %s)",
                             type(exc).__name__, exc)
+            else:
+                if record is None:
+                    log.warning("[single-instance] owner record not published (no shared "
+                                "memory) - a second launch cannot find this window")
             _held = _Hold(api, mutex, record)
             log.info("[single-instance] lock acquired (pid %s)", me)
             return True
@@ -208,6 +236,40 @@ def held() -> bool:
     return _held is not None
 
 
+def held_elsewhere(*, api=None, pid=None) -> bool:
+    """Does ANOTHER live FCTool (same scope) own the lock right now? A probe for the group
+    boot hook, which runs before :func:`claim`: it opens the existing mutex without taking
+    it and reads the owner record - it never creates the mutex, never owns it and never
+    waits. ``True`` only when the mutex exists AND the owner record names a process other
+    than this one; anything else, a failure included, is ``False`` (fail open: "not held"
+    lets the start go on exactly as without the probe). Never raises, never logs."""
+    try:
+        if _held is not None:
+            return False                # we own it ourselves
+        if api is None:
+            api = _default_api()
+        if api is None:
+            return False
+        if not api.exists():
+            return False
+        owner = api.read_owner()
+        if not owner:
+            return False
+        me = os.getpid() if pid is None else pid
+        return bool(owner[0]) and owner[0] != me
+    except Exception:
+        return False
+
+
+def names(environ=None):
+    """``(mutex name, mapping name)`` this process uses: the module-level names (tests may
+    re-point them), each with ``.scope.<scope>`` appended while ``SCOPE_ENV`` is set."""
+    suffix = _scope_suffix(environ)
+    if not suffix:
+        return MUTEX_NAME, MAPPING_NAME
+    return MUTEX_NAME + _SCOPE_JOIN + suffix, MAPPING_NAME + _SCOPE_JOIN + suffix
+
+
 # -- helpers -------------------------------------------------------------------------------
 
 def _owner_window(api):
@@ -219,6 +281,13 @@ def _owner_window(api):
     if not owner:
         return None, None
     pid, hint = owner
+    if hint:
+        # Published before the root's first map, the hint is Tk's inner child window: the
+        # top-level wrapper it sits in now is the window to focus (module docstring).
+        try:
+            hint = api.root_of(hint) or hint
+        except Exception:
+            pass
     try:
         return pid, pick_window(pid, hint, api.windows_of(pid))
     except Exception:
@@ -239,18 +308,38 @@ def _tell(api) -> None:
         log.debug("[single-instance] message box failed (%s: %s)", type(exc).__name__, exc)
 
 
+def _scope_suffix(environ=None) -> str:
+    """The sanitised ``SCOPE_ENV`` value, or ``""`` when it is unset or empty. Only ASCII
+    letters, digits, ``.``, ``_`` and ``-`` are kept as they are (anything else becomes
+    ``_``: a ``\\`` would leave the ``Local\\`` namespace), at most ``_SCOPE_MAX`` of them.
+    A value that cannot be read counts as unset."""
+    try:
+        source = os.environ if environ is None else environ
+        raw = source.get(SCOPE_ENV)
+    except Exception:
+        return ""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    return "".join(ch if ch.isascii() and (ch.isalnum() or ch in "._-") else "_"
+                   for ch in raw[:_SCOPE_MAX])
+
+
 def _default_api():
-    """The real Win32 seam with the CURRENT module-level names (tests re-point them), or
+    """The real Win32 seam with :func:`names` (the CURRENT module-level names, scoped), or
     ``None`` off Windows."""
     if sys.platform != "win32":
         return None
-    return Win32Api(MUTEX_NAME, MAPPING_NAME)
+    return Win32Api(*names())
 
 
 # -- Win32 -----------------------------------------------------------------------------------
 
 _WAIT_OBJECT_0 = 0x00
 _WAIT_ABANDONED = 0x80                  # its last owner died holding it: it is ours now
+_WAIT_TIMEOUT = 0x102                   # the ONLY answer that means "someone else owns it"
+_SYNCHRONIZE = 0x00100000
+_ERROR_ACCESS_DENIED = 5                # OpenMutexW: it exists, we may not open it
+_GA_ROOT = 2
 _PAGE_READWRITE = 0x04
 _FILE_MAP_WRITE = 0x02
 _FILE_MAP_READ = 0x04
@@ -277,6 +366,8 @@ class Win32Api:
         H = wintypes.HANDLE
         k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
         k32.CreateMutexW.restype = H
+        k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenMutexW.restype = H
         k32.WaitForSingleObject.argtypes = [H, wintypes.DWORD]
         k32.WaitForSingleObject.restype = wintypes.DWORD
         k32.ReleaseMutex.argtypes = [H]
@@ -304,6 +395,8 @@ class Win32Api:
         u32.GetClassNameW.restype = ctypes.c_int
         u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
         u32.GetWindow.restype = wintypes.HWND
+        u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u32.GetAncestor.restype = wintypes.HWND
         u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
         u32.GetWindowLongW.restype = wintypes.LONG
         u32.IsIconic.argtypes = [wintypes.HWND]
@@ -320,15 +413,33 @@ class Win32Api:
 
     # the lock
     def take(self):
-        """A handle on the mutex owned by this thread, or ``None``: someone else owns it.
-        Never waits."""
+        """A handle on the mutex owned by this thread, or ``None``: someone else owns it
+        (``WAIT_TIMEOUT``, and nothing else, means that). Never waits. Any other answer -
+        ``WAIT_FAILED`` above all - raises, so :func:`claim` fails OPEN instead of refusing
+        every launch for good."""
         handle = self._k32.CreateMutexW(None, False, self.mutex_name)
         if not handle:
             raise OSError(self._ctypes.get_last_error(), "CreateMutexW failed")
-        if self._k32.WaitForSingleObject(handle, 0) in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+        answer = self._k32.WaitForSingleObject(handle, 0)
+        if answer == _WAIT_OBJECT_0:
             return handle
+        if answer == _WAIT_ABANDONED:
+            log.info("[single-instance] lock taken over from an owner that died holding it")
+            return handle
+        error = self._ctypes.get_last_error()
         self._k32.CloseHandle(handle)
-        return None
+        if answer == _WAIT_TIMEOUT:
+            return None
+        raise OSError(error, "WaitForSingleObject answered 0x%X" % (answer & 0xFFFFFFFF))
+
+    def exists(self):
+        """Does the mutex exist (someone holds a handle on it)? Opens it WITHOUT taking it
+        and closes it again; never creates it."""
+        handle = self._k32.OpenMutexW(_SYNCHRONIZE, False, self.mutex_name)
+        if handle:
+            self._k32.CloseHandle(handle)
+            return True
+        return self._ctypes.get_last_error() == _ERROR_ACCESS_DENIED
 
     def drop(self, handle):
         self._k32.ReleaseMutex(handle)
@@ -407,6 +518,10 @@ class Win32Api:
 
         u32.EnumWindows(self._enum_proc(visit), 0)
         return found
+
+    def root_of(self, hwnd):
+        """The top-level window ``hwnd`` sits in (itself when it is one), or ``0``."""
+        return int(self._u32.GetAncestor(hwnd, _GA_ROOT) or 0)
 
     def focus(self, hwnd):
         """Restore a minimised window (asynchronously: a busy target must not hang this
