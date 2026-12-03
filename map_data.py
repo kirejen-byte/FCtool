@@ -99,6 +99,33 @@ class MapModel:
         return dist
 
 
+def region_bbox(model: MapModel, region_id: int
+                ) -> tuple[float, float, float, float] | None:
+    """World-space bounds (min_x, min_y, max_x, max_y) of every map system whose
+    ``region_id`` matches, or None when the region has no system on the map (an
+    unknown id, or a region the K-space layout does not carry). Pure; one linear
+    pass over ``model.systems`` (~5.5k systems, sub-millisecond)."""
+    x0 = y0 = x1 = y1 = None
+    for s in model.systems.values():
+        if s.region_id != region_id:
+            continue
+        if x0 is None:
+            x0 = x1 = s.x
+            y0 = y1 = s.y
+            continue
+        if s.x < x0:
+            x0 = s.x
+        elif s.x > x1:
+            x1 = s.x
+        if s.y < y0:
+            y0 = s.y
+        elif s.y > y1:
+            y1 = s.y
+    if x0 is None:
+        return None
+    return (x0, y0, x1, y1)
+
+
 def load_map_model(layout_path: Path | None = None, coords_path: Path | None = None,
                    gates_path: Path | None = None) -> MapModel:
     layout = json.loads(_data_path("map_layout.json", layout_path).read_text(encoding="utf-8"))
