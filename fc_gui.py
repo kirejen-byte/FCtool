@@ -83,6 +83,7 @@ from zkill_monitor import (ZKillMonitor, KillAlert, KillmailFanout,
                            resolve_name as _zk_resolve_name)
 from jump_range import JumpRangeChecker, search_system, get_stargate_route, get_system_info
 from wh_route import find_wh_route, fetch_connections, WHRoute
+import destination_scope
 # Pure endpoint/route computation for the star map's wormhole overlay. The HOST
 # owns the EVE-Scout data and the network: this module never fetches, and
 # map_tab holds zero wormhole imports (the set_infrastructure precedent).
@@ -7273,6 +7274,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         ttk.Button(row3, text="Find Route", style="Green.TButton",
                    command=self._do_wh_route).pack(side=tk.LEFT, padx=5)
+        destination_scope.make_set_destination_button(   # + scope dropdown
+            row3, destination_scope.ensure_var(self), bg=BG_PANEL,
+            command=lambda: destination_scope.nav_set_destination(self),
+        ).pack(side=tk.LEFT, padx=5)
         ttk.Button(row3, text="Refresh Connections", style="Dark.TButton",
                    command=self._refresh_wh_connections).pack(side=tk.LEFT, padx=5)
 
@@ -7431,25 +7436,38 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         threading.Thread(target=do_search, daemon=True).start()
 
-    def _set_destination_or_copy(self, system_name: str):
-        """Set in-game destination via ESI and copy to clipboard."""
-        # Always copy to clipboard
+    def _set_destination_or_copy(self, system_name: str, on_done=None):
+        """Copy to the clipboard, then set the in-game destination on every
+        character the destination scope picks (destination_scope.py: primary
+        only / all signed-in) on a WORKER. ``on_done(result)``, optional, runs
+        on the Tk thread when the ESI work lands."""
         self.root.clipboard_clear()
         self.root.clipboard_append(system_name)
         self.root.update()
-        # Also set destination via ESI if authenticated
-        try:
-            if self.esi_auth and self.esi_auth.is_authenticated:
-                sys_id = search_system(system_name)
-                if sys_id and self.esi_auth.set_waypoint(sys_id, clear_other=True):
-                    print(f"[Nav] Set destination + copied: {system_name}")
-                    # Star-map route overlay (Task 35): draw the travel route from
-                    # the tracked character's location to this destination.
-                    self._push_route_destination_to_map(sys_id)
-                    return
-        except Exception as e:
-            print(f"[Nav] ESI waypoint failed: {e}")
-        print(f"[Nav] Copied to clipboard: {system_name}")
+        scope = destination_scope.current(self)
+        targets = destination_scope.current_targets(self, scope)
+        if not targets:
+            print(f"[Nav] Copied to clipboard: {system_name}")
+            destination_scope.notify(on_done, destination_scope.Result(
+                system_name, scope=scope, error=destination_scope.NO_CHARACTER))
+            return
+        threading.Thread(target=self._set_destination_worker, daemon=True,
+                         args=(system_name, targets, scope,
+                               getattr(self, "esi_auth", None), on_done)).start()
+
+    def _set_destination_worker(self, system_name, targets, scope, primary, on_done):
+        """WORKER: system lookup + one set_waypoint per target, never Tk."""
+        result = destination_scope.run(system_name, targets, search_system,
+                                       primary=primary, scope=scope)
+        self._post_ui(self._set_destination_done, result, on_done)
+
+    def _set_destination_done(self, result, on_done=None):
+        """Tk thread: log, draw the map route (Task 35; the rule lives in
+        destination_scope.should_push_route), then the caller's callback."""
+        print(f"[Nav] {destination_scope.summary(result)}")
+        if destination_scope.should_push_route(result):
+            self._push_route_destination_to_map(result.system_id)
+        destination_scope.notify(on_done, result)
 
     # ── Fleet Composition & Specialized Roles ────────────────────────────
 
@@ -8130,7 +8148,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         tk.Label(self._wh_waypoint_frame, text="Waypoints:",
                  font=("Consolas", 10, "bold"), fg=FG_ACCENT, bg=BG_DARK
-                 ).pack(side=tk.LEFT, padx=(0, 8))
+                 ).pack(side=tk.LEFT, padx=(0, 2))
+        destination_scope.make_scope_arrow(       # destination scope dropdown
+            self._wh_waypoint_frame, destination_scope.ensure_var(self)
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        show = lambda r: destination_scope.show_status(self, r)  # noqa: E731
 
         # Build waypoints as (system, arrival_type) where arrival_type
         # indicates HOW you arrive at this system (gate, wh, or start)
@@ -8163,14 +8185,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 font=("Consolas", 9, "bold"), fg=fg, bg=BG_ENTRY,
                 activebackground=BG_SELECT, activeforeground=FG_WHITE,
                 borderwidth=1, relief=tk.RIDGE, cursor="hand2",
-                command=lambda s=system: self._set_destination_or_copy(s),
+                command=lambda s=system: self._set_destination_or_copy(s, on_done=show),
             )
             btn.pack(side=tk.LEFT, padx=1)
 
-        hint = "  (click to set destination)" if self.esi_auth and self.esi_auth.is_authenticated else "  (click to copy)"
-        tk.Label(self._wh_waypoint_frame, text=hint,
-                 font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK
-                 ).pack(side=tk.LEFT, padx=5)
+        hint = tk.Label(self._wh_waypoint_frame, text="",
+                        font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK)
+        hint.pack(side=tk.LEFT, padx=5)
+        destination_scope.bind_hint(self, hint)   # text follows the scope
 
     @staticmethod
     def _wh_route_beats_direct(result) -> bool:
@@ -9001,6 +9023,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # tabs (and the map overlay) stay in sync.
         callbacks = {
             "set_destination": self._set_destination_or_copy,
+            # The shared destination-scope var (destination_scope.py): the
+            # menu's "Set destination for" cascade binds to it.
+            "destination_scope_var": lambda: destination_scope.ensure_var(self),
             "open_dotlan": open_dotlan,
             "navigate_wh": self._navigate_wh_route,
             "titan_bridge": self._navigate_jump_range,
@@ -9117,8 +9142,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _push_route_destination_to_map(self, system_id):
         """Forward a tool-set destination to the star map's route overlay so the
         travel route (incl. Ansiblex hops) is drawn from the tracked character's
-        location (Task 35). Called from _set_destination_or_copy after a successful
-        ESI set_waypoint -- a Tk menu/bind handler, so it runs on the main thread.
+        location (Task 35). Called from _set_destination_done (marshalled to the
+        main thread) after a successful ESI set_waypoint.
         Guarded so a missing/erroring map tab never breaks destination-setting."""
         tab = getattr(self, "map_tab", None)
         if tab is None:

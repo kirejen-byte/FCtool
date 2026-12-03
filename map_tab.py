@@ -1156,7 +1156,11 @@ class MapTab:
     on_shown/on_hidden from <<NotebookTabChanged>>, cfg dict + save_cfg,
     callbacks for context-menu actions (all optional):
       set_destination(name), open_dotlan(name), navigate_wh(name),
-      titan_bridge(name), copy(name)."""
+      titan_bridge(name), copy(name).
+    Optional ``destination_scope_var()`` (zero-arg) returns the host's shared
+    destination-scope ``tk.StringVar`` (destination_scope.py); with it AND
+    set_destination, the system menu labels the item by scope and adds a
+    "Set destination for" cascade bound to that var right after it."""
 
     def __init__(self, parent, *, model_loader=map_data.load_map_model,
                  cfg: dict | None = None, save_cfg=None, callbacks: dict | None = None,
@@ -5083,7 +5087,7 @@ class MapTab:
         if self._has_clearable_route():            # Task 35: drop the route overlay
             menu.add_command(label="Clear route", command=self.clear_route)
         menu.add_separator()
-        self._menu_add(menu, "Set destination", "set_destination", name)
+        self._menu_add_set_destination(menu, name)
         self._menu_add(menu, "Open in Dotlan", "open_dotlan", name)
         self._menu_add(menu, "Navigate WH route", "navigate_wh", name)
         self._menu_add(menu, "Titan bridge check", "titan_bridge", name)
@@ -5220,6 +5224,26 @@ class MapTab:
         cb = self.callbacks.get(key)
         if cb is not None:
             menu.add_command(label=label, command=lambda: cb(name))
+
+    def _menu_add_set_destination(self, menu, name: str) -> None:
+        """The "Set destination" item + (when the host supplies its scope var)
+        the "Set destination for" primary / all-characters cascade."""
+        if self.callbacks.get("set_destination") is None:
+            return
+        var = None
+        get_var = self.callbacks.get("destination_scope_var")
+        if get_var is not None:
+            try:
+                var = get_var()
+            except Exception:
+                var = None
+        if var is None:
+            self._menu_add(menu, "Set destination", "set_destination", name)
+            return
+        import destination_scope            # leaf module; never imports fc_gui
+        self._menu_add(menu, destination_scope.item_label(var.get()),
+                       "set_destination", name)
+        destination_scope.add_scope_cascade(menu, var, make_menu=self._make_menu)
 
     # ---- range / threat menu helpers -------------------------------------------
     def _menu_apply_range(self, sid: int, ly: float, label: str) -> None:
