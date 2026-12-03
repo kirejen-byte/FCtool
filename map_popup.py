@@ -4,9 +4,9 @@ A fleet-chat ``fcmap`` line opens this over the client of the character who
 typed it (plan: ``docs/superpowers/plans/2026-12-03-fcmap-command.md``, Task 2).
 The window is a HOST only: the map itself is built by the caller's
 ``make_map(parent_frame)`` factory (a compact ``MapTab`` in production, a fake
-in the tests) and this module never reaches into it beyond five members:
-``.frame``, ``.canvas``, ``.on_shown()``, ``.frame_region(...)`` and
-``.shutdown_nowait()``.
+in the tests) and this module never reaches into it beyond six members:
+``.frame``, ``.canvas``, ``.on_shown()``, ``.frame_region(...)``,
+``.shutdown_nowait()`` and ``.dispose()``.
 
 House rules, shared with ``client_toast`` (read its docstring for the why):
 
@@ -323,6 +323,9 @@ class MapPopup:
                 m.dispose()
             except Exception:
                 log.exception("map_popup: dispose failed")
+        # Drop the reference: a caller that keeps the closed popup around
+        # must not pin the map (and a deferred renderer release) with it.
+        self.map = None
         cb = self._on_closed
         if cb is not None:
             try:
