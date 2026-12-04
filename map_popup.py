@@ -262,6 +262,20 @@ class MapPopup:
         self._schedule_retop()
         self._touch()
 
+    def set_idle_close(self, value):
+        """Adopt a new idle auto-close (Settings changed while open). Same
+        rules as the constructor (``idle_seconds``; 0 = never). The deadline
+        still counts from the LAST input, so a shorter value that has already
+        run out closes the popup on the next timer tick, never inside this
+        call."""
+        self._idle_s = idle_seconds(value)
+        if self._closed or not self._built:
+            return                      # show() arms the timer itself
+        self._cancel(("_idle_after",))
+        if self._idle_s > 0:
+            left = self._idle_s - (self._clock() - self._last_input)
+            self._arm_idle(max(left, 0.001))
+
     def retarget(self, client_rect, region_id, own_system_id, title):
         """Move/resize over another client, retitle, re-frame, reset idle.
         A degenerate rect keeps the current position (the re-frame still

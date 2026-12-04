@@ -539,6 +539,31 @@ def _drain(q) -> None:
         pass
 
 
+# A render that raises is logged at most once per this many seconds per tab
+# (a broken frame repeats on every request); the skipped count rides along.
+RENDER_ERROR_LOG_S = 30.0
+
+
+def _note_render_failure(owner, exc) -> None:
+    """Render-worker side: report a failed ``_render_locked``, rate-limited
+    per ``owner`` (the MapTab; a bare stub works too). Never raises -- it runs
+    in the worker's except path, and an error here would kill the worker."""
+    try:
+        now = time.monotonic()
+        last = getattr(owner, "_render_err_at", None)
+        if last is not None and now - last < RENDER_ERROR_LOG_S:
+            owner._render_err_hidden = getattr(owner, "_render_err_hidden", 0) + 1
+            return
+        hidden = getattr(owner, "_render_err_hidden", 0)
+        owner._render_err_at = now
+        owner._render_err_hidden = 0
+        more = f" (+{hidden} more since the last report)" if hidden else ""
+        print(f"[MAP] render failed, worker kept alive: "
+              f"{type(exc).__name__}: {exc}{more}")
+    except Exception:
+        pass
+
+
 def _outcode(px: float, py: float, x0: float, y0: float,
              x1: float, y1: float) -> int:
     """Cohen-Sutherland 4-bit region code of a point against a rect: bit 1 left of
@@ -1444,9 +1469,11 @@ class MapTab:
         # (_render_gesture), so quick_frame + surface_to_ppm (~11 ms) run OFF the
         # main thread. The main thread only ever applies a finished ppm
         # (PhotoImage + itemconfig, ~18 ms). Created once and shared across worker
-        # restarts (shutdown_worker joins before a re-show spawns a new worker, so
-        # there is never concurrent access); it survives hide/show like the
-        # renderer/model so a reshow can serve gestures from the last crisp.
+        # restarts. shutdown_worker's join is BOUNDED, so a slow render can
+        # outlive it (the worker is kept in _dying_workers); a re-shown worker
+        # then joins every dying one before its first render (_worker_loop's
+        # wait_for), so access is never concurrent. It survives hide/show like
+        # the renderer/model so a reshow can serve gestures from the last crisp.
         self._worker_cache = mr.FrameCache()
         self.stats = mr.SettleStats()
         self._render_mode = self.cfg.get("render_mode", "auto")
@@ -1910,9 +1937,12 @@ class MapTab:
         """Fit the camera to ``region_id``'s systems (bbox padded REGION_PAD_FRAC
         per side, clamped to the camera's scale limits) and, when
         ``mark_system_id`` is given, set the own-location ring there through
-        set_own_location. Returns False -- view untouched, any pending request
-        dropped -- for None / a non-int / a region with no system on the map
-        (J-space and other off-map locations resolve to None upstream).
+        set_own_location. Returns False for None / a non-int / a region with
+        no system on the map (J-space and other off-map locations resolve to
+        None upstream): any pending request is dropped, the framed region is
+        FORGOTTEN (so "Fit region" fits the universe) and, when shown, the
+        view fits the universe -- the previous pilot's region must not stay
+        framed after the popup moved to a pilot who is off the map.
 
         Not shown yet (or no renderer): the request is STASHED and applied at
         the END of on_shown, after restore_camera, like _pending_focus_sid --
@@ -1925,23 +1955,37 @@ class MapTab:
                 self.set_own_location(mark_system_id)
             except Exception:
                 pass
-        if region_id is None or isinstance(region_id, bool):
-            self._pending_region = None
-            return False
-        try:
-            rid = int(region_id)
-        except (TypeError, ValueError, OverflowError):
-            self._pending_region = None
-            return False
+        rid = None
+        if region_id is not None and not isinstance(region_id, bool):
+            try:
+                rid = int(region_id)
+            except (TypeError, ValueError, OverflowError):
+                rid = None
         model = self.state.model
-        if model is not None and map_data.region_bbox(model, rid) is None:
+        if rid is None or (model is not None
+                           and map_data.region_bbox(model, rid) is None):
             self._pending_region = None
+            self._frame_universe()
             return False
         if not self._visible or self.renderer is None:
             self._pending_region = rid
             return True
         self._pending_region = None
         return self._apply_frame_region(rid)
+
+    def _frame_universe(self) -> None:
+        """frame_region's "no region" answer: forget the framed region and,
+        when the view is live, fit the universe (the _apply_frame_region tail:
+        true viewport size, no glide in flight, crisp + overlays)."""
+        self._framed_region = None
+        if (not self._visible or self.renderer is None
+                or self.state.model is None):
+            return
+        self._sync_viewport_size()
+        self.state.zoom_anim.active = False  # a glide in flight would re-zoom it
+        self._fit_universe()
+        self._redraw_overlays()
+        self._schedule_tick()
 
     def _apply_pending_region(self) -> None:
         """Apply a frame_region request stashed while hidden (end of on_shown)."""
@@ -4493,13 +4537,19 @@ class MapTab:
     # ---- worker ----------------------------------------------------------------
     def _start_worker(self) -> None:
         if self._worker is None:
-            # Bind THIS worker to the CURRENT queue: a dying worker keeps its own
-            # (sentinel-carrying) queue; the next worker gets a fresh one, so it
-            # can never swallow the old worker's sentinel (which would strand the
-            # old worker on get() forever and kill the new one).
+            # Bind THIS worker to the CURRENT queue: a stopped worker keeps its
+            # own (sentinel-carrying) queue; the next worker gets a fresh one, so
+            # it can never swallow the old worker's sentinel (which would strand
+            # the old worker on get() forever and kill the new one). Hand it the
+            # still-alive dying workers too: it JOINS them (on its own thread,
+            # never Tk's) before its first render, because every worker shares
+            # renderer._scratch and _worker_cache -- two renders at once would
+            # garble frames.
+            dying = tuple(t for t in self._dying_workers if t.is_alive())
+            self._dying_workers = dying
             self._worker = threading.Thread(target=self._worker_loop,
-                                            args=(self._req_q,), daemon=True,
-                                            name="map-render")
+                                            args=(self._req_q, dying),
+                                            daemon=True, name="map-render")
             self._worker.start()
 
     def shutdown_worker(self) -> None:
@@ -4526,16 +4576,30 @@ class MapTab:
         worker.join(timeout=WORKER_JOIN_TIMEOUT_S)
         if worker.is_alive():
             # Join timed out (a slow render): remember it so a later dispose()
-            # keeps its renderer / cache / queue (it still holds the sentinel).
+            # keeps its renderer / cache / queue (it still holds the sentinel)
+            # and the next worker waits for it before rendering.
             self._dying_workers = (*(t for t in self._dying_workers
                                       if t.is_alive()), worker)
-            self._req_q = queue.Queue()    # old queue + sentinel stay with it
+        # ALWAYS a fresh queue for the next worker (as shutdown_nowait does):
+        # a worker that was already dead never consumed the sentinel, and a
+        # sentinel left in the shared queue would end every later worker at
+        # once -- a dead map for the rest of the session.
+        self._req_q = queue.Queue()        # old queue + sentinel stay behind
         self._worker = None                # next on_shown spawns a fresh worker
         self._applied_sig = None           # don't dup-suppress the re-show render
 
-    def _worker_loop(self, q: "queue.Queue | None" = None) -> None:
+    def _worker_loop(self, q: "queue.Queue | None" = None,
+                     wait_for: tuple = ()) -> None:
         if q is None:
             q = self._req_q
+        # Renders never overlap: a worker left dying by a timed-out hide may
+        # still be inside _render_locked, sharing renderer._scratch and
+        # _worker_cache with this one. Wait for it HERE (this thread, never
+        # Tk's); its queue holds the sentinel, so it ends after that render.
+        # Requests queued meanwhile coalesce below to the newest one.
+        for t in wait_for:
+            if t is not threading.current_thread():
+                t.join()
         while True:
             req = q.get()
             if req is None:                        # shutdown sentinel (blocking get)
@@ -4548,7 +4612,18 @@ class MapTab:
                     req = nxt
             except queue.Empty:
                 pass
-            result = self._render_locked(req)      # None => duplicate suppressed
+            try:
+                result = self._render_locked(req)  # None => duplicate suppressed
+            except Exception as exc:
+                # One bad frame must not kill the worker (a dead worker = a
+                # frozen map until the next show). Log (rate-limited) and keep
+                # serving; a failed GESTURE still answers with an empty frame
+                # so the main thread's pacing flag is released.
+                _note_render_failure(self, exc)
+                result = None
+                if isinstance(req, dict) and req.get("kind") == "gesture":
+                    result = ("gesture", req.get("generation"), None, 0.0,
+                              req.get("camera"))
             if result is not None:
                 self._result_q.put(result)
 

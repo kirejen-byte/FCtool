@@ -63,6 +63,9 @@ OFF = " (off)"
 FOOTNOTE = "(off) = switched off in Settings > Fleet Command Line"
 #: Most role letters listed before the ellipsis.
 MAX_ROLES = 5
+#: The fcmap row's description (exactly ``DESC_W`` glyphs): the popup is
+#: native-Windows only, so the row says so (it is ignored under Wine).
+FCMAP_DESC = "map over client (Windows)"
 
 DOT = chr(0xB7)        # middle dot
 ELLIPSIS = chr(0x2026)
@@ -293,7 +296,7 @@ def build_lines(*, xup, role_letters, range_block, refit_block, form_block,
         any_off |= fc_off
         lines.append(_row(
             _keyword_or_default(fc, fcmap_command.DEFAULTS),
-            "map over this client", fc_off))
+            FCMAP_DESC, fc_off))
 
     lines.append(_row(_help_usage(help_keyword), "this list"))
     if any_off:

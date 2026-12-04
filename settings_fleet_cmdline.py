@@ -438,7 +438,8 @@ def _build_fcmap_panel(app, panel):
     norm = fcmap_command.normalize_config(block)
     _dim(panel, "Type the keyword in fleet chat from any of your characters: "
                 "a map window\nopens over that client, framed on the "
-                "character's region.", pady=(4, 2))
+                "character's region. Windows only (not under Wine).",
+         pady=(4, 2))
     app._fcmap_enabled_var = tk.BooleanVar(
         value=fcmap_command.is_enabled(block))
     fc_check = _check(panel, "fcmap command on fleet chat",
@@ -449,6 +450,7 @@ def _build_fcmap_panel(app, panel):
         "Type the keyword below in fleet chat from any of your own "
         "characters and a star-map window opens over that character's "
         "EVE client, showing the region they are in.\n\n"
+        "Windows only: ignored under Wine.\n\n"
         "A BLANK keyword also switches it off.")
 
     def _row_entry(label, var, width, hint_tip):

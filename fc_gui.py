@@ -9162,10 +9162,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     # Every push except own-location goes through map_fanout.push: the Map tab
     # plus the fcmap popup's map while it is open. NEVER route the notebook
     # lifecycle (on_shown / on_hidden / save_state) or a teardown through it.
-    def _map_views(self):
-        """Live map views: ``[self.map_tab]`` + the open fcmap popup's map."""
-        return map_fanout.views(self)
-
+    # The live view list is map_fanout.views(self).
     def _push_fleet_to_map(self, members):
         """Forward the enriched fleet member list to the star-map tab so it can
         draw location pins + count badges. Guarded so a missing/erroring map tab
@@ -26754,13 +26751,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     fcmap_command.COOLDOWN_SECONDS)
             if not cooldown.consider(key):
                 return
+            # Request id (this thread is its only writer): two locates can be
+            # in flight at once and finish in either order; only the newest
+            # may touch the popup (_fcmap_show drops the rest).
+            self._fcmap_req = req = getattr(self, "_fcmap_req", 0) + 1
             threading.Thread(target=self._fcmap_locate,
-                             args=(key, sender, tuple(client.rect)),
+                             args=(key, sender, tuple(client.rect), req),
                              daemon=True, name="fcmap-locate").start()
         except Exception:
             log.exception("[fcmap] chat hook failed")
 
-    def _fcmap_locate(self, key, sender, rect):
+    def _fcmap_locate(self, key, sender, rect, req=None):
         """One-shot daemon behind _fcmap_observe (never the chat or the Tk
         thread). The character's system from the poller's state
         (_range_check_target: no ESI), else ONE get_location on that
@@ -26768,7 +26769,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         map model loaded HERE (the Map tab's own when it already has one), so
         the popup's first show never parses the map files on the Tk thread. A
         region with no system on the K-space map (J-space, Pochven, ...) is
-        posted as None. Marshals _fcmap_show; never raises."""
+        posted as None. Marshals _fcmap_show with the request id ``req``;
+        never raises."""
         try:
             sid = self._range_check_target(key)
             if not sid:
@@ -26795,19 +26797,25 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if region is not None and map_data.region_bbox(model,
                                                            region) is None:
                 region = None
-            self._post_ui(self._fcmap_show, key, sender, rect, region, sid)
+            self._post_ui(self._fcmap_show, key, sender, rect, region, sid,
+                          req)
         except Exception:
             log.exception("[fcmap] locate failed for %s", key)
 
-    def _fcmap_show(self, key, sender, rect, region_id, system_id):
+    def _fcmap_show(self, key, sender, rect, region_id, system_id, req=None):
         """Tk thread: the ONE fcmap popup (owner decision D1). None open ->
         open one over ``rect``; the SAME character again -> close it (toggle);
         another character -> move it over that client and re-frame. The
         status line says why a popup shows no region. ``on_closed`` can fire
         synchronously inside show() (a degenerate rect) and inside
         root.destroy(), so it only clears the slot it still owns; liveness is
-        ``is_open``, never ``is not None``. Never grabs, never raises."""
+        ``is_open``, never ``is not None``. A locate that a newer ``fcmap``
+        overtook (``req`` older than ``_fcmap_req``) is dropped: only the
+        latest request may open, move or close the popup. Never grabs, never
+        raises."""
         try:
+            if req is not None and req != getattr(self, "_fcmap_req", req):
+                return                          # a newer fcmap is in flight
             import map_popup
             popup = getattr(self, "_fcmap_popup", None)
             if popup is not None and not popup.is_open:
@@ -26851,12 +26859,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _fcmap_make_map(self, parent):
         """MapPopup's ``make_map``: a compact MapTab sharing the Map tab's
-        model, callbacks, theme and infra type index. Its cfg is a DEEP copy
-        without the camera, Chars / Sov off and no ESI kill-heat (D5), and
-        ``save_cfg=None``: the popup never writes config['map']. No
-        characters_fetch (turning Chars off from the popup would join that
-        loop on the Tk thread). The current overlay state is replayed into it
-        once; later pushes reach it through map_fanout."""
+        model, theme and infra type index, and only the SAFE subset of its
+        callbacks (fcmap_command.popup_callbacks: nothing that rewrites app
+        state such as the infra filters, nothing that opens a window behind
+        the client). Its cfg is a DEEP copy without the camera, Chars / Sov off
+        and no ESI kill-heat (D5), and ``save_cfg=None``: the popup never
+        writes config['map']. No characters_fetch (turning Chars off from the
+        popup would join that loop on the Tk thread). The current overlay
+        state is replayed into it once; later pushes reach it through
+        map_fanout."""
         import map_tab as _map_tab_mod
         main = getattr(self, "map_tab", None)
         model = getattr(self, "_map_model_shared", None)
@@ -26864,7 +26875,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             parent, model_loader=lambda: model,
             cfg=fcmap_command.popup_map_cfg(self.config.get("map")),
             save_cfg=None,
-            callbacks=dict(getattr(main, "callbacks", None) or {}),
+            callbacks=fcmap_command.popup_callbacks(
+                getattr(main, "callbacks", None)),
             theme=dict(getattr(main, "theme", None) or {}),
             infra_type_index=list(
                 getattr(main, "_infra_type_index", None) or ()),
@@ -27325,6 +27337,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._fcmap_enabled_var.get())
         self._save_config()
         settings_fleet_cmdline.refresh_pills(self)
+        self._fcmap_apply_settings()
+
+    def _fcmap_apply_settings(self):
+        """An open fcmap popup follows the settings: switched off (the tick,
+        or a blank keyword) closes it; otherwise it adopts the current
+        idle-close seconds. Tk thread; never raises."""
+        try:
+            popup = getattr(self, "_fcmap_popup", None)
+            if popup is None or not popup.is_open:
+                return
+            block = self.config.get("fcmap_command")
+            if not fcmap_command.is_enabled(block):
+                popup.close()
+                if getattr(self, "_fcmap_popup", None) is popup:
+                    self._fcmap_popup = None
+                return
+            popup.set_idle_close(
+                fcmap_command.normalize_config(block)["idle_close_s"])
+        except Exception:
+            log.exception("[fcmap] applying settings to the popup failed")
 
     def _collect_fcmap_settings(self) -> bool:
         """Fold the tick, the keyword and the idle seconds into config WITHOUT
@@ -27344,6 +27376,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if idle.get() != shown:
             idle.set(shown)
         settings_fleet_cmdline.refresh_pills(self)
+        self._fcmap_apply_settings()             # an open popup follows
         return True
 
     def _autosave_fcmap_settings(self, *_args):

@@ -110,6 +110,43 @@ def popup_map_cfg(map_cfg) -> dict:
     return out
 
 
+#: The Map tab callbacks the popup's MapTab may keep: an ALLOW-list, so a
+#: callback added to the Map tab later stays out of the popup until someone
+#: decides it is safe there. Kept = read-only, clipboard-only, or an explicit
+#: in-game action whose result reaches both maps through map_fanout:
+#:   set_destination        -- the in-game waypoint (the reason for a map over
+#:                             the client); its route push fans out to both;
+#:   destination_scope_var  -- the "Set destination for" cascade's shared var
+#:                             (the same one app setting the Map tab edits);
+#:   copy                   -- system name to the clipboard;
+#:   get_bridges            -- read-only bridge pairs at show;
+#:   get_system_structures  -- read-only hover list of structures.
+#: Dropped (everything else), because from a popup over a live game client:
+#:   get_infrastructure     -- ADOPTS the popup's filter dict as the app's and
+#:                             re-pushes to BOTH maps (the Map tab's chips
+#:                             vanished while its Infra box read ON);
+#:   open_infra_manager     -- opens the manager window behind the client;
+#:   open_dotlan            -- opens a browser window (may land behind it);
+#:   navigate_wh / titan_bridge / on_intel_click -- switch the MAIN window's
+#:                             notebook tab (behind the client) and fill it;
+#:   add_/remove_*_staging  -- rewrite the saved staging lists (config);
+#:   get_char_filter_roles / apply_char_filter / recompute_char_filter --
+#:                             Chars is off in the popup (D5), and the apply
+#:                             writes the MAP TAB's filter, not the popup's.
+POPUP_CALLBACKS = ("set_destination", "destination_scope_var", "copy",
+                   "get_bridges", "get_system_structures")
+
+
+def popup_callbacks(main_callbacks) -> dict:
+    """The popup MapTab's callbacks: a NEW dict holding only the
+    ``POPUP_CALLBACKS`` entries of ``main_callbacks`` that are present and
+    callable. Never raises; junk -> ``{}``."""
+    if not isinstance(main_callbacks, dict):
+        return {}
+    return {k: main_callbacks[k] for k in POPUP_CALLBACKS
+            if callable(main_callbacks.get(k))}
+
+
 def popup_action(open_owner_key, key) -> str:
     """Owner decision D1, one popup at a time: ``"open"`` when none is open,
     ``"close"`` when the SAME character asks again (toggle), ``"move"`` when
