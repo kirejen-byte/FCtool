@@ -403,6 +403,9 @@ from update_dialog import UpdateDialog
 # Plain restart (group configuration, colour palette): start the SAME program
 # again after a clean close. Not the updater -- no marker, no watchdog.
 import app_restart
+# One FCTool per logon session (session-wide named mutex). main() claims it after
+# the re-exec and releases it before either relaunch.
+import single_instance
 # Group configuration inside the main window (Settings section, first-run
 # offer, tag under the logo, attention marks, structure check): the mixin
 # FCToolGUI inherits. Everything of the feature lives there, not here.
@@ -41929,6 +41932,10 @@ $bmp.Dispose()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
+    # guard_close: marks this FCTool "closing" first (a launch landing during
+    # the teardown waits for the lock instead of focusing a vanishing window)
+    # and undoes the mark when a failed close leaves the window open.
+    @single_instance.guard_close
     def _on_close(self):
         self._running = False
         # Save BEFORE anything is torn down. The map's camera / layer state is
@@ -42084,6 +42091,18 @@ def main():
                 return              # reexec already called exit for us
         except Exception:
             pass
+    # One FCTool per logon session: a second launch focuses the running one
+    # (or says so in a native message box) and leaves without a window. A
+    # refused update child first stands in until the update's verdict is in
+    # (group_boot.await_update_verdict). Fails OPEN: a broken guard must never
+    # stop a normal launch.
+    try:
+        _first = single_instance.settle(group_boot.await_update_verdict)
+    except Exception:
+        _first = True
+    if not _first:
+        _hard_exit(0)
+        return
     # The process ALWAYS ends via _hard_exit below, even when FCToolGUI() or
     # app.run() blows up mid-boot: without the finally, the exception would
     # propagate past main(), CPython would fall through to
@@ -42096,6 +42115,7 @@ def main():
     install_exception_hooks()
     try:
         app = FCToolGUI()
+        single_instance.publish_window(getattr(app, "root", None))
         app.run()
     except Exception:
         code = 1
@@ -42106,6 +42126,12 @@ def main():
         except Exception:
             pass
     finally:
+        # Let go of the session lock FIRST: both relaunches below start a new
+        # FCTool that must be able to take it.
+        try:
+            single_instance.release()
+        except Exception:
+            pass
         # The mainloop has returned (or the boot blew up), so _on_close has
         # already saved and torn down everything it could reach; all that is
         # left is to let go of the log file and — for the restart hand-off —

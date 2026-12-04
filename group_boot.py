@@ -22,7 +22,10 @@ that has read a colour from ``ui_theme``. It does three things, in this order:
 2. **The staged import.** Only when the pending or the applying file is there:
    ``group_apply.apply_pending(folder)``. Everything that boots afterwards reads files that
    already hold the import. (One start can spend up to a minute here when another FCTool is still
-   closing, or is applying the same import - ``apply_pending`` waits for it.)
+   closing, or is applying the same import - ``apply_pending`` waits for it.) Not when
+   another live FCTool holds the single-instance lock (``single_instance.held_elsewhere``, a
+   probe that never takes the lock and never waits): ``main()`` is about to refuse this
+   start, so nothing is applied or waited for - one log line, the work stays staged.
 
    One process is never waited for, and no staged work is begun while it lives: the
    updater's watcher. After an update the OLD build's process stays alive until this build reports
@@ -221,6 +224,8 @@ def _apply(root, result):
     try:
         if not any(_there(os.path.join(root, name)) for name in _STAGED):
             return None
+        if _another_fctool(result):
+            return None
         import group_apply
 
         wait = _wait_after_update(result, met)
@@ -246,6 +251,28 @@ def _apply(root, result):
               % _prefix(report))
     _note(result, _summary(report))
     return report
+
+
+def _another_fctool(result) -> bool:
+    """Does another live FCTool hold the single-instance lock? Then this start is about to
+    be refused by ``main()`` (it focuses that FCTool and leaves): it must not apply - nor
+    wait for - a staged import first. The work stays staged; one log line. The probe
+    (``single_instance.held_elsewhere``) never takes the lock and never waits; a probe that
+    fails is "no" - the start goes on exactly as it did before the lock existed.
+
+    Accepted, deliberately (review N2): a start that lands while the holder is CLOSING is
+    not refused in the end (it waits for the lock and boots), but its staged work was
+    already skipped here - it is applied at the next start, never lost."""
+    try:
+        import single_instance
+
+        if single_instance.held_elsewhere() is not True:
+            return False
+    except Exception as exc:
+        _note(result, "group boot: single-instance probe failed (%s)" % type(exc).__name__)
+        return False
+    _note(result, "group boot: another FCTool is running - staged work left for the next start")
+    return True
 
 
 def _there(path) -> bool:
@@ -388,6 +415,80 @@ def _watcher_wait(watcher, wait_for_exit, met):
         return wait_for_exit(pid, started)
 
     return wait
+
+
+#: How much longer than the updater's watch a refused update child waits for its verdict.
+_VERDICT_MARGIN_S = 5.0
+
+
+def await_update_verdict(*, now=None, sleep=None, wait_s=None, poll_s=0.5,
+                         gone=None) -> str:
+    """For a start that ``main()`` is about to send away (another FCTool holds the
+    single-instance lock): stay alive while the updater may be watching THIS process.
+
+    After "Restart now" the old build spawns the new one and reads ANY exit of it before the
+    marker says ``booted`` as a crash on startup - and rolls the update back, renaming the
+    exe the winning FCTool runs from. So when this start is that watched child - the rule
+    of ``_update_watcher``: marker ``launched``, another process, the running version,
+    fresh - it waits, READ-ONLY (it never writes the marker), until the marker leaves
+    ``launched`` (the winner reported ``booted``, or it is gone) or ``wait_s`` (default
+    ``self_update.RELAUNCH_WATCH_S`` + ``_VERDICT_MARGIN_S``, more than the watch has left)
+    has passed. Any other start leaves at once.
+
+    It never outlives the process it stands in for (the rule of the updater's re-exec stub
+    and its ``child_died``): once the single-instance lock has vanished while the marker
+    still says ``launched`` - the winner died before ``booted`` - it answers
+    ``"winner_gone"`` and ``main()`` claims again and boots in its place
+    (``single_instance.settle``). ``gone()`` (default: ``single_instance.lock_gone``) is
+    ``True`` only on a positive "no such mutex"; a probe that fails counts as "still held".
+
+    -> ``"not_watched"`` | ``"settled"`` | ``"winner_gone"`` | ``"timeout"`` | ``"error"``.
+    Never raises; bounded by poll count as well as by the clock."""
+    try:
+        if _update_watcher({"log": []}) is None:
+            return "not_watched"
+        import time
+
+        import self_update
+
+        path = self_update.marker_path(_staging_dir())
+        clock = now if callable(now) else time.monotonic
+        nap = sleep if callable(sleep) else time.sleep
+        watch = (self_update.RELAUNCH_WATCH_S + _VERDICT_MARGIN_S if wait_s is None
+                 else max(0.0, float(wait_s)))
+        step = max(0.01, float(poll_s))
+        vanished = gone if callable(gone) else _winner_gone
+        start = clock()
+        for _ in range(int(watch / step) + 2):
+            marker = self_update.read_marker(path)
+            if marker is None or marker.state != "launched":
+                return "settled"
+            if _true(vanished):
+                return "winner_gone"
+            if clock() - start >= watch:
+                return "timeout"
+            try:
+                nap(step)
+            except Exception:
+                pass
+        return "timeout"
+    except Exception:
+        return "error"
+
+
+def _winner_gone() -> bool:
+    """``single_instance.lock_gone()``: has every holder of the lock gone away?"""
+    import single_instance
+
+    return single_instance.lock_gone()
+
+
+def _true(probe) -> bool:
+    """``probe() is True``; a probe that raises is ``False`` ("still held")."""
+    try:
+        return probe() is True
+    except Exception:
+        return False
 
 
 def _install_palette(root, theme, environ, result) -> str:
