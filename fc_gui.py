@@ -42121,7 +42121,18 @@ $bmp.Dispose()
 _hard_exit = os._exit
 
 
+# Windows GIL convoy (measured 2026-11-07): while any CPU-bound worker thread runs,
+# every GIL re-acquire on the Tk thread waits out the switch interval, stretching
+# Tk/ctypes work ~1000x (EnumWindows sweep 0.4 ms -> 0.7-2.2 s). 5/2/1.0 ms do not
+# help; 0.9/0.5/0.1 ms collapse it (the Windows timed wait truncates to whole ms).
+GIL_SWITCH_INTERVAL_S = 0.0005
+
+
 def main():
+    # Earliest possible: before the Tk root and any worker thread exist.
+    _old_gil = sys.getswitchinterval()
+    sys.setswitchinterval(GIL_SWITCH_INTERVAL_S)
+    log.info("[boot] GIL switch interval %.6f s -> %.6f s", _old_gil, GIL_SWITCH_INTERVAL_S)
     # Boot-time clean re-exec: a build started by the outgoing exe inherits its
     # handles/environment, so self_update spawns a clean copy of us and exits.
     # It returns True only once that copy is on its way — nothing left to do.
