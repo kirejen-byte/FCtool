@@ -83,6 +83,7 @@ from zkill_monitor import (ZKillMonitor, KillAlert, KillmailFanout,
                            resolve_name as _zk_resolve_name)
 from jump_range import JumpRangeChecker, search_system, get_stargate_route, get_system_info
 from wh_route import find_wh_route, fetch_connections, WHRoute
+import destination_scope
 # Pure endpoint/route computation for the star map's wormhole overlay. The HOST
 # owns the EVE-Scout data and the network: this module never fetches, and
 # map_tab holds zero wormhole imports (the set_infrastructure precedent).
@@ -384,6 +385,7 @@ from ui_helpers import (make_modal, attach_tooltip, update_tooltip,
                         relift_topmost_tooltips, center_over,
                         make_glyph_button, normalize_hex_color,
                         make_color_swatch, make_split_button, ARROW_GLYPH)
+import ui_helpers   # ui_helpers.post_throwaway_menu (context-menu lifetime)
 
 # Update awareness. app_version owns the released version string (and the one
 # tag parser); update_check owns the single GitHub /releases/latest call and the
@@ -7276,6 +7278,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         ttk.Button(row3, text="Find Route", style="Green.TButton",
                    command=self._do_wh_route).pack(side=tk.LEFT, padx=5)
+        destination_scope.make_set_destination_button(   # + scope dropdown
+            row3, destination_scope.ensure_var(self), bg=BG_PANEL,
+            command=lambda: destination_scope.nav_set_destination(self),
+        ).pack(side=tk.LEFT, padx=5)
         ttk.Button(row3, text="Refresh Connections", style="Dark.TButton",
                    command=self._refresh_wh_connections).pack(side=tk.LEFT, padx=5)
 
@@ -7434,25 +7440,71 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         threading.Thread(target=do_search, daemon=True).start()
 
-    def _set_destination_or_copy(self, system_name: str):
-        """Set in-game destination via ESI and copy to clipboard."""
-        # Always copy to clipboard
+    def _set_destination_or_copy(self, system_name: str, on_done=None):
+        """Copy to the clipboard, then set the in-game destination on every
+        character the destination scope picks (destination_scope.py: primary
+        only / all signed-in) on a WORKER. ``on_done(result)``, optional, runs
+        on the Tk thread when the ESI work lands.
+
+        The LAST request wins: every call (one with no target too) bumps
+        ``_dest_gen``; ``_dest_lock`` serialises the workers, an older one
+        stops before its next character, and its result reaches ``on_done``
+        marked ``superseded`` (no map route).
+
+        The request number, scope and targets are taken BEFORE ``update()``:
+        a click queued while Tk was busy runs INSIDE that ``update()``, so it
+        must get the higher number - it also wrote the clipboard last."""
+        self._dest_gen = gen = getattr(self, "_dest_gen", 0) + 1
+        if getattr(self, "_dest_lock", None) is None:     # made on the Tk thread
+            self._dest_lock = threading.Lock()
+        scope = destination_scope.current(self)
+        targets = destination_scope.current_targets(self, scope)
         self.root.clipboard_clear()
         self.root.clipboard_append(system_name)
         self.root.update()
-        # Also set destination via ESI if authenticated
-        try:
-            if self.esi_auth and self.esi_auth.is_authenticated:
-                sys_id = search_system(system_name)
-                if sys_id and self.esi_auth.set_waypoint(sys_id, clear_other=True):
-                    print(f"[Nav] Set destination + copied: {system_name}")
-                    # Star-map route overlay (Task 35): draw the travel route from
-                    # the tracked character's location to this destination.
-                    self._push_route_destination_to_map(sys_id)
-                    return
-        except Exception as e:
-            print(f"[Nav] ESI waypoint failed: {e}")
-        print(f"[Nav] Copied to clipboard: {system_name}")
+        if not targets:
+            result = destination_scope.no_target_result(self, system_name, scope)
+            print(f"[Nav] {destination_scope.summary(result)}")
+            destination_scope.notify(on_done, result)
+            return
+        threading.Thread(target=self._set_destination_worker, daemon=True,
+                         args=(system_name, targets, scope,
+                               getattr(self, "esi_auth", None), on_done,
+                               gen)).start()
+
+    def _set_destination_worker(self, system_name, targets, scope, primary,
+                                on_done, gen):
+        """WORKER: system lookup + one set_waypoint per target, never Tk.
+        One at a time (``_dest_lock``); a request superseded while it waited
+        never touches ESI, one superseded mid-way stops before the next
+        character (destination_scope.run's ``is_current``). Either way the
+        result is posted, so the caller's ``on_done`` always runs."""
+        def is_current():
+            return gen == self._dest_gen
+        with self._dest_lock:
+            if is_current():
+                result = destination_scope.run(
+                    system_name, targets, search_system, primary=primary,
+                    scope=scope, is_current=is_current)
+            else:
+                result = destination_scope.Result(system_name, scope=scope,
+                                                  superseded=True)
+            self._post_ui(self._set_destination_done, result, on_done, gen)
+
+    def _set_destination_done(self, result, on_done=None, gen=None):
+        """Tk thread: log, draw the map route (Task 35; the rule lives in
+        destination_scope.should_push_route), then the caller's callback.
+        A result a later request superseded never draws the route; its
+        ``on_done`` still runs, with ``result.superseded`` set."""
+        if gen is not None and gen != getattr(self, "_dest_gen", gen):
+            result.superseded = True
+            print(f"[Nav] superseded: {destination_scope.summary(result)}")
+            destination_scope.notify(on_done, result)
+            return
+        print(f"[Nav] {destination_scope.summary(result)}")
+        if destination_scope.should_push_route(result):
+            self._push_route_destination_to_map(result.system_id)
+        destination_scope.notify(on_done, result)
 
     # ── Fleet Composition & Specialized Roles ────────────────────────────
 
@@ -8133,7 +8185,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         tk.Label(self._wh_waypoint_frame, text="Waypoints:",
                  font=("Consolas", 10, "bold"), fg=FG_ACCENT, bg=BG_DARK
-                 ).pack(side=tk.LEFT, padx=(0, 8))
+                 ).pack(side=tk.LEFT, padx=(0, 2))
+        destination_scope.make_scope_arrow(       # destination scope dropdown
+            self._wh_waypoint_frame, destination_scope.ensure_var(self)
+        ).pack(side=tk.LEFT, padx=(0, 8))
 
         # Build waypoints as (system, arrival_type) where arrival_type
         # indicates HOW you arrive at this system (gate, wh, or start)
@@ -8166,14 +8221,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 font=("Consolas", 9, "bold"), fg=fg, bg=BG_ENTRY,
                 activebackground=BG_SELECT, activeforeground=FG_WHITE,
                 borderwidth=1, relief=tk.RIDGE, cursor="hand2",
-                command=lambda s=system: self._set_destination_or_copy(s),
+                # interim "Setting destination X..." now, the summary later
+                command=lambda s=system: destination_scope.set_with_status(self, s),
             )
             btn.pack(side=tk.LEFT, padx=1)
 
-        hint = "  (click to set destination)" if self.esi_auth and self.esi_auth.is_authenticated else "  (click to copy)"
-        tk.Label(self._wh_waypoint_frame, text=hint,
-                 font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK
-                 ).pack(side=tk.LEFT, padx=5)
+        hint = tk.Label(self._wh_waypoint_frame, text="",
+                        font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK)
+        hint.pack(side=tk.LEFT, padx=5)
+        destination_scope.bind_hint(self, hint)   # text follows the scope
 
     @staticmethod
     def _wh_route_beats_direct(result) -> bool:
@@ -9004,6 +9060,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # tabs (and the map overlay) stay in sync.
         callbacks = {
             "set_destination": self._set_destination_or_copy,
+            # The shared destination-scope var (destination_scope.py): the
+            # menu's "Set destination for" cascade binds to it.
+            "destination_scope_var": lambda: destination_scope.ensure_var(self),
             "open_dotlan": open_dotlan,
             "navigate_wh": self._navigate_wh_route,
             "titan_bridge": self._navigate_jump_range,
@@ -9120,8 +9179,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _push_route_destination_to_map(self, system_id):
         """Forward a tool-set destination to the star map's route overlay so the
         travel route (incl. Ansiblex hops) is drawn from the tracked character's
-        location (Task 35). Called from _set_destination_or_copy after a successful
-        ESI set_waypoint -- a Tk menu/bind handler, so it runs on the main thread.
+        location (Task 35). Called from _set_destination_done (marshalled to the
+        main thread) after a successful ESI set_waypoint.
         Guarded so a missing/erroring map tab never breaks destination-setting."""
         tab = getattr(self, "map_tab", None)
         if tab is None:
@@ -13384,7 +13443,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         Minted per post (the active-refit glyphs and the reset entry's enabled
         state are read at post time) and destroyed by ``post_menu_under``,
-        which owns the ``<Unmap>`` teardown — the intel-menu leak pattern."""
+        which owns the teardown (``ui_helpers.post_throwaway_menu``)."""
         if doctrine is None or button is None:
             return
         doctrine_refits.post_menu_under(
@@ -18707,15 +18766,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         Isolated behind this seam so headless tests can stub the actual popup —
         ``tk_popup`` grabs the pointer and enters Tk's menu loop, which a test
-        must not trigger. Destroy is deferred off ``<Unmap>`` (fires once Tk
-        unposts the menu) rather than immediately after ``tk_popup`` returns,
-        matching the intel/system menus: an immediate destroy can race Tk's
-        idle-scheduled command invocation and swallow the click."""
-        menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-        try:
-            menu.tk_popup(x_root, y_root)
-        finally:
-            menu.grab_release()
+        must not trigger. Every caller builds the menu fresh per post, so
+        ``ui_helpers.post_throwaway_menu`` owns its lifetime (the next
+        throwaway post destroys it; on win32 ``<Unmap>`` never fires)."""
+        ui_helpers.post_throwaway_menu(menu, x_root, y_root)
 
     def _on_fit_tree_right_click(self, event):
         """``<Button-3>`` on the fits tree: select the row under the cursor
@@ -35817,10 +35871,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             command=lambda: self._restore_default_preset(index),
             state=(tk.NORMAL if self._default_preset_overridden(index)
                    else tk.DISABLED))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        ui_helpers.post_throwaway_menu(menu, event.x_root, event.y_root)
 
     def _prompt_role_preset(self, initial, validate=None):
         """Modal edit dialog for one role preset.
@@ -36779,12 +36830,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         def show_menu(event=None):
             menu = build_menu()
-            try:
-                x = gear_btn.winfo_rootx()
-                y = gear_btn.winfo_rooty() + gear_btn.winfo_height()
-                menu.tk_popup(x, y)
-            finally:
-                menu.grab_release()
+            x = gear_btn.winfo_rootx()
+            y = gear_btn.winfo_rooty() + gear_btn.winfo_height()
+            ui_helpers.post_throwaway_menu(menu, x, y)   # built per click
 
         gear_btn.bind("<Button-1>", show_menu)
 
@@ -39887,24 +39935,26 @@ $bmp.Dispose()
 
     def _intel_system_menu(self, event, system_name: str):
         """Right-click context menu on a system span; reuses the EXACT legacy
-        card actions. Items: Set destination (boss) / Copy name / Open in
+        card actions. Items: Set destination (+ its scope cascade) / Copy name / Open in
         Dotlan / Navigate WH route / Titan bridge. D-scan is NOT here -- the
         legacy 'D-Scan' action (self._open_url(report.dscan_url)) is
         per-message, so it is exposed as a clickable dscan span instead (see
         _bind_dscan_span), not as a system-menu item.
 
-        E6a: the menu is destroyed after use instead of being leaked on every
-        right-click. Destroy is scheduled off the menu's <Unmap> event (fires
-        once Tk unposts the menu after a selection or dismissal) with a short
-        after() delay, NOT immediately after tk_popup() returns -- Tk invokes
-        the clicked entry's command via an idle callback that is not
-        guaranteed to have run yet at that point, so destroying right away
-        can race a live command invocation and swallow the click."""
+        E6a: the menu is built per right-click and must not leak, so
+        ui_helpers.post_throwaway_menu owns its lifetime: the next throwaway
+        post destroys it. (On win32 <Unmap> never fires for a tk_popup menu,
+        and the clicked command runs from a queued message AFTER tk_popup
+        returns, so neither an <Unmap> nor an immediate destroy works.)"""
         menu = tk.Menu(self.root, tearoff=0, bg=BG_PANEL, fg=FG_TEXT)
-        # Set destination — boss-gated copy/destination helper.
+        # Set destination: labelled by the shared destination scope (primary
+        # only / all characters), + the "Set destination for" cascade, as on
+        # the star map. Both die with the menu (post_throwaway_menu below).
+        scope_var = destination_scope.ensure_var(self)
         menu.add_command(
-            label="Set destination (boss)",
+            label=destination_scope.item_label(destination_scope.current(self)),
             command=lambda: self._set_destination_or_copy(system_name))
+        destination_scope.add_scope_cascade(menu, scope_var)
         menu.add_command(
             label="Copy name",
             command=lambda: (self.root.clipboard_clear(),
@@ -39922,11 +39972,7 @@ $bmp.Dispose()
         menu.add_command(
             label="Titan bridge",
             command=lambda: self._navigate_jump_range(system_name))
-        menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        ui_helpers.post_throwaway_menu(menu, event.x_root, event.y_root)
 
     def _intel_jump_to_bottom(self):
         self._intel_log.see("end")
@@ -40373,11 +40419,10 @@ $bmp.Dispose()
             # E6b: build the row's context menu lazily on right-click instead
             # of eagerly for every row rendered (most rows are never
             # right-clicked) -- and destroy it after use rather than leaking
-            # it. Destroy is scheduled off <Unmap> (fires once Tk unposts the
-            # menu) with a short after() delay, matching _intel_system_menu's
-            # pattern: an immediate destroy right after tk_popup() returns can
-            # race Tk's idle-scheduled command invocation and swallow the
-            # click. `n` binds this row's system name at definition time;
+            # it: ui_helpers.post_throwaway_menu destroys it at the next
+            # throwaway post (see _intel_system_menu: on win32 <Unmap> never
+            # fires and the command runs after tk_popup returns).
+            # `n` binds this row's system name at definition time;
             # event.widget (not the loop's `sys_label`) is used as the menu's
             # master so the closure can't pick up a later row's label.
             def _show_row_menu(event, n=sys_name):
@@ -40387,11 +40432,7 @@ $bmp.Dispose()
                                  command=lambda: self._set_destination_or_copy(n))
                 menu.add_command(label=f"Copy \"{n}\"",
                                  command=lambda: (self.root.clipboard_clear(), self.root.clipboard_append(n)))
-                menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-                try:
-                    menu.tk_popup(event.x_root, event.y_root)
-                finally:
-                    menu.grab_release()
+                ui_helpers.post_throwaway_menu(menu, event.x_root, event.y_root)
 
             sys_label.bind("<Button-3>", _show_row_menu)
             sys_label.bind("<Button-1>", lambda e, n=sys_name: self._set_destination_or_copy(n))

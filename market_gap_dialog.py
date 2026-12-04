@@ -46,7 +46,8 @@ from ui_theme import (
     BORDER_COLOR,
     FG_ACCENT, FG_DIM, FG_GREEN, FG_ORANGE, FG_RED, FG_TEXT, FG_WHITE,
 )
-from ui_helpers import attach_tooltip, center_over, make_modal
+from ui_helpers import (attach_tooltip, center_over, make_modal,
+                        post_throwaway_menu)
 
 log = logging.getLogger(__name__)
 
@@ -777,14 +778,9 @@ def open_gap_dialog(parent, *, doctrine_name, picks, doctrine_target,
         if row and row not in tree.selection():
             tree.selection_set(row)
         menu = _build_menu()
-        # Destroy off <Unmap> (fires once Tk unposts) rather than straight after
-        # tk_popup returns — an immediate destroy races Tk's idle-scheduled
-        # command invocation and swallows the click (the intel-menu pattern).
-        menu.bind("<Unmap>", lambda _e: menu.after(100, menu.destroy))
-        try:
-            menu.tk_popup(evt.x_root, evt.y_root)
-        finally:
-            menu.grab_release()
+        # Built per right-click: the next throwaway post destroys it (on win32
+        # <Unmap> never fires for a tk_popup menu).
+        post_throwaway_menu(menu, evt.x_root, evt.y_root)
         return menu
 
     def _on_click(evt):

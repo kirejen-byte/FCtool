@@ -41,7 +41,7 @@ from ui_theme import (
 # Shared house dialog + tooltip helpers (both stdlib-only leaves): make_modal
 # wires the guarded transient/grab + Escape→cancel + base bg once (D2/D6), and
 # attach_tooltip is the single hover-tooltip impl with the <Destroy> leak fix (D9).
-from ui_helpers import make_modal, attach_tooltip
+from ui_helpers import make_modal, attach_tooltip, post_throwaway_menu
 
 ROLE_VALUES = ["squad_member", "squad_commander", "wing_commander", "fleet_commander"]
 ROLE_ABBR = {"squad_member": "", "squad_commander": "SC",
@@ -807,10 +807,7 @@ class FleetTemplateWindow:
                                  command=lambda: self._edit_slot(path))
                 menu.add_command(label="Delete Slot",
                                  command=lambda: self._delete_selected())
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        post_throwaway_menu(menu, event.x_root, event.y_root)   # built per click
 
     def _live_right_click_menu(self, event, item, meta):
         if not meta:
@@ -825,10 +822,7 @@ class FleetTemplateWindow:
             return
         menu = tk.Menu(self.win, tearoff=0, bg=BG_PANEL, fg=FG_TEXT)
         self._add_move_to_squad_cascade(menu, char_id)
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        post_throwaway_menu(menu, event.x_root, event.y_root)   # built per click
 
     def _add_move_to_squad_cascade(self, menu, char_id):
         """Attach a 'Move to squad…' cascade (wing → squad) that routes the

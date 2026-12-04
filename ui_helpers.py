@@ -1240,3 +1240,64 @@ def make_split_button(parent, text, *, style, command, arrow_command,
     if arrow_tooltip:
         attach_tooltip(frame.arrow, str(arrow_tooltip))
     return frame
+
+
+# -- throwaway context menus ---------------------------------------------------
+# The ONE owner of a context menu's lifetime when the menu is built fresh for a
+# single post (2026-12-03, measured on the real Win32 popup path):
+#   * on win32 ``tk_popup`` BLOCKS until the menu closes and the menu is never
+#     MAPPED, so an ``<Unmap>`` binding never fires: the old house teardown
+#     (``<Unmap>`` -> ``after(100, destroy)``) leaked every menu and its
+#     cascades (+6 USER objects per star-map right-click);
+#   * the chosen entry's command runs from a queued Windows message AFTER
+#     ``tk_popup`` returns, so a timed destroy can swallow the click whenever
+#     the Tk thread stalls longer than the delay.
+# Deterministic scheme: posting a throwaway menu destroys the PREVIOUS one of
+# the same root (and with it its cascades). Any command it queued has run long
+# before the next post, so at most one throwaway menu is alive per root. Other
+# windowing systems map the menu, so they keep the <Unmap> teardown as well.
+_THROWAWAY_ATTR = "_ui_helpers_throwaway_menu"
+
+
+def _windowing_system(widget) -> str:
+    try:
+        return str(widget.tk.call("tk", "windowingsystem"))
+    except Exception:
+        return ""
+
+
+def _reap_previous_throwaway(menu) -> None:
+    """Record ``menu`` as its root's live throwaway menu and destroy the one
+    it replaces (a menu already destroyed is skipped quietly)."""
+    get_root = getattr(menu, "_root", None)
+    if not callable(get_root):
+        return
+    try:
+        root = get_root()
+    except Exception:
+        return
+    prev = getattr(root, _THROWAWAY_ATTR, None)
+    setattr(root, _THROWAWAY_ATTR, menu)
+    if prev is None or prev is menu:
+        return
+    try:
+        if prev.winfo_exists():
+            prev.destroy()
+    except Exception:
+        pass
+
+
+def post_throwaway_menu(menu, x_root, y_root) -> None:
+    """Post ``menu`` (built for THIS post only) at screen coords and own its
+    lifetime: the next throwaway post on the same root destroys it, and on a
+    non-win32 windowing system its ``<Unmap>`` also destroys it 100 ms after
+    it closes. ``grab_release`` runs in a ``finally``, so a menu that fails to
+    post never leaves the pointer grabbed. NEVER pass a long-lived / reused
+    menu: the next post would destroy it."""
+    _reap_previous_throwaway(menu)
+    if _windowing_system(menu) != "win32":
+        menu.bind("<Unmap>", lambda _e: menu.after(100, menu.destroy))
+    try:
+        menu.tk_popup(x_root, y_root)
+    finally:
+        menu.grab_release()

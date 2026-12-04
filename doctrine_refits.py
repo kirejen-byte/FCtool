@@ -409,7 +409,7 @@ def menu_spec(doctrine, get_fit, *, temp_state_of=None) -> MenuSpec:
 import tkinter as tk                                              # noqa: E402
 import tkinter.font as tkfont                                     # noqa: E402
 
-from ui_helpers import attach_tooltip                              # noqa: E402
+from ui_helpers import attach_tooltip, post_throwaway_menu         # noqa: E402
 from ui_theme import BG_DARK, BG_PANEL, FG_ACCENT, FG_DIM, FG_TEXT  # noqa: E402
 
 # The member row's tag chips are Consolas 8 labels with 2px internal padding and
@@ -827,16 +827,10 @@ def post_menu_under(menu, button) -> None:
     armed here rather than left to the caller — otherwise every post leaks a
     Tk widget for the life of the window. Do NOT pass a long-lived menu.
 
-    Two details are load-bearing, both from fc_gui's cured ``_post_menu``:
-    the destroy hangs off ``<Unmap>`` (which fires when Tk unposts the menu)
-    and is DEFERRED 100 ms — an immediate destroy races Tk's idle-scheduled
-    command invocation and swallows the click; and ``grab_release`` runs in a
-    ``finally``, so a menu that fails to post never leaves the pointer grabbed.
+    The teardown is ``ui_helpers.post_throwaway_menu`` (the next throwaway
+    post destroys this menu; on win32 ``<Unmap>`` never fires for a
+    ``tk_popup`` menu), which also releases the grab in a ``finally``.
     """
-    menu.bind("<Unmap>", lambda ev: menu.after(100, menu.destroy))
-    try:
-        x = button.winfo_rootx()
-        y = button.winfo_rooty() + button.winfo_height() + 2
-        menu.tk_popup(x, y)
-    finally:
-        menu.grab_release()
+    x = button.winfo_rootx()
+    y = button.winfo_rooty() + button.winfo_height() + 2
+    post_throwaway_menu(menu, x, y)

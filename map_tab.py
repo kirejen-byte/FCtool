@@ -29,6 +29,7 @@ import map_camera as mc
 import map_data
 import map_overlays as mo
 import map_render as mr
+import ui_helpers
 
 ZOOM_STEP = 1.15
 SETTLE_MS = 120.0
@@ -670,7 +671,8 @@ class MapTabState:
         self.own_system_id = None
         # --- destination route overlay (Task 35, SESSION-scoped, not persisted) --
         # route_dest: the tool-set destination system id (pushed by fc_gui's
-        # _set_destination_or_copy after a successful ESI set_waypoint).
+        # _set_destination_done once the set-destination worker's ESI
+        # set_waypoint succeeded; destination_scope.should_push_route).
         # route_path: the resolved ordered system-id path origin..dest from the
         # Ansiblex-aware BFS, or None when unrouted / cleared.
         self.route_dest = None
@@ -1156,7 +1158,11 @@ class MapTab:
     on_shown/on_hidden from <<NotebookTabChanged>>, cfg dict + save_cfg,
     callbacks for context-menu actions (all optional):
       set_destination(name), open_dotlan(name), navigate_wh(name),
-      titan_bridge(name), copy(name)."""
+      titan_bridge(name), copy(name).
+    Optional ``destination_scope_var()`` (zero-arg) returns the host's shared
+    destination-scope ``tk.StringVar`` (destination_scope.py); with it AND
+    set_destination, the system menu labels the item by scope and adds a
+    "Set destination for" cascade bound to that var right after it."""
 
     def __init__(self, parent, *, model_loader=map_data.load_map_model,
                  cfg: dict | None = None, save_cfg=None, callbacks: dict | None = None,
@@ -1993,9 +1999,10 @@ class MapTab:
     # ---- destination route overlay (Task 35) ----------------------------------
     def set_route_destination(self, system_id) -> None:
         """Set (or replace) the travel-route destination and re-solve the route
-        overlay from the tracked character's current location. Called by fc_gui
-        after a successful in-tool 'Set destination' (ESI set_waypoint) -- a Tk
-        menu/bind handler, so it runs on the main thread. A new destination
+        overlay from the tracked character's current location. Called by fc_gui's
+        _set_destination_done after a successful in-tool 'Set destination' (ESI
+        set_waypoint on a worker) -- it runs from the _post_ui drain, so still on
+        the main thread. A new destination
         REPLACES any prior one; the route is session-scoped (never persisted).
         ``None`` clears."""
         if system_id is None:
@@ -2744,13 +2751,10 @@ class MapTab:
         """Open the Chars ▾ role menu just under its microbutton. Mirrors the
         sov-legend anchoring; grab_release matches the app's other tk_popup menus."""
         menu = self._build_chars_menu()
-        try:
-            btn = self._chars_menu_btn
-            x = btn.winfo_rootx()
-            y = btn.winfo_rooty() + btn.winfo_height() + 2
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
+        btn = self._chars_menu_btn
+        x = btn.winfo_rootx()
+        y = btn.winfo_rooty() + btn.winfo_height() + 2
+        self._post_throwaway_menu(menu, x, y)       # minted per post: tear down
 
     # ---- intel pulse layer (Task 31) ------------------------------------------
     def add_intel_pulse(self, system_id_or_name, now=None) -> None:
@@ -5032,7 +5036,15 @@ class MapTab:
         sid = self.state.hover_hit(event.x, event.y) if self.renderer else None
         menu = (self._build_system_menu(sid) if sid is not None
                 else self._build_empty_menu())
-        menu.tk_popup(event.x_root, event.y_root)
+        self._post_throwaway_menu(menu, event.x_root, event.y_root)
+
+    @staticmethod
+    def _post_throwaway_menu(menu, x, y) -> None:
+        """Post a menu built for this one popup; ``ui_helpers.
+        post_throwaway_menu`` owns its lifetime (the next throwaway post
+        destroys it with its cascades and their radio/check traces). Never
+        pass a long-lived menu."""
+        ui_helpers.post_throwaway_menu(menu, x, y)
 
     def _make_menu(self, parent) -> tk.Menu:
         """Factory for EVERY map context menu AND cascade so they all carry the
@@ -5083,7 +5095,7 @@ class MapTab:
         if self._has_clearable_route():            # Task 35: drop the route overlay
             menu.add_command(label="Clear route", command=self.clear_route)
         menu.add_separator()
-        self._menu_add(menu, "Set destination", "set_destination", name)
+        self._menu_add_set_destination(menu, name)
         self._menu_add(menu, "Open in Dotlan", "open_dotlan", name)
         self._menu_add(menu, "Navigate WH route", "navigate_wh", name)
         self._menu_add(menu, "Titan bridge check", "titan_bridge", name)
@@ -5220,6 +5232,26 @@ class MapTab:
         cb = self.callbacks.get(key)
         if cb is not None:
             menu.add_command(label=label, command=lambda: cb(name))
+
+    def _menu_add_set_destination(self, menu, name: str) -> None:
+        """The "Set destination" item + (when the host supplies its scope var)
+        the "Set destination for" primary / all-characters cascade."""
+        if self.callbacks.get("set_destination") is None:
+            return
+        var = None
+        get_var = self.callbacks.get("destination_scope_var")
+        if get_var is not None:
+            try:
+                var = get_var()
+            except Exception:
+                var = None
+        if var is None:
+            self._menu_add(menu, "Set destination", "set_destination", name)
+            return
+        import destination_scope            # leaf module; never imports fc_gui
+        self._menu_add(menu, destination_scope.item_label(var.get()),
+                       "set_destination", name)
+        destination_scope.add_scope_cascade(menu, var, make_menu=self._make_menu)
 
     # ---- range / threat menu helpers -------------------------------------------
     def _menu_apply_range(self, sid: int, ly: float, label: str) -> None:

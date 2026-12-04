@@ -46,6 +46,7 @@ from ui_theme import (
 # former bespoke ``_Tooltip`` class (OPTIMIZATION_REVIEW.md D9 dedupe).
 from ui_helpers import (
     attach_tooltip, begin_hidden, center_over, parent_work_area,
+    post_throwaway_menu,
 )
 
 # Tree columns (order is the display order) and their header labels.
@@ -987,10 +988,7 @@ class InfraManagerDialog(tk.Toplevel):
         menu.add_command(label="Toggle reinforced",
                          command=self._on_toggle_reinforced)
         menu.add_command(label="Delete", command=self._on_delete)
-        try:
-            menu.tk_popup(evt.x_root, evt.y_root)
-        finally:
-            menu.grab_release()
+        post_throwaway_menu(menu, evt.x_root, evt.y_root)   # built per click
 
     # ── region config ────────────────────────────────────────────────────────
     def _on_region_type(self, _evt=None):

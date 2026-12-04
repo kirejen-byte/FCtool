@@ -66,6 +66,13 @@ DEFAULT_CONFIG = {
         "client_secret": "",
         "callback_url": "http://localhost:8834/callback",
     },
+    # Set destination scope (destination_scope.py, a key-for-key mirror of
+    # destination_scope.DEFAULTS): "primary" = the primary character only,
+    # "all" = every signed-in character (multibox). Shared by the Navigation
+    # tab, the route waypoints row and the star map's right-click menu.
+    "navigation": {
+        "destination_scope": "primary",
+    },
     "jump_range": {
         "origin_system": "",
         "ship_type": "Dreadnought",
