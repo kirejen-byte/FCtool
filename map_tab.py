@@ -4600,7 +4600,8 @@ class MapTab:
         # is sliced: between slices this worker peeks its OWN queue (without
         # consuming anything) for its shutdown sentinel and exits at once, so a
         # hide -> show -> hide while the dying render runs long never stalls
-        # the Tk-side bounded join, and a hung dying render cannot pin us.
+        # the Tk-side bounded join, and a hung dying render cannot pin this
+        # worker's SHUTDOWN (with no sentinel queued it still waits, correctly).
         for t in wait_for:
             if t is threading.current_thread():
                 continue
@@ -4630,6 +4631,9 @@ class MapTab:
                 # absorbed a queued gesture, whose in-flight flag only an
                 # applied frame clears) answers with an empty gesture frame
                 # (ppm None), which releases the main thread's pacing flag.
+                # If a good crisp frame and a later failed one land in the same
+                # _drain_results pass, the empty frame wins: the map keeps its
+                # previous image until the next request re-renders (rare, harmless).
                 _note_render_failure(self, exc)
                 result = ("gesture",
                           req.get("generation") if isinstance(req, dict) else None,
