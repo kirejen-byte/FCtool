@@ -59,6 +59,8 @@ GESTURE_MIN_INTERVAL_MS = 30.0
 # still shows a viewport-sized center crop, but the FULL margined frame is cached
 # so pan / zoom-out serve real content instead of a black edge within +/-MARGIN.
 MARGIN = 224
+# shutdown_worker's bounded join (renders are ~8-17 ms; 2 s is ample).
+WORKER_JOIN_TIMEOUT_S = 2.0
 # frame_region (fcmap): the region's bbox grows by this fraction of its span on
 # EACH side before the camera fits it, so edge systems + labels stay clear.
 REGION_PAD_FRAC = 0.08
@@ -495,15 +497,21 @@ def _now_ms() -> float:
     return time.monotonic() * 1000.0
 
 
+# Attributes holding HOST-supplied objects: dispose() must never unset a Tk
+# variable it does not own, so _find_tk_objects never walks into these.
+_HOST_OWNED_ATTRS = frozenset({"callbacks", "cfg", "theme", "_infra_type_index"})
+
+
 def _find_tk_objects(obj) -> tuple[list, list]:
     """(tk.Variables, tk.Images) reachable from ``obj``'s instance attributes,
     directly or inside dict / list / tuple / set / frozenset containers (any
     depth). Other objects are NOT descended into (widgets hold variables by Tcl
-    name only). Each object is reported once. MapTab.dispose's enumeration."""
+    name only), nor are the host-owned attributes (_HOST_OWNED_ATTRS). Each
+    object is reported once. MapTab.dispose's enumeration."""
     tk_vars: list = []
     images: list = []
     seen: set[int] = set()
-    stack = list(vars(obj).values())
+    stack = [v for k, v in vars(obj).items() if k not in _HOST_OWNED_ATTRS]
     while stack:
         val = stack.pop()
         if id(val) in seen:
@@ -1825,7 +1833,7 @@ class MapTab:
     _framed_region = None
     _torn_down = False
     _disposed = False
-    _dying_worker = None
+    _dying_workers: tuple = ()        # render threads told to stop, maybe alive
 
     def _build_compact_controls(self) -> None:
         """Compact mode only: a small control strip (+ / - / Fit region) at the
@@ -2000,7 +2008,8 @@ class MapTab:
         self._applied_sig = None
         if worker is not None:
             self._req_q.put(None)            # sentinel -> _worker_loop returns
-            self._dying_worker = worker      # dispose() must not pull its queue
+            # dispose() must treat it as LIVE until it exits (never pull its queue)
+            self._dying_workers = (*self._dying_workers, worker)
         self._ambient_stop.set()
         self._ambient_thread = None
         self._chars_stop.set()
@@ -2062,9 +2071,8 @@ class MapTab:
         self._hover_providers = []
         self._toolbar_tooltips = {}
         _drain(self._result_q)
-        dying = self._dying_worker
-        if dying is None or not dying.is_alive():
-            self._dying_worker = None
+        self._dying_workers = tuple(t for t in self._dying_workers if t.is_alive())
+        if not self._dying_workers:
             _drain(self._req_q)
             self.renderer = None
             self._worker_cache = None
@@ -4504,7 +4512,11 @@ class MapTab:
         if worker is None:
             return
         self._req_q.put(None)              # sentinel -> _worker_loop returns
-        worker.join(timeout=2.0)
+        worker.join(timeout=WORKER_JOIN_TIMEOUT_S)
+        if worker.is_alive():
+            # Join timed out (a slow render): remember it so a later dispose()
+            # keeps its renderer / cache / queue (it still holds the sentinel).
+            self._dying_workers = (*self._dying_workers, worker)
         self._worker = None                # next on_shown spawns a fresh worker
         self._applied_sig = None           # don't dup-suppress the re-show render
 
