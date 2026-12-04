@@ -893,8 +893,9 @@ class GamelogMonitor:
                     try:
                         if not entry.is_file():
                             continue
-                        # Key exactly as glob.glob builds its results, so the
-                        # index and self._positions share one path spelling.
+                        # Key as ``os.path.join(logs_dir, name)`` (the spelling
+                        # glob.glob used to produce), so the index and
+                        # self._positions share one path spelling.
                         index[os.path.join(logs_dir, entry.name)] = entry.stat()
                     except OSError:
                         continue
@@ -956,13 +957,14 @@ class GamelogMonitor:
             return  # directory unchanged since last scan — no new files to find
         self._last_dir_mtime = dir_mtime
         self._last_full_scan_monotonic = now_monotonic
-        try:
-            paths = glob.glob(os.path.join(logs_dir, "*.txt"))
-        except OSError:
-            return
-        # One enumeration feeds BOTH jobs below (seed sizing + deferred
-        # promotion); see _dir_stat_index for why it is not one stat per file.
+        # ONE enumeration feeds the path list, seed sizing and deferred
+        # promotion; see _dir_stat_index for why it is not one stat per file.
+        # `*.txt` glob parity on Windows: case-insensitive suffix, and a leading
+        # dot is never matched by a glob wildcard.
         stats = self._dir_stat_index(logs_dir)
+        paths = [p for p in stats
+                 if (b := os.path.basename(p)).lower().endswith(".txt")
+                 and not b.startswith(".")]
         for path in paths:
             if path not in self._positions:
                 self.seed_file(path, st=stats.get(path))
