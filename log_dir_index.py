@@ -38,11 +38,14 @@ Contract:
   only to a caller that names a ``consumer`` (any object; the monitors pass
   themselves) which has NOT received that listing yet, and only while the
   directory mtime is unchanged and still racy at request time. So a
-  consumer's every poll inside the window gets a listing taken after its
-  previous poll - a file created in the racy tick is found on its next poll,
-  exactly as when racy listings were never cached - while the several
-  monitors polling one folder share each racy enumeration instead of each
-  enumerating on every poll (one build per poll round, not one per monitor).
+  consumer never gets the same racy listing twice and a file created in the
+  racy tick is still found, though it can surface one poll LATER than when
+  racy listings were never cached (a consumer may be handed a listing another
+  consumer took before that file existed; its next poll then enumerates
+  afresh - ``test_a_consumer_never_gets_the_same_racy_listing_twice``) -
+  while the several monitors polling one folder share each racy enumeration
+  instead of each enumerating on every poll (one build per poll round, not
+  one per monitor).
   A caller without a ``consumer`` is never served a racy listing from the
   cache. Every consumer that receives a racy listing sees a racy mtime too,
   so its own gate records nothing and polls again; the first request after
@@ -51,8 +54,10 @@ Contract:
   future (cloud-sync clock skew) is not, otherwise that directory would never
   cache again. The monitors' own directory-mtime gates use the same
   ``is_racy`` helper.
-* One lock per directory: concurrent callers enumerate once; a caller that
-  waited re-checks the cache before building.
+* One lock per directory: concurrent callers enumerate once, except inside a
+  racy window, where a caller without a ``consumer`` is never served the
+  cached listing and so enumerates again; a caller that waited re-checks the
+  cache before building.
 
 Pure stdlib, no Tk, no logging on the hot path.
 """

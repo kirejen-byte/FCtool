@@ -97,7 +97,14 @@ DEDUPE_TTL_SECONDS = 60.0
 # A log whose FILENAME session stamp is older than STAMP_CUTOFF_S is never
 # tracked and never pinned, newest of its group or not: EVE starts a new log
 # for every session and the daily downtime ends every session, so nothing can
-# append to it again. Within that cutoff, files idle (by mtime) past
+# append to it again. The age is measured against the local clock, less an
+# OFFSET: the age of the newest stamp of the discovery pass, when that lies
+# between 0 and STAMP_CLOCK_DISTRUST_MAX_S (37 d), else 0. So a clock up to
+# 37 d ahead of EVE time never drops a live log, a folder idle for a week keeps
+# dropping everything older than its newest stamp by more than the cutoff,
+# and the offset never drops MORE than the plain cutoff (it is never
+# negative; a junk future stamp leaves it 0). Within that cutoff, files idle
+# (by mtime) past
 # DISCOVERY_MAX_IDLE_S are not tracked unless they are their group's newest.
 # A file the filters reject is remembered in ChatMonitor._ignored so a rescan
 # never re-reads its header.
@@ -111,10 +118,10 @@ MAX_SESSION_SPAN_S = 26 * 3600
 # DISCOVERY_MAX_IDLE_S below a session's length can never drop a log EVE is
 # still writing.
 STAMP_CUTOFF_S = max(DISCOVERY_MAX_IDLE_S, MAX_SESSION_SPAN_S)
-# A discovery pass whose NEWEST filename stamp is past STAMP_CUTOFF_S but no
-# older than this does not trust the local clock (it may run ahead of EVE
-# time) and skips the stamp cutoff - see ChatMonitor._discover_files. Older
-# than this, the folder simply holds nothing recent.
+# The largest stamp-cutoff OFFSET (_stamp_clock_offset_s): a discovery pass's
+# newest filename stamp up to this old is taken as "now" for the cutoff (the
+# local clock may run ahead of EVE time). Older than this, the folder simply
+# holds nothing recent, and the plain cutoff applies.
 STAMP_CLOCK_DISTRUST_MAX_S = STAMP_CUTOFF_S + 30 * 86400
 # Interval between state-file writes. The 37 KB sidecar used to be rewritten
 # (atomically, so fsync'd) on every pass that saw a chat line; positions are
@@ -457,6 +464,22 @@ def _stamp_age_s(name: str, now_utc: datetime) -> float | None:
     return (now_utc - stamp).total_seconds()
 
 
+def _stamp_clock_offset_s(newest_age: float | None) -> float:
+    """The stamp-cutoff offset of a discovery pass: the age of its NEWEST
+    filename stamp when that is in ``(0, STAMP_CLOCK_DISTRUST_MAX_S]``, else 0.
+
+    A log is dropped when ``age - offset > STAMP_CUTOFF_S``. A local clock
+    running ahead of EVE time ages every stamp by the same amount, so measuring
+    from the newest stamp cancels it (up to the 37 d bound). Never negative, so
+    it never drops more than the plain cutoff: a junk FUTURE stamp (negative
+    age), no stamp at all (``None``) and a newest stamp past the bound (a
+    folder of dead logs, e.g. one 2014 log an AV scanner touched) all give 0.
+    """
+    if newest_age is not None and 0 < newest_age <= STAMP_CLOCK_DISTRUST_MAX_S:
+        return newest_age
+    return 0.0
+
+
 def _header_listener(filepath: str) -> str | None:
     """Listener (character) name from a log's header — three distinct answers.
 
@@ -631,7 +654,8 @@ class ChatMonitor:
         # A "racy" mtime (log_dir_index.is_racy) is never recorded here.
         self._last_dir_mtime: float | None = None
         self._last_full_scan_monotonic: float = 0.0
-        # The "clock not trusted, stamp cutoff skipped" INFO line is logged
+        # The "clock not trusted, cutoff measured from the newest stamp" INFO
+        # line is logged
         # once per monitor (see _discover_files).
         self._stamp_cutoff_skip_logged: bool = False
         # Paths that matched the prefix glob but were REJECTED at discovery: a
@@ -817,7 +841,9 @@ class ChatMonitor:
         which is what the owner's 1 s guarantee is actually about.
         """
         basename = os.path.basename(filepath)
-        stamp = SESSION_STAMP_PATTERN.search(basename)
+        # The END-anchored session stamp, as the pin rank uses: a channel
+        # named "Fleet_20200101_000000 Ops" is its own group, never Fleet's.
+        stamp = _match_session_stamp(basename)
         if stamp:
             channel = basename[:stamp.start()].rstrip("_").strip().lower()
             if channel:
@@ -907,9 +933,12 @@ class ChatMonitor:
         stalls the Tk main thread when the Chatlogs folder holds tens of thousands
         of files. A full scan reads the folder through the shared log_dir_index
         snapshot (one scandir listing for every monitor, refreshed whenever the
-        directory mtime moves) and drops logs whose filename stamp is past
-        STAMP_CUTOFF_S before stat'ing or opening them (unless nothing in the
-        pass is that recent - then the clock is not trusted).
+        directory mtime moves) and drops logs whose filename stamp is more than
+        STAMP_CUTOFF_S older than the pass's newest stamp before stat'ing or
+        opening them - the cutoff is measured from that newest stamp (an
+        offset, :func:`_stamp_clock_offset_s`) when it is at most
+        STAMP_CLOCK_DISTRUST_MAX_S (37 d) old, so a local clock running ahead
+        of EVE time cannot drop a live log, else from the local clock.
 
         One exception to the gate: when a previous scan could not OPEN a
         candidate's header, this runs a glob-free "retry only" pass over exactly
@@ -1020,24 +1049,28 @@ class ChatMonitor:
         # usable stamp (None) is not "old": it keeps the stat/header path
         # below. A retry budget is dropped for the same reason as a
         # placeholder's.
-        # The cutoff trusts the local clock. When EVEN THE NEWEST stamp of
-        # this pass is past it, nothing recent exists at all - a clock running
-        # ahead of EVE time looks exactly like that, and the cutoff would then
-        # drop every live log. Such a pass skips the cutoff (the mtime rules
-        # below still apply, and they keep each group's newest), logged once
-        # per monitor. Bounded by STAMP_CLOCK_DISTRUST_MAX_S: a newest stamp
-        # older than that is not a believable clock error but a folder of
-        # dead logs - e.g. one 2014 log an AV scanner just touched, which must
-        # stay untracked and unpinned.
-        stamp_cutoff = (newest_age is None
-                        or newest_age <= STAMP_CUTOFF_S
-                        or newest_age > STAMP_CLOCK_DISTRUST_MAX_S)
-        if not stamp_cutoff and not self._stamp_cutoff_skip_logged:
+        # The ages above trust the local clock, and a clock running ahead of
+        # EVE time ages every stamp alike - the plain cutoff would then drop
+        # every live log. So the cutoff is measured from the pass's NEWEST
+        # stamp: a log is dropped when age - offset > STAMP_CUTOFF_S, the
+        # offset being that newest age (_stamp_clock_offset_s). It is never
+        # negative, so it never drops more than the plain cutoff, and a
+        # folder idle for a week still drops everything more than the cutoff
+        # older than its newest log (it used to SKIP the cutoff then, and
+        # stat + open every old log at every startup). Bounded by
+        # STAMP_CLOCK_DISTRUST_MAX_S: a newest stamp older than that is not a
+        # believable clock error but a folder of dead logs - e.g. one 2014
+        # log an AV scanner just touched, which must stay untracked and
+        # unpinned - so the offset is 0. Logged once per monitor when the
+        # newest stamp is itself past the plain cutoff.
+        stamp_offset = _stamp_clock_offset_s(newest_age)
+        if (stamp_offset > STAMP_CUTOFF_S
+                and not self._stamp_cutoff_skip_logged):
             self._stamp_cutoff_skip_logged = True
             log.info(
                 "chat discovery (%s): the newest log stamp is %.1f days old, "
                 "past the %.1f-day cutoff - not trusting the clock, so the "
-                "filename-stamp cutoff is skipped while nothing recent exists",
+                "filename-stamp cutoff is measured from that newest stamp",
                 self.channel_filter or "*", newest_age / 86400.0,
                 STAMP_CUTOFF_S / 86400.0)
 
@@ -1046,7 +1079,7 @@ class ChatMonitor:
         # listener).
         candidates: list[tuple] = []
         for filepath, age in unknown:
-            if stamp_cutoff and age is not None and age > STAMP_CUTOFF_S:
+            if age is not None and age - stamp_offset > STAMP_CUTOFF_S:
                 self._header_retry.pop(filepath, None)
                 self._ignored.add(filepath)
                 continue

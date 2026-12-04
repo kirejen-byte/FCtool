@@ -738,21 +738,17 @@ def read_channel_id(logs_path: str, channel_name: str) -> str | None:
     cn_lower = channel_name.lower()
     want_name = channel_name.strip().lower()
 
-    # Same case-insensitive filename-prefix match used elsewhere in this module.
-    all_txt = glob.glob(os.path.join(logs_path, "*.txt"))
-    candidates = [
-        fp for fp in all_txt
-        if os.path.basename(fp).lower().startswith(cn_lower)
-    ]
+    # Same case-insensitive filename-prefix match used elsewhere in this module,
+    # over the shared log_dir_index listing (no glob + stat per file on every
+    # MOTD channel-link miss; dot-names included, as discovery lists them).
+    snap = log_dir_index.snapshot(logs_path)
+    if not snap.ok:
+        return None
+    candidates = [e for e in snap.entries if e.lname.startswith(cn_lower)]
 
     # Sort newest-first so the first header whose Channel Name matches wins.
-    def _mtime(fp: str) -> float:
-        try:
-            return os.path.getmtime(fp)
-        except OSError:
-            return -1.0
-
-    candidates.sort(key=_mtime, reverse=True)
+    candidates.sort(key=lambda e: e.mtime, reverse=True)
+    candidates = [e.path for e in candidates]
 
     # Bound the header reads: a real channel's newest session file matches on the
     # first read, so reading more than a handful means the name never matches
