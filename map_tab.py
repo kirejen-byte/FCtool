@@ -2015,7 +2015,9 @@ class MapTab:
         if worker is not None:
             self._req_q.put(None)            # sentinel -> _worker_loop returns
             # dispose() must treat it as LIVE until it exits (never pull its queue)
-            self._dying_workers = (*self._dying_workers, worker)
+            self._dying_workers = (*(t for t in self._dying_workers
+                                      if t.is_alive()), worker)
+            self._req_q = queue.Queue()      # old queue + sentinel stay with it
         self._ambient_stop.set()
         self._ambient_thread = None
         self._chars_stop.set()
@@ -4491,7 +4493,12 @@ class MapTab:
     # ---- worker ----------------------------------------------------------------
     def _start_worker(self) -> None:
         if self._worker is None:
-            self._worker = threading.Thread(target=self._worker_loop, daemon=True,
+            # Bind THIS worker to the CURRENT queue: a dying worker keeps its own
+            # (sentinel-carrying) queue; the next worker gets a fresh one, so it
+            # can never swallow the old worker's sentinel (which would strand the
+            # old worker on get() forever and kill the new one).
+            self._worker = threading.Thread(target=self._worker_loop,
+                                            args=(self._req_q,), daemon=True,
                                             name="map-render")
             self._worker.start()
 
@@ -4520,18 +4527,22 @@ class MapTab:
         if worker.is_alive():
             # Join timed out (a slow render): remember it so a later dispose()
             # keeps its renderer / cache / queue (it still holds the sentinel).
-            self._dying_workers = (*self._dying_workers, worker)
+            self._dying_workers = (*(t for t in self._dying_workers
+                                      if t.is_alive()), worker)
+            self._req_q = queue.Queue()    # old queue + sentinel stay with it
         self._worker = None                # next on_shown spawns a fresh worker
         self._applied_sig = None           # don't dup-suppress the re-show render
 
-    def _worker_loop(self) -> None:
+    def _worker_loop(self, q: "queue.Queue | None" = None) -> None:
+        if q is None:
+            q = self._req_q
         while True:
-            req = self._req_q.get()
+            req = q.get()
             if req is None:                        # shutdown sentinel (blocking get)
                 return
             try:                                   # drain to latest (coalesce)
                 while True:
-                    nxt = self._req_q.get_nowait()
+                    nxt = q.get_nowait()
                     if nxt is None:                # sentinel queued behind requests
                         return                     # -> it wins; exit without render
                     req = nxt
