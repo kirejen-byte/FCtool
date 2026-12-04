@@ -453,6 +453,8 @@ class MapPopup:
             pass
 
     def _call_map(self, name, *args, **kwargs):
+        if self.map is None:          # closed (close() drops the map)
+            return None
         try:
             return getattr(self.map, name)(*args, **kwargs)
         except Exception:

@@ -234,6 +234,12 @@ import form_action
 # + toast-body builder; wiring is _help_observe on the any-character tail
 # (_build_range_monitor) and _help_show_toast. It imports no fc_gui.
 import help_command
+# Fleet-chat "fcmap" command (default ON): fcmap_command is the pure matcher +
+# popup policy; wiring is _fcmap_observe on the same any-character tail, the
+# _fcmap_locate worker and _fcmap_show (map_popup.MapPopup, imported lazily).
+# map_fanout sends every star-map push to the Map tab AND the open popup.
+import fcmap_command
+import map_fanout
 # Settings > "Fleet Command Line" section builder + its CategoryPills row
 # (tkinter + ui_theme + the pure command engines; imports no fc_gui).
 import settings_fleet_cmdline
@@ -9153,17 +9159,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._owner_ticker_get = None
 
     # ── Star-map data pushes (fleet / own-location / staging) ─────────────────
+    # Every push except own-location goes through map_fanout.push: the Map tab
+    # plus the fcmap popup's map while it is open. NEVER route the notebook
+    # lifecycle (on_shown / on_hidden / save_state) or a teardown through it.
+    def _map_views(self):
+        """Live map views: ``[self.map_tab]`` + the open fcmap popup's map."""
+        return map_fanout.views(self)
+
     def _push_fleet_to_map(self, members):
         """Forward the enriched fleet member list to the star-map tab so it can
         draw location pins + count badges. Guarded so a missing/erroring map tab
         never breaks the fleet poller."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
-            return
-        try:
-            tab.update_fleet(members)
-        except Exception as exc:
-            print(f"[MAP] fleet push failed: {exc}")
+        map_fanout.push(self, "update_fleet", members)   # + the fcmap popup
 
     def _push_own_location_to_map(self, system_id):
         """Forward the tracked character's current solar-system id (or None when
@@ -9182,13 +9189,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         location (Task 35). Called from _set_destination_done (marshalled to the
         main thread) after a successful ESI set_waypoint.
         Guarded so a missing/erroring map tab never breaks destination-setting."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
-            return
-        try:
-            tab.set_route_destination(system_id)
-        except Exception as exc:
-            print(f"[MAP] route destination push failed: {exc}")
+        map_fanout.push(self, "set_route_destination", system_id)
 
     def _push_kill_heat_to_map(self, alert):
         """Forward a zkill engagement alert to the star map's kill-HEAT layer
@@ -9204,13 +9205,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         here; it fires from _show_zkill_alert only AFTER the display gates pass
         (see _push_kill_ping_to_map), so pings match rendered reports 1:1.
         KillAlert fields used: system_id, kill_count, capitals_involved."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
-            return
         try:
-            tab.add_kill_heat(alert.system_id, alert.kill_count,
-                              capital=alert.capitals_involved)
-        except Exception as exc:
+            map_fanout.push(self, "add_kill_heat", alert.system_id,
+                            alert.kill_count, capital=alert.capitals_involved)
+        except Exception as exc:          # a malformed alert
             print(f"[MAP] kill-heat push failed: {exc}")
 
     def _push_kill_ping_to_map(self, alert):
@@ -9226,13 +9224,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         _on_zkill_alert), so no extra hop is needed; guarded so a
         missing/erroring map tab never breaks report rendering.
         KillAlert fields used: system_id, capitals_involved, kill_count."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
-            return
         try:
-            tab.add_kill_ping(alert.system_id, capital=alert.capitals_involved,
-                              count=alert.kill_count)
-        except Exception as exc:
+            map_fanout.push(self, "add_kill_ping", alert.system_id,
+                            capital=alert.capitals_involved,
+                            count=alert.kill_count)
+        except Exception as exc:          # a malformed alert
             print(f"[MAP] kill-ping push failed: {exc}")
 
     def _push_intel_to_map(self, system_id_or_name):
@@ -9241,39 +9237,21 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         through _post_ui (in _on_intel_message) before this is reached, so there is
         no extra hop and no worker-thread touch of Tk. Guarded so a missing/erroring
         map tab never breaks the intel pipeline. Mirrors _push_kill_heat_to_map."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
-            return
-        try:
-            tab.add_intel_pulse(system_id_or_name)
-        except Exception as exc:
-            print(f"[MAP] intel pulse push failed: {exc}")
+        map_fanout.push(self, "add_intel_pulse", system_id_or_name)
 
     def _push_wh_endpoints_to_map(self, markers):
         """Forward pre-computed EVE-Scout endpoint markers to the star map's
         wormhole layer. Runs on the MAIN thread (marshaled from whichever worker
         already had the connections in hand). Guarded so a missing/erroring map
         tab never breaks the WH tab."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
-            return
-        try:
-            tab.set_wh_endpoints(markers)
-        except Exception as exc:
-            print(f"[MAP] WH endpoint push failed: {exc}")
+        map_fanout.push(self, "set_wh_endpoints", markers)
 
     def _push_wh_route_to_map(self, spec):
         """Forward the computed "Find WH Shortcut" route spec to the star map —
         or None to CLEAR it. The clear matters as much as the set: a route line
         that outlives its search is a wrong answer, not a missing decoration.
         Runs on the MAIN thread; guarded like every other map push."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
-            return
-        try:
-            tab.set_wh_route(spec)
-        except Exception as exc:
-            print(f"[MAP] WH route push failed: {exc}")
+        map_fanout.push(self, "set_wh_route", spec)
 
     def _wh_overlay_push_endpoints(self, conns):
         """WORKER thread: build endpoint markers from an ALREADY-fetched
@@ -9532,13 +9510,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         Tk thread (marshaled from the background resolver via the UI dispatcher
         queue), since set_bridges touches the canvas. Guarded so a missing map tab
         never breaks Ansiblex resolution."""
-        tab = getattr(self, "map_tab", None)
-        if tab is None:
+        if getattr(self, "map_tab", None) is None:
             return
         try:
-            tab.set_bridges(self._get_map_bridges())
+            pairs = self._get_map_bridges()
         except Exception as exc:
             print(f"[MAP] bridges push failed: {exc}")
+            return
+        map_fanout.push(self, "set_bridges", pairs)
 
     def _push_staging_to_map(self):
         """Resolve the friendly/hostile staging name lists to system ids and push
@@ -9552,7 +9531,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             jr = self.config.get("jump_range", {})
             fr = mo.resolve_staging(jr.get("friendly_staging_systems", []))
             ho = mo.resolve_staging(jr.get("hostile_staging_systems", []))
-            tab.set_staging(friendly_ids=set(fr), hostile_ids=set(ho))
+            map_fanout.push(self, "set_staging", friendly_ids=set(fr),
+                            hostile_ids=set(ho))
         except Exception as exc:
             print(f"[MAP] staging push failed: {exc}")
 
@@ -9772,11 +9752,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         filters = getattr(self, "_infra_filters", None) or {}
         if not filters.get("enabled"):
-            self._post_ui(tab.set_infrastructure, None)
+            self._post_ui(map_fanout.push, self, "set_infrastructure", None)
             return
         store, _ = self._ensure_infra()
         if store is None:
-            self._post_ui(tab.set_infrastructure, None)
+            self._post_ui(map_fanout.push, self, "set_infrastructure", None)
             return
         try:
             import infra_overlay
@@ -9794,7 +9774,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except Exception as exc:
             print(f"[INFRA] badge compute failed: {exc}")
             return
-        self._post_ui(tab.set_infrastructure, badges)
+        self._post_ui(map_fanout.push, self, "set_infrastructure", badges)
 
     def _infra_get_system_structures(self, system_id):
         """Map right-click callback (organized "Structures (N)" submenu): the
@@ -26683,7 +26663,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 refit_block=cfg.get("refit_command"),
                 form_block=cfg.get("form_command") or {},
                 help_keyword=help_command.normalize_config(
-                    cfg.get("help_command"))["keyword"])
+                    cfg.get("help_command"))["keyword"],
+                fcmap_block=cfg.get("fcmap_command") or {})
             toasts = getattr(self, "_help_toasts", None)
             if toasts is None:
                 toasts = self._help_toasts = {}
@@ -26708,6 +26689,188 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             toast.show(rect)
         except Exception:
             log.exception("[help] toast failed for %s", key)
+
+    # -- Fleet-chat fcmap command (default ON) --------------------------------
+    # The engine is fcmap_command.py (pure: gate, matcher, popup policy), the
+    # window map_popup.MapPopup and the map a compact map_tab.MapTab. fc_gui
+    # owns three seams: the chat hook (chat poll thread), the one-shot locate
+    # worker, and the Tk-thread popup. Plan:
+    # docs/superpowers/plans/2026-12-03-fcmap-command.md (Task 4).
+
+    def _fcmap_observe(self, msg):
+        """Chat-tail hook: is ONE fleet message the ``fcmap`` command?
+
+        Rides the any-character tail beside _help_observe (registered in
+        _build_range_monitor). Chat poll thread: no widget, no ESI. The
+        location lookup may be an ESI call, so it runs on a one-shot daemon
+        (_fcmap_locate) and a slow call never stalls the other chat hooks.
+
+        Gates, cheapest first, in the help order: fcmap_command.is_enabled ->
+        the whole-line match -> native Windows only (under Wine a click on the
+        no-activate popup bounces the focus to FCTool through WM_TAKE_FOCUS;
+        warned once) -> the shared stale-log window (warned once) -> the sender
+        owns a live client -> that client is not minimized (warned once per
+        character) -> the per-sender cooldown, consulted LAST so a refused line
+        never burns it. Never raises into the poll loop."""
+        try:
+            block = self.config.get("fcmap_command")
+            if not fcmap_command.is_enabled(block):
+                return
+            keyword = fcmap_command.normalize_config(block)["keyword"]
+            if not fcmap_command.matches(getattr(msg, "message", "") or "",
+                                         keyword):
+                return
+            if wine_detect.is_wine():
+                if not getattr(self, "_fcmap_wine_warned", False):
+                    self._fcmap_wine_warned = True
+                    log.warning("[fcmap] the map popup is native-Windows "
+                                "only for now - ignored under Wine")
+                return
+            ts = getattr(msg, "timestamp", None)
+            if not form_command.is_fresh(ts):
+                age = form_command.message_age_s(ts)
+                if not getattr(self, "_fcmap_stale_warned", False):
+                    self._fcmap_stale_warned = True     # once per session
+                    log.warning("[fcmap] %s", form_command.stale_note(age))
+                return
+            sender = (getattr(msg, "sender", "") or "").strip()
+            key = range_check.own_key(sender)
+            clients = {c.key: c for c in self._range_check_clients(key) if c.key}
+            client = clients.get(key)
+            if client is None:
+                return          # not one of the owner's characters: no-op
+            if client.is_iconic:
+                warned = getattr(self, "_fcmap_no_client", None)
+                if warned is None:
+                    warned = self._fcmap_no_client = set()
+                if key not in warned:
+                    warned.add(key)
+                    log.warning("[fcmap] no on-screen EVE client for %s - "
+                                "map popup skipped", key)
+                return
+            cooldown = getattr(self, "_fcmap_cooldown", None)
+            if cooldown is None:
+                cooldown = self._fcmap_cooldown = refit_command.Cooldown(
+                    fcmap_command.COOLDOWN_SECONDS)
+            if not cooldown.consider(key):
+                return
+            threading.Thread(target=self._fcmap_locate,
+                             args=(key, sender, tuple(client.rect)),
+                             daemon=True, name="fcmap-locate").start()
+        except Exception:
+            log.exception("[fcmap] chat hook failed")
+
+    def _fcmap_locate(self, key, sender, rect):
+        """One-shot daemon behind _fcmap_observe (never the chat or the Tk
+        thread). The character's system from the poller's state
+        (_range_check_target: no ESI), else ONE get_location on that
+        character's own account; its region from the bundled table; the shared
+        map model loaded HERE (the Map tab's own when it already has one), so
+        the popup's first show never parses the map files on the Tk thread. A
+        region with no system on the K-space map (J-space, Pochven, ...) is
+        posted as None. Marshals _fcmap_show; never raises."""
+        try:
+            sid = self._range_check_target(key)
+            if not sid:
+                sid = None
+                for acct in list(getattr(self, "esi_accounts", None) or ()):
+                    if range_check.own_key(
+                            getattr(acct, "character_name", "")) != key:
+                        continue
+                    loc = acct.get_location() or {}
+                    try:
+                        sid = int(loc.get("solar_system_id") or 0) or None
+                    except (TypeError, ValueError, AttributeError):
+                        sid = None
+                    break
+            import map_data
+            model = getattr(self, "_map_model_shared", None)
+            if model is None:
+                tab = getattr(self, "map_tab", None)
+                model = getattr(getattr(tab, "state", None), "model", None)
+                if model is None:
+                    model = map_data.load_map_model()
+                self._map_model_shared = model
+            region = system_coords.get_region_id(sid) if sid else None
+            if region is not None and map_data.region_bbox(model,
+                                                           region) is None:
+                region = None
+            self._post_ui(self._fcmap_show, key, sender, rect, region, sid)
+        except Exception:
+            log.exception("[fcmap] locate failed for %s", key)
+
+    def _fcmap_show(self, key, sender, rect, region_id, system_id):
+        """Tk thread: the ONE fcmap popup (owner decision D1). None open ->
+        open one over ``rect``; the SAME character again -> close it (toggle);
+        another character -> move it over that client and re-frame. The
+        status line says why a popup shows no region. ``on_closed`` can fire
+        synchronously inside show() (a degenerate rect) and inside
+        root.destroy(), so it only clears the slot it still owns; liveness is
+        ``is_open``, never ``is not None``. Never grabs, never raises."""
+        try:
+            import map_popup
+            popup = getattr(self, "_fcmap_popup", None)
+            if popup is not None and not popup.is_open:
+                popup = self._fcmap_popup = None   # closed from outside
+            anchors = getattr(getattr(self, "_map_model_shared", None),
+                              "region_anchors", None) or {}
+            anchor = anchors.get(region_id) if region_id else None
+            title = fcmap_command.popup_title(anchor[0] if anchor else None,
+                                              sender)
+            action = fcmap_command.popup_action(
+                popup.owner_key if popup is not None else None, key)
+            if action == "close":
+                popup.close()
+                if getattr(self, "_fcmap_popup", None) is popup:
+                    self._fcmap_popup = None
+                return
+            if action == "move":
+                popup.owner_key = key
+                if popup.map is not None:      # the ring follows the typist
+                    popup.map.set_own_location(system_id)
+                popup.retarget(rect, region_id, system_id, title)
+            else:
+                idle = fcmap_command.normalize_config(
+                    self.config.get("fcmap_command"))["idle_close_s"]
+
+                def _on_closed():
+                    if getattr(self, "_fcmap_popup", None) is popup:
+                        self._fcmap_popup = None
+
+                popup = map_popup.MapPopup(
+                    self.root, make_map=self._fcmap_make_map,
+                    idle_close_s=idle, on_closed=_on_closed)
+                popup.owner_key = key
+                self._fcmap_popup = popup
+                popup.show(rect, region_id, system_id, title)
+            if popup.is_open and popup.map is not None:
+                popup.map.set_status(
+                    fcmap_command.popup_status(system_id, region_id))
+        except Exception:
+            log.exception("[fcmap] popup failed for %s", key)
+
+    def _fcmap_make_map(self, parent):
+        """MapPopup's ``make_map``: a compact MapTab sharing the Map tab's
+        model, callbacks, theme and infra type index. Its cfg is a DEEP copy
+        without the camera, Chars / Sov off and no ESI kill-heat (D5), and
+        ``save_cfg=None``: the popup never writes config['map']. No
+        characters_fetch (turning Chars off from the popup would join that
+        loop on the Tk thread). The current overlay state is replayed into it
+        once; later pushes reach it through map_fanout."""
+        import map_tab as _map_tab_mod
+        main = getattr(self, "map_tab", None)
+        model = getattr(self, "_map_model_shared", None)
+        view = _map_tab_mod.MapTab(
+            parent, model_loader=lambda: model,
+            cfg=fcmap_command.popup_map_cfg(self.config.get("map")),
+            save_cfg=None,
+            callbacks=dict(getattr(main, "callbacks", None) or {}),
+            theme=dict(getattr(main, "theme", None) or {}),
+            infra_type_index=list(
+                getattr(main, "_infra_type_index", None) or ()),
+            compact=True, margin=128, topmost_tooltips=True)
+        map_fanout.replay(self, view)
+        return view
 
     def _refit_command_doctrine(self):
         """THE doctrine a fleet-chat refit command acts on.
@@ -27144,6 +27307,53 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return False
         self._help_command_config()["enabled"] = bool(var.get())
         return True
+
+    def _fcmap_command_config(self) -> dict:
+        """The live ``config['fcmap_command']`` block, created lazily and
+        seeded from ``fcmap_command.DEFAULTS`` (mirrors _help_command_config)."""
+        block = self.config.setdefault(
+            "fcmap_command", fcmap_command.normalize_config(None))
+        if not isinstance(block, dict):
+            block = fcmap_command.normalize_config(None)
+            self.config["fcmap_command"] = block
+        return block
+
+    def _on_fcmap_toggle(self):
+        """Persist the master gate immediately; only ``enabled`` is written
+        (mirrors _on_help_command_toggle)."""
+        self._fcmap_command_config()["enabled"] = bool(
+            self._fcmap_enabled_var.get())
+        self._save_config()
+        settings_fleet_cmdline.refresh_pills(self)
+
+    def _collect_fcmap_settings(self) -> bool:
+        """Fold the tick, the keyword and the idle seconds into config WITHOUT
+        saving, all three through fcmap_command.normalize_config (a BLANK
+        keyword stays blank: the second off switch). The idle field is
+        rewritten to the value that will be used. False when the Settings tab
+        was never built. Refreshes the pills (a blank keyword reads off)."""
+        names = ("_fcmap_enabled_var", "_fcmap_keyword_var", "_fcmap_idle_var")
+        enabled, keyword, idle = (getattr(self, n, None) for n in names)
+        if enabled is None or keyword is None or idle is None:
+            return False
+        norm = fcmap_command.normalize_config({
+            "enabled": bool(enabled.get()), "keyword": keyword.get(),
+            "idle_close_s": idle.get()})
+        self._fcmap_command_config().update(norm)
+        shown = str(norm["idle_close_s"])
+        if idle.get() != shown:
+            idle.set(shown)
+        settings_fleet_cmdline.refresh_pills(self)
+        return True
+
+    def _autosave_fcmap_settings(self, *_args):
+        """Persist the fcmap fields the moment one is left or Enter is pressed
+        (mirrors _autosave_range_check_keyword): write only on a change."""
+        block = self.config.get("fcmap_command")     # read only: never seeds
+        before = dict(block) if isinstance(block, dict) else None
+        if (self._collect_fcmap_settings()
+                and self._fcmap_command_config() != before):
+            self._save_config()
 
     def _overlay_start_poller(self):
         """Start the daemon poller if not already running."""
@@ -33802,6 +34012,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._collect_refit_command_settings()
         self._collect_form_command_settings()   # the form command's twin tick
         self._collect_help_command_settings()   # ...and the help command's
+        self._collect_fcmap_settings()          # fcmap: tick, keyword, idle s
         # One pill refresh after the last fold: Save Settings alone leaves
         # every " . off" suffix matching what it is about to write.
         settings_fleet_cmdline.refresh_pills(self)
@@ -34037,7 +34248,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         It carries the two commands that work from ANY of the owner's
         characters: the range check (_range_check_observe) and, since
-        2026-11-22, ``help FCT`` (_help_observe) -- each inert behind its own
+        2026-11-22, ``help FCT`` (_help_observe) and, since 2026-12-03, the
+        ``fcmap`` map popup (_fcmap_observe) -- each inert behind its own
         master gate, so neither depends on the other being switched on.
 
         This tail is the SAME fleet channel as ``chat_monitor``
@@ -34077,6 +34289,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._range_monitor.on_message(self._range_check_observe)
         self._range_monitor.on_message(self._help_observe)
+        self._range_monitor.on_message(self._fcmap_observe)   # 2026-12-03
 
     def _setup_modules(self, keep_zkill=False):
         # Fleet Management
@@ -41984,6 +42197,15 @@ $bmp.Dispose()
         # the map lost it (MAP-3). save_state(), never on_hidden(): on_hidden
         # also joins up to three worker threads (2 s each) for a process that
         # is about to end. Guarded like every close step: never block shutdown.
+        # The fcmap popup goes first: its close() is shutdown_nowait ->
+        # destroy -> dispose (never a join), then the reference is dropped.
+        try:
+            popup = getattr(self, "_fcmap_popup", None)
+            if popup is not None:
+                popup.close()
+            self._fcmap_popup = None
+        except Exception:
+            log.exception("[fcmap] popup close at shutdown failed")
         try:
             map_tab = getattr(self, "map_tab", None)
             if map_tab is not None:

@@ -11,6 +11,8 @@ Source stays pure ASCII.
 """
 from __future__ import annotations
 
+import copy
+
 import help_command
 
 #: House per-key defaulting, mirrored key-for-key in
@@ -71,3 +73,60 @@ def matches(text, keyword) -> bool:
     """Is ``text`` (one whole chat line) the fcmap command for ``keyword``?
     Same rules as ``help_command.matches``; a blank keyword matches nothing."""
     return help_command.matches(text, keyword)
+
+
+# -- popup policy (pure halves of fc_gui's _fcmap_show) ------------------------
+
+#: Separator in the popup's title bar ("Map . <Region> . <Char>", middle dot).
+TITLE_SEP = " " + chr(0xB7) + " "
+#: Status line when the character's system is known but not on the K-space
+#: map (J-space, Pochven, Zarzakh ...): the popup keeps the universe view.
+STATUS_NOT_ON_MAP = "location not on the map"
+#: Status line when no location could be read at all.
+STATUS_UNKNOWN = "location unknown"
+#: Map layers that fetch on their own (owner decision D5): off in the popup.
+#: Chars sweeps every account's ESI every 60 s; Sov is a lazy ESI pull.
+_POPUP_LAYERS_OFF = ("chars", "sov")
+
+
+def popup_map_cfg(map_cfg) -> dict:
+    """The popup MapTab's cfg: a DEEP copy of ``config['map']`` (the popup
+    never writes the owner's map settings) without ``camera`` (the popup
+    frames a region instead), with the self-fetching layers off and the ESI
+    kill-heat ambient loop disabled. Never raises; junk -> a minimal dict."""
+    out = {}
+    if isinstance(map_cfg, dict):
+        try:
+            out = copy.deepcopy(map_cfg)
+        except Exception:
+            out = {}
+    out.pop("camera", None)
+    layers = out.get("layers")
+    layers = dict(layers) if isinstance(layers, dict) else {}
+    for key in _POPUP_LAYERS_OFF:
+        layers[key] = False
+    out["layers"] = layers
+    out["kill_heat_esi"] = False
+    return out
+
+
+def popup_action(open_owner_key, key) -> str:
+    """Owner decision D1, one popup at a time: ``"open"`` when none is open,
+    ``"close"`` when the SAME character asks again (toggle), ``"move"`` when
+    another character asks (re-target over that client)."""
+    if open_owner_key is None:
+        return "open"
+    return "close" if open_owner_key == key else "move"
+
+
+def popup_title(region_name, char_name) -> str:
+    """Title-bar text ``Map . <Region> . <Char>``; empty parts are dropped."""
+    parts = ["Map"] + [str(p) for p in (region_name, char_name) if p]
+    return TITLE_SEP.join(parts)
+
+
+def popup_status(system_id, region_id) -> str:
+    """The popup's status line: blank when framed on a region, else why not."""
+    if region_id:
+        return ""
+    return STATUS_NOT_ON_MAP if system_id else STATUS_UNKNOWN
