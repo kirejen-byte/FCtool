@@ -17,9 +17,10 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 
+import log_dir_index
 from app_io import atomic_write_json
 from app_log import get_logger
 
@@ -389,6 +390,29 @@ def _session_sort_key(filepath: str) -> tuple:
     except OSError:
         mtime = 0.0
     return (0, mtime, filepath)
+
+
+def _stamp_age_s(name: str, now_utc: datetime) -> float | None:
+    """Seconds since the session stamp in a log's file NAME, or ``None``.
+
+    EVE stamps a log name with the session start in EVE time, which is UTC.
+    ``now_utc`` may be aware (converted to UTC) or naive (taken as UTC already).
+    ``None`` means the name carries no usable stamp (no stamp, or a
+    stamp-SHAPED string that is not a real date — the same rule as
+    :func:`_session_sort_key`); the caller must then fall back to whatever it
+    did without one, never treat the log as old. A stamp in the future (clock
+    skew) gives a negative age.
+    """
+    m = SESSION_STAMP_PATTERN.search(name)
+    if not m:
+        return None
+    try:
+        stamp = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    if now_utc.tzinfo is not None:
+        now_utc = now_utc.astimezone(timezone.utc).replace(tzinfo=None)
+    return (now_utc - stamp).total_seconds()
 
 
 def _header_listener(filepath: str) -> str | None:
@@ -824,13 +848,17 @@ class ChatMonitor:
     def _discover_files(self):
         """Find chat log files matching the channel and listener filters.
 
-        Skips the (potentially very expensive) directory glob when the logs
-        directory is unchanged since the last scan: a new EVE chat-log file bumps
-        the directory's mtime, whereas appends to already-tracked files do not, so
-        a stable mtime means there is no new file to discover. A long backstop
-        interval still forces an occasional full re-glob as a safety net. This
-        keeps the common idle poll off the GIL-heavy glob that otherwise stalls the
-        Tk main thread when the Chatlogs folder holds tens of thousands of files.
+        Skips the (potentially very expensive) directory enumeration when the
+        logs directory is unchanged since the last scan: a new EVE chat-log file
+        bumps the directory's mtime, whereas appends to already-tracked files do
+        not, so a stable mtime means there is no new file to discover. A long
+        backstop interval still forces an occasional full rescan as a safety net.
+        This keeps the common idle poll off the GIL-heavy walk that otherwise
+        stalls the Tk main thread when the Chatlogs folder holds tens of thousands
+        of files. A full scan reads the folder through the shared log_dir_index
+        snapshot (one scandir listing for every monitor, refreshed whenever the
+        directory mtime moves) and drops logs whose filename stamp is past
+        DISCOVERY_MAX_IDLE_S before stat'ing or opening them.
 
         One exception to the gate: when a previous scan could not OPEN a
         candidate's header, this runs a glob-free "retry only" pass over exactly
@@ -858,37 +886,76 @@ class ChatMonitor:
             self._last_dir_mtime = dir_mtime
             self._last_full_scan_monotonic = now_monotonic
 
+        channel_prefix = (self.channel_filter or "").lower()
         if retry_only:
-            all_files = sorted(self._header_retry)
+            # (path, None): no listing entry — the stat below supplies the
+            # attributes, exactly as before.
+            all_files = [(fp, None) for fp in sorted(self._header_retry)]
         else:
-            # If multiple channel filters are set, glob each one separately (much faster)
-            # Glob once and match channel prefixes case-INSENSITIVELY so a
-            # case-sensitive filesystem (Linux) behaves like Windows.
-            all_txt = glob.glob(os.path.join(self.logs_path, "*.txt"))
-            if self.channel_filters:
-                prefixes = tuple(p.lower() for p in self.channel_filters)
-                all_files = [
-                    fp for fp in all_txt
-                    if os.path.basename(fp).lower().startswith(prefixes)
-                ]
-            else:
-                all_files = all_txt
+            # One shared scandir listing of the folder (log_dir_index): the
+            # fleet, intel and range monitors poll the same directory, and each
+            # used to glob it, basename every path and stat every candidate on
+            # its own. Every entry carries its lowercased name, so the channel
+            # prefixes are matched case-INSENSITIVELY (a case-sensitive Linux
+            # filesystem behaves like Windows) with no per-file basename call.
+            # A missing / unreadable folder lists as ok=False: no candidates,
+            # as the glob gave.
+            snap = log_dir_index.snapshot(self.logs_path)
+            entries = snap.entries if snap.ok else ()
+            prefixes = (tuple(p.lower() for p in self.channel_filters)
+                        if self.channel_filters else None)
+            all_files = [
+                (e.path, e) for e in entries
+                if (prefixes is None or e.lname.startswith(prefixes))
+                and (not channel_prefix or e.lname.startswith(channel_prefix))
+            ]
 
         now_wall = time.time()
+        now_utc = datetime.fromtimestamp(now_wall, timezone.utc)
 
         # Pass 1: probe every NOT-yet-known candidate exactly once — ONE stat
         # (attributes/mtime/size/inode) and then its 4 KB header (for the
         # listener). Files already tracked or already in _ignored never reach
-        # this. The stat comes FIRST so a cloud-only placeholder is recognised
-        # and skipped before anything tries to open it.
+        # this. Two checks run BEFORE that stat, from the name and the listing
+        # alone: a cloud-only placeholder and a log whose session stamp is past
+        # DISCOVERY_MAX_IDLE_S are ignored without being stat'ed or opened.
         candidates: list[tuple] = []
-        for filepath in all_files:
+        for filepath, entry in all_files:
             if filepath in self._tracked_files or filepath in self._ignored:
                 continue
-            basename = os.path.basename(filepath)
-            if self.channel_filter:
-                if not basename.lower().startswith(self.channel_filter.lower()):
+            if entry is not None:
+                name = entry.name
+            else:
+                name = os.path.basename(filepath)
+                if (channel_prefix
+                        and not name.lower().startswith(channel_prefix)):
                     continue
+
+            # A cloud-only placeholder, recognised from the directory listing
+            # (see _CLOUD_PLACEHOLDER_ATTRS and the stat-based twin below):
+            # ignored without a stat or an open, its retry budget dropped.
+            if entry is not None and entry.attrs & _CLOUD_PLACEHOLDER_ATTRS:
+                self._header_retry.pop(filepath, None)
+                self._ignored.add(filepath)
+                continue
+
+            # A log whose FILENAME stamp is older than DISCOVERY_MAX_IDLE_S is
+            # dead history: EVE starts a new chat log for every session and the
+            # daily downtime ends every session, so a log stamped more than 7
+            # days ago can never receive another line. The stamp is
+            # authoritative over mtime here, as it is for the pin: AV scanners
+            # and cloud-sync agents touch logs EVE stopped writing years ago,
+            # and on the owner's OneDrive folder that made thousands of old
+            # Fleet logs pay a stat + a 4 KB header read at every startup. It
+            # is ignored with no stat and no open, so it can neither be tracked
+            # nor take a pin. A name with NO usable stamp (None) is not "old":
+            # it keeps the stat/header path below. A retry budget is dropped
+            # for the same reason as a placeholder's.
+            age = _stamp_age_s(name, now_utc)
+            if age is not None and age > DISCOVERY_MAX_IDLE_S:
+                self._header_retry.pop(filepath, None)
+                self._ignored.add(filepath)
+                continue
 
             try:
                 st = os.stat(filepath)
@@ -908,6 +975,9 @@ class ChatMonitor:
             # time. It cannot be a log EVE is writing, so ignore it outright —
             # and drop any retry budget it accumulated before this stat, or the
             # glob-free retry pass would keep it alive for the process's life.
+            # The listing check above catches it first on a full scan; this
+            # one covers the retry-only pass (no listing) and a file the sync
+            # engine dehydrated after the listing was taken.
             if st_attrs & _CLOUD_PLACEHOLDER_ATTRS:
                 self._header_retry.pop(filepath, None)
                 self._ignored.add(filepath)
