@@ -17074,8 +17074,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         A HIT is cached for the session. A MISS is remembered with its time
         (``self._motd_channel_id_misses``) and read again only after
-        ``_MOTD_CHANNEL_MISS_RETRY_S`` (each read globs the Chatlogs folder on a
-        worker); "Rescan channels" drops every miss."""
+        ``_MOTD_CHANNEL_MISS_RETRY_S`` (each read, on a worker, reads the
+        shared Chatlogs listing); "Rescan channels" drops every miss."""
         name = (channel_name or "").strip()
         if not name:
             return None

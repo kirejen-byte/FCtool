@@ -98,14 +98,19 @@ DEDUPE_TTL_SECONDS = 60.0
 # tracked and never pinned, newest of its group or not: EVE starts a new log
 # for every session and the daily downtime ends every session, so nothing can
 # append to it again. The age is measured against the local clock, less an
-# OFFSET: the age of the newest stamp of the discovery pass, when that lies
-# between 0 and STAMP_CLOCK_DISTRUST_MAX_S (37 d), else 0. So a clock up to
-# 37 d ahead of EVE time never drops a live log, a folder idle for a week keeps
-# dropping everything older than its newest stamp by more than the cutoff,
-# and the offset never drops MORE than the plain cutoff (it is never
-# negative; a junk future stamp leaves it 0). Within that cutoff, files idle
-# (by mtime) past
-# DISCOVERY_MAX_IDLE_S are not tracked unless they are their group's newest.
+# OFFSET (_stamp_clock_offset_s) derived from N, the age of the newest stamp
+# the monitor knows (this pass's candidates and its tracked logs): every log
+# EVE can still write is stamped within one session span of that newest
+# stamp, so the effective cutoff is max(STAMP_CUTOFF_S, N + MAX_SESSION_SPAN_S)
+# while 0 < N <= STAMP_CLOCK_DISTRUST_MAX_S (37 d), else the plain cutoff. So
+# a clock up to 37 d ahead of EVE time never drops a live log, a folder idle
+# for a week keeps dropping everything stamped more than a session span before
+# its newest log, and the offset never drops MORE than the plain cutoff (it is
+# never negative). A stamp more than one session span in the FUTURE is junk
+# and never counts as the newest (so one `Fleet_20991231_...` file cannot
+# switch the tolerance off); a nearer future stamp gives N <= 0, offset 0.
+# Within that cutoff, files idle (by mtime) past DISCOVERY_MAX_IDLE_S are not
+# tracked unless they are their group's newest.
 # A file the filters reject is remembered in ChatMonitor._ignored so a rescan
 # never re-reads its header.
 ACTIVE_WINDOW_S = 600.0
@@ -118,9 +123,9 @@ MAX_SESSION_SPAN_S = 26 * 3600
 # DISCOVERY_MAX_IDLE_S below a session's length can never drop a log EVE is
 # still writing.
 STAMP_CUTOFF_S = max(DISCOVERY_MAX_IDLE_S, MAX_SESSION_SPAN_S)
-# The largest stamp-cutoff OFFSET (_stamp_clock_offset_s): a discovery pass's
-# newest filename stamp up to this old is taken as "now" for the cutoff (the
-# local clock may run ahead of EVE time). Older than this, the folder simply
+# The bound on N for the stamp-cutoff OFFSET (_stamp_clock_offset_s): a newest
+# filename stamp up to this old may mean the local clock runs ahead of EVE
+# time, so the cutoff is measured from it. Older than this, the folder simply
 # holds nothing recent, and the plain cutoff applies.
 STAMP_CLOCK_DISTRUST_MAX_S = STAMP_CUTOFF_S + 30 * 86400
 # Interval between state-file writes. The 37 KB sidecar used to be rewritten
@@ -465,18 +470,25 @@ def _stamp_age_s(name: str, now_utc: datetime) -> float | None:
 
 
 def _stamp_clock_offset_s(newest_age: float | None) -> float:
-    """The stamp-cutoff offset of a discovery pass: the age of its NEWEST
-    filename stamp when that is in ``(0, STAMP_CLOCK_DISTRUST_MAX_S]``, else 0.
+    """The stamp-cutoff offset of a discovery pass, from N = ``newest_age``
+    (the age of the newest filename stamp the monitor knows).
 
-    A log is dropped when ``age - offset > STAMP_CUTOFF_S``. A local clock
-    running ahead of EVE time ages every stamp by the same amount, so measuring
-    from the newest stamp cancels it (up to the 37 d bound). Never negative, so
-    it never drops more than the plain cutoff: a junk FUTURE stamp (negative
-    age), no stamp at all (``None``) and a newest stamp past the bound (a
-    folder of dead logs, e.g. one 2014 log an AV scanner touched) all give 0.
+    A log is dropped when ``age - offset > STAMP_CUTOFF_S``; the offset is
+    ``max(0, N + MAX_SESSION_SPAN_S - STAMP_CUTOFF_S)`` when N is in
+    ``(0, STAMP_CLOCK_DISTRUST_MAX_S]``, else 0 - i.e. the effective cutoff is
+    ``max(STAMP_CUTOFF_S, N + MAX_SESSION_SPAN_S)``. Rationale: every log EVE
+    can still write is stamped within one session span of the newest stamp
+    (one downtime a day ends every session). A local clock running ahead of
+    EVE time ages every stamp by the same amount, so measuring from the newest
+    stamp cancels it (up to the 37 d bound), while a CORRECT clock keeps the
+    plain cutoff unless the newest stamp is itself near it - so an old log an
+    AV scanner touched stays dropped. Never negative, so it never drops more
+    than the plain cutoff: a future stamp (N <= 0), no stamp at all
+    (``None``) and a newest stamp past the bound (a folder of dead logs, e.g.
+    one 2014 log an AV scanner touched) all give 0.
     """
     if newest_age is not None and 0 < newest_age <= STAMP_CLOCK_DISTRUST_MAX_S:
-        return newest_age
+        return max(0.0, newest_age + MAX_SESSION_SPAN_S - STAMP_CUTOFF_S)
     return 0.0
 
 
@@ -654,10 +666,9 @@ class ChatMonitor:
         # A "racy" mtime (log_dir_index.is_racy) is never recorded here.
         self._last_dir_mtime: float | None = None
         self._last_full_scan_monotonic: float = 0.0
-        # The "clock not trusted, cutoff measured from the newest stamp" INFO
-        # line is logged
-        # once per monitor (see _discover_files).
-        self._stamp_cutoff_skip_logged: bool = False
+        # The "newest stamp past the cutoff, cutoff measured from it" INFO
+        # line is logged once per monitor (see _discover_files).
+        self._stamp_offset_logged: bool = False
         # Paths that matched the prefix glob but were REJECTED at discovery: a
         # different listener, or idle past DISCOVERY_MAX_IDLE_S with a newer
         # sibling holding their group. A rescan skips these without opening
@@ -933,12 +944,12 @@ class ChatMonitor:
         stalls the Tk main thread when the Chatlogs folder holds tens of thousands
         of files. A full scan reads the folder through the shared log_dir_index
         snapshot (one scandir listing for every monitor, refreshed whenever the
-        directory mtime moves) and drops logs whose filename stamp is more than
-        STAMP_CUTOFF_S older than the pass's newest stamp before stat'ing or
-        opening them - the cutoff is measured from that newest stamp (an
-        offset, :func:`_stamp_clock_offset_s`) when it is at most
-        STAMP_CLOCK_DISTRUST_MAX_S (37 d) old, so a local clock running ahead
-        of EVE time cannot drop a live log, else from the local clock.
+        directory mtime moves) and drops old-stamped logs before stat'ing or
+        opening them: a stamp older than max(STAMP_CUTOFF_S, N +
+        MAX_SESSION_SPAN_S), N being the age of the newest stamp the monitor
+        knows (an offset, :func:`_stamp_clock_offset_s`) while N is at most
+        STAMP_CLOCK_DISTRUST_MAX_S (37 d), so a local clock running ahead of
+        EVE time cannot drop a live log; else STAMP_CUTOFF_S.
 
         One exception to the gate: when a previous scan could not OPEN a
         candidate's header, this runs a glob-free "retry only" pass over exactly
@@ -990,7 +1001,8 @@ class ChatMonitor:
             # as the glob gave. consumer=self: while the directory mtime is
             # racy, the monitors share each enumeration, but this monitor is
             # never handed the same racy listing twice - so a log created in
-            # the racy tick is found on its next poll (log_dir_index doc).
+            # the racy tick is not lost; it may surface one poll later
+            # (log_dir_index doc).
             snap = log_dir_index.snapshot(self.logs_path, consumer=self)
             entries = snap.entries if snap.ok else ()
             prefixes = (tuple(p.lower() for p in self.channel_filters)
@@ -1012,7 +1024,20 @@ class ChatMonitor:
         # reach this. A cloud-only placeholder is ignored here; every other
         # candidate gets its filename-stamp age for the cutoff below.
         unknown: list[tuple] = []
+        # N for the cutoff offset: the newest stamp the monitor knows. Seeded
+        # from the TRACKED logs (pin_rank caches (1, stamp, path) for every
+        # stamped one - no I/O), so a running monitor whose live logs are
+        # already tracked cannot derive a large offset from an old newcomer
+        # (e.g. a 20 d log OneDrive syncs in with a fresh mtime). A stamp more
+        # than one session span in the FUTURE is junk and never the newest.
         newest_age = None
+        for log_file in self._tracked_files.values():
+            rank = log_file.pin_rank
+            if rank and rank[0] == 1:
+                age = (now_utc - rank[1]).total_seconds()
+                if (age >= -MAX_SESSION_SPAN_S
+                        and (newest_age is None or age < newest_age)):
+                    newest_age = age
         for filepath, entry in all_files:
             if filepath in self._tracked_files or filepath in self._ignored:
                 continue
@@ -1033,7 +1058,8 @@ class ChatMonitor:
                 continue
 
             age = _stamp_age_s(name, now_utc)
-            if age is not None and (newest_age is None or age < newest_age):
+            if (age is not None and age >= -MAX_SESSION_SPAN_S
+                    and (newest_age is None or age < newest_age)):
                 newest_age = age
             unknown.append((filepath, age))
 
@@ -1051,22 +1077,26 @@ class ChatMonitor:
         # placeholder's.
         # The ages above trust the local clock, and a clock running ahead of
         # EVE time ages every stamp alike - the plain cutoff would then drop
-        # every live log. So the cutoff is measured from the pass's NEWEST
-        # stamp: a log is dropped when age - offset > STAMP_CUTOFF_S, the
-        # offset being that newest age (_stamp_clock_offset_s). It is never
-        # negative, so it never drops more than the plain cutoff, and a
-        # folder idle for a week still drops everything more than the cutoff
-        # older than its newest log (it used to SKIP the cutoff then, and
-        # stat + open every old log at every startup). Bounded by
+        # every live log. But every log EVE can still write is stamped within
+        # one session span of the NEWEST stamp, so a log is dropped when its
+        # stamp is older than max(STAMP_CUTOFF_S, N + MAX_SESSION_SPAN_S),
+        # N being newest_age: age - offset > STAMP_CUTOFF_S with the offset
+        # from _stamp_clock_offset_s. It is never negative, so it never drops
+        # more than the plain cutoff; with a correct clock and a recent N it
+        # is 0, so an old log with an AV-touched mtime stays dropped; and a
+        # folder idle for a week still drops everything stamped more than a
+        # session span before its newest log (it used to SKIP the cutoff
+        # then, and stat + open every old log at every startup). Bounded by
         # STAMP_CLOCK_DISTRUST_MAX_S: a newest stamp older than that is not a
         # believable clock error but a folder of dead logs - e.g. one 2014
         # log an AV scanner just touched, which must stay untracked and
         # unpinned - so the offset is 0. Logged once per monitor when the
-        # newest stamp is itself past the plain cutoff.
+        # newest stamp is itself past the plain cutoff (up to the 37 d bound).
         stamp_offset = _stamp_clock_offset_s(newest_age)
-        if (stamp_offset > STAMP_CUTOFF_S
-                and not self._stamp_cutoff_skip_logged):
-            self._stamp_cutoff_skip_logged = True
+        if (newest_age is not None
+                and STAMP_CUTOFF_S < newest_age <= STAMP_CLOCK_DISTRUST_MAX_S
+                and not self._stamp_offset_logged):
+            self._stamp_offset_logged = True
             log.info(
                 "chat discovery (%s): the newest log stamp is %.1f days old, "
                 "past the %.1f-day cutoff - not trusting the clock, so the "
