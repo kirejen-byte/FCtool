@@ -61,7 +61,14 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # Pillow is here only to DECODE screenshots (image_source.py). Its AVIF
+    # codec (~8 MB), colour management, font rendering, ImageMath and the
+    # ImageTk glue are unused; Image.open() imports format plugins inside
+    # try/except, so leaving them out only drops those formats.
+    excludes=['PIL._avif', 'PIL.AvifImagePlugin', 'PIL._imagingcms',
+              'PIL.ImageCms', 'PIL._imagingft', 'PIL.ImageFont',
+              'PIL._imagingmath', 'PIL.ImageMath', 'PIL._imagingtk',
+              'PIL.ImageTk'],
     noarchive=False,
     optimize=0,
 )

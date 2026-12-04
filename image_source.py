@@ -83,7 +83,7 @@ def clipboard_image():
 
 
 def photo_for(rgb, max_w: int, max_h: int):
-    """``(ImageTk.PhotoImage, scale)``: ``rgb`` shrunk to fit ``max_w x max_h``
+    """``(tk.PhotoImage, scale)``: ``rgb`` shrunk to fit ``max_w x max_h``
     for display (never enlarged). ``scale`` maps display -> image pixels."""
     import tkinter as tk
     Image = _pil()

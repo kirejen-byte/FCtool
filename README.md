@@ -142,7 +142,7 @@ Overviews longer than the window take several captures: scroll and capture again
 
 **Scout → FC.** **Save table…** writes the table as CSV, TSV or the Discord text block. On the FC's side, **Import table…** (or pasting the text) reads any of those — or simple `Name - Ship` lines — and merges them into the FC's own table. Standings are **not** taken from the scout's file: the FC's own ESI check decides who is blue.
 
-**What it does and does not do.** Each capture is one screenshot of the box you chose, taken only when you press Capture or the hotkey; nothing watches the screen in the background, no input of any kind is sent to an EVE client, and the pixels and the table stay on your machine (the only network calls are the optional ESI name lookups). This is the one FCTool feature that reads what an EVE client shows on screen, so the *Compliance* notes above, which cover previews, do not describe it.
+**What it does and does not do.** Each capture is one screenshot of the box you chose, taken only when you press Capture or the hotkey; nothing watches the screen in the background, no input of any kind is sent to an EVE client, and the pixels and the table stay on your machine (the only network calls are the optional ESI name lookups). It is a manual tool, like copy-pasting local or d-scan: you decide when a screenshot is taken (or hand it a screenshot you already have), and FCTool reads that one picture. It never reads the screen on its own, on a timer, or in the background.
 
 ## Download & run (end users)
 

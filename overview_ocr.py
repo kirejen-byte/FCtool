@@ -198,6 +198,12 @@ class OcrEngine:
                 + ", ".join(MODEL_FILES) + ").")
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
+        # No memory arena: the arena keeps the largest buffers it ever saw, so
+        # one big capture left ~200-450 MB resident for the rest of the
+        # session (measured). Without it a typical capture retains ~25 MB, at
+        # ~10-15% more time per read (~0.2 s -> ~0.23 s). That is a good trade
+        # on a PC that is also running EVE clients.
+        opts.enable_cpu_mem_arena = False
         # One scan is a burst of small inferences on the user's gaming PC: two
         # threads keep it well under a second without competing with the client.
         opts.intra_op_num_threads = 2
