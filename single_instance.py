@@ -257,9 +257,14 @@ def settle(stand_in=None, *, rounds=SETTLE_ROUNDS) -> bool:
     then reports ``booted`` itself (a healthy update stays) or dies (the watcher rolls the
     broken build back). At most ``rounds`` claims.
 
-    Accepted, deliberately (review N3): when the user closes the winner before it reported
-    ``booted``, this start comes up in its place - rare, and one FCTool too many beats a
-    broken update kept or a healthy one rolled back. Accepted (review N5): the worst case
+    Accepted, deliberately (review N3): while the marker still says ``launched``, a refused
+    start waiting here comes up when the user closes the FCTool that holds the lock, so
+    FCTool reappears after a close. There are never two at once: it boots only once it holds
+    the lock. That start is either the update's child (the winner was closed before it
+    reported ``booted``) or an ordinary start that cannot be told from one, because a fresh
+    ``launched`` marker has no live watcher (a failed ``mark_booted``, or a winner of another
+    version). It is rare, and accepted over keeping a broken update or rolling back a
+    healthy one. Accepted (review N5): the worst case
     is ``rounds`` x (the claim's waits + the verdict wait), a few minutes of an invisible
     process that ends on its own."""
     for _ in range(max(1, int(rounds))):
