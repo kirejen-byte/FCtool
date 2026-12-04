@@ -104,3 +104,6 @@ tools/probe_*
 *_dump_sample.txt
 # Hygiene (OPTIMIZATION_REVIEW.md F5): dev/spike artifacts, never ship
 diag_python.bat
+# Intel capture episodes (intel_episodes.py): the owner's REAL hostile lists.
+intel_episodes.json
+chat_monitor_state_cmd.json

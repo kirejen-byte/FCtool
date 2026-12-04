@@ -774,6 +774,14 @@ def parse_shared_table(text: str, ships: ShipIndex) -> ParsedScan:
              if ln.strip() and ln.strip() != "```"]
     if not lines:
         return ParsedScan((), (), "empty")
+    # 0. A Markdown table (the Intel tab's .md export): keep only the table
+    # rows, drop the |---| rule, and read it as TSV below.
+    table = [ln.strip() for ln in lines if ln.strip().startswith("|")]
+    if len(table) >= 2:
+        cells = [[c.strip() for c in ln.strip("|").split("|")] for ln in table]
+        cells = [r for r in cells
+                 if not all(re.fullmatch(r":?-{2,}:?", c) for c in r if c)]
+        lines = ["\t".join(r) for r in cells]
     rows: list[ScanRow] = []
     ignored: list[str] = []
 

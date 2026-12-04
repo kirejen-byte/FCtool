@@ -6824,7 +6824,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._zkill_block_marks: "collections.deque[str]" = collections.deque()
         self._zkill_block_seq = 0
 
-        # ── Overview Scan launcher (overview_scan_wiring.py) ─────────────
+        # ── Overview Scan: capture list + launcher (intel_flow_wiring.py) ──
         self._build_overview_scan_row(body)
 
         # ── Cyno Check drawer (collapsible) ───────────────────────────────
@@ -38293,22 +38293,9 @@ $bmp.Dispose()
     # ── Overview Scan launcher ─────────────────────────────────────────────
 
     def _build_overview_scan_row(self, tab):
-        """One header-height row on the Intel tab: opens the Overview Scan
-        window (overview_scan_ui.py) or captures straight away."""
-        frame = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
-                         highlightbackground=BORDER_COLOR, highlightthickness=1)
-        frame.pack(fill=tk.X, padx=10, pady=(0, 5))
-        row = tk.Frame(frame, bg=BG_PANEL)
-        row.pack(fill=tk.X, padx=10, pady=4)
-        tk.Label(row, text="■ Overview Scan", font=("Consolas", 10, "bold"),
-                 fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
-        tk.Label(row, text="  screenshot the overview → hostile table + "
-                           "EWAR targets for fleet chat",
-                 font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL).pack(side=tk.LEFT)
-        ttk.Button(row, text="Capture", style="Dark.TButton",
-                   command=self._ovscan_capture).pack(side=tk.RIGHT)
-        ttk.Button(row, text="Open…", style="Dark.TButton",
-                   command=self._ovscan_open).pack(side=tk.RIGHT, padx=(0, 6))
+        """The Intel tab's Overview Scan block: the "Intel" capture list
+        (intel_flow_wiring) with the Scan window and New capture buttons."""
+        self._intelflow_build_panel(tab)
 
     # ── Cyno Check drawer ──────────────────────────────────────────────────
 

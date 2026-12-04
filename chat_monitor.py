@@ -366,6 +366,20 @@ class ChatLogFile:
 SESSION_STAMP_PATTERN = re.compile(r"_(\d{8})_(\d{6})")
 
 
+def _recent_sessions(paths, max_age_s: float, now: float | None = None) -> list:
+    """``paths`` minus logs whose filename session stamp is older than
+    ``max_age_s`` (local time, as EVE names them). No stat, no open: a pure
+    filename test. Unstamped names are kept."""
+    cutoff = datetime.fromtimestamp((time.time() if now is None else now) - max_age_s)
+    floor = cutoff.strftime("%Y%m%d%H%M%S")
+    out = []
+    for fp in paths:
+        m = SESSION_STAMP_PATTERN.search(os.path.basename(fp))
+        if m is None or (m.group(1) + m.group(2)) >= floor:
+            out.append(fp)
+    return out
+
+
 def _session_sort_key(filepath: str) -> tuple:
     """Ordering key for "which of these logs is the current session".
 
@@ -532,8 +546,18 @@ class ChatMonitor:
                  channel_filters: list[str] | None = None,
                  state_path: str | None = None,
                  dedupe_ttl: float = DEDUPE_TTL_SECONDS,
-                 pin_max_idle_s: float | None = None):
+                 pin_max_idle_s: float | None = None,
+                 max_session_age_s: float | None = None):
         self.logs_path = logs_path
+        # Only for a tail with NO channel filter (the Intel-command tail, which
+        # watches every channel): skip, by FILENAME alone, every log whose
+        # session stamp (``Channel_YYYYMMDD_HHMMSS``) is older than this. A
+        # lived-in Chatlogs folder holds tens of thousands of logs, and the
+        # discovery pass below would otherwise stat AND open the header of each
+        # one once. A session that old cannot be a channel open now (EVE starts
+        # new logs every login). Files with no stamp fall through to the
+        # ordinary rules. ``None`` = no filename filter (every other monitor).
+        self.max_session_age_s = max_session_age_s
         self.poll_interval = poll_interval
         self.channel_filter = channel_filter
         self.channel_filters = channel_filters  # Multiple channel prefixes
@@ -873,6 +897,8 @@ class ChatMonitor:
                 ]
             else:
                 all_files = all_txt
+            if self.max_session_age_s is not None:
+                all_files = _recent_sessions(all_files, self.max_session_age_s)
 
         now_wall = time.time()
 

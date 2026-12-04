@@ -1,0 +1,901 @@
+"""Intel capture flow - the app's side: "Intel" chat command -> capture popup
+-> OCR episode in the Intel tab -> Assign window -> EVE-mails.
+
+``FCToolGUI`` inherits :class:`IntelFlowMixin` (through
+``overview_scan_wiring.OverviewScanMixin``, which calls the three lifecycle
+hooks ``_intelflow_init`` / ``_intelflow_start`` / ``_intelflow_shutdown``).
+This module never imports the main module.
+
+Flow
+----
+1. INPUT. One of the owner's characters types ``intel`` (whole line,
+   case-insensitive; ``config["overview_scan"]["intel_keyword"]``) in ANY
+   open chat channel: Local, Fleet, Corp, a private channel. A dedicated
+   chat tail (its own ``ChatMonitor`` over every channel, its own thread)
+   sees the line; the popup (``intel_capture_popup``) opens next to the
+   overview area. Pick area (once) / Capture (once per overview page) /
+   Done.
+2. PROCESSING. Done hands the screenshots to a worker: OCR each, merge the
+   pilots across captures (``overview_scan.ScanSession``), check the names
+   with ESI (hostile / blue / unknown, and the character ids the mail links
+   need). The result is an EPISODE in the Intel tab's capture list
+   (``intel_episodes``), newest first, kept across restarts.
+3. UTILIZATION. "Assign…" on an episode opens ``intel_assign_ui``: targets
+   by role / class / hull, the fleet from the latest fleet ESI pull with each
+   member's DOCTRINE fit deciding who carries which module, stacked EWAR and
+   tackle lists, and a red SEND that mails each list's assignments through
+   ESI (``evemail_send``).
+
+Compliance: nothing is read from the screen unless a person typed the
+command and pressed Capture. The popup's preview only displays the area.
+
+What it needs from its host (beyond ``overview_scan_wiring``'s list)
+---------------------------------------------------------------------
+``esi_accounts`` / ``esi_auth``  the SSO characters (own-character gate,
+                                 sender of the mails)
+``_range_check_clients(key)``    optional: live EVE client windows (the gate's
+                                 second source, and where to put the popup)
+``_last_specialized_args``       optional: the latest fleet poll's members
+``fittings``                     optional: ``FittingsStore`` (doctrine fits)
+``_active_fleet_doctrine()`` / ``_active_doctrine_obj()``  optional
+``_esi_login()``                 optional: the SSO login flow
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+
+import intel_assign as ia
+import intel_episodes as ie
+import overview_scan as ovs
+
+log = logging.getLogger(__name__)
+
+#: Seconds between two popups for the same character (a double-sent line).
+COOLDOWN_S = 3.0
+#: The chat tail reads only logs whose session began this recently (by
+#: filename): a channel open now was opened in this EVE session.
+CMD_SESSION_MAX_AGE_S = 2 * 86400
+CMD_POLL_S = 1.0
+_PIN_MAX_IDLE_S = 12 * 3600
+
+
+def _where(exc):
+    from overview_scan_wiring import _where as w
+    return w(exc)
+
+
+def hostiles_of(ep: ie.Episode) -> list[ia.Hostile]:
+    """The episode's hostile side as ``intel_assign.Hostile`` (blues out)."""
+    return [ia.Hostile(p.name, p.char_id, p.ship, p.ship_type_id, p.group)
+            for p in ep.hostiles() if p.name]
+
+
+def episode_pilots(session: ovs.ScanSession, ids: dict) -> list[ie.EpisodePilot]:
+    """The worker's merged session -> stored pilots (priority order)."""
+    folded = {k.casefold(): v for k, v in (ids or {}).items()}
+    out = []
+    for p in session.table(include_friendly=True):
+        out.append(ie.EpisodePilot(
+            name=p.display_name if p.name_truncated else p.name,
+            ship=p.ship.name, ship_type_id=p.ship.type_id, group=p.ship.group,
+            char_id=int(folded.get(p.name.casefold(), 0) or 0),
+            standing=p.standing, distance=p.distance, uncertain=p.uncertain,
+            previous_ships=list(p.previous_ships)))
+    return out
+
+
+class IntelFlowMixin:
+    """See the module docstring."""
+
+    # -- lifecycle ------------------------------------------------------------
+    def _intelflow_init(self):
+        from app_path import app_dir
+        self._intelflow_store = ie.EpisodeStore(os.path.join(app_dir(), ie.FILE_NAME))
+        self._intelflow_popup = None
+        self._intelflow_tree = None
+        self._intelflow_status_lbl = None
+        self._intelflow_assign = {}
+        self._intelflow_jobs = 0
+        self._intelcmd_stop = threading.Event()
+        self._intelcmd_thread = None
+        self._intelcmd_monitor = None
+        self._intelcmd_last = {}
+        self._intelcmd_stale_warned = False
+
+    def _intelflow_start(self):
+        """Once the UI exists (and the config is loaded: ``_intelflow_init``
+        runs before it is): re-apply the mail-scope opt-in and start the
+        all-channel chat tail."""
+        try:
+            if self._ovscan_cfg().get("mail_scope"):
+                import esi_auth
+                esi_auth.enable_optional_scope(esi_auth.MAIL_SEND_SCOPE)
+        except Exception as exc:
+            log.warning("[intel] mail scope opt-in failed: %s", _where(exc))
+        if self._intelcmd_thread is not None and self._intelcmd_thread.is_alive():
+            return
+        self._intelcmd_stop.clear()
+        self._intelcmd_thread = threading.Thread(
+            target=self._intelcmd_loop, args=(self._intelcmd_stop,),
+            daemon=True, name="intel-command-tail")
+        self._intelcmd_thread.start()
+
+    def _intelflow_shutdown(self):
+        self._intelcmd_stop.set()
+        mon = self._intelcmd_monitor
+        if mon is not None:
+            try:
+                mon.flush_state()
+            except Exception:
+                pass
+
+    # -- 1. the chat command ----------------------------------------------------
+    def _intelcmd_keyword(self) -> str:
+        cfg = self._ovscan_cfg()
+        if not cfg.get("intel_command"):
+            return ""
+        return str(cfg.get("intel_keyword") or "").strip()
+
+    def _intelcmd_loop(self, stop: threading.Event):
+        """Daemon thread: poll the all-channel tail. Rebuilt when the logs
+        folder setting changes; dropped while the command is switched off (so
+        re-enabling does not replay the lines in between: the tail restarts at
+        the end of each log, and stale lines are refused anyway)."""
+        from chat_monitor import ChatMonitor
+        from app_path import app_dir
+        built_for = None
+        while not stop.is_set():
+            try:
+                logs = self.config.get("eve_logs_path", "") or ""
+                if not self._intelcmd_keyword() or not logs or not os.path.isdir(logs):
+                    self._intelcmd_monitor, built_for = None, None
+                elif built_for != logs:
+                    mon = ChatMonitor(
+                        logs_path=logs, poll_interval=CMD_POLL_S,
+                        listener_filter=None,
+                        state_path=os.path.join(app_dir(), "chat_monitor_state_cmd.json"),
+                        pin_max_idle_s=_PIN_MAX_IDLE_S,
+                        max_session_age_s=CMD_SESSION_MAX_AGE_S)
+                    mon.on_message(self._intelcmd_observe)
+                    self._intelcmd_monitor, built_for = mon, logs
+                mon = self._intelcmd_monitor
+                if mon is not None:
+                    mon.poll()
+            except Exception as exc:
+                log.warning("[intel] command tail pass failed: %s", _where(exc))
+            stop.wait(CMD_POLL_S)
+        mon = self._intelcmd_monitor
+        if mon is not None:
+            try:
+                mon.flush_state()
+            except Exception:
+                pass
+
+    def _intelcmd_own(self, sender: str):
+        """``(is_own, client_rect_or_None)``. Own = one of the SSO characters,
+        or a live EVE client window of that name."""
+        key = " ".join(str(sender or "").split()).casefold()
+        if not key:
+            return False, None
+        rect, own = None, False
+        clients = getattr(self, "_range_check_clients", None)
+        if callable(clients):
+            try:
+                for c in clients(key) or ():
+                    if str(getattr(c, "key", "")).casefold() == key:
+                        own = True
+                        r = tuple(getattr(c, "rect", ()) or ())
+                        if not getattr(c, "is_iconic", False) and len(r) == 4:
+                            # ClientWindow.rect is (left, top, right, bottom).
+                            rect = (r[0], r[1], r[2] - r[0], r[3] - r[1])
+                        break
+            except Exception:
+                pass
+        if not own:
+            accounts = list(getattr(self, "esi_accounts", None) or [])
+            primary = getattr(self, "esi_auth", None)
+            if primary is not None:
+                accounts.append(primary)
+            for acct in accounts:
+                name = getattr(acct, "character_name", None)
+                if name and " ".join(str(name).split()).casefold() == key:
+                    own = True
+                    break
+        return own, rect
+
+    def _intelcmd_observe(self, msg):
+        """Chat-tail hook (tail thread, no Tk). Gates, cheapest first: enabled
+        + whole-line keyword -> fresh line -> own character -> cooldown."""
+        try:
+            keyword = self._intelcmd_keyword()
+            if not keyword:
+                return
+            import help_command
+            if not help_command.matches(getattr(msg, "message", "") or "", keyword):
+                return
+            import form_command
+            ts = getattr(msg, "timestamp", None)
+            if not form_command.is_fresh(ts):
+                if not self._intelcmd_stale_warned:
+                    self._intelcmd_stale_warned = True
+                    log.warning("[intel] %s", form_command.stale_note(
+                        form_command.message_age_s(ts)))
+                return
+            sender = getattr(msg, "sender", "") or ""
+            own, rect = self._intelcmd_own(sender)
+            if not own:
+                return
+            now = time.monotonic()
+            key = sender.casefold()
+            if now - self._intelcmd_last.get(key, -1e9) < COOLDOWN_S:
+                return
+            self._intelcmd_last[key] = now
+            channel = getattr(msg, "channel", "") or ""
+            self._post_ui(self._intelflow_open_popup, sender, rect, channel)
+        except Exception as exc:
+            log.warning("[intel] command hook failed: %s", _where(exc))
+
+    # -- the capture popup --------------------------------------------------------
+    def _intelflow_region(self):
+        from screen_capture import clamp_region, virtual_screen
+        return clamp_region(self._ovscan_cfg().get("region"), virtual_screen())
+
+    def _intelflow_pick(self, done):
+        from overview_scan_ui import RegionPicker
+        from screen_capture import virtual_screen
+
+        def picked(box):
+            if box is not None:
+                self._ovscan_cfg()["region"] = list(box)
+                self._save_config()
+            done(box)
+
+        RegionPicker(self.root, virtual_screen(), picked)
+
+    @staticmethod
+    def _intelflow_grab(region):
+        from screen_capture import CaptureError, grab, to_rgb
+        try:
+            return to_rgb(*grab(*region))
+        except CaptureError:
+            raise
+        except Exception as exc:
+            log.warning("[intel] capture failed: %s", _where(exc))
+            raise RuntimeError("Screen capture failed (see fctool.log).") from exc
+
+    def _intelflow_open_popup(self, sender="", rect=None, channel=""):
+        """Tk thread. One popup at a time: a repeat "Intel" lifts it."""
+        from intel_capture_popup import IntelCapturePopup
+        from screen_capture import virtual_screen
+        popup = self._intelflow_popup
+        if popup is not None and popup.exists():
+            popup.bring_to_front(rect)
+            return
+        where = " in ".join(x for x in (sender, channel) if x)
+        title = "Intel capture" + (f" - {sender}" if sender else "")
+
+        def closed():
+            self._intelflow_popup = None
+
+        try:
+            self._intelflow_popup = IntelCapturePopup(
+                self.root, title=title, get_region=self._intelflow_region,
+                pick_region=self._intelflow_pick, grab=self._intelflow_grab,
+                on_done=lambda caps: self._intelflow_process(caps, where or "manual"),
+                on_close=closed, screen=virtual_screen(), anchor=rect)
+        except Exception as exc:
+            log.warning("[intel] popup failed: %s", _where(exc))
+
+    # -- 2. processing ------------------------------------------------------------
+    def _intelflow_process(self, captures, source):
+        """Done pressed: an episode row now, OCR + ESI on a worker."""
+        ep = self._intelflow_store.add(ie.new_episode(source, len(captures)))
+        self._intelflow_render(select=ep.id)
+        cfg = self._ovscan_cfg()
+        auth = self._active_auth_for_intel() if cfg.get("resolve_esi") else None
+        snap = dict(
+            ships=self._ovscan_ship_index(), auth=auth,
+            friendly_ids=set(getattr(self._standings_cache, "friendly_ids", ()) or ()),
+            own_ids=set(self._own_character_ids() or ()),
+            want_esi=bool(cfg.get("resolve_esi")))
+        self._intelflow_jobs += 1
+        self._intelflow_set_status(f"Reading {len(captures)} capture(s)…")
+        threading.Thread(target=self._intelflow_worker, args=(ep.id, captures, snap),
+                         daemon=True, name="intel-episode").start()
+
+    def _intelflow_worker(self, ep_id, captures, snap):
+        """Daemon thread. Touches no ``self`` state except ``_post_ui``."""
+        from standings_cache import is_friendly
+        from overview_scan_wiring import resolve_names
+        t0 = time.monotonic()
+        session = ovs.ScanSession()
+        notes = []
+        try:
+            import overview_ocr
+            from screen_capture import looks_blank
+            engine = overview_ocr.shared_engine()
+            blank = 0
+            for rgb in captures:
+                if looks_blank(rgb):
+                    blank += 1
+                    continue
+                session.add(ovs.parse_overview(engine.read(rgb), snap["ships"]))
+            if blank:
+                notes.append(f"{blank} blank capture(s) skipped")
+            if session.last_mode == "content":
+                notes.append("no header row: columns guessed")
+        except Exception as exc:
+            from overview_ocr import OcrUnavailable
+            msg = str(exc) if isinstance(exc, OcrUnavailable) else "reading failed"
+            if not isinstance(exc, OcrUnavailable):
+                log.warning("[intel] OCR failed: %s", _where(exc))
+            self._post_ui(self._intelflow_finished, ep_id, None, [], msg, 0.0)
+            return
+        ids = {}
+        names = [p.name for p in session.pilots if p.name and not p.name_truncated]
+        if snap["want_esi"] and names:
+            if snap["auth"] is None:
+                notes.append("no SSO character: names not checked")
+            else:
+                try:
+                    buckets, canonical, ids = resolve_names(
+                        names, snap["auth"], snap["friendly_ids"], snap["own_ids"],
+                        is_friendly)
+                    session.apply_standings(buckets, canonical)
+                    ids = {canonical.get(n, n): cid for n, cid in ids.items()}
+                except Exception as exc:
+                    log.warning("[intel] ESI check failed: %s", _where(exc))
+                    notes.append("ESI check failed")
+        pilots = episode_pilots(session, ids)
+        unnamed = [r.ship.name for r in session.unnamed]
+        self._post_ui(self._intelflow_finished, ep_id, pilots, unnamed,
+                      ", ".join(notes), time.monotonic() - t0)
+
+    def _intelflow_finished(self, ep_id, pilots, unnamed, note, seconds):
+        self._intelflow_jobs = max(0, self._intelflow_jobs - 1)
+        ep = self._intelflow_store.get(ep_id)
+        if ep is None:
+            return
+        if pilots is None:
+            ep.status, ep.note = "failed", note
+            self._intelflow_set_status(f"Capture failed: {note}", "#ff4444")
+        else:
+            ep.pilots, ep.unnamed = pilots, unnamed
+            ep.status, ep.note = "ready", note
+            if not pilots:
+                self._intelflow_set_status(
+                    "No pilots read. Is the area still over the overview? "
+                    "Type Intel again and use 'Pick area'.", "#ff8c00")
+            else:
+                self._intelflow_set_status(
+                    f"{len(ep.hostiles())} hostile(s) read in {seconds:.1f}s"
+                    + (f" ({note})" if note else "") + ".", "#00ff88")
+        self._intelflow_store.save()
+        self._intelflow_render(select=ep_id)
+
+    # -- the Intel tab panel --------------------------------------------------------
+    def _intelflow_build_panel(self, tab):
+        """The Intel tab's Overview Scan block: a header row and the
+        expandable, scrolling list of capture episodes."""
+        import tkinter as tk
+        from tkinter import ttk
+        from ui_theme import BG_PANEL, BORDER_COLOR, FG_ACCENT, FG_DIM
+        frame = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+                         highlightbackground=BORDER_COLOR, highlightthickness=1)
+        frame.pack(fill=tk.X, padx=10, pady=(0, 5))
+        row = tk.Frame(frame, bg=BG_PANEL)
+        row.pack(fill=tk.X, padx=10, pady=4)
+        self._intelflow_toggle = tk.Label(row, text="▼ Overview Scan",
+                                          font=("Consolas", 10, "bold"),
+                                          fg=FG_ACCENT, bg=BG_PANEL, cursor="hand2")
+        self._intelflow_toggle.pack(side=tk.LEFT)
+        self._intelflow_toggle.bind("<Button-1>", lambda e: self._intelflow_toggle_body())
+        cfg = self._ovscan_cfg()
+        kw = str(cfg.get("intel_keyword") or "intel").strip() or "intel"
+        self._intelflow_cmd_var = tk.BooleanVar(value=bool(cfg.get("intel_command")))
+        tk.Checkbutton(row, text=f"'{kw}' chat command (any channel)",
+                       variable=self._intelflow_cmd_var,
+                       command=self._intelflow_cmd_changed, font=("Consolas", 9),
+                       fg=FG_DIM, bg=BG_PANEL, selectcolor="#0f3460",
+                       activebackground=BG_PANEL, activeforeground="#e0e0e0"
+                       ).pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Button(row, text="Scan window…", style="Dark.TButton",
+                   command=self._ovscan_open).pack(side=tk.RIGHT)
+        ttk.Button(row, text="New capture…", style="Dark.TButton",
+                   command=lambda: self._intelflow_open_popup()).pack(
+                       side=tk.RIGHT, padx=(0, 6))
+
+        body = self._intelflow_body = tk.Frame(frame, bg=BG_PANEL)
+        body.pack(fill=tk.X, padx=10, pady=(0, 6))
+        tf = tk.Frame(body, bg=BG_PANEL)
+        tf.pack(fill=tk.X)
+        tree = ttk.Treeview(tf, columns=("ship", "group", "standing"), height=9,
+                            style="Dark.Treeview", selectmode="browse")
+        tree.heading("#0", text="Capture / pilot")
+        tree.heading("ship", text="Ship")
+        tree.heading("group", text="Class")
+        tree.heading("standing", text="Standing")
+        tree.column("#0", width=500, stretch=True)
+        tree.column("ship", width=140, stretch=False)
+        tree.column("group", width=160, stretch=False)
+        tree.column("standing", width=84, stretch=False)
+        sb = ttk.Scrollbar(tf, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        sb.pack(side=tk.LEFT, fill=tk.Y)
+        tree.tag_configure("episode", foreground="#00d4ff")
+        tree.tag_configure("failed", foreground="#ff4444")
+        tree.tag_configure("processing", foreground="#ffdd00")
+        tree.tag_configure("unresolved", foreground="#ffdd00")
+        tree.tag_configure("friendly", foreground="#888899")
+        tree.bind("<Double-1>", self._intelflow_on_double)
+        tree.bind("<Button-3>", self._intelflow_on_menu)
+        tree.bind("<Delete>", lambda e: self._intelflow_delete())
+        self._intelflow_tree = tree
+
+        btns = tk.Frame(body, bg=BG_PANEL)
+        btns.pack(fill=tk.X, pady=(4, 0))
+        for text, cmd in (("Copy", self._intelflow_copy),
+                          ("Export…", self._intelflow_export),
+                          ("Assign…", self._intelflow_assign_open),
+                          ("Delete", self._intelflow_delete)):
+            ttk.Button(btns, text=text, style="Dark.TButton", command=cmd).pack(
+                side=tk.LEFT, padx=(0, 6))
+        self._intelflow_blues = tk.BooleanVar(
+            value=bool(self._ovscan_cfg().get("episodes_include_friendly")))
+        tk.Checkbutton(btns, text="Include blues", variable=self._intelflow_blues,
+                       command=self._intelflow_blues_changed, font=("Consolas", 9),
+                       fg="#e0e0e0", bg=BG_PANEL, selectcolor="#0f3460",
+                       activebackground=BG_PANEL, activeforeground="#e0e0e0"
+                       ).pack(side=tk.LEFT, padx=(6, 0))
+        self._intelflow_status_lbl = tk.Label(body, text="", font=("Consolas", 9),
+                                              fg=FG_DIM, bg=BG_PANEL, anchor="w")
+        self._intelflow_status_lbl.pack(fill=tk.X)
+        self._intelflow_render()
+        if not self._intelflow_store.episodes:
+            self._intelflow_set_status(
+                f"No captures yet. Type {kw!r} in any EVE chat channel (or press "
+                "New capture…), pick the overview area once, Capture, Done.")
+
+    def _intelflow_cmd_changed(self):
+        self._ovscan_cfg()["intel_command"] = bool(self._intelflow_cmd_var.get())
+        self._save_config()
+
+    def _intelflow_toggle_body(self):
+        body = getattr(self, "_intelflow_body", None)
+        if body is None:
+            return
+        if body.winfo_ismapped():
+            body.pack_forget()
+            self._intelflow_toggle.config(text="▶ Overview Scan")
+        else:
+            body.pack(fill="x", padx=10, pady=(0, 6))
+            self._intelflow_toggle.config(text="▼ Overview Scan")
+        resync = getattr(self, "_resync_scroll", None)
+        if callable(resync):
+            try:
+                resync(getattr(self, "_sync_intel_scroll", None))
+            except Exception:
+                pass
+
+    def _intelflow_set_status(self, text, color="#888899"):
+        lbl = self._intelflow_status_lbl
+        if lbl is not None:
+            try:
+                lbl.config(text=text, fg=color)
+            except Exception:
+                pass
+
+    def _intelflow_blues_changed(self):
+        self._ovscan_cfg()["episodes_include_friendly"] = bool(self._intelflow_blues.get())
+        self._save_config()
+        self._intelflow_render()
+
+    def _intelflow_include_blues(self) -> bool:
+        var = getattr(self, "_intelflow_blues", None)
+        try:
+            return bool(var.get()) if var is not None else False
+        except Exception:
+            return False
+
+    def _intelflow_render(self, select=None):
+        tree = self._intelflow_tree
+        if tree is None:
+            return
+        try:
+            opened = {i for i in tree.get_children("") if tree.item(i, "open")}
+            current = select or self._intelflow_selected_episode_id()
+            tree.delete(*tree.get_children(""))
+        except Exception:
+            return
+        blues = self._intelflow_include_blues()
+        for ep in self._intelflow_store.episodes:
+            tag = ("processing" if ep.status == "processing"
+                   else "failed" if ep.status == "failed" else "episode")
+            iid = tree.insert("", "end", iid=f"ep:{ep.id}", text=ep.summary(),
+                              tags=(tag,), open=(ep.id == select or f"ep:{ep.id}" in opened))
+            pilots = ep.pilots if blues else ep.hostiles()
+            for i, p in enumerate(pilots):
+                ptag = ("friendly" if p.standing == "friendly"
+                        else "unresolved" if p.uncertain else "")
+                tree.insert(iid, "end", iid=f"p:{ep.id}:{i}:{p.name}",
+                            text=p.name + ("?" if p.uncertain else ""),
+                            values=(p.ship, p.group, p.standing or "?"),
+                            tags=(ptag,) if ptag else ())
+            for j, hull in enumerate(ep.unnamed):
+                tree.insert(iid, "end", iid=f"u:{ep.id}:{j}", text="(no readable name)",
+                            values=(hull, "", "?"), tags=("unresolved",))
+        if current and tree.exists(f"ep:{current}"):
+            tree.selection_set(f"ep:{current}")
+            tree.see(f"ep:{current}")
+
+    def _intelflow_selected_episode_id(self):
+        tree = self._intelflow_tree
+        if tree is None:
+            return None
+        sel = tree.selection()
+        if not sel:
+            return None
+        iid = sel[0]
+        if iid.startswith("ep:"):
+            return iid[3:]
+        parts = iid.split(":")
+        return parts[1] if len(parts) > 1 else None
+
+    def _intelflow_selected(self):
+        ep_id = self._intelflow_selected_episode_id()
+        ep = self._intelflow_store.get(ep_id) if ep_id else None
+        if ep is None and self._intelflow_store.episodes:
+            ep = self._intelflow_store.episodes[0]     # nothing picked: the newest
+        return ep
+
+    def _intelflow_ready(self, ep):
+        if ep is None:
+            self._intelflow_set_status("No capture to use yet.", "#ff8c00")
+            return False
+        if ep.status != "ready":
+            self._intelflow_set_status("That capture is still being read, or failed.",
+                                       "#ff8c00")
+            return False
+        return True
+
+    def _intelflow_copy(self):
+        ep = self._intelflow_selected()
+        if not self._intelflow_ready(ep):
+            return
+        if self._ovscan_copy(ie.to_tsv(ep, self._intelflow_include_blues())):
+            self._intelflow_set_status(
+                f"Copied {len(ep.hostiles())} pilot(s) (tab-separated: pastes into "
+                "a spreadsheet, Discord, or another FCTool's Import).", "#00ff88")
+
+    def _intelflow_export(self):
+        from tkinter import filedialog
+        ep = self._intelflow_selected()
+        if not self._intelflow_ready(ep):
+            return
+        default = time.strftime("hostiles_%Y%m%d_%H%M", time.localtime(ep.created))
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Export hostile list", initialfile=default,
+            defaultextension=".md",
+            filetypes=(("Markdown table (Discord / readable)", "*.md"),
+                       ("Text, tab-separated", "*.txt"),
+                       ("CSV (spreadsheets)", "*.csv")))
+        if not path:
+            return
+        self._intelflow_write(ep, path)
+
+    def _intelflow_write(self, ep, path) -> bool:
+        text = ie.export_text(ep, path, self._intelflow_include_blues())
+        enc = "utf-8-sig" if path.lower().endswith(".csv") else "utf-8"
+        try:
+            with open(path, "w", encoding=enc, newline="") as f:
+                f.write(text)
+        except OSError as exc:
+            self._intelflow_set_status(f"Could not write the file: {exc.strerror}",
+                                       "#ff4444")
+            return False
+        self._intelflow_set_status(f"Exported to {os.path.basename(path)}.", "#00ff88")
+        return True
+
+    def _intelflow_delete(self):
+        ep_id = self._intelflow_selected_episode_id()
+        if not ep_id:
+            return
+        self._intelflow_store.remove(ep_id)
+        self._intelflow_store.save()
+        self._intelflow_render()
+
+    def _intelflow_on_menu(self, event):
+        import tkinter as tk
+        tree = self._intelflow_tree
+        iid = tree.identify_row(event.y)
+        if iid:
+            tree.selection_set(iid)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Copy", command=self._intelflow_copy)
+        menu.add_command(label="Export…", command=self._intelflow_export)
+        menu.add_command(label="Assign…", command=self._intelflow_assign_open)
+        if iid.startswith("p:"):
+            menu.add_command(label="Fix this name…", command=lambda: self._intelflow_rename(iid))
+        menu.add_separator()
+        menu.add_command(label="Delete capture", command=self._intelflow_delete)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _intelflow_on_double(self, event):
+        tree = self._intelflow_tree
+        iid = tree.identify_row(event.y)
+        if iid.startswith("p:"):
+            self._intelflow_rename(iid)
+            return "break"
+        return None
+
+    def _intelflow_rename(self, iid):
+        """Fix an OCR misread: the typed name replaces the read one and is
+        re-checked with ESI (standing + character id for the mail link)."""
+        from tkinter import simpledialog
+        _, ep_id, _idx, old = iid.split(":", 3)
+        ep = self._intelflow_store.get(ep_id)
+        if ep is None:
+            return
+        pilot = next((p for p in ep.pilots if p.name == old), None)
+        if pilot is None:
+            return
+        typed = simpledialog.askstring("Fix name", f"Correct name for {old}:",
+                                       initialvalue=old, parent=self.root)
+        name, _ = ovs.clean_pilot_name(typed or "")
+        if not name or name == old:
+            return
+        pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = name, 0, "", True
+        self._intelflow_store.save()
+        self._intelflow_render(select=ep_id)
+        auth = self._active_auth_for_intel()
+        if auth is None:
+            return
+        friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
+        own = set(self._own_character_ids() or ())
+
+        def work():
+            from standings_cache import is_friendly
+            from overview_scan_wiring import resolve_names
+            try:
+                res = resolve_names([name], auth, friendly, own, is_friendly)
+            except Exception as exc:
+                log.warning("[intel] recheck failed: %s", _where(exc))
+                return
+            self._post_ui(self._intelflow_apply_recheck, ep_id, name, res)
+
+        threading.Thread(target=work, daemon=True, name="intel-recheck").start()
+
+    def _intelflow_apply_recheck(self, ep_id, name, res):
+        buckets, canonical, ids = res
+        ep = self._intelflow_store.get(ep_id)
+        pilot = ep and next((p for p in ep.pilots if p.name == name), None)
+        if pilot is None:
+            return
+        bucket = buckets.get(name)
+        if bucket == "unresolved" or bucket is None:
+            pilot.standing, pilot.uncertain = "unresolved", True
+        else:
+            pilot.name = canonical.get(name, name)
+            pilot.char_id = int(ids.get(name, 0) or 0)
+            pilot.standing = ("friendly" if bucket in ovs.FRIENDLY_BUCKETS
+                              else "hostile")
+            pilot.uncertain = False
+        self._intelflow_store.save()
+        self._intelflow_render(select=ep_id)
+
+    # -- 3. utilization: the Assign window ----------------------------------------
+    def _intelflow_doctrine(self):
+        for attr in ("_active_fleet_doctrine", "_active_doctrine_obj"):
+            fn = getattr(self, attr, None)
+            if callable(fn):
+                try:
+                    doc = fn()
+                except Exception:
+                    doc = None
+                if doc is not None:
+                    return doc
+        return None
+
+    def _intelflow_fit_map(self, hull_ids):
+        """Tk thread: hull type id -> (fit name, module kinds), from the
+        doctrine (or, with no doctrine active, the library's lone fit)."""
+        out = {}
+        store = getattr(self, "fittings", None)
+        if store is None:
+            return out, None
+        try:
+            import fleet_stats
+            doctrine = self._intelflow_doctrine()
+            fits_by_hull = fleet_stats.index_fits(store.list_fits())
+            doctrine_ids = fleet_stats.doctrine_fit_ids(doctrine, fits_by_hull)
+        except Exception as exc:
+            log.warning("[intel] fit lookup failed: %s", _where(exc))
+            return out, None
+        group_of = None
+        try:
+            import dogma_data
+            if dogma_data.is_loaded():
+                group_of = dogma_data.type_group
+        except Exception:
+            group_of = None
+        for hull in hull_ids:
+            try:
+                fit = fleet_stats.fit_for_hull(hull, doctrine, fits_by_hull, doctrine_ids,
+                                               doctrine_active=doctrine is not None)
+            except Exception:
+                fit = None
+            if fit is None:
+                continue
+            parsed = getattr(fit, "parsed", None)
+            out[hull] = (getattr(fit, "name", ""),
+                         ia.fit_kinds(getattr(parsed, "modules", ()) or (), group_of))
+        return out, doctrine
+
+    def _intelflow_fleet_members(self):
+        cached = getattr(self, "_last_specialized_args", None)
+        if cached:
+            try:
+                return list(cached[0] or []), getattr(self, "_intelflow_fleet_at", None)
+            except Exception:
+                pass
+        return [], None
+
+    def _intelflow_roster(self, members, done, pulled_at=None):
+        """Members -> roster on a worker (names need ESI), then
+        ``done(roster, note)`` on the Tk thread."""
+        hulls = {int(m.get("ship_type_id") or 0) for m in members if isinstance(m, dict)}
+        fit_map, doctrine = self._intelflow_fit_map(hulls)
+        catalog = getattr(self, "type_catalog", None)
+
+        def work():
+            names = {}
+            try:
+                from esi_auth import ESIAuth
+                from zkill_monitor import resolve_name
+                ESIAuth._prime_character_names(members)
+                for m in members:
+                    cid = int(m.get("character_id") or 0)
+                    if cid:
+                        n = resolve_name(cid, "character")
+                        if n and not str(n).isdigit():
+                            names[cid] = n
+            except Exception as exc:
+                log.warning("[intel] fleet names failed: %s", _where(exc))
+            ship_names = {}
+            for hull in hulls:
+                nm = ""
+                try:
+                    nm = catalog.resolve_name(hull) if catalog is not None else ""
+                except Exception:
+                    nm = ""
+                ship_names[hull] = nm or ""
+            roster = ia.roster_from_fleet(members, names, ship_names, fit_map)
+            with_kit = sum(1 for f in roster if f.kinds)
+            doc = f"doctrine {doctrine.name}" if doctrine is not None else "no doctrine active"
+            when = (time.strftime(" at %H:%M", time.localtime(pulled_at))
+                    if pulled_at else "")
+            note = (f"Fleet: {len(roster)} pilots from the fleet ESI pull{when}; "
+                    f"{with_kit} carry EWAR / tackle per their fit ({doc}).")
+            if not roster:
+                note = ("No fleet roster: you must be fleet boss for ESI to list "
+                        "members. Press Refresh fleet, or type pilot names into "
+                        "a list's 'Also assign'.")
+            self._post_ui(done, roster, note)
+
+        threading.Thread(target=work, daemon=True, name="intel-roster").start()
+
+    def _intelflow_refresh_fleet(self, done):
+        auth = self._active_auth_for_intel()
+        if auth is None:
+            done(None, "No SSO character to pull the fleet with.")
+            return
+
+        def work():
+            try:
+                members, status = auth.get_fleet_members_ex()
+            except Exception as exc:
+                log.warning("[intel] fleet pull failed: %s", _where(exc))
+                members, status = None, 0
+            if members is None:
+                why = {403: "ESI refused: you are not the fleet boss",
+                       404: "not in a fleet"}.get(status, f"ESI error {status}")
+                self._post_ui(done, None, f"Fleet pull failed: {why}.")
+                return
+            self._post_ui(self._intelflow_roster, members, done, time.time())
+
+        threading.Thread(target=work, daemon=True, name="intel-fleet").start()
+
+    def _intelflow_resolve_ids(self, names, done):
+        auth = self._active_auth_for_intel()
+        if auth is None:
+            return
+
+        def work():
+            try:
+                found = auth.resolve_names_to_ids(list(names)) or {}
+            except Exception:
+                found = {}
+            self._post_ui(done, found)
+
+        threading.Thread(target=work, daemon=True, name="intel-ids").start()
+
+    def _intelflow_mail_auth(self):
+        """The ESIAuth the mails go out from: the primary SSO character."""
+        return self._active_auth_for_intel()
+
+    def _intelflow_mail_ready(self):
+        import esi_auth
+        auth = self._intelflow_mail_auth()
+        if auth is None:
+            return False, "No SSO character is logged in."
+        try:
+            ok = auth.has_scope(esi_auth.MAIL_SEND_SCOPE)
+        except Exception:
+            ok = False
+        if not ok:
+            return False, (f"{getattr(auth, 'character_name', 'This character')} has "
+                           "not granted FCTool the EVE-mail permission.")
+        return True, ""
+
+    def _intelflow_authorize_mail(self):
+        import esi_auth
+        esi_auth.enable_optional_scope(esi_auth.MAIL_SEND_SCOPE)
+        self._ovscan_cfg()["mail_scope"] = True
+        self._save_config()
+        login = getattr(self, "_esi_login", None)
+        if callable(login):
+            login()
+
+    def _intelflow_send(self, mails, on_progress, on_done):
+        import evemail_send
+        auth = self._intelflow_mail_auth()
+        if auth is None:
+            return None
+        queued = [evemail_send.QueuedMail(m.subject, m.body, m.recipients, m.list_title)
+                  for m in mails if m.recipients]
+        q = evemail_send.MailQueue(
+            auth, queued,
+            on_progress=lambda *a: self._post_ui(on_progress, *a),
+            on_done=lambda *a: self._post_ui(on_done, *a))
+        q.start()
+        return q
+
+    def _intelflow_assign_open(self):
+        from intel_assign_ui import AssignActions, AssignWindow
+        ep = self._intelflow_selected()
+        if not self._intelflow_ready(ep):
+            return
+        win = self._intelflow_assign.get(ep.id)
+        if win is not None and win.exists():
+            win.show()
+            return
+        hostiles = hostiles_of(ep)
+        if not hostiles:
+            self._intelflow_set_status("No hostiles in that capture.", "#ff8c00")
+            return
+        actions = AssignActions(
+            refresh_fleet=self._intelflow_refresh_fleet,
+            resolve_ids=self._intelflow_resolve_ids,
+            send=self._intelflow_send,
+            mail_ready=self._intelflow_mail_ready,
+            authorize_mail=self._intelflow_authorize_mail,
+            sender_name=lambda: getattr(self._intelflow_mail_auth(), "character_name", "")
+            or "",
+            copy=self._ovscan_copy)
+        members, pulled_at = self._intelflow_fleet_members()
+        win = AssignWindow(self.root, title=f"Assign - {ep.summary()}",
+                           hostiles=hostiles, roster=[],
+                           fleet_note="Reading the latest fleet pull…",
+                           actions=actions, stamp=ep.eve_stamp())
+        self._intelflow_assign[ep.id] = win
+        if members:
+            self._intelflow_roster(members, win.set_roster, pulled_at)
+        else:
+            win.refresh_fleet()

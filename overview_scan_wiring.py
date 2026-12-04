@@ -47,6 +47,7 @@ import threading
 import time
 
 import overview_scan as ovs
+from intel_flow_wiring import IntelFlowMixin
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +60,14 @@ DEFAULTS: dict = {
     "assign_mode": "one_each",
     "ewar_pilots": "",
     "chat_budget": ovs.DEFAULT_CHAT_BUDGET,
+    # "Intel" typed in any chat channel by one of the owner's characters opens
+    # the capture popup (intel_flow_wiring). Whole-line match; blank = off.
+    "intel_command": True,
+    "intel_keyword": "intel",
+    # The owner pressed "Authorize EVE-mail" once: request the opt-in mail
+    # scope on every SSO login (esi_auth.enable_optional_scope).
+    "mail_scope": False,
+    "episodes_include_friendly": False,
 }
 _HOTKEY_ID = 1
 _HOTKEY_POLL_MS = 100
@@ -90,7 +99,15 @@ def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
 
 
 def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
-    """ESI: ``({name: "friendly"|"enemies"|"unresolved"}, {name: canonical})``.
+    """:func:`resolve_names` without the character ids."""
+    buckets, canonical, _ids = resolve_names(names, auth, friendly_ids, own_ids,
+                                             is_friendly)
+    return buckets, canonical
+
+
+def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
+    """ESI: ``({name: "friendly"|"enemies"|"unresolved"}, {name: canonical},
+    {name: character_id})``.
 
     Two public POSTs (``/universe/ids/``, ``/characters/affiliation/``) for the
     whole batch, the same pair the Local-scan analysis uses. A name ESI does
@@ -98,12 +115,12 @@ def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
     flags for a manual fix."""
     names = [n for n in dict.fromkeys(names) if 3 <= len(n) <= 37]
     if not names:
-        return {}, {}
+        return {}, {}, {}
     found = auth.resolve_names_to_ids(names) or {}
     by_fold = {k.casefold(): (k, v) for k, v in found.items()}
     affs = auth.get_affiliations(list(found.values())) if found else []
     aff = {a.get("character_id"): a for a in affs or [] if isinstance(a, dict)}
-    buckets, canonical = {}, {}
+    buckets, canonical, ids = {}, {}, {}
     for n in names:
         hit = by_fold.get(n.casefold())
         if hit is None:
@@ -111,15 +128,18 @@ def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
             continue
         canon, cid = hit
         canonical[n] = canon
+        ids[n] = cid
         a = aff.get(cid, {})
         friendly = is_friendly(cid, a.get("corporation_id"),
                                a.get("alliance_id"), friendly_ids, own_ids)
         buckets[n] = "friendly" if friendly else "enemies"
-    return buckets, canonical
+    return buckets, canonical, ids
 
 
-class OverviewScanMixin:
-    """Overview scan, attached to ``FCToolGUI`` (see module docstring)."""
+class OverviewScanMixin(IntelFlowMixin):
+    """Overview scan, attached to ``FCToolGUI`` (see module docstring). Also
+    carries the "Intel" capture flow (``intel_flow_wiring.IntelFlowMixin``),
+    whose lifecycle hooks it calls from its own."""
 
     # -- state / config ----------------------------------------------------
     def _ovscan_init(self):
@@ -129,6 +149,7 @@ class OverviewScanMixin:
         self._ovscan_busy = False
         self._ovscan_ships = None
         self._ovscan_poll_after = None
+        self._intelflow_init()
 
     def _ovscan_cfg(self) -> dict:
         cfg = self.config.setdefault(CONFIG_KEY, {})
@@ -644,9 +665,11 @@ class OverviewScanMixin:
         err = self._ovscan_restart_hotkey()
         if err:
             log.info("[ovscan] hotkey not registered: %s", err)
+        self._intelflow_start()
 
     def _ovscan_shutdown(self):
         self._ovscan_stop_hotkey()
+        self._intelflow_shutdown()
 
 
 def _overlaps(a, b) -> bool:

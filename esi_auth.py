@@ -113,6 +113,27 @@ SCOPES = [
     "esi-clones.read_implants.v1",  # active-clone implants (removal reminder)
 ]
 
+#: EVE-mail sending (Intel tab -> Assign -> SEND). OPT-IN, deliberately NOT in
+#: SCOPES: adding it there would flag every existing character for re-auth, and
+#: SSO rejects a scope the developer application has not registered, which
+#: would break EVERY login until the app is updated. It is requested only after
+#: the owner presses "Authorize EVE-mail" (enable_optional_scope), and the
+#: scope must first be ticked on the application at developers.eveonline.com.
+MAIL_SEND_SCOPE = "esi-mail.send_mail.v1"
+_OPTIONAL_SCOPES: list[str] = []
+
+
+def enable_optional_scope(scope: str) -> None:
+    """Request ``scope`` on every SSO login from now on (process-wide)."""
+    if scope and scope not in _OPTIONAL_SCOPES and scope not in SCOPES:
+        _OPTIONAL_SCOPES.append(scope)
+
+
+def requested_scopes() -> list[str]:
+    """What a login asks for: SCOPES plus the opted-in extras."""
+    return list(SCOPES) + [s for s in _OPTIONAL_SCOPES if s not in SCOPES]
+
+
 #: Scope backing the implant-removal reminder. Module constant so the GUI and
 #: the reminder engine gate on the same string (mirrors MARKET_STRUCTURE_SCOPE).
 IMPLANTS_SCOPE = "esi-clones.read_implants.v1"
@@ -414,7 +435,7 @@ class ESIAuth:
             "response_type": "code",
             "redirect_uri": self.callback_url,
             "client_id": self.client_id,
-            "scope": " ".join(SCOPES),
+            "scope": " ".join(requested_scopes()),
             "state": state,
         }
         if self._use_pkce:

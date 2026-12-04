@@ -1,0 +1,610 @@
+"""EWAR / tackle assignment and the EVE-mails that carry it (pure: no Tk, no ESI).
+
+The Assign window (``intel_assign_ui``) feeds this module three things:
+
+* the HOSTILES of one capture episode (``Hostile``: name, character id, hull);
+* the FRIENDLIES from the latest fleet ESI pull (``Friendly``: name, character
+  id, hull, and the EWAR / tackle module kinds their DOCTRINE fit carries);
+* one or more PLANS ("lists"): EWAR or tackle, which module kind the list is
+  for, and which hostile hulls were picked as targets.
+
+and gets back assignments (one target per friendly per list), the EVE-mail(s)
+for each list, and the projected cover.
+
+Rules, as the owner specified them (2026-12-04)
+------------------------------------------------
+EWAR list:
+  * Friendlies >= targets: every target gets one, then the spare friendlies
+    DOUBLE UP. Doubling goes in target-priority order (logi, then recons /
+    command, ...; ``overview_scan.DEFAULT_TIERS``) so the second jammer lands
+    on the ship that matters most.
+  * Friendlies < targets: targets are taken A-Z by CHARACTER name, one
+    friendly each, until no friendly is left.
+Tackle list (always, on top of the picked targets):
+  * every hostile MONITOR gets 2 tacklers first, and a 3rd when there are
+    friendlies to spare (never more than 3);
+  * every COMMAND SHIP gets at least 1, unless command ships are more than
+    half of the hostile fleet (then they are ordinary targets);
+  * the remaining picked targets as in the EWAR rules (A-Z when short,
+    priority-ordered doubling when long).
+
+Each list makes its OWN mail(s): an EWAR list and a tackle list never share a
+mail, even when they are sent together. A list's mail goes to exactly the
+friendlies named in its body, as one multi-recipient mail; it is split when
+the body would pass :data:`MAIL_BODY_LIMIT` characters or the recipients
+:data:`MAIL_MAX_RECIPIENTS`.
+
+Body line format (owner's spec): ``Friendly -> <hostile link> / SHIPTYPE``,
+the hostile's name a ``showinfo:1377//<id>`` character link (right-click in
+game gives the info / zKill menu; it is NOT an in-space link, ESI cannot see
+other pilots' ships), the ship type plain text.
+"""
+from __future__ import annotations
+
+import html
+import re
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Mapping, Sequence
+
+from overview_scan import DEFAULT_TIERS, tier_of
+
+# ---------------------------------------------------------------------------
+# Module kinds: what a doctrine fit can bring to a list
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Kind:
+    key: str
+    label: str
+    words: tuple[str, ...]        # case-insensitive substrings of the module name
+    groups: frozenset[int]        # dogma group ids (when the SDE table is loaded)
+    modes: frozenset[str]         # "ewar" and/or "tackle"
+
+
+def _k(key, label, words, groups, modes):
+    return Kind(key, label, tuple(words), frozenset(groups), frozenset(modes))
+
+
+#: Order = drop-down order. Group 52 holds BOTH disruptors and scramblers, so
+#: those two are told apart by name ("Scrambler"); the HIC's focused point
+#: (Warp Disruption Field Generator, group 899) is checked before either.
+KINDS: tuple[Kind, ...] = (
+    _k("ecm", "ECM", ("ECM",), (201,), ("ewar",)),
+    _k("damp", "Sensor Dampener", ("Sensor Dampener",), (208,), ("ewar",)),
+    _k("disrupt", "Weapon Disruptor",
+       ("Tracking Disruptor", "Guidance Disruptor", "Weapon Disruptor"),
+       (291,), ("ewar",)),
+    _k("paint", "Target Painter", ("Target Painter",), (379,), ("ewar",)),
+    _k("neut", "Energy Neutralizer", ("Energy Neutralizer",), (71,), ("ewar",)),
+    _k("web", "Stasis Webifier", ("Stasis Webifier",), (65,), ("ewar", "tackle")),
+    _k("grapple", "Stasis Grappler", ("Stasis Grappler",), (1672,), ("tackle",)),
+    _k("hic", "HIC focused point", ("Warp Disruption Field Generator",),
+       (899,), ("tackle",)),
+    _k("scram", "Warp Scrambler", ("Warp Scrambler",), (), ("tackle",)),
+    _k("point", "Warp Disruptor", ("Warp Disruptor",), (52,), ("tackle",)),
+)
+KIND_BY_KEY: dict[str, Kind] = {k.key: k for k in KINDS}
+
+#: Pseudo-kinds offered first in each mode's drop-down.
+ANY_EWAR = "any_ewar"
+ANY_TACKLE = "any_tackle"        # point, scram or HIC point (not webs)
+_ANY_TACKLE_KEYS = frozenset({"point", "scram", "hic"})
+_ANY_EWAR_KEYS = frozenset(k.key for k in KINDS if "ewar" in k.modes)
+
+MODES = ("ewar", "tackle")
+MODE_LABEL = {"ewar": "EWAR", "tackle": "Tackle"}
+
+
+def kind_label(key: str) -> str:
+    if key == ANY_EWAR:
+        return "Any EWAR"
+    if key == ANY_TACKLE:
+        return "Any point / scram"
+    k = KIND_BY_KEY.get(key)
+    return k.label if k else key
+
+
+def module_kind(name: str, group_id: int | None = None) -> str | None:
+    """The :class:`Kind` key of one fitted module, or None.
+
+    Name first (the fit text always has it, and it is the only way to tell a
+    scrambler from a disruptor), then the dogma group when the SDE table could
+    answer. ``"ECM"`` is matched as a WORD so "Shield Recharger" etc. never
+    hit it."""
+    text = str(name or "")
+    low = text.casefold()
+    for k in KINDS:
+        for w in k.words:
+            if w == "ECM":
+                if re.search(r"(?<![A-Za-z])ECM(?![A-Za-z])", text):
+                    return k.key
+            elif w.casefold() in low:
+                return k.key
+    if group_id:
+        for k in KINDS:
+            if group_id in k.groups:
+                return k.key
+    return None
+
+
+def fit_kinds(modules: Iterable, group_of: Callable[[int], int | None] | None = None
+              ) -> frozenset[str]:
+    """Kinds carried by a fit's modules (objects with ``type_id`` and
+    ``name``, e.g. ``fit_models.ParsedModule``). Offline modules count: a
+    doctrine fit lists what the pilot SHOULD have."""
+    out = set()
+    for m in modules or ():
+        gid = None
+        if group_of is not None:
+            try:
+                gid = group_of(int(getattr(m, "type_id", 0) or 0))
+            except Exception:
+                gid = None
+        key = module_kind(getattr(m, "name", ""), gid)
+        if key:
+            out.add(key)
+    return frozenset(out)
+
+
+def kind_matches(choice: str, kinds: Iterable[str]) -> bool:
+    kinds = set(kinds)
+    if choice == ANY_EWAR:
+        return bool(kinds & _ANY_EWAR_KEYS)
+    if choice == ANY_TACKLE:
+        return bool(kinds & _ANY_TACKLE_KEYS)
+    return choice in kinds
+
+
+# ---------------------------------------------------------------------------
+# Hostile roles (the "by role" picker)
+# ---------------------------------------------------------------------------
+
+ROLE_OF_GROUP: dict[str, str] = {
+    "Logistics": "Logistics", "Logistics Frigate": "Logistics",
+    "Force Auxiliary": "Logistics",
+    "Combat Recon Ship": "EWAR / Recon", "Force Recon Ship": "EWAR / Recon",
+    "Electronic Attack Ship": "EWAR / Recon",
+    "Command Ship": "Command / Links", "Command Destroyer": "Command / Links",
+    "Flag Cruiser": "Command / Links",
+    "Interceptor": "Tackle", "Interdictor": "Tackle",
+    "Heavy Interdiction Cruiser": "Tackle",
+    "Heavy Assault Cruiser": "DPS", "Strategic Cruiser": "DPS",
+    "Tactical Destroyer": "DPS", "Assault Frigate": "DPS",
+    "Battleship": "DPS", "Marauder": "DPS", "Black Ops": "DPS",
+    "Combat Battlecruiser": "DPS", "Attack Battlecruiser": "DPS",
+    "Cruiser": "DPS", "Destroyer": "DPS", "Frigate": "DPS",
+    "Stealth Bomber": "DPS", "Covert Ops": "Support",
+    "Dreadnought": "Capital", "Lancer Dreadnought": "Capital",
+    "Carrier": "Capital", "Supercarrier": "Capital", "Titan": "Capital",
+    "Command Carrier": "Capital",
+    "Capsule": "Not a target", "Shuttle": "Not a target",
+}
+ROLE_ORDER = ("Logistics", "EWAR / Recon", "Command / Links", "Tackle", "DPS",
+              "Capital", "Support", "Other", "Not a target")
+
+
+def role_of(group: str) -> str:
+    return ROLE_OF_GROUP.get(group or "", "Other")
+
+
+MONITOR = "Monitor"
+COMMAND_SHIP_GROUP = "Command Ship"
+
+# ---------------------------------------------------------------------------
+# People
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Hostile:
+    name: str
+    char_id: int = 0
+    ship: str = ""
+    ship_type_id: int = 0
+    group: str = ""
+
+    @property
+    def key(self) -> str:
+        return self.name.casefold()
+
+    @property
+    def role(self) -> str:
+        return role_of(self.group)
+
+    @property
+    def is_monitor(self) -> bool:
+        return self.ship.casefold() == MONITOR.casefold()
+
+    @property
+    def is_command_ship(self) -> bool:
+        return self.group == COMMAND_SHIP_GROUP
+
+
+@dataclass(frozen=True)
+class Friendly:
+    name: str
+    char_id: int = 0
+    ship: str = ""
+    ship_type_id: int = 0
+    kinds: frozenset[str] = frozenset()
+    fit_name: str = ""
+    manual: bool = False          # typed in by the FC, not from the fleet pull
+
+    @property
+    def key(self) -> str:
+        return self.name.casefold()
+
+
+@dataclass(frozen=True)
+class Assignment:
+    friendly: Friendly
+    target: Hostile
+
+
+def _az(people):
+    return sorted(people, key=lambda p: (p.name.casefold(), p.name))
+
+
+def _priority(h: Hostile, tiers):
+    return (tier_of(h.group, tiers), h.name.casefold())
+
+
+def eligible_friendlies(roster: Iterable[Friendly], kind: str) -> list[Friendly]:
+    """Who can serve a list for ``kind``: a fleet member whose doctrine fit
+    carries it, or a pilot the FC added by hand (trusted as given). A-Z,
+    one entry per name."""
+    out, seen = [], set()
+    for f in roster:
+        if f.key in seen:
+            continue
+        if f.manual or kind_matches(kind, f.kinds):
+            seen.add(f.key)
+            out.append(f)
+    return _az(out)
+
+
+def kind_counts(roster: Iterable[Friendly], mode: str) -> list[tuple[str, int]]:
+    """``[(kind_key, pilots)]`` for one mode's drop-down: the "any" choice
+    first, then every kind present in the fleet, most pilots first."""
+    roster = [f for f in roster if not f.manual]
+    keys = [k.key for k in KINDS if mode in k.modes]
+    counts = [(k, sum(1 for f in roster if k in f.kinds)) for k in keys]
+    counts = sorted((c for c in counts if c[1]), key=lambda kv: -kv[1])
+    any_key = ANY_EWAR if mode == "ewar" else ANY_TACKLE
+    any_n = sum(1 for f in roster if kind_matches(any_key, f.kinds))
+    return [(any_key, any_n)] + counts
+
+
+# ---------------------------------------------------------------------------
+# Assignment
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Plan:
+    """One list. ``selected`` = hostile SHIP TYPE names picked as targets
+    (the picker turns a role or class tick into its type names)."""
+    mode: str = "ewar"
+    kind: str = ANY_EWAR
+    selected: frozenset[str] = frozenset()
+    extra_pilots: tuple[str, ...] = ()      # manual friendlies (names)
+
+    @property
+    def title(self) -> str:
+        return f"{MODE_LABEL.get(self.mode, self.mode)}: {kind_label(self.kind)}"
+
+
+@dataclass
+class Result:
+    plan: Plan
+    assignments: list[Assignment]
+    targets: list[Hostile]                 # every hostile this list must cover
+    mandatory: list[Hostile] = field(default_factory=list)
+    unassigned: list[Friendly] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def covered(self) -> set[str]:
+        return {a.target.key for a in self.assignments}
+
+    @property
+    def cover_pct(self) -> int:
+        return cover_percent(self.covered, {t.key for t in self.targets})
+
+
+def cover_percent(covered: set[str], targets: set[str]) -> int:
+    if not targets:
+        return 0
+    return round(100 * len(covered & targets) / len(targets))
+
+
+def _fill(pool: list[Friendly], targets: list[Hostile], out: list[Assignment]):
+    """One friendly per target, in ``targets`` order, while any remain."""
+    for t in targets:
+        if not pool:
+            return
+        out.append(Assignment(pool.pop(0), t))
+
+
+def _double_up(pool, targets, out, cap: Mapping[str, int] | None = None):
+    """Round-robin the spare friendlies over ``targets`` (already in priority
+    order). ``cap``: max friendlies per target key (Monitors: 3)."""
+    if not targets:
+        return
+    count = {}
+    for a in out:
+        count[a.target.key] = count.get(a.target.key, 0) + 1
+    while pool:
+        progressed = False
+        for t in targets:
+            if not pool:
+                return
+            limit = (cap or {}).get(t.key)
+            if limit is not None and count.get(t.key, 0) >= limit:
+                continue
+            out.append(Assignment(pool.pop(0), t))
+            count[t.key] = count.get(t.key, 0) + 1
+            progressed = True
+        if not progressed:
+            return
+
+
+def _dedupe(hostiles: Iterable[Hostile]) -> list[Hostile]:
+    out, seen = [], set()
+    for h in hostiles:
+        if h.key and h.key not in seen:
+            seen.add(h.key)
+            out.append(h)
+    return out
+
+
+def assign(plan: Plan, roster: Sequence[Friendly], hostiles: Sequence[Hostile],
+           tiers: Mapping[str, int] | None = None) -> Result:
+    """Assign one list. ``hostiles`` = the episode's whole hostile fleet
+    (deduplicated; friendlies already removed), ``roster`` = everybody the
+    fleet pull + the FC's manual names offer."""
+    tiers = dict(tiers or DEFAULT_TIERS)
+    fleet = _dedupe(hostiles)
+    picked = [h for h in fleet if h.ship in plan.selected]
+    pool = eligible_friendlies(roster, plan.kind)
+    out: list[Assignment] = []
+    notes: list[str] = []
+    mandatory: list[Hostile] = []
+
+    if plan.mode == "tackle":
+        monitors = _az(h for h in fleet if h.is_monitor)
+        cmds = _az(h for h in fleet if h.is_command_ship)
+        cmd_rule = bool(cmds) and len(cmds) * 2 <= len(fleet)
+        if cmds and not cmd_rule:
+            notes.append(f"Command ships are {len(cmds)} of {len(fleet)} hostiles "
+                         "(over half): no guaranteed tackler each.")
+        mandatory = monitors + (cmds if cmd_rule else [])
+        # Monitors: a first tackler each, then a second each (2 before 3).
+        _fill(pool, monitors, out)
+        _fill(pool, monitors, out)
+        if cmd_rule:
+            _fill(pool, cmds, out)
+        done = {h.key for h in mandatory}
+        rest = _az(h for h in picked if h.key not in done)
+        _fill(pool, rest, out)
+        # Spare: a 3rd on each Monitor, then doubling over everything.
+        _fill(pool, monitors, out)
+        everything = sorted(_dedupe(mandatory + picked),
+                            key=lambda h: _priority(h, tiers))
+        _double_up(pool, everything, out, cap={h.key: 3 for h in monitors})
+        targets = _dedupe(mandatory + picked)
+        if monitors and len(pool) == 0:
+            short = [m.name for m in monitors
+                     if sum(1 for a in out if a.target.key == m.key) < 2]
+            if short:
+                notes.append("Not enough tacklers for 2 on every Monitor: "
+                             + ", ".join(short))
+    else:
+        targets = list(picked)
+        if len(pool) >= len(picked):
+            _fill(pool, _az(picked), out)
+            _double_up(pool, sorted(picked, key=lambda h: _priority(h, tiers)), out)
+        else:
+            _fill(pool, _az(picked), out)
+            if picked:
+                notes.append(f"{len(picked) - len(out)} target(s) uncovered: only "
+                             f"{len(out)} pilot(s) for {len(picked)} targets (A-Z).")
+    out.sort(key=lambda a: (a.friendly.name.casefold(), a.friendly.name))
+    return Result(plan, out, targets, mandatory, list(pool), notes)
+
+
+def combined_cover(results: Sequence[Result]) -> int:
+    """Projected cover across every list: distinct hostiles with at least one
+    assignment / distinct hostiles any list asked to cover."""
+    covered, wanted = set(), set()
+    for r in results:
+        covered |= r.covered
+        wanted |= {t.key for t in r.targets}
+    return cover_percent(covered, wanted)
+
+
+# ---------------------------------------------------------------------------
+# EVE-mail
+# ---------------------------------------------------------------------------
+
+#: ESI's documented maxLength for a mail body is 10000 characters; the body is
+#: counted with its markup. A margin is kept for the header and any client
+#: re-encoding.
+MAIL_BODY_LIMIT = 8000
+#: ESI's documented maxItems for ``recipients``.
+MAIL_MAX_RECIPIENTS = 50
+MAIL_SUBJECT_LIMIT = 150
+CHARACTER_TYPE_ID = 1377       # the generic showinfo type for a character
+
+
+@dataclass
+class Mail:
+    subject: str
+    body: str                     # EVE markup (HTML subset)
+    recipients: list[int]         # character ids
+    lines: list[str]              # plain-text preview, one per assignment
+    list_title: str
+    part: int = 1
+    parts: int = 1
+    missing_ids: list[str] = field(default_factory=list)   # friendlies with no id
+
+
+def _esc(text: str) -> str:
+    return html.escape(str(text or ""), quote=True)
+
+
+def hostile_link(h: Hostile) -> str:
+    if h.char_id:
+        return f'<a href="showinfo:{CHARACTER_TYPE_ID}//{int(h.char_id)}">{_esc(h.name)}</a>'
+    return _esc(h.name)
+
+
+def mail_line(a: Assignment) -> tuple[str, str]:
+    """``(markup, plain)`` for one assignment."""
+    ship = a.target.ship or "?"
+    markup = f"{_esc(a.friendly.name)} -> {hostile_link(a.target)} / {_esc(ship)}"
+    plain = f"{a.friendly.name} -> {a.target.name} / {ship}"
+    return markup, plain
+
+
+def mail_header(result: Result, sender: str = "", stamp: str = "") -> tuple[str, str]:
+    """``(markup, plain)`` header block for one list's mail."""
+    plan = result.plan
+    picked = sorted(plan.selected)
+    what = ", ".join(picked[:8]) + (f" +{len(picked) - 8} more" if len(picked) > 8 else "")
+    first = f"{MODE_LABEL.get(plan.mode, plan.mode).upper()} ASSIGNMENTS - {kind_label(plan.kind)}"
+    bits = [f"{len(result.assignments)} pilots on {len(result.covered)} of "
+            f"{len(result.targets)} targets ({result.cover_pct}% cover)"]
+    if what:
+        bits.append(f"Targets: {what}")
+    if result.mandatory:
+        bits.append("Always tackled: " + ", ".join(
+            f"{h.name} ({h.ship})" for h in result.mandatory[:6]))
+    tail = " ".join(x for x in (f"From {sender}" if sender else "",
+                                f"at {stamp}" if stamp else "") if x)
+    plain_lines = [first] + bits + ([tail] if tail else [])
+    markup = (f"<b>{_esc(first)}</b><br>"
+              + "".join(f"{_esc(b)}<br>" for b in plain_lines[1:]) + "<br>")
+    return markup, "\n".join(plain_lines)
+
+
+def build_mails(result: Result, sender: str = "", stamp: str = "",
+                body_limit: int = MAIL_BODY_LIMIT,
+                max_recipients: int = MAIL_MAX_RECIPIENTS) -> list[Mail]:
+    """One list's mails. Recipients = the friendlies named in that mail's body
+    (those with a character id). Split on the body limit or the recipient cap;
+    every part repeats the header so each mail stands alone."""
+    if not result.assignments:
+        return []
+    head_markup, _ = mail_header(result, sender, stamp)
+    chunks: list[list[Assignment]] = [[]]
+    size = len(head_markup)
+    rcpts: set[int] = set()
+    for a in result.assignments:
+        markup, _ = mail_line(a)
+        add = len(markup) + len("<br>")
+        new_r = a.friendly.char_id and a.friendly.char_id not in rcpts
+        if chunks[-1] and (size + add > body_limit
+                           or (new_r and len(rcpts) >= max_recipients)):
+            chunks.append([])
+            size, rcpts = len(head_markup), set()
+        chunks[-1].append(a)
+        size += add
+        if a.friendly.char_id:
+            rcpts.add(a.friendly.char_id)
+    mails = []
+    n = len(chunks)
+    base = result.plan.title
+    for i, chunk in enumerate(chunks, 1):
+        lines_m, lines_p = zip(*(mail_line(a) for a in chunk))
+        recipients = list(dict.fromkeys(a.friendly.char_id for a in chunk
+                                        if a.friendly.char_id))
+        missing = [a.friendly.name for a in chunk if not a.friendly.char_id]
+        subject = base + (f" ({i}/{n})" if n > 1 else "")
+        mails.append(Mail(subject[:MAIL_SUBJECT_LIMIT],
+                          head_markup + "<br>".join(lines_m),
+                          recipients, list(lines_p), base, i, n, missing))
+    return mails
+
+
+def mail_plain_text(mail: Mail, result: Result | None = None, sender: str = "",
+                    stamp: str = "") -> str:
+    """The mail as plain text (for the preview and Copy)."""
+    head = ""
+    if result is not None:
+        head = mail_header(result, sender, stamp)[1] + "\n\n"
+    return f"Subject: {mail.subject}\n\n{head}" + "\n".join(mail.lines)
+
+
+@dataclass
+class SendSummary:
+    mails: int
+    pilots: int
+    cover_pct: int
+
+
+def summarize(results: Sequence[Result], mails: Sequence[Mail]) -> SendSummary:
+    pilots = {a.friendly.key for r in results for a in r.assignments}
+    return SendSummary(len(mails), len(pilots), combined_cover(results))
+
+
+def send_button_text(s: SendSummary) -> str:
+    m = "evemail" if s.mails == 1 else "evemails"
+    p = "pilot" if s.pilots == 1 else "pilots"
+    return f"SEND {s.mails} {m} - {s.pilots} {p} - {s.cover_pct}% cover"
+
+
+# ---------------------------------------------------------------------------
+# Roster from a fleet pull
+# ---------------------------------------------------------------------------
+
+
+def roster_from_fleet(members: Iterable[Mapping], names: Mapping[int, str],
+                      ship_names: Mapping[int, str],
+                      fit_for_hull: Mapping[int, tuple[str, frozenset[str]]]
+                      ) -> list[Friendly]:
+    """Fleet members (ESI ``/fleets/{id}/members/`` dicts) -> ``Friendly``.
+
+    ``fit_for_hull``: hull type id -> (fit name, kinds) from the doctrine. A
+    member whose hull has no doctrine fit carries no kinds (it can still be
+    added by hand). A member with no known name is skipped."""
+    out, seen = [], set()
+    for m in members or ():
+        try:
+            cid = int(m.get("character_id") or 0)
+            ship_id = int(m.get("ship_type_id") or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        name = names.get(cid)
+        if not cid or not name or cid in seen:
+            continue
+        seen.add(cid)
+        fit_name, kinds = fit_for_hull.get(ship_id, ("", frozenset()))
+        out.append(Friendly(name, cid, ship_names.get(ship_id, ""), ship_id,
+                            frozenset(kinds), fit_name))
+    return _az(out)
+
+
+def manual_friendlies(names: Iterable[str], kind: str,
+                      ids: Mapping[str, int] | None = None) -> list[Friendly]:
+    """Pilots the FC typed in. ``ids``: casefolded name -> character id."""
+    ids = {k.casefold(): v for k, v in (ids or {}).items()}
+    out = []
+    for n in names:
+        n = " ".join(str(n or "").split())
+        if not n:
+            continue
+        out.append(Friendly(n, int(ids.get(n.casefold(), 0) or 0),
+                            kinds=frozenset({kind}), manual=True))
+    return out
+
+
+def parse_name_lines(text: str) -> tuple[str, ...]:
+    out, seen = [], set()
+    for raw in (text or "").splitlines():
+        n = " ".join(raw.split()).strip(",;")
+        if n and not n.startswith("#") and n.casefold() not in seen:
+            seen.add(n.casefold())
+            out.append(n)
+    return tuple(out)
