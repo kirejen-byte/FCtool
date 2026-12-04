@@ -60,6 +60,11 @@ GESTURE_MIN_INTERVAL_MS = 30.0
 # still shows a viewport-sized center crop, but the FULL margined frame is cached
 # so pan / zoom-out serve real content instead of a black edge within +/-MARGIN.
 MARGIN = 224
+# shutdown_worker's bounded join (renders are ~8-17 ms; 2 s is ample).
+WORKER_JOIN_TIMEOUT_S = 2.0
+# frame_region (fcmap): the region's bbox grows by this fraction of its span on
+# EACH side before the camera fits it, so edge systems + labels stay clear.
+REGION_PAD_FRAC = 0.08
 BG_HEX = "#0a0a14"
 
 # Destination-route overlay (Task 35). Gold dashed polyline for stargate hops;
@@ -491,6 +496,47 @@ _INFRA_HOVER_DETAIL_MAX = 5
 
 def _now_ms() -> float:
     return time.monotonic() * 1000.0
+
+
+# Attributes holding HOST-supplied objects: dispose() must never unset a Tk
+# variable it does not own, so _find_tk_objects never walks into these.
+_HOST_OWNED_ATTRS = frozenset({"callbacks", "cfg", "theme", "_infra_type_index"})
+
+
+def _find_tk_objects(obj) -> tuple[list, list]:
+    """(tk.Variables, tk.Images) reachable from ``obj``'s instance attributes,
+    directly or inside dict / list / tuple / set / frozenset containers (any
+    depth). Other objects are NOT descended into (widgets hold variables by Tcl
+    name only), nor are the host-owned attributes (_HOST_OWNED_ATTRS). Each
+    object is reported once. MapTab.dispose's enumeration."""
+    tk_vars: list = []
+    images: list = []
+    seen: set[int] = set()
+    stack = [v for k, v in vars(obj).items() if k not in _HOST_OWNED_ATTRS]
+    while stack:
+        val = stack.pop()
+        if id(val) in seen:
+            continue
+        seen.add(id(val))
+        if isinstance(val, tk.Variable):
+            tk_vars.append(val)
+        elif isinstance(val, tk.Image):
+            images.append(val)
+        elif isinstance(val, dict):
+            stack.extend(val.keys())
+            stack.extend(val.values())
+        elif isinstance(val, (list, tuple, set, frozenset)):
+            stack.extend(val)
+    return tk_vars, images
+
+
+def _drain(q) -> None:
+    """Empty a queue.Queue without blocking (drops held frames / results)."""
+    try:
+        while True:
+            q.get_nowait()
+    except queue.Empty:
+        pass
 
 
 def _outcode(px: float, py: float, x0: float, y0: float,
@@ -1169,7 +1215,18 @@ class MapTab:
                  autocomplete_cls=None, theme: dict | None = None,
                  telemetry: bool = False, route_fn=None, ambient_fetch=None,
                  sov_fetch=None, names_fetch=None, characters_fetch=None,
-                 infra_type_index=None) -> None:
+                 infra_type_index=None, compact: bool = False,
+                 margin: int = MARGIN, topmost_tooltips: bool = False) -> None:
+        # fcmap popup knobs (all default to the Map tab's behaviour, unchanged):
+        # compact -> no toolbar row; a place()d +/-/Fit-region strip and status
+        # label sit over the canvas instead (screen-anchored WIDGETS, never canvas
+        # items -- every canvas overlay item must be world-anchored, see
+        # OVERLAY_TAGS). margin -> the worker's per-side render border (MARGIN).
+        # topmost_tooltips -> the hover tip joins the topmost band so it can show
+        # above a topmost host window.
+        self._compact = bool(compact)
+        self._margin = max(0, int(margin))
+        self._topmost_tooltips = bool(topmost_tooltips)
         self.cfg = cfg or {}
         self.save_cfg = save_cfg or (lambda d: None)
         self.callbacks = callbacks or {}
@@ -1208,8 +1265,19 @@ class MapTab:
         t = self.theme
 
         self.frame = tk.Frame(parent, bg=t["bg"])
-        bar = tk.Frame(self.frame, bg=t["bg"])
-        bar.pack(side="top", fill="x")
+        bar = None                           # compact: no toolbar row at all
+        if not self._compact:
+            bar = tk.Frame(self.frame, bg=t["bg"])
+            bar.pack(side="top", fill="x")
+        # Toolbar widgets that compact mode never builds; every reader tolerates
+        # None (getattr/`or self.frame` anchors, _wire_completions' getattr).
+        self.search_entry = None
+        self._threat_drawer_btn = None
+        self._infra_filter_btn = None
+        self._sov_legend_btn = None
+        self._chars_menu_btn = None
+        self._compact_strip = None
+        self._zoom_in_btn = self._zoom_out_btn = self._fit_region_btn = None
         # Toolbar hover-tooltip state (owner ask 2026-07-12): a dwell-delayed tip
         # shown ~500ms after the cursor settles on a control, reusing ONE Toplevel
         # slot (self._tooltip) and dismissed instantly on leave/press. Initialised
@@ -1220,43 +1288,8 @@ class MapTab:
         self._tooltip = None                 # the single live tip Toplevel (lazy)
         self._tooltip_after = None           # pending dwell-timer id (after_cancel)
         self._tooltip_delay_ms = TOOLBAR_TOOLTIP_DELAY_MS   # instance-tunable (tests)
-        tk.Label(bar, text="Search:", bg=t["bg"], fg=t["fg"]).pack(side="left", padx=(6, 2))
-        entry_cls = autocomplete_cls or tk.Entry
-        # An injected AutocompleteEntry takes the completion contract
-        # (completions/labels/on_select); on_select flies to the picked system
-        # immediately (a dropdown selection never raises <KeyRelease>). Gate on
-        # the update_completions capability rather than try/except: a plain
-        # tk.Entry FORWARDS unknown options to Tcl and raises tk.TclError -- not
-        # TypeError -- AND leaves a half-registered orphan child, so a bare
-        # (bar, width=24) construction is the right path for it (and for any
-        # non-autocomplete widget). The inner TypeError guard still tolerates an
-        # autocomplete widget with a stricter ctor signature.
-        if hasattr(entry_cls, "update_completions"):
-            try:
-                self.search_entry = entry_cls(bar, completions=[], labels={},
-                                              on_select=self._on_search, width=24)
-            except TypeError:
-                self.search_entry = entry_cls(bar, width=24)
-        else:
-            self.search_entry = entry_cls(bar, width=24)
-        self.search_entry.pack(side="left", padx=2, pady=3)
-        # add="+" so we DON'T clobber AutocompleteEntry's own <Return> dropdown-
-        # select binding -- both fire (typed-name Enter flies via _on_search; a
-        # highlighted dropdown row is selected by the widget's own handler, which
-        # then calls on_select=_on_search). fc_gui.py:2441 documents the same trap.
-        self.search_entry.bind("<Return>", self._on_search, add="+")
-        # Style the search field to the theme. Guarded: a custom autocomplete
-        # widget might reject a Tk option (plain tk.Entry accepts them all).
-        try:
-            self.search_entry.configure(
-                bg=t["entry_bg"], fg=t["fg"], insertbackground=t["fg"],
-                relief="flat", highlightthickness=1,
-                highlightbackground=t["border"], highlightcolor=t["accent"])
-        except tk.TclError:
-            pass
-        self._attach_tooltip(
-            self.search_entry,
-            "Find a system — autocompletes as you type; Enter flies to the best match")
+        if bar is not None:
+            self._build_search_entry(bar, autocomplete_cls)
         self._bloom_var = tk.BooleanVar(value=bool(self.cfg.get("bloom", True)))
         # Zoom-animation escape hatch (Task 24, P3): True = eased glide (default),
         # False = instant snap (pre-Phase-F feel) for owners who prefer it. No
@@ -1264,13 +1297,14 @@ class MapTab:
         # persisted on hide like bloom/layers.
         self._zoom_anim_var = tk.BooleanVar(
             value=bool(self.cfg.get("zoom_animation", True)))
-        _bloom_cb = tk.Checkbutton(bar, text="Bloom", variable=self._bloom_var,
-                       bg=t["bg"], fg=t["fg"], selectcolor=t["panel"],
-                       activebackground=t["bg"], activeforeground=t["accent"],
-                       command=self._on_bloom_toggle)
-        _bloom_cb.pack(side="left", padx=8)
-        self._attach_tooltip(_bloom_cb,
-                             "Cinematic glow rendering; off = flat tactical look")
+        if bar is not None:
+            _bloom_cb = tk.Checkbutton(bar, text="Bloom", variable=self._bloom_var,
+                           bg=t["bg"], fg=t["fg"], selectcolor=t["panel"],
+                           activebackground=t["bg"], activeforeground=t["accent"],
+                           command=self._on_bloom_toggle)
+            _bloom_cb.pack(side="left", padx=8)
+            self._attach_tooltip(_bloom_cb,
+                                 "Cinematic glow rendering; off = flat tactical look")
         # --- Phase D layer toggles (fleet/staging/threat) ---
         _layers = self.cfg.get("layers", {})
         self._layer_vars: dict[str, tk.BooleanVar] = {
@@ -1335,110 +1369,10 @@ class MapTab:
         # Current threat-ship selection label (radiobutton var; synced lazily
         # from cfg["threat_ship"] when the empty-space menu is built).
         self._threat_var = tk.StringVar()
-        # Concise, behaviour-accurate hover tips for every layer toggle (owner ask
-        # 2026-07-12). Keyed by layer key; the ▾ drawer buttons get their own tips
-        # in the loop below. Route keeps its ESI caveat (destinations set only in
-        # the game client can't be read back -- ESI exposes no route endpoint).
-        _layer_tips = {
-            "fleet": "Pins where your fleet members are (from the boss fleet poll)",
-            "staging": "Diamond markers on friendly (green) and hostile (red) staging systems",
-            "threat": "Purple shade over systems inside hostile jump/bridge range",
-            "bridges": "Your Ansiblex gates as blue lines",
-            "route": "Gold route to a tool-set destination; game-set routes can't be read (no ESI endpoint)",
-            # The tail names the gate legs on purpose: they are drawn in the Route
-            # layer's gold, but they belong to THIS layer (see the leg-drawing
-            # block in _redraw_overlays), so turning Route off leaves them up.
-            "wormholes": ("Live Thera/Turnur wormholes (EVE-Scout); hub-skipping"
-                          " route; gold legs ride this layer"),
-            "intel": "Amber pulses at systems named in tracked intel channels; click to open the report",
-            "kill_pings": "Radar bursts for zkill reports that match your alert settings",
-            "sov": "Dim alliance-color wash over sovereign space",
-            "infra": "Friendly structure count chips from your infrastructure DB",
-            "chars": "Magenta squares where your logged characters are; hover a system for pilot + ship",
-        }
-        for _key, _text in (("fleet", "Fleet"), ("staging", "Staging"),
-                            ("threat", "Threat"), ("bridges", "Bridges"),
-                            ("route", "Route"), ("wormholes", "WH"),
-                            ("intel", "Intel"), ("kill_pings", "Pings"),
-                            ("sov", "Sov"), ("infra", "Infra"),
-                            ("chars", "Chars")):
-            _cb = tk.Checkbutton(bar, text=_text, variable=self._layer_vars[_key],
-                                 bg=t["bg"], fg=t["fg"], selectcolor=t["panel"],
-                                 activebackground=t["bg"], activeforeground=t["accent"],
-                                 command=lambda k=_key: self._on_layer_toggle(k))
-            _cb.pack(side="left", padx=4)
-            # Every layer toggle gets a concise hover tip (owner ask 2026-07-12).
-            self._attach_tooltip(_cb, _layer_tips.get(_key, ""))
-            if _key == "threat":
-                # Drawer affordance (owner ask 2026-07-12): a "▾" microbutton right
-                # after the Threat toggle -- the SAME compact pattern as Sov ▾ /
-                # Infra ▾ -- replacing the old standalone "Threat ▾" button that sat
-                # detached at the far end of the bar (owner: the toggle + its opener
-                # should read as one compact control). Opens the in-tab threat
-                # drawer (master overlay toggle + ship-class picker + per-staging
-                # rows). DELIBERATELY always enabled -- UNLIKE Sov's legend (only
-                # useful once the tint is drawn), the drawer HOSTS the master
-                # overlay toggle, so it must stay reachable to turn the layer ON
-                # while it is still off.
-                self._threat_drawer_btn = tk.Button(
-                    bar, text="▾", command=self._toggle_threat_drawer,
-                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
-                    activeforeground=t["accent"], relief="flat", borderwidth=0,
-                    highlightthickness=0, padx=3, pady=0, cursor="hand2")
-                self._threat_drawer_btn.pack(side="left", padx=(0, 4))
-                self._attach_tooltip(
-                    self._threat_drawer_btn,
-                    "Threat settings — ship class, hostile (purple) + friendly "
-                    "(blue) staging projections")
-            if _key == "infra":
-                # Filter affordance (Task 5): a "▾" microbutton right after the
-                # Infra toggle opening the borderless filter popover (per-category
-                # toggles, Stale-only, Manage…). Always enabled -- unlike sov's
-                # legend it is useful even when the layer is off (it hosts Manage…
-                # and pre-shapes what appears once enabled).
-                self._infra_filter_btn = tk.Button(
-                    bar, text="▾", command=self._show_infra_filters,
-                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
-                    activeforeground=t["accent"], relief="flat", borderwidth=0,
-                    highlightthickness=0, padx=3, pady=0, cursor="hand2")
-                self._infra_filter_btn.pack(side="left", padx=(0, 4))
-                self._attach_tooltip(self._infra_filter_btn,
-                                     "Infra filters and the structure manager")
-            if _key == "sov":
-                # Legend affordance (Task 33): a small "▾" microbutton right after
-                # the Sov toggle, ENABLED only while the layer is on. Opens the
-                # per-alliance color/name/count legend popup.
-                self._sov_legend_btn = tk.Button(
-                    bar, text="▾", command=self._show_sov_legend,
-                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
-                    activeforeground=t["accent"], relief="flat", borderwidth=0,
-                    highlightthickness=0, padx=3, pady=0, cursor="hand2",
-                    state=("normal" if bool(_layers.get("sov", False))
-                           else "disabled"))
-                self._sov_legend_btn.pack(side="left", padx=(0, 4))
-                self._attach_tooltip(self._sov_legend_btn,
-                                     "Sov legend — top alliances by systems shown")
-            if _key == "chars":
-                # Role-filter affordance (owner ask): a "▾" microbutton right after
-                # the Chars toggle — SAME compact pattern as Sov / Infra / Threat ▾ —
-                # opening a themed menu of the host's character-filter roles (cyno,
-                # dread, …) plus "Clear filter". Applying a role restricts the
-                # magenta overlay to those pilots (see set_chars_filter). ALWAYS
-                # enabled: like Infra's, it is useful even while another surface set
-                # the filter, and the menu degrades cleanly when no roles callback
-                # is injected (standalone / tests). The roles + the apply action
-                # travel in as callbacks so this file stays fc_gui-free.
-                self._chars_menu_btn = tk.Button(
-                    bar, text="▾", command=self._show_chars_menu,
-                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
-                    activeforeground=t["accent"], relief="flat", borderwidth=0,
-                    highlightthickness=0, padx=3, pady=0, cursor="hand2")
-                self._chars_menu_btn.pack(side="left", padx=(0, 4))
-                self._attach_tooltip(
-                    self._chars_menu_btn,
-                    "Filter the Chars overlay by character role (cyno, dread, …)")
-        self.status = tk.Label(bar, text="", bg=t["bg"], fg=t["fg"], anchor="e")
-        self.status.pack(side="right", padx=6)
+        if bar is not None:
+            self._build_layer_toggles(bar, _layers)
+            self.status = tk.Label(bar, text="", bg=t["bg"], fg=t["fg"], anchor="e")
+            self.status.pack(side="right", padx=6)
 
         # Canvas + right-side threat drawer share the body row: the canvas packs
         # side=left/expand and the drawer (when open) packs side=right/fill=y, so
@@ -1450,6 +1384,8 @@ class MapTab:
         self.canvas.pack(side="left", fill="both", expand=True)
         self._img_item = self.canvas.create_image(0, 0, anchor="nw")
         self._photo = None                      # keep a ref or Tk drops the image
+        if self._compact:
+            self._build_compact_controls()      # also builds self.status
         # --- Chars filter banner + session state (owner ask) ------------------
         # A SESSION-scoped filter that narrows the magenta Chars overlay to a set
         # of character NAMES the host computes from its role data (cyno, dread, …).
@@ -1677,6 +1613,14 @@ class MapTab:
         self._killping_cache: dict[int, tuple] = {}
         self._killping_struct_ms = 0.0
         self._pending_focus_sid: int | None = None
+        # --- region framing (fcmap) ---------------------------------------------
+        # _pending_region: a frame_region request that arrived before the tab was
+        # shown; applied at the END of on_shown (after restore_camera), exactly
+        # like _pending_focus_sid. _framed_region: the last region actually framed
+        # -- the compact "Fit region" button re-applies it.
+        self._pending_region: int | None = None
+        self._framed_region: int | None = None
+        self._torn_down = False             # shutdown_nowait ran: terminal
 
         # --- reusable hover summary tooltip engine (owner feedback round B) ----
         # _hover_providers: (layer_key, fn) pairs. fn(system_id) -> list[str] |
@@ -1736,6 +1680,447 @@ class MapTab:
             except Exception:
                 pass
 
+    def _build_search_entry(self, bar, autocomplete_cls) -> None:
+        """Toolbar search box (full mode only; compact mode has no toolbar)."""
+        t = self.theme
+        tk.Label(bar, text="Search:", bg=t["bg"], fg=t["fg"]).pack(side="left", padx=(6, 2))
+        entry_cls = autocomplete_cls or tk.Entry
+        # An injected AutocompleteEntry takes the completion contract
+        # (completions/labels/on_select); on_select flies to the picked system
+        # immediately (a dropdown selection never raises <KeyRelease>). Gate on
+        # the update_completions capability rather than try/except: a plain
+        # tk.Entry FORWARDS unknown options to Tcl and raises tk.TclError -- not
+        # TypeError -- AND leaves a half-registered orphan child, so a bare
+        # (bar, width=24) construction is the right path for it (and for any
+        # non-autocomplete widget). The inner TypeError guard still tolerates an
+        # autocomplete widget with a stricter ctor signature.
+        if hasattr(entry_cls, "update_completions"):
+            try:
+                self.search_entry = entry_cls(bar, completions=[], labels={},
+                                              on_select=self._on_search, width=24)
+            except TypeError:
+                self.search_entry = entry_cls(bar, width=24)
+        else:
+            self.search_entry = entry_cls(bar, width=24)
+        self.search_entry.pack(side="left", padx=2, pady=3)
+        # add="+" so we DON'T clobber AutocompleteEntry's own <Return> dropdown-
+        # select binding -- both fire (typed-name Enter flies via _on_search; a
+        # highlighted dropdown row is selected by the widget's own handler, which
+        # then calls on_select=_on_search). fc_gui.py:2441 documents the same trap.
+        self.search_entry.bind("<Return>", self._on_search, add="+")
+        # Style the search field to the theme. Guarded: a custom autocomplete
+        # widget might reject a Tk option (plain tk.Entry accepts them all).
+        try:
+            self.search_entry.configure(
+                bg=t["entry_bg"], fg=t["fg"], insertbackground=t["fg"],
+                relief="flat", highlightthickness=1,
+                highlightbackground=t["border"], highlightcolor=t["accent"])
+        except tk.TclError:
+            pass
+        self._attach_tooltip(
+            self.search_entry,
+            "Find a system — autocompletes as you type; Enter flies to the best match")
+
+    def _build_layer_toggles(self, bar, _layers) -> None:
+        """Toolbar layer checkbuttons + their drawer microbuttons (full mode
+        only). The layer BooleanVars themselves are built by __init__ in BOTH
+        modes -- only the widgets live here."""
+        t = self.theme
+        # Concise, behaviour-accurate hover tips for every layer toggle (owner ask
+        # 2026-07-12). Keyed by layer key; the ▾ drawer buttons get their own tips
+        # in the loop below. Route keeps its ESI caveat (destinations set only in
+        # the game client can't be read back -- ESI exposes no route endpoint).
+        _layer_tips = {
+            "fleet": "Pins where your fleet members are (from the boss fleet poll)",
+            "staging": "Diamond markers on friendly (green) and hostile (red) staging systems",
+            "threat": "Purple shade over systems inside hostile jump/bridge range",
+            "bridges": "Your Ansiblex gates as blue lines",
+            "route": "Gold route to a tool-set destination; game-set routes can't be read (no ESI endpoint)",
+            # The tail names the gate legs on purpose: they are drawn in the Route
+            # layer's gold, but they belong to THIS layer (see the leg-drawing
+            # block in _redraw_overlays), so turning Route off leaves them up.
+            "wormholes": ("Live Thera/Turnur wormholes (EVE-Scout); hub-skipping"
+                          " route; gold legs ride this layer"),
+            "intel": "Amber pulses at systems named in tracked intel channels; click to open the report",
+            "kill_pings": "Radar bursts for zkill reports that match your alert settings",
+            "sov": "Dim alliance-color wash over sovereign space",
+            "infra": "Friendly structure count chips from your infrastructure DB",
+            "chars": "Magenta squares where your logged characters are; hover a system for pilot + ship",
+        }
+        for _key, _text in (("fleet", "Fleet"), ("staging", "Staging"),
+                            ("threat", "Threat"), ("bridges", "Bridges"),
+                            ("route", "Route"), ("wormholes", "WH"),
+                            ("intel", "Intel"), ("kill_pings", "Pings"),
+                            ("sov", "Sov"), ("infra", "Infra"),
+                            ("chars", "Chars")):
+            _cb = tk.Checkbutton(bar, text=_text, variable=self._layer_vars[_key],
+                                 bg=t["bg"], fg=t["fg"], selectcolor=t["panel"],
+                                 activebackground=t["bg"], activeforeground=t["accent"],
+                                 command=lambda k=_key: self._on_layer_toggle(k))
+            _cb.pack(side="left", padx=4)
+            # Every layer toggle gets a concise hover tip (owner ask 2026-07-12).
+            self._attach_tooltip(_cb, _layer_tips.get(_key, ""))
+            if _key == "threat":
+                # Drawer affordance (owner ask 2026-07-12): a "▾" microbutton right
+                # after the Threat toggle -- the SAME compact pattern as Sov ▾ /
+                # Infra ▾ -- replacing the old standalone "Threat ▾" button that sat
+                # detached at the far end of the bar (owner: the toggle + its opener
+                # should read as one compact control). Opens the in-tab threat
+                # drawer (master overlay toggle + ship-class picker + per-staging
+                # rows). DELIBERATELY always enabled -- UNLIKE Sov's legend (only
+                # useful once the tint is drawn), the drawer HOSTS the master
+                # overlay toggle, so it must stay reachable to turn the layer ON
+                # while it is still off.
+                self._threat_drawer_btn = tk.Button(
+                    bar, text="▾", command=self._toggle_threat_drawer,
+                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
+                    activeforeground=t["accent"], relief="flat", borderwidth=0,
+                    highlightthickness=0, padx=3, pady=0, cursor="hand2")
+                self._threat_drawer_btn.pack(side="left", padx=(0, 4))
+                self._attach_tooltip(
+                    self._threat_drawer_btn,
+                    "Threat settings — ship class, hostile (purple) + friendly "
+                    "(blue) staging projections")
+            if _key == "infra":
+                # Filter affordance (Task 5): a "▾" microbutton right after the
+                # Infra toggle opening the borderless filter popover (per-category
+                # toggles, Stale-only, Manage…). Always enabled -- unlike sov's
+                # legend it is useful even when the layer is off (it hosts Manage…
+                # and pre-shapes what appears once enabled).
+                self._infra_filter_btn = tk.Button(
+                    bar, text="▾", command=self._show_infra_filters,
+                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
+                    activeforeground=t["accent"], relief="flat", borderwidth=0,
+                    highlightthickness=0, padx=3, pady=0, cursor="hand2")
+                self._infra_filter_btn.pack(side="left", padx=(0, 4))
+                self._attach_tooltip(self._infra_filter_btn,
+                                     "Infra filters and the structure manager")
+            if _key == "sov":
+                # Legend affordance (Task 33): a small "▾" microbutton right after
+                # the Sov toggle, ENABLED only while the layer is on. Opens the
+                # per-alliance color/name/count legend popup.
+                self._sov_legend_btn = tk.Button(
+                    bar, text="▾", command=self._show_sov_legend,
+                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
+                    activeforeground=t["accent"], relief="flat", borderwidth=0,
+                    highlightthickness=0, padx=3, pady=0, cursor="hand2",
+                    state=("normal" if bool(_layers.get("sov", False))
+                           else "disabled"))
+                self._sov_legend_btn.pack(side="left", padx=(0, 4))
+                self._attach_tooltip(self._sov_legend_btn,
+                                     "Sov legend — top alliances by systems shown")
+            if _key == "chars":
+                # Role-filter affordance (owner ask): a "▾" microbutton right after
+                # the Chars toggle — SAME compact pattern as Sov / Infra / Threat ▾ —
+                # opening a themed menu of the host's character-filter roles (cyno,
+                # dread, …) plus "Clear filter". Applying a role restricts the
+                # magenta overlay to those pilots (see set_chars_filter). ALWAYS
+                # enabled: like Infra's, it is useful even while another surface set
+                # the filter, and the menu degrades cleanly when no roles callback
+                # is injected (standalone / tests). The roles + the apply action
+                # travel in as callbacks so this file stays fc_gui-free.
+                self._chars_menu_btn = tk.Button(
+                    bar, text="▾", command=self._show_chars_menu,
+                    bg=t["bg"], fg=t["fg"], activebackground=t["bg"],
+                    activeforeground=t["accent"], relief="flat", borderwidth=0,
+                    highlightthickness=0, padx=3, pady=0, cursor="hand2")
+                self._chars_menu_btn.pack(side="left", padx=(0, 4))
+                self._attach_tooltip(
+                    self._chars_menu_btn,
+                    "Filter the Chars overlay by character role (cyno, dread, …)")
+
+    # ---- compact mode (fcmap popup) -------------------------------------------
+    # Class-level defaults so a MapTab built via object.__new__ (several tests
+    # drive _render_locked etc. on a bare instance) reads the full-tab behaviour.
+    _compact = False
+    _margin = MARGIN
+    _topmost_tooltips = False
+    _pending_region = None
+    _framed_region = None
+    _torn_down = False
+    _disposed = False
+    _dying_workers: tuple = ()        # render threads told to stop, maybe alive
+
+    def _build_compact_controls(self) -> None:
+        """Compact mode only: a small control strip (+ / - / Fit region) at the
+        canvas top-left and the status line at its bottom-left, both place()d Tk
+        WIDGETS that are children of the canvas -- never canvas items, so the
+        world-anchored overlay contract (OVERLAY_TAGS / _pan_overlays) is
+        untouched and a pan cannot drag them. Their clicks never reach the
+        canvas bindings (Tk binds per widget), so pressing a button never pans.
+        takefocus=0: the popup host is non-activating and never takes focus."""
+        t = self.theme
+        strip = self._compact_strip = tk.Frame(self.canvas, bg=t["border"])
+
+        def _btn(text, command):
+            b = tk.Button(strip, text=text, command=command, bg=t["panel"],
+                          fg=t["fg"], activebackground=t["panel"],
+                          activeforeground=t["accent"], relief="flat",
+                          borderwidth=0, highlightthickness=0, padx=7, pady=0,
+                          cursor="hand2", takefocus=0,
+                          font=("Segoe UI", 10, "bold"))
+            b.pack(side="left", padx=(0, 1), pady=1)
+            return b
+
+        self._zoom_in_btn = _btn("+", lambda: self._zoom_center(1))
+        self._zoom_out_btn = _btn(chr(0x2212), lambda: self._zoom_center(-1))
+        self._fit_region_btn = _btn("Fit region", self._on_fit_region)
+        self._fit_region_btn.configure(font=("Segoe UI", 9))
+        strip.place(x=6, y=6, anchor="nw")
+        self.status = tk.Label(self.canvas, text="", bg=t["bg"], fg=t["fg"],
+                               anchor="w", font=("Segoe UI", 8))
+        # Not placed until set_status gives it text (an empty label would still
+        # draw a small box over the map).
+
+    def _zoom_center(self, steps: int) -> None:
+        """Zoom ``steps`` notches about the VIEWPORT CENTRE through the same path
+        a wheel notch takes (eased glide or instant snap per the zoom-animation
+        preference) -- the compact +/- buttons."""
+        self._hover_cancel()
+        self._zoom_steps(steps, self.state.vw / 2.0, self.state.vh / 2.0)
+
+    def _zoom_steps(self, steps: int, sx: float, sy: float) -> None:
+        """Shared zoom body of the mouse wheel and the compact +/- buttons."""
+        if self._zoom_anim_var.get():
+            # Eased glide (default): retarget only -- the tick loop owns every
+            # animation frame (paced worker gesture frames + settle crisp), so the
+            # wheel just (re)arms the animator and ensures the loop is running. One
+            # code path keeps the motion continuous instead of an instant jump.
+            self.state.on_wheel(steps, sx, sy, _now_ms())
+        else:
+            # Instant snap (P3 escape hatch, zoom_animation=False): move the camera
+            # THIS instant and enqueue ONE worker gesture frame for immediate
+            # feedback; the tick loop then settles to a crisp ~SETTLE_MS later.
+            # The pre-Phase-F feel, routed through the new P1 pipeline.
+            self.state.zoom_instant(steps, sx, sy, _now_ms())
+            self._request_gesture_frame()
+        self._schedule_tick()
+
+    def _on_fit_region(self) -> None:
+        """Compact "Fit region" button: re-frame the last region frame_region
+        framed; with none (or it no longer resolves) fall back to the universe."""
+        if self.state.model is None:
+            return
+        rid = self._framed_region
+        if rid is None or not self._apply_frame_region(rid):
+            self._fit_universe()
+
+    # ---- region framing (fcmap) -------------------------------------------------
+    def frame_region(self, region_id, mark_system_id=None) -> bool:
+        """Fit the camera to ``region_id``'s systems (bbox padded REGION_PAD_FRAC
+        per side, clamped to the camera's scale limits) and, when
+        ``mark_system_id`` is given, set the own-location ring there through
+        set_own_location. Returns False -- view untouched, any pending request
+        dropped -- for None / a non-int / a region with no system on the map
+        (J-space and other off-map locations resolve to None upstream).
+
+        Not shown yet (or no renderer): the request is STASHED and applied at
+        the END of on_shown, after restore_camera, like _pending_focus_sid --
+        the region wins over the persisted camera. Before the first show the
+        model is not loaded, so the id cannot be checked yet: True means
+        "accepted"; an unknown id is then dropped at apply time and the view
+        stays as restored."""
+        if mark_system_id is not None:
+            try:
+                self.set_own_location(mark_system_id)
+            except Exception:
+                pass
+        if region_id is None or isinstance(region_id, bool):
+            self._pending_region = None
+            return False
+        try:
+            rid = int(region_id)
+        except (TypeError, ValueError, OverflowError):
+            self._pending_region = None
+            return False
+        model = self.state.model
+        if model is not None and map_data.region_bbox(model, rid) is None:
+            self._pending_region = None
+            return False
+        if not self._visible or self.renderer is None:
+            self._pending_region = rid
+            return True
+        self._pending_region = None
+        return self._apply_frame_region(rid)
+
+    def _apply_pending_region(self) -> None:
+        """Apply a frame_region request stashed while hidden (end of on_shown)."""
+        rid = self._pending_region
+        if rid is None:
+            return
+        self._pending_region = None
+        self._apply_frame_region(rid)
+
+    def _apply_frame_region(self, rid: int) -> bool:
+        model = self.state.model
+        if model is None:
+            return False
+        bbox = map_data.region_bbox(model, rid)
+        if bbox is None:
+            return False
+        x0, y0, x1, y1 = bbox
+        px = (x1 - x0) * REGION_PAD_FRAC
+        py = (y1 - y0) * REGION_PAD_FRAC
+        self._sync_viewport_size()
+        cam = self.state.camera
+        cam.fit_bounds((x0 - px, y0 - py, x1 + px, y1 + py),
+                       self.state.vw, self.state.vh, pad_frac=0.0)
+        # fit_bounds does not clamp: a one-system region would fit at ~infinite
+        # zoom. Clamp into the limits every other camera path honours.
+        cam.scale = min(max(cam.scale, cam.min_scale), cam.max_scale)
+        self.state.zoom_anim.active = False  # a glide in flight would re-zoom it
+        self._framed_region = rid
+        self.state.force_dirty()
+        self._request_crisp()
+        self._redraw_overlays()
+        self._schedule_tick()
+        return True
+
+    def _sync_viewport_size(self) -> None:
+        """Adopt the canvas's real size when Tk already knows it (a <Configure>
+        may still be pending right after on_shown) so a fit uses the true
+        viewport. An unmapped canvas reports 1x1 -> keep the current size."""
+        try:
+            w = int(self.canvas.winfo_width())
+            h = int(self.canvas.winfo_height())
+        except Exception:
+            return
+        if w > 1 and h > 1:
+            self.state.resize(w, h)
+
+    # ---- non-blocking teardown (fcmap popup) -------------------------------------
+    def shutdown_nowait(self) -> None:
+        """Tear the tab down WITHOUT joining anything on the Tk thread (on_hidden
+        joins the render worker, the ambient loop and the chars loop at 2 s each).
+        Cancels the tick / stall-sentinel / overlay-redraw / tooltip timers, posts
+        the render worker's existing shutdown sentinel, sets the ambient and chars
+        loops' PRIVATE stop Events (each thread exits on its own -- an in-flight
+        render or fetch finishes off-thread and its result is never applied),
+        dismisses every popup the tab owns, and marks the tab not visible.
+        TERMINAL: a later on_shown is a no-op. Idempotent, safe before the first
+        show, and never calls save_state (a popup's camera is not persisted)."""
+        self._torn_down = True
+        self._visible = False
+        self._pending_region = None
+        self._pending_focus_sid = None
+        self._cancel_loop_timers()
+        try:
+            self._cancel_overlay_redraw()
+        except Exception:
+            pass
+        worker = self._worker
+        self._worker = None
+        self._gesture_inflight = False
+        self._applied_sig = None
+        if worker is not None:
+            self._req_q.put(None)            # sentinel -> _worker_loop returns
+            # dispose() must treat it as LIVE until it exits (never pull its queue)
+            self._dying_workers = (*self._dying_workers, worker)
+        self._ambient_stop.set()
+        self._ambient_thread = None
+        self._chars_stop.set()
+        self._chars_thread = None
+        for close in (self._hover_cancel, self._hide_tooltip,
+                      self._hide_sov_legend, self._hide_infra_filters):
+            try:
+                close()
+            except Exception:
+                pass
+        tip = self._hover_tip
+        self._hover_tip = None
+        self._hover_tip_label = None
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+
+    def dispose(self) -> None:
+        """Release every Tcl-backed Python object this tab owns, ON THE TK THREAD
+        (fcmap popup: call after shutdown_nowait() and after the host window is
+        destroyed). tkinter's Variable.__del__ / Image.__del__ call into Tcl; a
+        finaliser that later runs on a worker thread (cyclic GC can fire on any
+        thread) is marshalled to the Tk thread and blocks until that thread
+        services it -- a stall, or a deadlock when the Tk thread is waiting on
+        something that worker holds. So: unset each Variable here (exactly what
+        its __del__ would do) and null its interpreter handle, so any later
+        finaliser is a no-op on whatever thread; drop the frame PhotoImage the
+        same way; break the callback / provider cycles. Variables are found by
+        walking the instance's attributes and their dict/list/tuple/set
+        containers (_find_tk_objects), so a var added later is covered without a
+        list to maintain. Idempotent; safe before the first show; calls
+        shutdown_nowait() first if the host has not. Terminal."""
+        if self._disposed:
+            return
+        self._disposed = True
+        if not self._torn_down:
+            self.shutdown_nowait()
+        tk_vars, images = _find_tk_objects(self)
+        self._photo = None
+        for img in images:
+            try:
+                img.__del__()                # `image delete` while on the Tk thread
+            except Exception:
+                pass
+            img.name = None                  # -> a later Image.__del__ is a no-op
+        for var in tk_vars:
+            try:
+                var.__del__()                # unset + delete its trace commands
+            except Exception:
+                pass
+            var._tk = None                   # -> a later Variable.__del__ is a no-op
+        # Cycles (bound methods / closures over self). The render worker may
+        # still be finishing its last render after shutdown_nowait's sentinel:
+        # leave its renderer, cache and request queue alone until it has exited
+        # (swapping the queue would strand it on an empty one forever).
+        self.callbacks = {}
+        self._hover_providers = []
+        self._toolbar_tooltips = {}
+        _drain(self._result_q)
+        self._dying_workers = tuple(t for t in self._dying_workers if t.is_alive())
+        if not self._dying_workers:
+            _drain(self._req_q)
+            self.renderer = None
+            self._worker_cache = None
+
+    def set_status(self, text: str) -> None:
+        """Host-owned status line. Full mode: the toolbar's right-hand label
+        (the next crisp frame's "render N ms" replaces it, as before). Compact
+        mode: the place()d label at the canvas bottom-left, which crisp frames
+        never write; empty text hides it."""
+        text = "" if text is None else str(text)
+        lbl = self.status
+        try:
+            lbl.config(text=text)
+            if self._compact:
+                if text:
+                    lbl.place(x=6, rely=1.0, y=-4, anchor="sw")
+                else:
+                    lbl.place_forget()
+        except tk.TclError:
+            pass
+
+    def _cancel_loop_timers(self) -> None:
+        """Cancel the pending _tick and stall-sentinel after()s and reset their
+        flags (the sentinel's baselines too, so a later show re-establishes them
+        cleanly -- no bogus ws delta across the hidden gap)."""
+        if self._tick_after_id is not None:
+            try:
+                self.frame.after_cancel(self._tick_after_id)
+            except Exception:
+                pass
+            self._tick_after_id = None
+        self._tick_scheduled = False
+        if self._stall_sentinel_after_id is not None:
+            try:
+                self.frame.after_cancel(self._stall_sentinel_after_id)
+            except Exception:
+                pass
+            self._stall_sentinel_after_id = None
+        self._stall_sentinel_scheduled = False
+        self._stall_sentinel_last_ms = None
+        self._stall_sentinel_ws_last = None
+
     def _tele_lag_beat(self) -> None:
         """Event-loop lag heartbeat (Task 23). Records actual_delay_ms - 50 each
         50 ms beat and reschedules UNCONDITIONALLY (independent of _visible / the
@@ -1756,11 +2141,14 @@ class MapTab:
 
     # ---- lifecycle ------------------------------------------------------------
     def on_shown(self) -> None:
+        if self._torn_down:
+            return       # shutdown_nowait is terminal: never resurrect threads
         self._visible = True
         if self.renderer is None:
             model = self._model_loader()
             self.state.attach_model(model)
-            self.state.restore_camera(self.cfg.get("camera") or {})
+            if not self._compact:    # fcmap popup: frames a region (or keeps
+                self.state.restore_camera(self.cfg.get("camera") or {})  # universe)
             self.renderer = mr.Renderer(model)
             self._wire_completions(model)       # first show only: fill autocomplete
         # (Re)start the render worker on every show. _start_worker is idempotent
@@ -1796,6 +2184,9 @@ class MapTab:
         # Intelligence tab" wins over the restored camera (the <<NotebookTabChanged>>
         # that runs on_shown fires asynchronously, so focus_kill can't center before
         # this point). No-op when nothing is pending.
+        # fcmap: a frame_region stashed while hidden applies here for the same
+        # reason (after restore_camera); a pending kill focus still wins last.
+        self._apply_pending_region()
         self._apply_pending_focus()
 
     def save_state(self) -> None:
@@ -1852,25 +2243,10 @@ class MapTab:
         self._hide_sov_legend()
         # Cancel the pending _tick after() so it cannot fire against a torn-down
         # root ("invalid command name ..._tick" Tcl stderr noise) and reset the
-        # flag so on_shown can schedule a fresh tick.
-        if self._tick_after_id is not None:
-            try:
-                self.frame.after_cancel(self._tick_after_id)
-            except Exception:
-                pass
-            self._tick_after_id = None
-        self._tick_scheduled = False
-        # Cancel the stall sentinel too (Task 27) and drop its baselines so the next
-        # show re-establishes them cleanly (no bogus ws delta across the hidden gap).
-        if self._stall_sentinel_after_id is not None:
-            try:
-                self.frame.after_cancel(self._stall_sentinel_after_id)
-            except Exception:
-                pass
-            self._stall_sentinel_after_id = None
-        self._stall_sentinel_scheduled = False
-        self._stall_sentinel_last_ms = None
-        self._stall_sentinel_ws_last = None
+        # flag so on_shown can schedule a fresh tick. Cancel the stall sentinel
+        # too (Task 27) and drop its baselines so the next show re-establishes
+        # them cleanly (no bogus ws delta across the hidden gap).
+        self._cancel_loop_timers()
         # MP5: drop any armed push-burst flush for the same reason (and because a
         # hidden tab must do zero overlay work); on_shown repaints everything.
         self._cancel_overlay_redraw()
@@ -3465,10 +3841,13 @@ class MapTab:
         automatically; a per-widget ``<Destroy>`` handler would only add a
         ``self``-capturing Tcl command that Tk does NOT delete when a parent ROOT
         is torn down without per-child .destroy() -- leaking the MapTab (and its Tk
-        Variables) past the interpreter. That is harmless with the single
-        long-lived MapTab of production, but across a test that spins up many
-        tk.Tk() roots the retained Variables' late __del__ ("main thread is not in
-        main loop") corrupts a later interpreter. Dropping the bind removes the leak
+        Variables) past the interpreter. A retained Variable's late __del__ can
+        run on ANY thread (cyclic GC) and is then marshalled to the Tk thread: a
+        stall or a deadlock in production too, and across a test that spins up
+        many tk.Tk() roots it raises "main thread is not in main loop" and
+        corrupts a later interpreter. A MapTab that is torn down while the app
+        runs (the fcmap popup) must therefore call dispose(), which neutralises
+        every Variable on the Tk thread. Dropping the bind removes the leak
         with no behaviour loss (a live tip over a widget being destroyed dies with
         its parent, and the next _show/_hide_tooltip clears any stale state)."""
         if not text:
@@ -4137,7 +4516,11 @@ class MapTab:
         if worker is None:
             return
         self._req_q.put(None)              # sentinel -> _worker_loop returns
-        worker.join(timeout=2.0)
+        worker.join(timeout=WORKER_JOIN_TIMEOUT_S)
+        if worker.is_alive():
+            # Join timed out (a slow render): remember it so a later dispose()
+            # keeps its renderer / cache / queue (it still holds the sentinel).
+            self._dying_workers = (*self._dying_workers, worker)
         self._worker = None                # next on_shown spawns a fresh worker
         self._applied_sig = None           # don't dup-suppress the re-show render
 
@@ -4185,8 +4568,10 @@ class MapTab:
         vw, vh = req["vw"], req["vh"]
         # Render a MARGIN-px border beyond the viewport on every side. The camera
         # projects around the surface center, so a bigger surface just shows more
-        # world all around (no camera math changes) -- Task 17.
-        surf = self.renderer.render(cam, vw + 2 * MARGIN, vh + 2 * MARGIN,
+        # world all around (no camera math changes) -- Task 17. Per instance
+        # (self._margin, default MARGIN): the fcmap popup renders a thinner one.
+        margin = self._margin
+        surf = self.renderer.render(cam, vw + 2 * margin, vh + 2 * margin,
                                     bloom=req["bloom"], mode=mode,
                                     tint=req.get("tint"),
                                     bridges=req.get("bridges"),
@@ -4198,7 +4583,7 @@ class MapTab:
         # Tk gets a viewport-sized CENTER CROP (a subsurface view -- no copy;
         # surface_to_ppm reads it directly). Build it transiently so the parent
         # surf is not left subsurface-locked before we store it in the cache.
-        ppm = mr.surface_to_ppm(mr.center_subsurface(surf, MARGIN, vw, vh))
+        ppm = mr.surface_to_ppm(mr.center_subsurface(surf, margin, vw, vh))
         # P1: the WORKER owns the FrameCache now -- store the FULL margined surf
         # here (view dims recorded) so gesture frames serve real margin content
         # without the main thread ever touching pygame. Main only gets the ppm.
@@ -4310,7 +4695,8 @@ class MapTab:
         self._img_offset = (0.0, 0.0)
         if _c: _a3 = _c()
         self._applied_sig = sig          # this view is now on screen -> the worker
-        self.status.config(text=f"render {ms:.0f} ms")  # may suppress duplicates
+        if not self._compact:            # may suppress duplicates. Compact: the
+            self.status.config(text=f"render {ms:.0f} ms")  # host owns the line
         if _c: _a4 = _c()
         self._redraw_overlays()          # reproject Tk overlay items onto the fresh frame
         _m1 = time.perf_counter()        # apply work done -> close the M4 window, then sample
@@ -4735,20 +5121,9 @@ class MapTab:
     def _on_mousewheel(self, event) -> str:
         self._hover_cancel()                 # a zoom gesture dismisses the tooltip
         steps = 1 if event.delta > 0 else -1
-        if self._zoom_anim_var.get():
-            # Eased glide (default): retarget only -- the tick loop owns every
-            # animation frame (paced worker gesture frames + settle crisp), so the
-            # wheel just (re)arms the animator and ensures the loop is running. One
-            # code path keeps the motion continuous instead of an instant jump.
-            self.state.on_wheel(steps, event.x, event.y, _now_ms())
-        else:
-            # Instant snap (P3 escape hatch, zoom_animation=False): move the camera
-            # THIS instant and enqueue ONE worker gesture frame for immediate
-            # feedback; the tick loop then settles to a crisp ~SETTLE_MS later.
-            # The pre-Phase-F feel, routed through the new P1 pipeline.
-            self.state.zoom_instant(steps, event.x, event.y, _now_ms())
-            self._request_gesture_frame()
-        self._schedule_tick()
+        # Cursor-anchored; the body (glide vs instant snap) is shared with the
+        # compact +/- buttons, which anchor at the viewport centre instead.
+        self._zoom_steps(steps, event.x, event.y)
         return "break"
 
     def _on_drag_start(self, event) -> None:
@@ -4945,6 +5320,13 @@ class MapTab:
             if tip is None or not tip.winfo_exists():
                 tip = self._hover_tip = tk.Toplevel(self.canvas)
                 tip.wm_overrideredirect(True)
+                if self._topmost_tooltips:
+                    # fcmap popup: join the topmost band so the tip shows ABOVE
+                    # the topmost host. Set ONCE, while withdrawn and before any
+                    # wm_geometry -- a -topmost after a geometry on a MAPPED
+                    # window discards the pending move (map/facts.md).
+                    tip.wm_withdraw()
+                    tip.wm_attributes("-topmost", True)
                 self._hover_tip_label = tk.Label(
                     tip, justify="left", bg=t["panel"], fg=t["fg"],
                     relief="solid", borderwidth=1, padx=6, pady=4,
@@ -5088,6 +5470,12 @@ class MapTab:
         range_menu.add_separator()
         range_menu.add_command(label="Custom…",
                                command=lambda s=sid: self._menu_custom_range(s))
+        if self._compact:
+            # fcmap popup: "Custom..." opens a modal simpledialog (grabs input,
+            # needs typing) -- unusable in a non-activating popup. Drop it and
+            # its separator (the last two entries) after the fact.
+            range_menu.delete("end")
+            range_menu.delete("end")
         menu.add_cascade(label="Jump range from here", menu=range_menu)
         if self.state.range_overlay is not None:
             menu.add_command(label="Clear range overlay",
