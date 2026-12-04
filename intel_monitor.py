@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, date
 from typing import Callable
 
+import log_dir_index
 from chat_monitor import ChatMessage
 from app_log import get_logger
 
@@ -422,44 +423,29 @@ def scan_available_channels(
 
     results = []
     today = date.today()
+    ordered = sorted(channels)
 
-    # Glob the logs dir once and match channel-name prefixes case-INSENSITIVELY,
-    # so case-sensitive filesystems (Linux) behave like Windows.
-    all_txt = glob.glob(os.path.join(logs_path, "*.txt"))
+    # PERFORMANCE, load-bearing: ONE pass over the shared log_dir_index
+    # snapshot (lower-cased names and mtimes precomputed, shared with the chat
+    # monitors and discover_channels), never a glob + per-channel basename/
+    # lower + per-file getmtime — that was O(channels x files) on a 57k-file
+    # Chatlogs folder at startup. Prefixes match case-INSENSITIVELY, so
+    # case-sensitive filesystems (Linux) behave like Windows.
+    buckets = {cn: [] for cn in {c.lower() for c in ordered}}
+    prefixes = tuple(buckets)
+    for e in log_dir_index.snapshot(logs_path).entries:
+        lname = e.lname
+        for cn_lower in prefixes:
+            if lname.startswith(cn_lower):
+                buckets[cn_lower].append(e)
 
-    for channel_name in sorted(channels):
-        cn_lower = channel_name.lower()
-        matching_files = [
-            fp for fp in all_txt
-            if os.path.basename(fp).lower().startswith(cn_lower)
-        ]
-
-        active = False
-        latest_file = None
-        latest_mtime = 0
-
-        for filepath in matching_files:
-            # If we have a character filter, check the file's Listener header
-            if tracked_character:
-                try:
-                    with open(filepath, "r", encoding="utf-16-le", errors="replace") as f:
-                        header = f.read(2048)
-                    if tracked_character.lower() not in header.lower():
-                        continue
-                except OSError:
-                    continue
-
-            try:
-                mtime = os.path.getmtime(filepath)
-                mod_date = date.fromtimestamp(mtime)
-                if mod_date == today:
-                    active = True
-                if mtime > latest_mtime:
-                    latest_mtime = mtime
-                    latest_file = filepath
-            except OSError:
-                continue
-
+    want = tracked_character.lower() if tracked_character else None
+    for channel_name in ordered:
+        matching = buckets[channel_name.lower()]
+        if want is None:
+            active, latest_file = _scan_bucket(matching, today)
+        else:
+            active, latest_file = _scan_bucket_listener(matching, today, want)
         results.append({
             "name": channel_name,
             "active": active,
@@ -467,6 +453,69 @@ def scan_available_channels(
         })
 
     return results
+
+
+def _scan_bucket(matching, today):
+    """(active, latest path) over ``matching`` in enumeration order: active =
+    ANY file modified today; latest = the FIRST file holding the strictly
+    greatest mtime above 0. A file whose local date cannot be computed
+    (OSError) counts for neither."""
+    active = False
+    latest_file = None
+    latest_mtime = 0
+    for e in matching:
+        try:
+            mod_date = date.fromtimestamp(e.mtime)
+        except OSError:
+            continue
+        if mod_date == today:
+            active = True
+        if e.mtime > latest_mtime:
+            latest_mtime = e.mtime
+            latest_file = e.path
+    return active, latest_file
+
+
+def _scan_bucket_listener(matching, today, want):
+    """:func:`_scan_bucket` restricted to files whose 2 KB header contains
+    ``want`` (lower-cased), reading as FEW headers as the answer needs.
+
+    Files are visited newest-first (a stable sort, so equal mtimes keep
+    enumeration order and the tie-break matches :func:`_scan_bucket`). A
+    header is read only while it can still change the result: before the
+    latest match is found (any positive-mtime file may be it), or — while
+    nothing matched is "today" yet — for a file dated today. ``active`` and
+    ``latest`` are decided independently because a FUTURE-dated mtime can make
+    the newest match differ from the one modified today."""
+    active = False
+    latest_file = None
+    for e in sorted(matching, key=_entry_mtime, reverse=True):
+        if latest_file is not None and active:
+            break
+        try:
+            mod_date = date.fromtimestamp(e.mtime)
+        except OSError:
+            continue
+        is_today = mod_date == today
+        if not ((latest_file is None and e.mtime > 0)
+                or (not active and is_today)):
+            continue
+        try:
+            with open(e.path, "r", encoding="utf-16-le", errors="replace") as f:
+                header = f.read(2048)
+        except OSError:
+            continue
+        if want not in header.lower():
+            continue
+        if is_today:
+            active = True
+        if latest_file is None and e.mtime > 0:
+            latest_file = e.path
+    return active, latest_file
+
+
+def _entry_mtime(e):
+    return e.mtime
 
 
 def discover_channels(
@@ -525,7 +574,7 @@ def discover_channels(
     today = date.today()
 
     # Aggregate newest file per distinct channel name.
-    # name -> {"file_path": str, "last_modified": float}
+    # name -> {"name": str, "last_modified": float, "file_path": str}
     newest: dict[str, dict] = {}
 
     # PERFORMANCE, load-bearing: enumerate with os.scandir() and read each
@@ -537,6 +586,12 @@ def discover_channels(
     # speedup for byte-identical output. This function is called from the
     # startup channel scan and from the MOTD palette's channel search, so the
     # slow form was a multi-second stall; do not "simplify" it back.
+    #
+    # Deliberately NOT the shared log_dir_index snapshot: that has glob
+    # ``*.txt`` parity and so drops names starting with "." — and the owner's
+    # real Chatlogs folder holds a channel whose log names do (measured
+    # 2026-12-04: one channel of 1,076 vanished). Discovery has always listed
+    # those; switch only if the snapshot can serve dot-names.
     try:
         with os.scandir(logs_path) as entries:
             for entry in entries:
@@ -557,24 +612,22 @@ def discover_channels(
                 prev = newest.get(channel_name)
                 if prev is None or mtime > prev["last_modified"]:
                     newest[channel_name] = {
+                        "name": channel_name,
+                        "last_modified": mtime,
                         # Built with os.path.join rather than entry.path so the
                         # returned "file_path" is spelled exactly as it always
                         # was, independent of how scandir joins its own paths.
                         "file_path": os.path.join(logs_path, filename),
-                        "last_modified": mtime,
                     }
     except OSError:
         return []
 
     results = []
-    for channel_name, info in newest.items():
+    # Age bound: drop channels whose newest file is too old (the rule lives
+    # in filter_channels_by_age so callers deriving a window agree with it).
+    for info in filter_channels_by_age(list(newest.values()), max_age_days,
+                                       today):
         mtime = info["last_modified"]
-
-        # Age bound: drop channels whose newest file is too old.
-        if max_age_days is not None:
-            age_days = (today - date.fromtimestamp(mtime)).days
-            if age_days > max_age_days:
-                continue
 
         # Optional character narrowing: read the Listener header of only the
         # newest file for this channel (one header read per distinct channel).
@@ -591,7 +644,7 @@ def discover_channels(
         active = date.fromtimestamp(mtime) == today
 
         results.append({
-            "name": channel_name,
+            "name": info["name"],
             "active": active,
             "last_modified": mtime,
             "file_path": info["file_path"],
@@ -599,6 +652,29 @@ def discover_channels(
 
     results.sort(key=lambda d: d["name"].lower())
     return results
+
+
+def filter_channels_by_age(
+    found: list[dict],
+    max_age_days: int | None,
+    today: date | None = None,
+) -> list[dict]:
+    """Keep the entries of ``found`` (dicts carrying ``"last_modified"`` epoch
+    seconds, e.g. :func:`discover_channels` results) whose newest file is at
+    most ``max_age_days`` days old — EXACTLY :func:`discover_channels`' age
+    rule: an entry is dropped when
+    ``(today - date.fromtimestamp(last_modified)).days > max_age_days``
+    (local calendar days; a future-dated mtime is never dropped).
+    ``max_age_days=None`` keeps everything. ``today`` defaults to
+    ``date.today()``. Returns a new list in the input order; the dicts are the
+    input's own (not copied)."""
+    if max_age_days is None:
+        return list(found)
+    if today is None:
+        today = date.today()
+    return [d for d in found
+            if (today - date.fromtimestamp(d["last_modified"])).days
+            <= max_age_days]
 
 
 def read_channel_id(logs_path: str, channel_name: str) -> str | None:
