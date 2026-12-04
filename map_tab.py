@@ -4596,10 +4596,19 @@ class MapTab:
         # still be inside _render_locked, sharing renderer._scratch and
         # _worker_cache with this one. Wait for it HERE (this thread, never
         # Tk's); its queue holds the sentinel, so it ends after that render.
-        # Requests queued meanwhile coalesce below to the newest one.
+        # Requests queued meanwhile coalesce below to the newest one. The wait
+        # is sliced: between slices this worker peeks its OWN queue (without
+        # consuming anything) for its shutdown sentinel and exits at once, so a
+        # hide -> show -> hide while the dying render runs long never stalls
+        # the Tk-side bounded join, and a hung dying render cannot pin us.
         for t in wait_for:
-            if t is not threading.current_thread():
-                t.join()
+            if t is threading.current_thread():
+                continue
+            while t.is_alive():
+                t.join(0.05)
+                with q.mutex:
+                    if any(item is None for item in q.queue):
+                        return
         while True:
             req = q.get()
             if req is None:                        # shutdown sentinel (blocking get)
@@ -4617,13 +4626,15 @@ class MapTab:
             except Exception as exc:
                 # One bad frame must not kill the worker (a dead worker = a
                 # frozen map until the next show). Log (rate-limited) and keep
-                # serving; a failed GESTURE still answers with an empty frame
-                # so the main thread's pacing flag is released.
+                # serving. EVERY failed request (crisp too: it may have
+                # absorbed a queued gesture, whose in-flight flag only an
+                # applied frame clears) answers with an empty gesture frame
+                # (ppm None), which releases the main thread's pacing flag.
                 _note_render_failure(self, exc)
-                result = None
-                if isinstance(req, dict) and req.get("kind") == "gesture":
-                    result = ("gesture", req.get("generation"), None, 0.0,
-                              req.get("camera"))
+                result = ("gesture",
+                          req.get("generation") if isinstance(req, dict) else None,
+                          None, 0.0,
+                          req.get("camera") if isinstance(req, dict) else None)
             if result is not None:
                 self._result_q.put(result)
 

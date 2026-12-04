@@ -438,7 +438,7 @@ def _build_fcmap_panel(app, panel):
     norm = fcmap_command.normalize_config(block)
     _dim(panel, "Type the keyword in fleet chat from any of your characters: "
                 "a map window\nopens over that client, framed on the "
-                "character's region. Windows only (not under Wine).",
+                "character's region.\nWindows only (not under Wine).",
          pady=(4, 2))
     app._fcmap_enabled_var = tk.BooleanVar(
         value=fcmap_command.is_enabled(block))
