@@ -9766,7 +9766,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # Another alliance's Ansiblex is not usable, so it is not a chip
             # either (gate_access; nothing is hidden while that is unknown).
             badges = infra_overlay.infra_badges(
-                gate_access.of(self).usable(store.entries()), filters, now_iso,
+                gate_access.of(self).usable(store.entries_view()), filters, now_iso,
                 type_name_fn=infra_parser.type_name)
         except Exception as exc:
             print(f"[INFRA] badge compute failed: {exc}")
@@ -10035,7 +10035,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             cache = self._owner_ticker_cache = {}
         # DISTINCT owner_ids present in the store, minus already-attempted ones.
         unresolved = {oid for oid in
-                      (e.get("owner_id") for e in store.entries())
+                      (e.get("owner_id") for e in store.entries_view())
                       if oid is not None and oid not in cache}
         if not unresolved:
             return
