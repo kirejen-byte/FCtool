@@ -153,6 +153,7 @@ import motd_palette
 import pill_canvas
 # Discord ping ("Copy ping", MOTD builder): PingWiringMixin, a base of FCToolGUI.
 import ping_wiring
+import overview_scan_wiring
 import system_coords
 import gate_access
 from markup_editor import MarkupEditor
@@ -1440,7 +1441,8 @@ _MOTD_NO_INFO = object()   # "fleet could not be re-resolved" marker (set-MOTD p
 
 class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                fit_edit_wiring.FitEditWiringMixin,
-               temp_fit_wiring.TempFitWiringMixin):
+               temp_fit_wiring.TempFitWiringMixin,
+               overview_scan_wiring.OverviewScanMixin):
     def __init__(self):
         _apply_dpi_awareness(_read_overlay_dpi_pref())
         self.root = tk.Tk()
@@ -1473,6 +1475,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # them. This is the sole worker->UI channel and keeps Tcl single-threaded
         # even under an update()-pumped host. See the tk-thread-safety audit.
         self._ui_q = queue.Queue()
+        # Overview scan (overview_scan_wiring.py): session + window + hotkey
+        # state. Pure attribute setup; the hotkey arms in _ovscan_start below.
+        self._ovscan_init()
         # Which stored Ansiblex gates the own alliance can use (gate_access.py).
         # Built HERE -- after the queue it posts to, before any worker can start
         # -- because the routing chokes read it off-thread. The lambdas read at
@@ -2144,6 +2149,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # _post_ui_after and this loop applies it on the main thread. Armed before
         # _start_monitoring so it is running before any worker can enqueue.
         self._drain_ui_q()
+        # Overview scan's global capture hotkey (empty by default = no-op).
+        try:
+            self._ovscan_start()
+        except Exception:
+            log.exception("[ovscan] hotkey start failed")
         self._build_info_tiles()
         self._setup_modules()
         self._start_monitoring()
@@ -6813,6 +6823,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # See _trim_zkill_alert_blocks.
         self._zkill_block_marks: "collections.deque[str]" = collections.deque()
         self._zkill_block_seq = 0
+
+        # ── Overview Scan launcher (overview_scan_wiring.py) ─────────────
+        self._build_overview_scan_row(body)
 
         # ── Cyno Check drawer (collapsible) ───────────────────────────────
         self._build_cyno_check_drawer(body)
@@ -38277,6 +38290,26 @@ $bmp.Dispose()
             self._paste_body.pack_forget()
         self._resync_scroll(getattr(self, "_sync_intel_scroll", None))
 
+    # ── Overview Scan launcher ─────────────────────────────────────────────
+
+    def _build_overview_scan_row(self, tab):
+        """One header-height row on the Intel tab: opens the Overview Scan
+        window (overview_scan_ui.py) or captures straight away."""
+        frame = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+                         highlightbackground=BORDER_COLOR, highlightthickness=1)
+        frame.pack(fill=tk.X, padx=10, pady=(0, 5))
+        row = tk.Frame(frame, bg=BG_PANEL)
+        row.pack(fill=tk.X, padx=10, pady=4)
+        tk.Label(row, text="■ Overview Scan", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
+        tk.Label(row, text="  screenshot the overview → hostile table + "
+                           "EWAR targets for fleet chat",
+                 font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL).pack(side=tk.LEFT)
+        ttk.Button(row, text="Capture", style="Dark.TButton",
+                   command=self._ovscan_capture).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Open…", style="Dark.TButton",
+                   command=self._ovscan_open).pack(side=tk.RIGHT, padx=(0, 6))
+
     # ── Cyno Check drawer ──────────────────────────────────────────────────
 
     def _build_cyno_check_drawer(self, tab):
@@ -42264,6 +42297,10 @@ $bmp.Dispose()
             self._refit_change_cancel_all()     # debounced refit chains
         except Exception:
             log.debug("[fit-edit] refit chain cancel failed", exc_info=True)
+        try:
+            self._ovscan_shutdown()             # unregister the capture hotkey
+        except Exception:
+            log.debug("[ovscan] shutdown failed", exc_info=True)
         self._stop_monitoring()
         # Stop the region-map prewarm's ESI fan-out. Unlike every thread we
         # start ourselves, ThreadPoolExecutor workers are NON-daemon, and
