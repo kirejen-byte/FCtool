@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import tkinter as tk
 
+import fcmap_command
 import form_command
 import help_command
 import range_check
@@ -52,6 +53,7 @@ CATEGORIES = (
     ("refit", "Refit"),
     ("form", "Form"),
     ("help", "Help"),
+    ("fcmap", "Map"),
 )
 
 #: The switched-off tell appended to a pill label.
@@ -194,6 +196,7 @@ def off_states(config) -> dict:
         "refit": not refit_command.is_enabled(cfg.get("refit_command")),
         "form": not form_command.is_enabled(cfg.get("form_command")),
         "help": not help_command.is_enabled(cfg.get("help_command")),
+        "fcmap": not fcmap_command.is_enabled(cfg.get("fcmap_command")),
     }
 
 
@@ -260,6 +263,7 @@ def build_section(app, parent):
     _build_refit_panel(app, pills.panels["refit"])
     _build_form_panel(app, pills.panels["form"])
     _build_help_panel(app, pills.panels["help"])
+    _build_fcmap_panel(app, pills.panels["fcmap"])
     app._fleet_cmdline_pills = pills
     refresh_pills(app)
     pills.select(getattr(app, "_fleet_cmdline_category", None))
@@ -424,3 +428,53 @@ def _build_help_panel(app, panel):
         "Type help FCT in fleet chat from any of your own characters and a "
         "toast over that client lists every fleet-chat command FCTool "
         "reacts to, with the live keywords; switched-off ones say (off).")
+
+
+def _build_fcmap_panel(app, panel):
+    # -- Fleet-chat fcmap command (fcmap_command.py; default ON) --------------
+    # Master gate seeded through the module's own is_enabled; keyword and the
+    # idle-close seconds go through normalize_config (no default typed here).
+    block = app.config.get("fcmap_command")
+    norm = fcmap_command.normalize_config(block)
+    _dim(panel, "Type the keyword in fleet chat from any of your characters: "
+                "a map window\nopens over that client, framed on the "
+                "character's region.", pady=(4, 2))
+    app._fcmap_enabled_var = tk.BooleanVar(
+        value=fcmap_command.is_enabled(block))
+    fc_check = _check(panel, "fcmap command on fleet chat",
+                      app._fcmap_enabled_var,
+                      command=app._on_fcmap_toggle)
+    attach_tooltip(
+        fc_check,
+        "Type the keyword below in fleet chat from any of your own "
+        "characters and a star-map window opens over that character's "
+        "EVE client, showing the region they are in.\n\n"
+        "A BLANK keyword also switches it off.")
+
+    def _row_entry(label, var, width, hint_tip):
+        frame = tk.Frame(panel, bg=BG_DARK)
+        frame.pack(fill=tk.X, padx=20, pady=2)
+        lbl = tk.Label(frame, text=label, font=_FONT, fg=FG_TEXT, bg=BG_DARK,
+                       width=28, anchor=tk.W)
+        lbl.pack(side=tk.LEFT)
+        entry = tk.Entry(frame, textvariable=var, font=_FONT, bg=BG_ENTRY,
+                         fg=FG_WHITE, insertbackground=FG_WHITE, width=width,
+                         borderwidth=1, relief=tk.RIDGE)
+        entry.pack(side=tk.LEFT, padx=5)
+        entry.bind("<FocusOut>", app._autosave_fcmap_settings, add="+")
+        entry.bind("<Return>", app._autosave_fcmap_settings, add="+")
+        for w in (lbl, entry):
+            attach_tooltip(w, hint_tip)
+        return entry
+
+    app._fcmap_keyword_var = tk.StringVar(value=norm["keyword"])
+    app._fcmap_keyword_entry = _row_entry(
+        "Map keyword:", app._fcmap_keyword_var, 20,
+        "Case-insensitive whole-line match. Leave it BLANK to switch the "
+        "command off.")
+    app._fcmap_idle_var = tk.StringVar(value=str(norm["idle_close_s"]))
+    app._fcmap_idle_entry = _row_entry(
+        "Auto-close after (s, 0 = never):", app._fcmap_idle_var, 8,
+        "Seconds without mouse input before the map window closes itself. "
+        "0 keeps it open until you close it. Maximum %d."
+        % fcmap_command.IDLE_CLOSE_MAX_S)

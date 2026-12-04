@@ -224,7 +224,7 @@ def _help_usage(help_keyword) -> str:
 
 
 def build_lines(*, xup, role_letters, range_block, refit_block, form_block,
-                help_keyword) -> list[str]:
+                help_keyword, fcmap_block=None) -> list[str]:
     """The toast BODY lines (title and hint are separate), plain data in.
 
     ``xup``: ``{"trigger_word", "fire_word", "threshold"}``;
@@ -237,7 +237,9 @@ def build_lines(*, xup, role_letters, range_block, refit_block, form_block,
     but a BLANK one matches nothing (the guard in ``XUpCounter._is_xup`` /
     ``_is_fire``, not this module), so that line shows the
     default word and ``(off)`` too; an ABSENT word is just the default. The
-    footnote appears only when something is off. Every line is at most
+    footnote appears only when something is off. ``fcmap_block`` is the RAW
+    ``fcmap_command`` config dict for the fcmap row (``None`` omits the row).
+    Every line is at most
     ``MAX_LINE`` glyphs. Never raises on junk input."""
     xup = xup if isinstance(xup, dict) else {}
     trigger, trigger_off = _xup_word(xup, "trigger_word", "x")
@@ -283,6 +285,15 @@ def build_lines(*, xup, role_letters, range_block, refit_block, form_block,
         lines.append(_row(
             f"{_keyword_or_default(fm, form_command.DEFAULTS)} <doctrine>",
             "set doctrine + push MOTD", fm_off))
+
+    if fcmap_block is not None:
+        import fcmap_command   # local: fcmap_command imports this module
+        fc = fcmap_command.normalize_config(fcmap_block)
+        fc_off = not fcmap_command.is_enabled(fcmap_block)
+        any_off |= fc_off
+        lines.append(_row(
+            _keyword_or_default(fc, fcmap_command.DEFAULTS),
+            "map over this client", fc_off))
 
     lines.append(_row(_help_usage(help_keyword), "this list"))
     if any_off:
