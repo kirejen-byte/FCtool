@@ -80,6 +80,7 @@ import threading
 import time
 from dataclasses import dataclass, replace as _dc_replace
 
+import log_dir_index
 from app_io import atomic_write_json
 from app_log import get_logger
 from app_path import app_dir  # same import chat_monitor uses (chat_monitor.py:56)
@@ -616,6 +617,7 @@ class GamelogMonitor:
         # the directory's mtime (creation), while damage/decloak lines appended
         # to already-tracked files do not, so we glob only when the directory
         # changed since the last scan, with a backstop interval as a safety net.
+        # A "racy" mtime (log_dir_index.is_racy) is never recorded here.
         self._last_dir_mtime: float | None = None
         self._last_full_scan_monotonic: float = 0.0
         # Set of lowercased character names with a live preview tile; None means
@@ -876,8 +878,9 @@ class GamelogMonitor:
 
     def _dir_stat_index(self, logs_dir):
         """``{path: os.stat_result}`` for the whole Gamelogs dir, from ONE
-        directory enumeration. ``{}`` on any failure (callers fall back to a
-        direct stat).
+        directory enumeration. ``{}`` on any failure: that scan then registers
+        nothing, and the next gated scan (directory-mtime change or the
+        backstop) enumerates again.
 
         ``os.scandir`` serves size/mtime out of the enumeration itself, whereas
         ``os.stat``/``getsize`` re-opens each file — which on this directory
@@ -936,7 +939,11 @@ class GamelogMonitor:
         directory is unchanged since the last scan: a new Gamelog file bumps the
         directory's mtime, whereas appends to already-tracked files do not, so a
         stable mtime means there is no new file to discover. A long backstop
-        interval still forces an occasional full re-glob as a safety net. This
+        interval still forces an occasional full re-glob as a safety net. The
+        "racily clean" rule guards the gate: a directory mtime within
+        log_dir_index.RACY_WINDOW_S before the scan started is NOT recorded (a
+        second Gamelog created in the same coarse mtime tick would leave it
+        unchanged), so polls keep scanning until that mtime has aged out. This
         keeps the once-per-second poll off the GIL-heavy glob that otherwise
         stalls the Tk main thread once the Gamelogs folder accumulates many
         files over a long session (mirrors chat_monitor._discover_files)."""
@@ -955,7 +962,14 @@ class GamelogMonitor:
             < self._DIR_RESCAN_INTERVAL_SECONDS)
         if unchanged and within_backstop:
             return  # directory unchanged since last scan — no new files to find
-        self._last_dir_mtime = dir_mtime
+        # Racy rule (log_dir_index.is_racy): the wall clock is read BEFORE the
+        # enumeration. A directory mtime that fresh may be shared by a Gamelog
+        # created a moment later in the same coarse clock tick, so it is not
+        # recorded and the next poll scans again, until it ages out.
+        scan_start_wall = time.time()
+        self._last_dir_mtime = (
+            None if log_dir_index.is_racy(dir_mtime, scan_start_wall)
+            else dir_mtime)
         self._last_full_scan_monotonic = now_monotonic
         # ONE enumeration feeds the path list, seed sizing and deferred
         # promotion; see _dir_stat_index for why it is not one stat per file.

@@ -22,8 +22,19 @@ Contract:
   enumerated - a file EVE creates bumps the directory mtime, so it shows up
   on the next call. ``max_age_s <= 0`` always rebuilds. A failed listing
   (``ok=False``) is never cached.
+* The "racily clean" rule (git's name for it): Windows stamps a directory's
+  mtime from a coarse clock (~15.6 ms tick), so two files created in one tick
+  leave the mtime IDENTICAL, and a listing taken between them would look
+  current forever. A listing whose directory mtime is within
+  ``RACY_WINDOW_S`` BEFORE the wall-clock time the enumeration started
+  (``is_racy``) is returned but never cached; the next call enumerates again
+  until the mtime has aged out of the window. A directory mtime in the FUTURE
+  (cloud-sync clock skew) is not racy: it caches normally, otherwise that
+  directory would never cache again. The monitors' own directory-mtime gates
+  use the same ``is_racy`` helper.
 * One lock per directory: concurrent callers enumerate once; a caller that
-  waited re-checks the cache before building.
+  waited re-checks the cache before building (a racy listing was not cached,
+  so a waiter then lists again - bounded by ``RACY_WINDOW_S``).
 
 Pure stdlib, no Tk, no logging on the hot path.
 """
@@ -35,7 +46,13 @@ import time
 from dataclasses import dataclass
 from typing import NamedTuple
 
-__all__ = ["LogEntry", "DirSnapshot", "snapshot", "invalidate"]
+__all__ = ["LogEntry", "DirSnapshot", "snapshot", "invalidate",
+           "is_racy", "RACY_WINDOW_S"]
+
+#: A directory mtime this close (seconds) before "now" may still be shared by
+#: a file created after the read - see the module doc. Well above the
+#: ~15.6 ms Windows tick, and wide enough for FAT's 2 s mtime granularity.
+RACY_WINDOW_S = 2.0
 
 
 class LogEntry(NamedTuple):
@@ -56,6 +73,19 @@ class DirSnapshot:
 
 #: Monotonic clock; a module attribute so tests can drive the TTL.
 _now = time.monotonic
+#: Wall clock for the racy rule; a module attribute so tests can drive it.
+_wall = time.time
+
+
+def is_racy(dir_mtime: float | None, now_wall: float) -> bool:
+    """True when ``dir_mtime`` (wall-clock seconds) lies within
+    ``RACY_WINDOW_S`` at or before ``now_wall``: a file created right after
+    the read could share that coarse mtime, so a listing - or a monitor's
+    "directory unchanged" gate - keyed by it must not be trusted yet. A
+    future mtime (clock skew) and ``None`` are not racy."""
+    if dir_mtime is None:
+        return False
+    return 0.0 <= now_wall - dir_mtime < RACY_WINDOW_S
 
 
 class _Cached:
@@ -142,6 +172,10 @@ def snapshot(logs_path: str, max_age_s: float = 5.0) -> DirSnapshot:
                     and _now() - cached.taken < max_age_s):
                 return cached.view(logs_path)
         taken = _now()
+        # Racy rule: read the wall clock BEFORE enumerating. A directory mtime
+        # this fresh may be shared by a file created after the listing, so the
+        # listing is returned but never cached.
+        racy = is_racy(dir_mtime_ns / 1e9, _wall())
         entries = _enumerate(logs_path)
         if entries is None:
             with _guard:
@@ -149,7 +183,10 @@ def snapshot(logs_path: str, max_age_s: float = 5.0) -> DirSnapshot:
             return DirSnapshot(logs_path, False, ())
         snap = DirSnapshot(logs_path, True, entries)
         with _guard:
-            _cache[key] = _Cached(taken, dir_mtime_ns, snap)
+            if racy:
+                _cache.pop(key, None)
+            else:
+                _cache[key] = _Cached(taken, dir_mtime_ns, snap)
         return snap
 
 

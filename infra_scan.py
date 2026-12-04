@@ -323,7 +323,7 @@ class InfraScanner:
         Returns the count NEWLY marked dead this run -- a first miss is not a reap,
         so the ``on_done`` payload's ``reaped`` keeps meaning "just hidden". No-op
         (and never calls ``store_key``/``bump_miss``/``set_status``) when nothing
-        matches, so FakeStore-driven tests whose ``entries()`` is empty are
+        matches, so FakeStore-driven tests whose ``entries_view()`` is empty are
         untouched. Runs inside the caller's ``deferred_save()`` batch, so N misses
         still cost ONE whole-file write; the broad except keeps a reaper failure
         from ever killing a scan."""
@@ -470,7 +470,7 @@ class InfraScanner:
                 if e.get("category") == "gate":
                     gates.add(sid)
         except Exception:
-            log.debug("[infra-scan] store.entries() failed", exc_info=True)
+            log.debug("[infra-scan] store.entries_view() failed", exc_info=True)
         return typed, gates, fresh
 
     @staticmethod

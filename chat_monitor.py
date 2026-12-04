@@ -586,6 +586,7 @@ class ChatMonitor:
         # Tk main thread. A new chat-log FILE bumps the directory's mtime (creation),
         # while message appends do not — so we glob only when the directory changed
         # since the last scan, with a long safety-net interval as a backstop.
+        # A "racy" mtime (log_dir_index.is_racy) is never recorded here.
         self._last_dir_mtime: float | None = None
         self._last_full_scan_monotonic: float = 0.0
         # Paths that matched the prefix glob but were REJECTED at discovery: a
@@ -853,6 +854,10 @@ class ChatMonitor:
         bumps the directory's mtime, whereas appends to already-tracked files do
         not, so a stable mtime means there is no new file to discover. A long
         backstop interval still forces an occasional full rescan as a safety net.
+        The "racily clean" rule guards the gate: a directory mtime within
+        log_dir_index.RACY_WINDOW_S before the scan started is NOT recorded (a
+        second log created in the same coarse mtime tick would leave it
+        unchanged), so polls keep scanning until that mtime has aged out.
         This keeps the common idle poll off the GIL-heavy walk that otherwise
         stalls the Tk main thread when the Chatlogs folder holds tens of thousands
         of files. A full scan reads the folder through the shared log_dir_index
@@ -883,7 +888,15 @@ class ChatMonitor:
             # pipeline — no glob, so this costs nothing at directory scale.
             retry_only = True
         else:
-            self._last_dir_mtime = dir_mtime
+            # Racy rule (log_dir_index.is_racy): the wall clock is read BEFORE
+            # the enumeration. A directory mtime that fresh may be shared by a
+            # log EVE creates a moment later in the same coarse clock tick (it
+            # creates several in a burst at login / fleet join), so it is not
+            # recorded and the next poll scans again, until it ages out.
+            scan_start_wall = time.time()
+            self._last_dir_mtime = (
+                None if log_dir_index.is_racy(dir_mtime, scan_start_wall)
+                else dir_mtime)
             self._last_full_scan_monotonic = now_monotonic
 
         channel_prefix = (self.channel_filter or "").lower()
