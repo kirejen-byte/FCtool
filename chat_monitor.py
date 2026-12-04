@@ -17,7 +17,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 import log_dir_index
@@ -99,13 +99,14 @@ DEDUPE_TTL_SECONDS = 60.0
 # for every session and the daily downtime ends every session, so nothing can
 # append to it again. The age is measured against the local clock, less an
 # OFFSET (_stamp_clock_offset_s) derived from N, the age of the newest stamp
-# the monitor knows (this pass's candidates and its tracked logs): every log
+# the monitor knows (ChatMonitor._newest_stamp: the newest seen by any of its
+# discovery passes, tracked, listener-rejected or dropped alike): every log
 # EVE can still write is stamped within one session span of that newest
 # stamp, so the effective cutoff is max(STAMP_CUTOFF_S, N + MAX_SESSION_SPAN_S)
 # while 0 < N <= STAMP_CLOCK_DISTRUST_MAX_S (37 d), else the plain cutoff. So
-# a clock up to 37 d ahead of EVE time never drops a live log, a folder idle
-# for a week keeps dropping everything stamped more than a session span before
-# its newest log, and the offset never drops MORE than the plain cutoff (it is
+# a clock up to ~36 d (37 d minus the newest log's real age) ahead of EVE
+# time never drops a live log, a folder idle for a week keeps dropping
+# everything stamped more than a session span before its newest log, and the offset never drops MORE than the plain cutoff (it is
 # never negative). A stamp more than one session span in the FUTURE is junk
 # and never counts as the newest (so one `Fleet_20991231_...` file cannot
 # switch the tolerance off); a nearer future stamp gives N <= 0, offset 0.
@@ -669,6 +670,13 @@ class ChatMonitor:
         # The "newest stamp past the cutoff, cutoff measured from it" INFO
         # line is logged once per monitor (see _discover_files).
         self._stamp_offset_logged: bool = False
+        # The newest non-junk filename stamp (naive UTC) any discovery pass of
+        # this monitor has seen - tracked, listener-rejected or dropped alike.
+        # N for the stamp-cutoff offset starts from it each pass, so a running
+        # monitor cannot derive a large offset from an old newcomer (e.g. a
+        # 20 d log OneDrive syncs in) just because its recent logs were already
+        # tracked or ignored and never reach pass 1a again.
+        self._newest_stamp: datetime | None = None
         # Paths that matched the prefix glob but were REJECTED at discovery: a
         # different listener, or idle past DISCOVERY_MAX_IDLE_S with a newer
         # sibling holding their group. A rescan skips these without opening
@@ -946,10 +954,12 @@ class ChatMonitor:
         snapshot (one scandir listing for every monitor, refreshed whenever the
         directory mtime moves) and drops old-stamped logs before stat'ing or
         opening them: a stamp older than max(STAMP_CUTOFF_S, N +
-        MAX_SESSION_SPAN_S), N being the age of the newest stamp the monitor
-        knows (an offset, :func:`_stamp_clock_offset_s`) while N is at most
-        STAMP_CLOCK_DISTRUST_MAX_S (37 d), so a local clock running ahead of
-        EVE time cannot drop a live log; else STAMP_CUTOFF_S.
+        MAX_SESSION_SPAN_S), N being the age of the newest stamp any of this
+        monitor's passes has seen (``_newest_stamp``; an offset,
+        :func:`_stamp_clock_offset_s`) while N is at most
+        STAMP_CLOCK_DISTRUST_MAX_S (37 d), so a local clock running up to ~36 d
+        (37 d minus the newest log's real age) ahead of EVE time cannot drop a
+        live log; else STAMP_CUTOFF_S.
 
         One exception to the gate: when a previous scan could not OPEN a
         candidate's header, this runs a glob-free "retry only" pass over exactly
@@ -1024,20 +1034,16 @@ class ChatMonitor:
         # reach this. A cloud-only placeholder is ignored here; every other
         # candidate gets its filename-stamp age for the cutoff below.
         unknown: list[tuple] = []
-        # N for the cutoff offset: the newest stamp the monitor knows. Seeded
-        # from the TRACKED logs (pin_rank caches (1, stamp, path) for every
-        # stamped one - no I/O), so a running monitor whose live logs are
-        # already tracked cannot derive a large offset from an old newcomer
-        # (e.g. a 20 d log OneDrive syncs in with a fresh mtime). A stamp more
-        # than one session span in the FUTURE is junk and never the newest.
-        newest_age = None
-        for log_file in self._tracked_files.values():
-            rank = log_file.pin_rank
-            if rank and rank[0] == 1:
-                age = (now_utc - rank[1]).total_seconds()
-                if (age >= -MAX_SESSION_SPAN_S
-                        and (newest_age is None or age < newest_age)):
-                    newest_age = age
+        # N for the cutoff offset: the newest stamp the monitor knows. It
+        # starts from self._newest_stamp, the newest stamp ANY earlier pass
+        # saw - every tracked log went through pass 1a once, and so did every
+        # listener-rejected one - so a running monitor whose recent logs are
+        # already tracked or ignored cannot derive a large offset from an old
+        # newcomer (e.g. a 20 d log OneDrive syncs in with a fresh mtime).
+        # Pass 1a only lowers it. A stamp more than one session span in the
+        # FUTURE is junk and never the newest.
+        newest_age = (None if self._newest_stamp is None
+                      else (now_utc - self._newest_stamp).total_seconds())
         for filepath, entry in all_files:
             if filepath in self._tracked_files or filepath in self._ignored:
                 continue
@@ -1061,6 +1067,7 @@ class ChatMonitor:
             if (age is not None and age >= -MAX_SESSION_SPAN_S
                     and (newest_age is None or age < newest_age)):
                 newest_age = age
+                self._newest_stamp = now_utc - timedelta(seconds=age)
             unknown.append((filepath, age))
 
         # A log whose FILENAME stamp is older than STAMP_CUTOFF_S is dead
