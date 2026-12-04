@@ -30,6 +30,10 @@ IDLE_CLOSE_MAX_S = 3600
 def _idle(raw) -> int:
     if isinstance(raw, bool):
         return DEFAULTS["idle_close_s"]
+    if isinstance(raw, int):             # before float(): 10**400 overflows it
+        if raw < 0:
+            return DEFAULTS["idle_close_s"]
+        return min(raw, IDLE_CLOSE_MAX_S)
     try:
         num = float(raw)
     except (TypeError, ValueError, OverflowError):
