@@ -7,12 +7,13 @@ d-scan links, and fuses intel data for the web dashboard.
 import os
 import re
 import glob
+import time
 from dataclasses import dataclass
 from datetime import datetime, date
 from typing import Callable
 
 import log_dir_index
-from chat_monitor import ChatMessage
+from chat_monitor import ChatMessage, MAX_SESSION_SPAN_S
 from app_log import get_logger
 
 log = get_logger(__name__)
@@ -435,13 +436,20 @@ def scan_available_channels(
     prefixes = tuple(buckets)
     for e in log_dir_index.snapshot(logs_path).entries:
         lname = e.lname
+        # One C-level test against every prefix first: almost no file of a
+        # 57k-file folder belongs to a scanned channel. The inner loop stays,
+        # because prefixes can overlap ("Delve" and "Delve Intel").
+        if not lname.startswith(prefixes):
+            continue
         for cn_lower in prefixes:
             if lname.startswith(cn_lower):
                 buckets[cn_lower].append(e)
 
     want = tracked_character.lower() if tracked_character else None
+    now_wall = time.time()
     for channel_name in ordered:
-        matching = buckets[channel_name.lower()]
+        matching = _refresh_lagging_mtimes(buckets[channel_name.lower()],
+                                           today, now_wall)
         if want is None:
             active, latest_file = _scan_bucket(matching, today)
         else:
@@ -453,6 +461,37 @@ def scan_available_channels(
         })
 
     return results
+
+
+def _refresh_lagging_mtimes(matching, today, now_wall):
+    """``matching`` with a FRESH mtime for every entry the directory listing
+    may be lagging on.
+
+    NTFS updates a directory entry's timestamps lazily for a file that is held
+    open, and EVE holds a chat log open for its whole session - so after local
+    midnight a live log can still LIST with yesterday's mtime and its channel
+    would read inactive (``gamelog_monitor`` documents the same lag). Only an
+    entry whose listed date is not today but whose listed mtime is within
+    ``chat_monitor.MAX_SESSION_SPAN_S`` (no session survives a downtime, so an
+    older listing cannot hide a live file) is re-stat'ed; that is at most a
+    day of sessions per channel, never the folder. A failed stat keeps the
+    listed value."""
+    out = None
+    for i, e in enumerate(matching):
+        age = now_wall - e.mtime
+        if not 0.0 <= age < MAX_SESSION_SPAN_S:
+            continue
+        try:
+            if date.fromtimestamp(e.mtime) == today:
+                continue
+            fresh = os.stat(e.path).st_mtime
+        except (OSError, OverflowError, ValueError):
+            continue
+        if fresh != e.mtime:
+            if out is None:
+                out = list(matching)
+            out[i] = e._replace(mtime=fresh)
+    return matching if out is None else out
 
 
 def _scan_bucket(matching, today):
@@ -577,50 +616,42 @@ def discover_channels(
     # name -> {"name": str, "last_modified": float, "file_path": str}
     newest: dict[str, dict] = {}
 
-    # PERFORMANCE, load-bearing: enumerate with os.scandir() and read each
-    # entry's mtime from the DirEntry, never os.path.getmtime(). Windows fills
-    # a DirEntry's stat data straight from the directory enumeration, so
-    # ``entry.stat()`` costs no extra syscall, whereas os.path.getmtime() is one
-    # stat per file. On the owner's real Chatlogs folder (52,793 files, one
-    # OneDrive-backed directory) that difference is 16.5s vs 0.24s — a 70x
-    # speedup for byte-identical output. This function is called from the
-    # startup channel scan and from the MOTD palette's channel search, so the
-    # slow form was a multi-second stall; do not "simplify" it back.
-    #
-    # Deliberately NOT the shared log_dir_index snapshot: that has glob
-    # ``*.txt`` parity and so drops names starting with "." — and the owner's
-    # real Chatlogs folder holds a channel whose log names do (measured
-    # 2026-12-04: one channel of 1,076 vanished). Discovery has always listed
-    # those; switch only if the snapshot can serve dot-names.
-    try:
-        with os.scandir(logs_path) as entries:
-            for entry in entries:
-                filename = entry.name
-                match = CHAT_LOG_SUFFIX_PATTERN.search(filename)
-                if not match:
-                    continue  # not an EVE chat log filename — skip junk
-
-                channel_name = filename[: match.start()]
-                if not channel_name:
-                    continue  # defensive: no name before the suffix
-
-                try:
-                    mtime = entry.stat().st_mtime
-                except OSError:
-                    continue
-
-                prev = newest.get(channel_name)
-                if prev is None or mtime > prev["last_modified"]:
-                    newest[channel_name] = {
-                        "name": channel_name,
-                        "last_modified": mtime,
-                        # Built with os.path.join rather than entry.path so the
-                        # returned "file_path" is spelled exactly as it always
-                        # was, independent of how scandir joins its own paths.
-                        "file_path": os.path.join(logs_path, filename),
-                    }
-    except OSError:
+    # PERFORMANCE, load-bearing: read every mtime from the shared
+    # log_dir_index snapshot (one os.scandir listing, DirEntry stat data),
+    # never os.path.getmtime(). Windows fills a DirEntry's stat data straight
+    # from the directory enumeration, so it costs no extra syscall, whereas
+    # os.path.getmtime() is one stat per file. On the owner's real Chatlogs
+    # folder (52,793 files, one OneDrive-backed directory) that difference is
+    # 16.5s vs 0.24s — a 70x speedup for byte-identical output. This function
+    # is called from the startup channel scan and from the MOTD palette's
+    # channel search, so the slow form was a multi-second stall; do not
+    # "simplify" it back. The snapshot also serves the intel scans and the
+    # chat monitors, so startup lists the folder once. It INCLUDES names
+    # starting with "." (the owner's folder holds such a channel), which
+    # discovery has always listed. Each entry's "path" is exactly
+    # os.path.join(logs_path, name), so "file_path" is spelled as it always
+    # was. A listing that fails (ok=False) finds nothing, as before.
+    snap = log_dir_index.snapshot(logs_path)
+    if not snap.ok:
         return []
+    for entry in snap.entries:
+        filename = entry.name
+        match = CHAT_LOG_SUFFIX_PATTERN.search(filename)
+        if not match:
+            continue  # not an EVE chat log filename — skip junk
+
+        channel_name = filename[: match.start()]
+        if not channel_name:
+            continue  # defensive: no name before the suffix
+
+        mtime = entry.mtime
+        prev = newest.get(channel_name)
+        if prev is None or mtime > prev["last_modified"]:
+            newest[channel_name] = {
+                "name": channel_name,
+                "last_modified": mtime,
+                "file_path": entry.path,
+            }
 
     results = []
     # Age bound: drop channels whose newest file is too old (the rule lives

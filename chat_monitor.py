@@ -87,18 +87,35 @@ DEDUPE_TTL_SECONDS = 60.0
 #
 #   FAST tier - activity within ACTIVE_WINDOW_S, plus the PINNED newest file of
 #     every group. Polled at the caller's cadence (1 s), exactly as before, so
-#     message latency for a live log is unchanged. The newest file of a group is
-#     ALWAYS fast however idle it looks (owner's decision): FCTool is routinely
-#     open before EVE, and that file is where the next line will land.
+#     message latency for a live log is unchanged. Among the logs EVE can still
+#     write (see the stamp cutoff below), the newest file of a group is ALWAYS
+#     fast however idle it looks (owner's decision): FCTool is routinely open
+#     before EVE, and that file is where the next line will land.
 #   SLOW tier - everything else. Read once every IDLE_POLL_INTERVAL_S and NOT
 #     stat'ed in between; a read that finds new bytes promotes it back to fast.
 #
-# Files idle past DISCOVERY_MAX_IDLE_S are not tracked at all unless they are
-# their group's newest, and a file the filters reject is remembered in
-# ChatMonitor._ignored so a rescan never re-reads its header.
+# A log whose FILENAME session stamp is older than STAMP_CUTOFF_S is never
+# tracked and never pinned, newest of its group or not: EVE starts a new log
+# for every session and the daily downtime ends every session, so nothing can
+# append to it again. Within that cutoff, files idle (by mtime) past
+# DISCOVERY_MAX_IDLE_S are not tracked unless they are their group's newest.
+# A file the filters reject is remembered in ChatMonitor._ignored so a rescan
+# never re-reads its header.
 ACTIVE_WINDOW_S = 600.0
 IDLE_POLL_INTERVAL_S = 30.0
 DISCOVERY_MAX_IDLE_S = 7 * 86400
+# The longest a chat-log session can last: one EVE downtime a day ends every
+# session, so 26 h covers a full day plus margin (a late downtime, DST).
+MAX_SESSION_SPAN_S = 26 * 3600
+# The filename-stamp cutoff. Floored at one session span, so tuning
+# DISCOVERY_MAX_IDLE_S below a session's length can never drop a log EVE is
+# still writing.
+STAMP_CUTOFF_S = max(DISCOVERY_MAX_IDLE_S, MAX_SESSION_SPAN_S)
+# A discovery pass whose NEWEST filename stamp is past STAMP_CUTOFF_S but no
+# older than this does not trust the local clock (it may run ahead of EVE
+# time) and skips the stamp cutoff - see ChatMonitor._discover_files. Older
+# than this, the folder simply holds nothing recent.
+STAMP_CLOCK_DISTRUST_MAX_S = STAMP_CUTOFF_S + 30 * 86400
 # Interval between state-file writes. The 37 KB sidecar used to be rewritten
 # (atomically, so fsync'd) on every pass that saw a chat line; positions are
 # only a replay optimisation, so an interval plus an explicit flush at shutdown
@@ -365,6 +382,29 @@ class ChatLogFile:
 # EVE names a chat log "<Channel>_<YYYYMMDD>_<HHMMSS>_<characterID>.txt"; older
 # logs predate the characterID suffix, so only the stamp itself is required.
 SESSION_STAMP_PATTERN = re.compile(r"_(\d{8})_(\d{6})")
+# The SESSION stamp proper sits at the END of the name. A channel name may
+# itself contain a stamp-shaped fragment ("Ops_20200101_000000 Intel_..."), and
+# the first match would then date every log of that channel to the channel's
+# name - forever "old". _match_session_stamp tries this anchored form first.
+SESSION_STAMP_END_PATTERN = re.compile(r"_(\d{8})_(\d{6})(?:_\d+)?\.txt$",
+                                       re.IGNORECASE)
+
+
+def _match_session_stamp(name: str):
+    """The session-stamp match of a log NAME: anchored at the end of the name
+    (``_YYYYMMDD_HHMMSS[_charid].txt``), else - for a name of another shape -
+    the first stamp-shaped fragment, as before. ``None`` if neither."""
+    return (SESSION_STAMP_END_PATTERN.search(name)
+            or SESSION_STAMP_PATTERN.search(name))
+
+
+def _stamp_datetime(m) -> datetime:
+    """Naive datetime of a session-stamp match; ValueError for a
+    stamp-SHAPED string that is not a real date. (Integer slices, not
+    strptime: this runs for every candidate log of a discovery pass.)"""
+    d, t = m.group(1), m.group(2)
+    return datetime(int(d[:4]), int(d[4:6]), int(d[6:]),
+                    int(t[:2]), int(t[2:4]), int(t[4:]))
 
 
 def _session_sort_key(filepath: str) -> tuple:
@@ -378,11 +418,10 @@ def _session_sort_key(filepath: str) -> tuple:
     are never compared against each other. The path is the final tiebreak, so
     two files claiming the same second still resolve deterministically.
     """
-    m = SESSION_STAMP_PATTERN.search(os.path.basename(filepath))
+    m = _match_session_stamp(os.path.basename(filepath))
     if m:
         try:
-            stamp = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
-            return (1, stamp, filepath)
+            return (1, _stamp_datetime(m), filepath)
         except ValueError:
             pass  # stamp-SHAPED but not a real date - fall through to mtime
     try:
@@ -396,18 +435,21 @@ def _stamp_age_s(name: str, now_utc: datetime) -> float | None:
     """Seconds since the session stamp in a log's file NAME, or ``None``.
 
     EVE stamps a log name with the session start in EVE time, which is UTC.
-    ``now_utc`` may be aware (converted to UTC) or naive (taken as UTC already).
+    The stamp is the one at the END of the name (:func:`_match_session_stamp`),
+    so a stamp-shaped fragment inside a channel name cannot age a live log.
+    ``now_utc`` may be aware (converted to UTC) or naive (taken as UTC
+    already - a discovery pass converts once and passes it naive).
     ``None`` means the name carries no usable stamp (no stamp, or a
     stamp-SHAPED string that is not a real date — the same rule as
     :func:`_session_sort_key`); the caller must then fall back to whatever it
     did without one, never treat the log as old. A stamp in the future (clock
     skew) gives a negative age.
     """
-    m = SESSION_STAMP_PATTERN.search(name)
+    m = _match_session_stamp(name)
     if not m:
         return None
     try:
-        stamp = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+        stamp = _stamp_datetime(m)
     except ValueError:
         return None
     if now_utc.tzinfo is not None:
@@ -589,6 +631,9 @@ class ChatMonitor:
         # A "racy" mtime (log_dir_index.is_racy) is never recorded here.
         self._last_dir_mtime: float | None = None
         self._last_full_scan_monotonic: float = 0.0
+        # The "clock not trusted, stamp cutoff skipped" INFO line is logged
+        # once per monitor (see _discover_files).
+        self._stamp_cutoff_skip_logged: bool = False
         # Paths that matched the prefix glob but were REJECTED at discovery: a
         # different listener, or idle past DISCOVERY_MAX_IDLE_S with a newer
         # sibling holding their group. A rescan skips these without opening
@@ -863,7 +908,8 @@ class ChatMonitor:
         of files. A full scan reads the folder through the shared log_dir_index
         snapshot (one scandir listing for every monitor, refreshed whenever the
         directory mtime moves) and drops logs whose filename stamp is past
-        DISCOVERY_MAX_IDLE_S before stat'ing or opening them.
+        STAMP_CUTOFF_S before stat'ing or opening them (unless nothing in the
+        pass is that recent - then the clock is not trusted).
 
         One exception to the gate: when a previous scan could not OPEN a
         candidate's header, this runs a glob-free "retry only" pass over exactly
@@ -912,8 +958,11 @@ class ChatMonitor:
             # prefixes are matched case-INSENSITIVELY (a case-sensitive Linux
             # filesystem behaves like Windows) with no per-file basename call.
             # A missing / unreadable folder lists as ok=False: no candidates,
-            # as the glob gave.
-            snap = log_dir_index.snapshot(self.logs_path)
+            # as the glob gave. consumer=self: while the directory mtime is
+            # racy, the monitors share each enumeration, but this monitor is
+            # never handed the same racy listing twice - so a log created in
+            # the racy tick is found on its next poll (log_dir_index doc).
+            snap = log_dir_index.snapshot(self.logs_path, consumer=self)
             entries = snap.entries if snap.ok else ()
             prefixes = (tuple(p.lower() for p in self.channel_filters)
                         if self.channel_filters else None)
@@ -924,15 +973,17 @@ class ChatMonitor:
             ]
 
         now_wall = time.time()
-        now_utc = datetime.fromtimestamp(now_wall, timezone.utc)
+        # Naive UTC, converted ONCE per pass (_stamp_age_s would otherwise
+        # convert an aware value for every candidate).
+        now_utc = datetime.fromtimestamp(
+            now_wall, timezone.utc).replace(tzinfo=None)
 
-        # Pass 1: probe every NOT-yet-known candidate exactly once — ONE stat
-        # (attributes/mtime/size/inode) and then its 4 KB header (for the
-        # listener). Files already tracked or already in _ignored never reach
-        # this. Two checks run BEFORE that stat, from the name and the listing
-        # alone: a cloud-only placeholder and a log whose session stamp is past
-        # DISCOVERY_MAX_IDLE_S are ignored without being stat'ed or opened.
-        candidates: list[tuple] = []
+        # Pass 1a: the checks that need only the name and the listing — no
+        # stat, no open. Files already tracked or already in _ignored never
+        # reach this. A cloud-only placeholder is ignored here; every other
+        # candidate gets its filename-stamp age for the cutoff below.
+        unknown: list[tuple] = []
+        newest_age = None
         for filepath, entry in all_files:
             if filepath in self._tracked_files or filepath in self._ignored:
                 continue
@@ -952,20 +1003,50 @@ class ChatMonitor:
                 self._ignored.add(filepath)
                 continue
 
-            # A log whose FILENAME stamp is older than DISCOVERY_MAX_IDLE_S is
-            # dead history: EVE starts a new chat log for every session and the
-            # daily downtime ends every session, so a log stamped more than 7
-            # days ago can never receive another line. The stamp is
-            # authoritative over mtime here, as it is for the pin: AV scanners
-            # and cloud-sync agents touch logs EVE stopped writing years ago,
-            # and on the owner's OneDrive folder that made thousands of old
-            # Fleet logs pay a stat + a 4 KB header read at every startup. It
-            # is ignored with no stat and no open, so it can neither be tracked
-            # nor take a pin. A name with NO usable stamp (None) is not "old":
-            # it keeps the stat/header path below. A retry budget is dropped
-            # for the same reason as a placeholder's.
             age = _stamp_age_s(name, now_utc)
-            if age is not None and age > DISCOVERY_MAX_IDLE_S:
+            if age is not None and (newest_age is None or age < newest_age):
+                newest_age = age
+            unknown.append((filepath, age))
+
+        # A log whose FILENAME stamp is older than STAMP_CUTOFF_S is dead
+        # history: EVE starts a new chat log for every session and the daily
+        # downtime ends every session, so a log stamped more than 7 days ago
+        # can never receive another line. The stamp is authoritative over
+        # mtime here, as it is for the pin: AV scanners and cloud-sync agents
+        # touch logs EVE stopped writing years ago, and on the owner's
+        # OneDrive folder that made thousands of old Fleet logs pay a stat + a
+        # 4 KB header read at every startup. It is ignored with no stat and no
+        # open, so it can neither be tracked nor take a pin. A name with NO
+        # usable stamp (None) is not "old": it keeps the stat/header path
+        # below. A retry budget is dropped for the same reason as a
+        # placeholder's.
+        # The cutoff trusts the local clock. When EVEN THE NEWEST stamp of
+        # this pass is past it, nothing recent exists at all - a clock running
+        # ahead of EVE time looks exactly like that, and the cutoff would then
+        # drop every live log. Such a pass skips the cutoff (the mtime rules
+        # below still apply, and they keep each group's newest), logged once
+        # per monitor. Bounded by STAMP_CLOCK_DISTRUST_MAX_S: a newest stamp
+        # older than that is not a believable clock error but a folder of
+        # dead logs - e.g. one 2014 log an AV scanner just touched, which must
+        # stay untracked and unpinned.
+        stamp_cutoff = (newest_age is None
+                        or newest_age <= STAMP_CUTOFF_S
+                        or newest_age > STAMP_CLOCK_DISTRUST_MAX_S)
+        if not stamp_cutoff and not self._stamp_cutoff_skip_logged:
+            self._stamp_cutoff_skip_logged = True
+            log.info(
+                "chat discovery (%s): the newest log stamp is %.1f days old, "
+                "past the %.1f-day cutoff - not trusting the clock, so the "
+                "filename-stamp cutoff is skipped while nothing recent exists",
+                self.channel_filter or "*", newest_age / 86400.0,
+                STAMP_CUTOFF_S / 86400.0)
+
+        # Pass 1b: probe every surviving candidate exactly once — ONE stat
+        # (attributes/mtime/size/inode) and then its 4 KB header (for the
+        # listener).
+        candidates: list[tuple] = []
+        for filepath, age in unknown:
+            if stamp_cutoff and age is not None and age > STAMP_CUTOFF_S:
                 self._header_retry.pop(filepath, None)
                 self._ignored.add(filepath)
                 continue
