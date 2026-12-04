@@ -58,9 +58,9 @@ import intel_stream
 from chat_monitor import ChatMonitor, ChatMessage
 from intel_monitor import (
     IntelReport, parse_intel_message, scan_available_channels,
-    discover_channels, INTEL_CHANNELS, parse_dscan_text, make_dscan_summary,
-    resolve_characters, coalesce_report, load_standings_whitelist,
-    load_standings,
+    discover_channels, filter_channels_by_age, INTEL_CHANNELS,
+    parse_dscan_text, make_dscan_summary, resolve_characters, coalesce_report,
+    load_standings_whitelist, load_standings,
 )
 from intel_resolver import IntelResolver
 from intel_paste import (
@@ -16910,7 +16910,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         discover_channels() does directory + header I/O, so it runs on a worker
         thread; the resulting names are applied back on the Tk main thread.
 
-        The worker computes BOTH windows in one trip because the two caches
+        The worker computes BOTH windows from ONE all-time enumeration
+        (the 30-day list via ``filter_channels_by_age``) because the two caches
         deliberately differ: ``max_age_days=30`` feeds
         ``config["intel_channels"]["cached_discovered"]`` (unchanged — it also
         drives the intel autocomplete and Suggested panel) while the ALL-TIME
@@ -16935,18 +16936,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
 
         def worker():
-            try:
-                found = discover_channels(logs_path, tracked_character=None,
-                                          max_age_days=30)
-                names = [d["name"] for d in found]
-            except Exception:
-                names = []
+            # ONE enumeration; the 30-day window is derived with the exact
+            # age rule discover_channels applies (filter_channels_by_age).
             try:
                 found_all = discover_channels(logs_path, tracked_character=None,
                                               max_age_days=None)
                 all_names = [d["name"] for d in found_all]
             except Exception:
-                all_names = []
+                found_all, all_names = [], []
+            try:
+                names = [d["name"]
+                         for d in filter_channels_by_age(found_all, 30)]
+            except Exception:
+                names = []
             self._post_ui(self._apply_motd_scanned_channels, names, all_names)
 
         self._motd_channel_scan_inflight = True
