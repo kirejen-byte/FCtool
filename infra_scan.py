@@ -331,7 +331,9 @@ class InfraScanner:
             return 0
         reaped = 0
         try:
-            for e in self.store.entries():
+            # entries_view(): shallow read-only snapshot (no deepcopy). The loop
+            # only reads fields; bump_miss/set_status take the store_key string.
+            for e in self.store.entries_view():
                 if e.get("status") != "alive":
                     continue
                 if e.get("reinforced"):
@@ -457,7 +459,7 @@ class InfraScanner:
         typed, gates, fresh = set(), set(), set()
         now = datetime.now(timezone.utc)
         try:
-            for e in self.store.entries():
+            for e in self.store.entries_view():      # read-only; no deepcopy
                 sid = e.get("structure_id")
                 if sid is None:
                     continue
