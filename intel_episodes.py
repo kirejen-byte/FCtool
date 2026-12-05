@@ -10,6 +10,15 @@ Pure: no Tk, no ESI. :class:`EpisodeStore` persists to a JSON file in the
 app's data dir (``intel_episodes.json``; user data, gitignored) and keeps the
 newest :data:`MAX_EPISODES`.
 
+The file is the owner's only copy of the lists, so a load never lets a later
+save destroy it: a refused open is retried (``app_io.read_bytes_retrying``,
+the config loader's helper) and, if it stays refused, the store opens empty
+with :attr:`EpisodeStore.save_blocked` set, so this session never writes over
+the file. A file that was read but cannot be used (torn / not JSON / wrong
+shape) is first copied, byte for byte, to ``intel_episodes.json.corrupt``
+(``.corrupt.1``, ``.2``, ... when an older backup is there; never overwritten),
+then the store starts empty and saves normally.
+
 Export formats
 --------------
 * Markdown table (``.md``, the default "Export"): readable as plain text,
@@ -24,11 +33,16 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import os
 import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+
+import app_io
+
+log = logging.getLogger(__name__)
 
 MAX_EPISODES = 50
 FILE_NAME = "intel_episodes.json"
@@ -158,6 +172,30 @@ def export_text(ep: Episode, path: str, include_friendly: bool = False) -> str:
 # Store
 # ---------------------------------------------------------------------------
 
+BACKUP_SUFFIX = ".corrupt"
+_MAX_BACKUPS = 100
+
+
+def _as_list(value) -> list:
+    """A JSON list as-is; anything else (a number, a bool, a string, an
+    object) is malformed and reads as empty."""
+    return value if isinstance(value, list) else []
+
+
+def _write_backup(path: str, raw: bytes) -> str:
+    """Write ``raw`` to the first free ``<path>.corrupt`` / ``.corrupt.N`` and
+    return that name. An existing backup is never replaced (exclusive create).
+    Raises ``OSError`` when none could be written."""
+    for n in range(_MAX_BACKUPS):
+        backup = path + BACKUP_SUFFIX + (f".{n}" if n else "")
+        try:
+            with open(backup, "xb") as fh:
+                fh.write(raw)
+            return backup
+        except FileExistsError:
+            continue
+    raise OSError(f"no free backup name for {path}")
+
 
 def _pilot_from(d: dict) -> EpisodePilot | None:
     if not isinstance(d, dict) or not d.get("ship") and not d.get("name"):
@@ -182,8 +220,8 @@ def _episode_from(d: dict) -> Episode | None:
                      str(d.get("source", "")), int(d.get("captures") or 0))
     except (TypeError, ValueError):
         return None
-    ep.pilots = [p for p in (_pilot_from(x) for x in d.get("pilots") or []) if p]
-    ep.unnamed = [str(x) for x in d.get("unnamed") or []]
+    ep.pilots = [p for p in (_pilot_from(x) for x in _as_list(d.get("pilots"))) if p]
+    ep.unnamed = [str(x) for x in _as_list(d.get("unnamed"))]
     status = str(d.get("status", "ready"))
     # A "processing" episode on disk is one the app closed under: its
     # screenshots are gone, so it can never finish.
@@ -195,31 +233,63 @@ def _episode_from(d: dict) -> Episode | None:
 
 class EpisodeStore:
     """Newest-first list of episodes, persisted. Tk-thread use; the lock only
-    guards the file write against an overlapping save."""
+    guards the file write against an overlapping save.
+
+    ``save_blocked`` is True after a load that could not READ an existing
+    file (it stayed locked through the retries): the episodes still work in
+    memory, but :meth:`save` writes nothing, so the unread file survives."""
 
     def __init__(self, path: str | None = None, limit: int = MAX_EPISODES):
         self.path = path
         self.limit = limit
         self.episodes: list[Episode] = []
+        self.save_blocked = False
         self._lock = threading.Lock()
         self.load()
 
     def load(self) -> None:
         self.episodes = []
+        self.save_blocked = False
         if not self.path or not os.path.isfile(self.path):
+            return                              # first run: nothing to keep
+        try:
+            raw = app_io.read_bytes_retrying(self.path)
+        except FileNotFoundError:
+            return                              # gone since the check: missing
+        except OSError as e:
+            self.save_blocked = True
+            log.warning("%s could not be read (%s); starting with an empty list "
+                        "and NOT saving over the file this session", self.path, e)
             return
         try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
+            data = json.loads(app_io.decode_bom_text(raw))
+        except (ValueError, RecursionError) as e:    # incl. JSON / Unicode errors
+            self._set_aside(raw, f"not readable JSON ({e})")
             return
         items = data.get("episodes") if isinstance(data, dict) else None
-        eps = [e for e in (_episode_from(x) for x in items or []) if e]
+        if not isinstance(items, list):
+            self._set_aside(raw, "no episode list in it")
+            return
+        eps = [e for e in (_episode_from(x) for x in items) if e]
         eps.sort(key=lambda e: -e.created)
         self.episodes = eps[: self.limit]
 
+    def _set_aside(self, raw: bytes, why: str) -> None:
+        """Keep the unusable file's bytes before the store starts empty; if no
+        copy can be kept, block saves instead (the file is the only copy)."""
+        try:
+            backup = _write_backup(self.path, raw)
+        except OSError as e:
+            self.save_blocked = True
+            log.warning("%s is unusable (%s) and could not be backed up (%s); "
+                        "starting with an empty list and NOT saving over the file "
+                        "this session", self.path, why, e)
+            return
+        log.warning("%s is unusable (%s); backed up to %s, starting with an "
+                    "empty list", self.path, why, backup)
+
     def save(self) -> None:
-        if not self.path:
+        if not self.path or self.save_blocked:
             return
         data = {"version": _VERSION,
                 "episodes": [asdict(e) for e in self.episodes[: self.limit]]}
