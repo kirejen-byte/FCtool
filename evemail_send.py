@@ -20,8 +20,11 @@ ASSUMES, and every one of them fails safe):
   re-sending that mail once with ``approved_cost`` set, but only within
   :data:`CSPA_MAX_PER_PILOT_ISK` per recipient and :data:`CSPA_MAX_TOTAL_ISK`
   across one queue run; over a cap (or an unreadable cost) the mail is
-  reported failed with the reason and the queue goes on. Mails are never
-  split and recipients never dropped.
+  reported failed with the reason and the queue goes on. The per-pilot limit
+  is checked as ``totalCost <= 1M x recipients`` (ESI reports only the mail's
+  total, and EVE itself caps one pilot's CSPA charge at 1M). A paid send whose
+  outcome is unknown (network error, 5xx other than 520) still counts toward
+  the run limit. Mails are never split and recipients never dropped.
 * Rate-limit group: ESI's token buckets apply per application + character;
   sends are sequential and spaced, so one press of SEND cannot exhaust it.
 * HTTP 420 (error limit) / 429 (rate limit): the same mail waits and retries,
@@ -280,6 +283,15 @@ class MailQueue:
             return min(self.backoff_s, self.limit_max_s)
         return min(max(out.retry_after, self.limit_min_s), self.limit_max_s)
 
+    @staticmethod
+    def _ambiguous(out: SendOutcome) -> bool:
+        """True when a failed send may still have been delivered (and paid)."""
+        if out.ok:
+            return False
+        st = out.status
+        return st is None or (isinstance(st, int) and 500 <= st < 600
+                              and st != 520)
+
     def _cspa_decision(self, mail: QueuedMail, out: SendOutcome):
         """(cost, None) to pay, or (None, refusal detail)."""
         cost = out.cspa_cost
@@ -310,7 +322,7 @@ class MailQueue:
                     break
                 in_flight = True
                 tries = 0
-                approved, cspa_tried = 0, False
+                approved, cspa_tried, counted = 0, False, False
                 while True:
                     self.on_progress(i, total, None, f"Sending {i}/{total}: {mail.subject}")
                     if approved > 0:
@@ -331,8 +343,14 @@ class MailQueue:
                         if why:
                             out = SendOutcome(False, out.status, why,
                                               cspa_cost=out.cspa_cost)
-                    if out.ok and approved > 0:
+                    # A paid send that went out OR whose outcome is unknown
+                    # (network error / 5xx other than 520) may have charged
+                    # the ISK: count it, once per mail, so the run limit
+                    # stays a true upper bound.
+                    if (approved > 0 and not counted
+                            and (out.ok or self._ambiguous(out))):
                         self.cspa_paid_isk += approved
+                        counted = True
                     if tries >= MAX_RETRIES:
                         break
                     if out.spam_blocked:
