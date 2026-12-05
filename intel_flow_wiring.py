@@ -102,6 +102,13 @@ class IntelFlowMixin:
         self._intelcmd_last = {}
         self._intelcmd_stale_warned = False
 
+    def _intelflow_ensure_state(self):
+        """Idempotent: run ``_intelflow_init`` unless it already ran. The tab
+        builder calls it, so the panel never depends on ``__init__`` order (a
+        host built without the full ``__init__`` sequence still gets a store)."""
+        if getattr(self, "_intelflow_store", None) is None:
+            self._intelflow_init()
+
     def _intelflow_start(self):
         """Once the UI exists (and the config is loaded: ``_intelflow_init``
         runs before it is): re-apply the mail-scope opt-in and start the
@@ -289,6 +296,7 @@ class IntelFlowMixin:
     def _intelflow_process(self, captures, source):
         """Done pressed: an episode row now, OCR + ESI on a worker."""
         ep = self._intelflow_store.add(ie.new_episode(source, len(captures)))
+        self._intelflow_toggle_body(expand=True)
         self._intelflow_render(select=ep.id)
         cfg = self._ovscan_cfg()
         auth = self._active_auth_for_intel() if cfg.get("resolve_esi") else None
@@ -379,12 +387,17 @@ class IntelFlowMixin:
         import tkinter as tk
         from tkinter import ttk
         from ui_theme import BG_PANEL, BORDER_COLOR, FG_ACCENT, FG_DIM
+        self._intelflow_ensure_state()
         frame = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
                          highlightbackground=BORDER_COLOR, highlightthickness=1)
         frame.pack(fill=tk.X, padx=10, pady=(0, 5))
         row = tk.Frame(frame, bg=BG_PANEL)
         row.pack(fill=tk.X, padx=10, pady=4)
-        self._intelflow_toggle = tk.Label(row, text="▼ Overview Scan",
+        # Starts COLLAPSED like the tab's other drawers (Paste Intel, Cyno
+        # Check): expanded, its 9-row list squeezes the live feeds and pushes
+        # the tab into its scrolling regime at the default window size.
+        # A new capture expands it (_intelflow_process).
+        self._intelflow_toggle = tk.Label(row, text="▶ Overview Scan",
                                           font=("Consolas", 10, "bold"),
                                           fg=FG_ACCENT, bg=BG_PANEL, cursor="hand2")
         self._intelflow_toggle.pack(side=tk.LEFT)
@@ -404,9 +417,8 @@ class IntelFlowMixin:
                    command=lambda: self._intelflow_open_popup()).pack(
                        side=tk.RIGHT, padx=(0, 6))
 
-        body = self._intelflow_body = tk.Frame(frame, bg=BG_PANEL)
-        body.pack(fill=tk.X, padx=10, pady=(0, 6))
-        tf = tk.Frame(body, bg=BG_PANEL)
+        body = self._intelflow_body = tk.Frame(frame, bg=BG_PANEL)   # packed by the toggle
+        tf =tk.Frame(body, bg=BG_PANEL)
         tf.pack(fill=tk.X)
         tree = ttk.Treeview(tf, columns=("ship", "group", "standing"), height=9,
                             style="Dark.Treeview", selectmode="browse")
@@ -460,11 +472,20 @@ class IntelFlowMixin:
         self._ovscan_cfg()["intel_command"] = bool(self._intelflow_cmd_var.get())
         self._save_config()
 
-    def _intelflow_toggle_body(self):
+    def _intelflow_toggle_body(self, expand=None):
+        """Flip the drawer, or force it open/closed with ``expand``. Packed
+        state comes from ``winfo_manager`` -- ``winfo_ismapped`` is False for
+        a packed body while another notebook tab is showing."""
         body = getattr(self, "_intelflow_body", None)
         if body is None:
             return
-        if body.winfo_ismapped():
+        try:
+            shown = bool(body.winfo_manager())
+        except Exception:
+            return
+        if expand is not None and bool(expand) == shown:
+            return
+        if shown:
             body.pack_forget()
             self._intelflow_toggle.config(text="▶ Overview Scan")
         else:
@@ -760,7 +781,7 @@ class IntelFlowMixin:
                     cid = int(m.get("character_id") or 0)
                     if cid:
                         n = resolve_name(cid, "character")
-                        if n and not str(n).isdigit():
+                        if n and not str(n).isdecimal():   # an unresolved id comes back as its digits
                             names[cid] = n
             except Exception as exc:
                 log.warning("[intel] fleet names failed: %s", _where(exc))

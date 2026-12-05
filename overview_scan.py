@@ -842,7 +842,7 @@ def parse_shared_table(text: str, ships: ShipIndex) -> ParsedScan:
             ignored.append(ln.strip()[:60])
             continue
         others = [p for j, p in enumerate(parts) if j != hit[0]
-                  and not _DISTANCE.match(p) and not p.lstrip("#").isdigit()]
+                  and not _DISTANCE.match(p) and not p.lstrip("#").isdecimal()]
         rows.append(_imported(others[0] if others else "", hit[1]))
     return ParsedScan(tuple(rows), tuple(ignored), "import")
 
