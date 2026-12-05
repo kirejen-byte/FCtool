@@ -7,3 +7,7 @@
 # Vendored upstream bytes (python-xlib/six) must never be eol-normalised, or the
 # packed zip stops being byte-reproducible across clones/checkouts.
 vendor/x11helper/** -text
+# Bundled OCR model weights + their character table: raw upstream bytes, never
+# eol-normalised (a CRLF dict line would decode as a different character).
+*.onnx binary
+assets/ocr/** binary

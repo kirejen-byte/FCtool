@@ -46,6 +46,12 @@ a = Analysis(
         # dead weight on Windows, so it ships as ONE zip (built by
         # tools/build_x11helper_zip.py) to keep the one-file cold boot unchanged.
         ('vendor/x11helper.zip', 'vendor'),
+        # Overview scan OCR: PP-OCRv6 tiny detector + recognizer and its
+        # character table (Apache-2.0; NOTICE.txt must travel with them).
+        ('assets/ocr/det.onnx', 'assets/ocr'),
+        ('assets/ocr/rec.onnx', 'assets/ocr'),
+        ('assets/ocr/dict.txt', 'assets/ocr'),
+        ('assets/ocr/NOTICE.txt', 'assets/ocr'),
     ],
     # 'pygame.gfxdraw': belt-and-braces. map_render.py imports it statically,
     # but falls back to importlib.import_module() on a transient ModuleNotFoundError
@@ -55,7 +61,14 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # Pillow is here only to DECODE screenshots (image_source.py). Its AVIF
+    # codec (~8 MB), colour management, font rendering, ImageMath and the
+    # ImageTk glue are unused; Image.open() imports format plugins inside
+    # try/except, so leaving them out only drops those formats.
+    excludes=['PIL._avif', 'PIL.AvifImagePlugin', 'PIL._imagingcms',
+              'PIL.ImageCms', 'PIL._imagingft', 'PIL.ImageFont',
+              'PIL._imagingmath', 'PIL.ImageMath', 'PIL._imagingtk',
+              'PIL.ImageTk'],
     noarchive=False,
     optimize=0,
 )
@@ -72,7 +85,10 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    # Keep onnxruntime's native DLLs out of UPX: packing large native runtime
+    # DLLs is a common cause of load failures in frozen builds, and UPX saves
+    # little on them. Unverified on this build: test the exe before relying on it.
+    upx_exclude=['onnxruntime.dll', 'onnxruntime_providers_shared.dll'],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,

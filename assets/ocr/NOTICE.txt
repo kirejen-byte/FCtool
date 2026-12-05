@@ -1,0 +1,21 @@
+Overview-scan OCR models
+========================
+
+det.onnx   PP-OCRv6 tiny text detector     (PaddlePaddle / PaddleOCR)
+rec.onnx   PP-OCRv6 tiny text recognizer   (PaddlePaddle / PaddleOCR)
+dict.txt   the recognizer's character table (one character per line, LF endings)
+
+Licence: Apache License 2.0 (PaddleOCR, https://github.com/PaddlePaddle/PaddleOCR).
+ONNX conversion as distributed in the Apache-2.0 "onnxocr" 4.0.0 package
+(https://github.com/jingsongliujing/OnnxOCR); the only change made here is the
+dict's line endings (CRLF -> LF). The model bytes are unmodified.
+
+SHA-256
+  det.onnx  193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8
+  rec.onnx  9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6
+  dict.txt  c5cbe34ef40c29c4df07ed012bf96569cb69a2d2a01a07027e9f13cb832bd9cd
+
+Upgrading: a folder "assets/ocr" next to FCTool.exe that holds all three files
+(det.onnx, rec.onnx, dict.txt) is used INSTEAD of these bundled ones - e.g. the
+larger PP-OCRv6 "small" pair (~31 MB) with its own dict, which reads small
+fonts somewhat more reliably.
