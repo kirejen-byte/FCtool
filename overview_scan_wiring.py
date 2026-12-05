@@ -510,11 +510,12 @@ class OverviewScanMixin(IntelFlowMixin):
         win = self._ovscan_get_window()
         win.render(s)
         if not parsed.rows:
-            msg = ("No pilot/ship rows found in that table." if parsed.mode == "import"
-                   else "No ships read. Is the region still over the overview? "
+            seen = (f" ({len(parsed.ignored)} non-pilot row(s) seen)"
+                    if parsed.ignored else "")
+            msg = (f"No pilot/ship rows found in that table.{seen}"
+                   if parsed.mode == "import"
+                   else f"No ships read{seen}. Is the region still over the overview? "
                         "'Pick region…' to redo it.")
-            if parsed.ignored:
-                msg += f" ({len(parsed.ignored)} non-pilot rows seen)"
             self._ovscan_status(msg, "#ff8c00")
             return
         what = "Import" if parsed.mode == "import" else "Capture"
@@ -523,7 +524,7 @@ class OverviewScanMixin(IntelFlowMixin):
         if stats["unnamed"]:
             bits.append(f"{stats['unnamed']} without a readable name")
         if stats["ignored"]:
-            bits.append(f"{stats['ignored']} non-pilot rows skipped")
+            bits.append(f"{stats['ignored']} non-pilot row(s) skipped")
         unresolved = sum(1 for v in buckets.values() if v == "unresolved")
         if unresolved:
             bits.append(f"{unresolved} name(s) unknown to ESI (yellow)")
