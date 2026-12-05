@@ -139,25 +139,34 @@ def boxes_from_probability(prob, thresh: float = _DET_THRESH,
                            unclip: float = _DET_UNCLIP):
     """DB post-process by projection: ``[(x0, y0, x1, y1, score), ...]`` in
     probability-map pixels, already unclipped (grown back from the shrunk
-    kernel by DB's ``area * ratio / perimeter``)."""
+    kernel by DB's ``area * ratio / perimeter``).
+
+    Order: row band by row band; within a band top-to-bottom, then
+    left-to-right. A cell column holding several vertical runs (its band was
+    bridged by a taller blob in another column) yields one box PER run, so two
+    stacked text lines never reach the recognizer as one crop."""
     binary = prob > thresh
     h, w = binary.shape
     out = []
     for r0, r1 in _runs(binary.any(axis=1)):
         band = binary[r0:r1 + 1]
+        found = []
         for c0, c1 in _runs(band.any(axis=0)):
             cell = band[:, c0:c1 + 1]
-            rows = _runs(cell.any(axis=1))
-            y0, y1 = r0 + rows[0][0], r0 + rows[-1][1]
-            region = binary[y0:y1 + 1, c0:c1 + 1]
-            score = float(prob[y0:y1 + 1, c0:c1 + 1][region].mean())
-            bw, bh = c1 - c0 + 1, y1 - y0 + 1
-            if score < box_thresh or bh < 2 or bw < 2:
-                continue
-            d = bw * bh * unclip / (2.0 * (bw + bh))
-            out.append((max(0.0, c0 - d), max(0.0, y0 - d),
-                        min(float(w), c1 + 1 + d), min(float(h), y1 + 1 + d),
-                        score))
+            for a, b in _runs(cell.any(axis=1)):
+                y0, y1 = r0 + a, r0 + b
+                region = binary[y0:y1 + 1, c0:c1 + 1]
+                score = float(prob[y0:y1 + 1, c0:c1 + 1][region].mean())
+                bw, bh = c1 - c0 + 1, y1 - y0 + 1
+                if score < box_thresh or bh < 2 or bw < 2:
+                    continue
+                d = bw * bh * unclip / (2.0 * (bw + bh))
+                found.append(((y0, c0), (
+                    max(0.0, c0 - d), max(0.0, y0 - d),
+                    min(float(w), c1 + 1 + d), min(float(h), y1 + 1 + d),
+                    score)))
+        found.sort(key=lambda kv: kv[0])
+        out.extend(box for _key, box in found)
     return out
 
 
