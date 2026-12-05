@@ -50,6 +50,8 @@ import time
 import intel_assign as ia
 import intel_episodes as ie
 import overview_scan as ovs
+from app_log import exc_where
+from ui_theme import FG_ORANGE, FG_RED
 
 log = logging.getLogger(__name__)
 
@@ -57,11 +59,16 @@ log = logging.getLogger(__name__)
 COOLDOWN_S = 3.0
 CMD_POLL_S = 1.0
 _PIN_MAX_IDLE_S = 12 * 3600
+#: The drawer's header while the capture list could not be read at load
+#: (``EpisodeStore.save_blocked``): shown ahead of every status this session.
+SAVE_BLOCKED_STATUS = ("Captures won't be saved this session: the capture "
+                       "list couldn't be read (see log).")
+SAVE_BLOCKED_FG = FG_ORANGE        # the warning colour; an error keeps FG_RED
 
 
-def _where(exc):
-    from overview_scan_wiring import _where as w
-    return w(exc)
+# ``Type@file:line`` (base name only): logged instead of the message, which
+# can carry pilot names. The feature's one helper (also overview_scan_wiring's).
+_where = exc_where
 
 
 def elide(text: str, avail: int, measure) -> str:
@@ -111,6 +118,7 @@ class IntelFlowMixin:
         self._intelflow_tree = None
         self._intelflow_status_lbl = None
         self._intelflow_status_text = ""
+        self._intelflow_status_base = ("", "#888899")
         self._intelflow_assign = {}
         self._intelflow_jobs = 0
         self._intelcmd_stop = threading.Event()
@@ -394,7 +402,7 @@ class IntelFlowMixin:
                 self._intelflow_set_status(
                     f"{len(ep.hostiles())} hostile(s) read in {seconds:.1f}s"
                     + (f" ({note})" if note else "") + ".", "#00ff88")
-        self._intelflow_store.save()
+        self._intelflow_save()
         self._intelflow_render(select=ep_id)
 
     # -- the Intel tab panel --------------------------------------------------------
@@ -493,6 +501,8 @@ class IntelFlowMixin:
             self._intelflow_set_status(
                 f"No captures yet. Type {kw!r} in any EVE chat channel (or press "
                 "New capture…), pick the overview area once, Capture, Done.")
+        elif self._intelflow_save_blocked():
+            self._intelflow_set_status("")
 
     def _intelflow_cmd_changed(self):
         self._ovscan_cfg()["intel_command"] = bool(self._intelflow_cmd_var.get())
@@ -525,10 +535,31 @@ class IntelFlowMixin:
             except Exception:
                 pass
 
+    def _intelflow_save_blocked(self) -> bool:
+        store = getattr(self, "_intelflow_store", None)
+        return bool(getattr(store, "save_blocked", False))
+
+    def _intelflow_save(self):
+        """Save the capture list. When the store refuses (``save_blocked``),
+        the header's warning is put back if a status replaced it. Tk thread."""
+        self._intelflow_store.save()
+        if (self._intelflow_save_blocked()
+                and not (getattr(self, "_intelflow_status_text", "") or "")
+                .startswith(SAVE_BLOCKED_STATUS)):
+            self._intelflow_set_status(*getattr(
+                self, "_intelflow_status_base", ("", "#888899")))
+
     def _intelflow_set_status(self, text, color="#888899"):
         """Show ``text`` on the drawer's header (elided to fit; the full copy
-        is the label's tooltip)."""
-        self._intelflow_status_text = str(text or "")
+        is the label's tooltip). While the capture list is save-blocked, the
+        :data:`SAVE_BLOCKED_STATUS` warning leads every status, in the warning
+        colour (an error keeps its red), so no later status can hide it."""
+        text = str(text or "")
+        self._intelflow_status_base = (text, color)
+        if self._intelflow_save_blocked():
+            text = f"{SAVE_BLOCKED_STATUS} · {text}" if text else SAVE_BLOCKED_STATUS
+            color = color if color == FG_RED else SAVE_BLOCKED_FG
+        self._intelflow_status_text = text
         lbl = self._intelflow_status_lbl
         if lbl is not None:
             try:
@@ -670,7 +701,7 @@ class IntelFlowMixin:
         if not ep_id:
             return
         self._intelflow_store.remove(ep_id)
-        self._intelflow_store.save()
+        self._intelflow_save()
         self._intelflow_render()
 
     def _intelflow_on_menu(self, event):
@@ -717,7 +748,7 @@ class IntelFlowMixin:
         if not name or name == old:
             return
         pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = name, 0, "", True
-        self._intelflow_store.save()
+        self._intelflow_save()
         self._intelflow_render(select=ep_id)
         auth = self._active_auth_for_intel()
         if auth is None:
@@ -752,7 +783,7 @@ class IntelFlowMixin:
             pilot.standing = ("friendly" if bucket in ovs.FRIENDLY_BUCKETS
                               else "hostile")
             pilot.uncertain = False
-        self._intelflow_store.save()
+        self._intelflow_save()
         self._intelflow_render(select=ep_id)
 
     # -- 3. utilization: the Assign window ----------------------------------------

@@ -93,6 +93,21 @@ def _innermost_site(tb) -> str:
     return site
 
 
+def exc_where(exc: BaseException) -> str:
+    """``Type@file:line`` of ``exc``'s innermost frame, for a log line that
+    must not carry the message (it can hold pilot names). ``file`` is the
+    BASE name: a full path would name the user's folder. Backslashes are
+    treated as separators on every platform. Just ``Type`` without a
+    traceback."""
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    if tb is None:
+        return type(exc).__name__
+    name = os.path.basename(str(tb.tb_frame.f_code.co_filename).replace("\\", "/"))
+    return f"{type(exc).__name__}@{name}:{tb.tb_lineno}"
+
+
 def log_uncaught(exc_type, exc, tb, source: str = "") -> bool:
     """Log an uncaught exception in full, at most once per 60 s per (type,
     innermost file:line); the next one logged notes how many were suppressed.

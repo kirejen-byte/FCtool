@@ -39,6 +39,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
+from app_log import exc_where
+
 log = logging.getLogger(__name__)
 
 SPACING_S = 4.0
@@ -83,32 +85,28 @@ def _detail(resp) -> str:
     return str(getattr(resp, "text", "") or "").strip()[:300]
 
 
-def _where(exc: BaseException) -> str:
-    """``Type@file:line`` of the innermost frame - logged instead of the
-    message, which can carry pilot names (same as ``overview_scan_wiring``)."""
-    tb = exc.__traceback__
-    while tb is not None and tb.tb_next is not None:
-        tb = tb.tb_next
-    if tb is None:
-        return type(exc).__name__
-    return (f"{type(exc).__name__}@{tb.tb_frame.f_code.co_filename.replace(chr(92), '/').rsplit('/', 1)[-1]}"
-            f":{tb.tb_lineno}")
+# ``Type@file:line`` (base name only) of the innermost frame: logged instead
+# of the message, which can carry pilot names. The same helper as
+# overview_scan_wiring / intel_flow_wiring; it lives in app_log (stdlib-only)
+# so this worker module does not import the Tk-side wiring.
+_where = exc_where
 
 
 def _header(resp, name: str):
-    """Case-insensitive header read; None when absent (or no headers)."""
+    """Case-insensitive header read; None when absent (or no headers, or a
+    headers object that cannot be read)."""
     headers = getattr(resp, "headers", None)
     if not headers:
         return None
     try:
         val = headers.get(name)
+        if val is None:
+            low = name.lower()
+            for k, v in headers.items():
+                if isinstance(k, str) and k.lower() == low:
+                    return v
     except Exception:
-        val = None
-    if val is None:
-        low = name.lower()
-        for k, v in headers.items():
-            if isinstance(k, str) and k.lower() == low:
-                return v
+        return None
     return val
 
 

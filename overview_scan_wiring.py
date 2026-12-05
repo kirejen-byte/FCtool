@@ -47,6 +47,7 @@ import threading
 import time
 
 import overview_scan as ovs
+from app_log import exc_where
 from intel_flow_wiring import IntelFlowMixin
 
 log = logging.getLogger(__name__)
@@ -73,16 +74,9 @@ _HOTKEY_ID = 1
 _HOTKEY_POLL_MS = 100
 
 
-def _where(exc: BaseException) -> str:
-    """``Type@file:line`` of the innermost frame: logged instead of the
-    message, which can carry pilot names."""
-    tb = exc.__traceback__
-    while tb is not None and tb.tb_next is not None:
-        tb = tb.tb_next
-    if tb is None:
-        return type(exc).__name__
-    return (f"{type(exc).__name__}@{tb.tb_frame.f_code.co_filename.rsplit('/', 1)[-1]}"
-            f":{tb.tb_lineno}")
+# ``Type@file:line`` (base name only) of the innermost frame: logged instead
+# of the message, which can carry pilot names. The feature's one helper.
+_where = exc_where
 
 
 def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
