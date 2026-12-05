@@ -890,17 +890,27 @@ class IntelFlowMixin:
         return None
 
     def _intelflow_fit_map(self, hull_ids):
-        """Tk thread: hull type id -> (fit name, module kinds), from the
-        doctrine (or, with no doctrine active, the library's lone fit).
+        """Tk thread: ``(fit map, doctrine, temp hulls)``. The map is hull type
+        id -> (fit name, module kinds); ``temp hulls`` is the set of hulls whose
+        kinds took a LIVE temporary fit.
 
-        A LIVE temporary fit wins over what it replaces: the one holding the
-        resolved doctrine slot, or -- when the hull resolves to no fit -- the
-        single live temp fit of that hull (two or more is ambiguous: none).
-        Its name carries ``TEMP_FIT_TAG``. The session is only read."""
+        ESI gives only the pilot's hull, so a hull a doctrine fields in several
+        slots is UNION-ed (owner decision): every pilot on it counts as carrying
+        everything ANY of its slots' fits carries, temp fits included. Per slot
+        (``doctrine_fit_ids``: every slot's active fit id, best first) a live
+        temp fit replaces the library fit it was made from; the name is the
+        first slot's, tagged ``TEMP_FIT_TAG`` when a temp fit contributed.
+
+        A hull the doctrine does not name (or no doctrine active): a single live
+        temp fit of that hull wins over the library's lone fit when no doctrine
+        is active, and stands in when the hull has no fit at all; two or more
+        live temp fits of one hull are ambiguous (none). The session is only
+        read."""
         out = {}
+        temp_hulls = set()
         store = getattr(self, "fittings", None)
         if store is None:
-            return out, None
+            return out, None, temp_hulls
         try:
             import fleet_stats
             doctrine = self._intelflow_doctrine()
@@ -908,7 +918,7 @@ class IntelFlowMixin:
             doctrine_ids = fleet_stats.doctrine_fit_ids(doctrine, fits_by_hull)
         except Exception as exc:
             log.warning("[intel] fit lookup failed: %s", _where(exc))
-            return out, None
+            return out, None, temp_hulls
         group_of = None
         try:
             import dogma_data
@@ -924,36 +934,51 @@ class IntelFlowMixin:
         except Exception as exc:
             log.warning("[intel] temporary fit lookup failed: %s", _where(exc))
             session, live_temps = None, []
+
+        def mods_of(obj):
+            return getattr(getattr(obj, "parsed", None), "modules", ()) or ()
+
+        def lone_temp(hull):
+            same = [t for t in live_temps
+                    if int(getattr(t.parsed, "ship_type_id", 0) or 0) == hull]
+            return same[0] if len(same) == 1 else None
+
         for hull in hull_ids:
             try:
+                ids = list(doctrine_ids.get(hull) or ()) if doctrine is not None else []
+                by_id = {str(getattr(f, "id", "")): f for f in (fits_by_hull.get(hull) or ())}
+                slots = [by_id[i] for i in dict.fromkeys(str(i) for i in ids) if i in by_id]
+                if slots:
+                    modules, name, used_temp = [], "", False
+                    for fit in slots:
+                        temp = None
+                        if live_temps:
+                            found = session.find(getattr(doctrine, "id", ""),
+                                                 getattr(fit, "id", ""), store.find_member)
+                            temp = found if found is not None and found.is_live else None
+                        modules.extend(mods_of(temp if temp is not None else fit))
+                        used_temp = used_temp or temp is not None
+                        if not name:
+                            name = getattr(temp if temp is not None else fit, "name", "")
+                    if used_temp:
+                        temp_hulls.add(hull)
+                    out[hull] = (name + (TEMP_FIT_TAG if used_temp else ""),
+                                 ia.fit_kinds(modules, group_of))
+                    continue
+                temp = lone_temp(hull) if live_temps else None
+                if temp is not None:
+                    temp_hulls.add(hull)
+                    out[hull] = (f"{temp.name}{TEMP_FIT_TAG}",
+                                 ia.fit_kinds(mods_of(temp), group_of))
+                    continue
                 fit = fleet_stats.fit_for_hull(hull, doctrine, fits_by_hull, doctrine_ids,
                                                doctrine_active=doctrine is not None)
-            except Exception:
-                fit = None
-            temp = None
-            if live_temps:
-                try:
-                    if fit is not None and doctrine is not None:
-                        found = session.find(getattr(doctrine, "id", ""),
-                                             getattr(fit, "id", ""), store.find_member)
-                        temp = found if found is not None and found.is_live else None
-                    elif fit is None:
-                        same = [t for t in live_temps
-                                if int(getattr(t.parsed, "ship_type_id", 0) or 0) == hull]
-                        temp = same[0] if len(same) == 1 else None
-                except Exception as exc:
-                    log.warning("[intel] temporary fit lookup failed: %s", _where(exc))
-                    temp = None
-            if temp is not None:
-                out[hull] = (f"{temp.name}{TEMP_FIT_TAG}",
-                             ia.fit_kinds(getattr(temp.parsed, "modules", ()) or (), group_of))
-                continue
-            if fit is None:
-                continue
-            parsed = getattr(fit, "parsed", None)
-            out[hull] = (getattr(fit, "name", ""),
-                         ia.fit_kinds(getattr(parsed, "modules", ()) or (), group_of))
-        return out, doctrine
+                if fit is not None:
+                    out[hull] = (getattr(fit, "name", ""),
+                                 ia.fit_kinds(mods_of(fit), group_of))
+            except Exception as exc:
+                log.warning("[intel] fit lookup failed: %s", _where(exc))
+        return out, doctrine, temp_hulls
 
     def _intelflow_fleet_members(self):
         cached = getattr(self, "_last_specialized_args", None)
@@ -968,7 +993,7 @@ class IntelFlowMixin:
         """Members -> roster on a worker (names need ESI), then
         ``done(roster, note)`` on the Tk thread."""
         hulls = {int(m.get("ship_type_id") or 0) for m in members if isinstance(m, dict)}
-        fit_map, doctrine = self._intelflow_fit_map(hulls)
+        fit_map, doctrine, temp_hulls = self._intelflow_fit_map(hulls)
         catalog = getattr(self, "type_catalog", None)
 
         def work():
@@ -996,7 +1021,7 @@ class IntelFlowMixin:
             roster = ia.roster_from_fleet(members, names, ship_names, fit_map)
             with_kit = sum(1 for f in roster if f.kinds)
             doc = f"doctrine {doctrine.name}" if doctrine is not None else "no doctrine active"
-            n_temp = sum(1 for nm, _k in fit_map.values() if str(nm).endswith(TEMP_FIT_TAG))
+            n_temp = len(temp_hulls)
             if n_temp:
                 doc += f", incl. {n_temp} temporary fit{'s' if n_temp != 1 else ''}"
             when = (time.strftime(" at %H:%M", time.localtime(pulled_at))
