@@ -36,32 +36,19 @@ FONT = ("Consolas", 9)
 FONT_B = ("Consolas", 10, "bold")
 
 
-def place_beside(region, size, screen, anchor=None, gap=12):
-    """``(x, y)`` for a ``size = (w, h)`` window next to ``region`` (x, y, w,
-    h) without covering it: right, left, below, above, in that order, kept
-    inside ``screen`` (x, y, w, h). With no region (or no room), centred on
-    ``anchor`` (the EVE client's rect) or the screen."""
+def centre_on(work, size, screen=None):
+    """``(x, y)`` that centres a ``size = (w, h)`` window exactly on ``work``
+    (work-area EDGES ``(l, t, r, b)``), kept inside it. With no ``work``, the
+    same on ``screen`` (x, y, w, h); with neither, a 1920x1080 desktop."""
     w, h = size
-    sx, sy, sw, sh = screen if screen and screen[2] > 0 else (0, 0, 1920, 1080)
-
-    def fits(x, y):
-        return sx <= x and sy <= y and x + w <= sx + sw and y + h <= sy + sh
-
-    def clamp(x, y):
-        return (max(sx, min(x, sx + sw - w)), max(sy, min(y, sy + sh - h)))
-
-    if region:
-        rx, ry, rw, rh = region
-        for x, y in ((rx + rw + gap, ry), (rx - w - gap, ry),
-                     (rx, ry + rh + gap), (rx, ry - h - gap)):
-            if fits(x, y):
-                return (int(x), int(y))
-            # Same side, slid vertically/horizontally into the screen.
-            cx, cy = clamp(x, y)
-            if not _overlaps((cx, cy, w, h), region):
-                return (int(cx), int(cy))
-    ax, ay, aw, ah = anchor if anchor and anchor[2] > 0 else (sx, sy, sw, sh)
-    return tuple(int(v) for v in clamp(ax + (aw - w) // 2, ay + (ah - h) // 3))
+    if work and work[2] > work[0] and work[3] > work[1]:
+        l, t, r, b = work
+    else:
+        sx, sy, sw, sh = screen if screen and screen[2] > 0 else (0, 0, 1920, 1080)
+        l, t, r, b = sx, sy, sx + sw, sy + sh
+    x = l + ((r - l) - w) // 2
+    y = t + ((b - t) - h) // 2
+    return (int(max(l, min(x, r - w))), int(max(t, min(y, b - h))))
 
 
 def _overlaps(a, b) -> bool:
@@ -105,7 +92,13 @@ class IntelCapturePopup:
     ``on_done(captures)``      Done pressed with >= 1 capture
     ``on_close()``             the popup went away (either way)
     ``screen``                 (x, y, w, h) of the virtual desktop
+    ``work_area``              work-area EDGES (l, t, r, b) of the monitor to
+                               open on (the sender's), or None for ``screen``
     ``anchor``                 the sending character's client rect, or None
+
+    The popup opens exactly centred on ``work_area`` and NEVER moves itself
+    afterwards: picking an area or capturing (which hide it for a moment)
+    puts it back where the user left it.
     """
 
     PREVIEW_W, PREVIEW_H = 380, 280
@@ -116,14 +109,15 @@ class IntelCapturePopup:
     def __init__(self, parent: tk.Misc, *, title: str,
                  get_region: Callable, pick_region: Callable, grab: Callable,
                  on_done: Callable, on_close: Callable | None = None,
-                 screen=None, anchor=None, live_preview: bool = True):
+                 screen=None, anchor=None, work_area=None,
+                 live_preview: bool = True):
         self._get_region = get_region
         self._pick = pick_region
         self._grab = grab
         self._on_done = on_done
         self._on_close = on_close
         self._screen = screen
-        self._anchor = anchor
+        self._work_area = work_area
         self._live = live_preview
         self.captures: list = []
         self._photos: list = []          # keep PhotoImages alive
@@ -132,6 +126,7 @@ class IntelCapturePopup:
         self._closed = False
 
         win = self.win = tk.Toplevel(parent)
+        win.withdraw()        # stay unmapped until _place_initial has centred it
         win.title(title)
         win.configure(bg=BG_DARK)
         win.resizable(False, False)
@@ -143,8 +138,8 @@ class IntelCapturePopup:
         win.bind("<Escape>", lambda e: self.cancel())
         win.bind("<Return>", lambda e: self.capture())
         self._build(title)
-        self.place()
         self._refresh_state()
+        self._place_initial()
         self._schedule_live(150)
         try:
             win.lift()
@@ -186,10 +181,43 @@ class IntelCapturePopup:
                                wraplength=self.SIZE[0] - 20)
         self.status.pack(fill=tk.X, padx=10, pady=(0, 8))
 
-    def place(self):
-        x, y = place_beside(self._get_region(), self.SIZE, self._screen, self._anchor)
+    def _place_initial(self):
+        """Centre on the work area, using the window's ACTUAL size (per-monitor
+        DPI scaling makes it differ from SIZE). Called once, at open."""
+        size = self.SIZE
         try:
-            self.win.geometry(f"+{x}+{y}")
+            try:
+                self.win.update_idletasks()
+                rw, rh = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+                if rw > 1 and rh > 1:
+                    size = (rw, rh)
+            except tk.TclError:
+                pass
+            x, y = centre_on(self._work_area, size, self._screen)
+            try:
+                self.win.geometry(f"+{x}+{y}")
+            except tk.TclError:
+                pass
+        finally:
+            # The window was withdrawn in __init__ so it never maps at
+            # Windows' default cascade spot; show it only once positioned.
+            try:
+                self.win.deiconify()
+            except tk.TclError:
+                pass
+
+    def _pos(self):
+        try:
+            self.win.update_idletasks()
+            return (self.win.winfo_x(), self.win.winfo_y())
+        except tk.TclError:
+            return None
+
+    def _restore_pos(self, pos):
+        if pos is None:
+            return
+        try:
+            self.win.geometry(f"+{pos[0]}+{pos[1]}")
         except tk.TclError:
             pass
 
@@ -275,6 +303,7 @@ class IntelCapturePopup:
         if self._busy or self._closed:
             return
         self._busy = True
+        pos = self._pos()
         self.win.withdraw()
 
         def done(box):
@@ -282,19 +311,25 @@ class IntelCapturePopup:
             if self._closed:
                 return
             try:
+                self._restore_pos(pos)
                 self.win.deiconify()
                 self.win.lift()
             except tk.TclError:
                 return
             if box is not None:
-                self.place()
                 self.set_status(f"Area saved: {box[2]}x{box[3]}. Press Capture.",
                                 FG_GREEN)
             else:
                 self.set_status("Area pick cancelled.")
             self._refresh_state()
 
-        self.win.after(120, lambda: self._pick(done))
+        def start():
+            try:
+                self._pick(done)
+            except Exception:
+                done(None)      # a picker that fails is a cancel, never a stranded popup
+
+        self.win.after(120, start)
 
     def capture(self):
         region = self._get_region()
@@ -302,12 +337,13 @@ class IntelCapturePopup:
             return
         self._busy = True
         if _overlaps(self.rect(), region):
+            pos = self._pos()
             self.win.withdraw()
-            self.win.after(120, lambda: self._do_capture(region, True))
+            self.win.after(120, lambda: self._do_capture(region, True, pos))
         else:
             self._do_capture(region, False)
 
-    def _do_capture(self, region, reshow):
+    def _do_capture(self, region, reshow, pos=None):
         try:
             rgb = self._grab(region)
         except Exception as exc:
@@ -317,6 +353,7 @@ class IntelCapturePopup:
             self._busy = False
             if reshow and not self._closed:
                 try:
+                    self._restore_pos(pos)
                     self.win.deiconify()
                     self.win.lift()
                 except tk.TclError:
@@ -387,9 +424,11 @@ class IntelCapturePopup:
             self._on_close()
 
     def bring_to_front(self, anchor=None):
-        """A second "Intel" while open: lift this one instead of a new popup."""
-        if anchor:
-            self._anchor = anchor
+        """A second "Intel" while open: lift this one instead of a new popup.
+        It is never moved. `anchor` is accepted for caller compatibility and
+        unused. While Pick area / a capture hides the window, do nothing."""
+        if self._busy or self._closed:
+            return
         try:
             self.win.deiconify()
             self.win.lift()

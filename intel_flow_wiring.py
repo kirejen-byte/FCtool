@@ -304,6 +304,36 @@ class IntelFlowMixin:
             log.warning("[intel] capture failed: %s", _where(exc))
             raise RuntimeError("Screen capture failed (see fctool.log).") from exc
 
+    def _intelflow_work_area(self, sender="", rect=None):
+        """Work-area EDGES of the monitor the popup should open on: the one
+        holding the sender's client; else the one that character is pinned to
+        (monitor pinning); else the one FCTool's own window is on; else None
+        (the popup then centres on the virtual screen)."""
+        from ui_helpers import _monitor_work_rect
+        try:
+            if rect and rect[2] > 0 and rect[3] > 0:
+                work = _monitor_work_rect(rect[0] + rect[2] // 2,
+                                          rect[1] + rect[3] // 2)
+                if work:
+                    return work
+            key = " ".join(str(sender or "").split()).casefold()
+            if key:
+                import monitor_pin
+                cfg = self._preview_cfg()
+                device = monitor_pin.resolve_assignment(
+                    key, cfg.get("monitor_assignments", {}),
+                    cfg.get("monitor_pin_default", ""))
+                if device:
+                    for mon in monitor_pin.list_monitors():
+                        if mon.device == device:
+                            return tuple(mon.work)
+            root = self.root
+            return _monitor_work_rect(root.winfo_rootx() + root.winfo_width() // 2,
+                                      root.winfo_rooty() + root.winfo_height() // 2)
+        except Exception as exc:
+            log.warning("[intel] work-area lookup failed: %s", _where(exc))
+            return None
+
     def _intelflow_open_popup(self, sender="", rect=None, channel=""):
         """Tk thread. One popup at a time: a repeat "Intel" lifts it."""
         from intel_capture_popup import IntelCapturePopup
@@ -323,7 +353,8 @@ class IntelFlowMixin:
                 self.root, title=title, get_region=self._intelflow_region,
                 pick_region=self._intelflow_pick, grab=self._intelflow_grab,
                 on_done=lambda caps: self._intelflow_process(caps, where or "manual"),
-                on_close=closed, screen=virtual_screen(), anchor=rect)
+                on_close=closed, screen=virtual_screen(), anchor=rect,
+                work_area=self._intelflow_work_area(sender, rect))
         except Exception as exc:
             log.warning("[intel] popup failed: %s", _where(exc))
 
