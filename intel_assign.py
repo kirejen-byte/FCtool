@@ -601,9 +601,14 @@ def manual_friendlies(names: Iterable[str], kind: str,
 
 
 def parse_name_lines(text: str) -> tuple[str, ...]:
+    """One name per line, trimmed of edge ``,;`` separators and whitespace in
+    any order, single-spaced, ``#`` lines skipped, case-insensitively unique."""
     out, seen = [], set()
     for raw in (text or "").splitlines():
-        n = " ".join(raw.split()).strip(",;")
+        # Collapse first (every whitespace run -> one plain space), then strip
+        # separators AND spaces together, so "Name ," cannot keep a trailing
+        # space that escapes the dedupe.
+        n = " ".join(raw.split()).strip(",; ")
         if n and not n.startswith("#") and n.casefold() not in seen:
             seen.add(n.casefold())
             out.append(n)
