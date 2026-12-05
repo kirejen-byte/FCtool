@@ -68,7 +68,20 @@ a = Analysis(
     excludes=['PIL._avif', 'PIL.AvifImagePlugin', 'PIL._imagingcms',
               'PIL.ImageCms', 'PIL._imagingft', 'PIL.ImageFont',
               'PIL._imagingmath', 'PIL.ImageMath', 'PIL._imagingtk',
-              'PIL.ImageTk'],
+              'PIL.ImageTk',
+              # onnxruntime's offline tooling subpackages (never used by the
+              # frozen app, which only needs InferenceSession) import torch /
+              # onnx / transformers / sympy, so PyInstaller drags the build
+              # box's whole ML stack into the exe (331 MB). Keep it out.
+              'onnxruntime.transformers', 'onnxruntime.quantization',
+              'onnxruntime.tools', 'onnxruntime.datasets',
+              'onnxruntime.backend', 'onnxruntime.training',
+              'torch', 'torchgen', 'functorch', 'transformers', 'sympy',
+              'mpmath', 'scipy', 'numba', 'llvmlite', 'pandas', 'sklearn',
+              'nltk', 'networkx', 'sqlalchemy', 'huggingface_hub',
+              'tokenizers', 'safetensors', 'tiktoken', 'onnx', 'tensorflow',
+              'matplotlib', 'IPython', 'pytest', '_pytest', 'fastapi',
+              'starlette', 'opentelemetry', 'grpc', 'paramiko', 'joblib'],
     noarchive=False,
     optimize=0,
 )
