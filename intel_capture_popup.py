@@ -117,7 +117,6 @@ class IntelCapturePopup:
         self._on_done = on_done
         self._on_close = on_close
         self._screen = screen
-        self._anchor = anchor
         self._work_area = work_area
         self._live = live_preview
         self.captures: list = []
@@ -127,6 +126,7 @@ class IntelCapturePopup:
         self._closed = False
 
         win = self.win = tk.Toplevel(parent)
+        win.withdraw()        # stay unmapped until _place_initial has centred it
         win.title(title)
         win.configure(bg=BG_DARK)
         win.resizable(False, False)
@@ -186,17 +186,25 @@ class IntelCapturePopup:
         DPI scaling makes it differ from SIZE). Called once, at open."""
         size = self.SIZE
         try:
-            self.win.update_idletasks()
-            rw, rh = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
-            if rw > 1 and rh > 1:
-                size = (rw, rh)
-        except tk.TclError:
-            pass
-        x, y = centre_on(self._work_area, size, self._screen)
-        try:
-            self.win.geometry(f"+{x}+{y}")
-        except tk.TclError:
-            pass
+            try:
+                self.win.update_idletasks()
+                rw, rh = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+                if rw > 1 and rh > 1:
+                    size = (rw, rh)
+            except tk.TclError:
+                pass
+            x, y = centre_on(self._work_area, size, self._screen)
+            try:
+                self.win.geometry(f"+{x}+{y}")
+            except tk.TclError:
+                pass
+        finally:
+            # The window was withdrawn in __init__ so it never maps at
+            # Windows' default cascade spot; show it only once positioned.
+            try:
+                self.win.deiconify()
+            except tk.TclError:
+                pass
 
     def _pos(self):
         try:
@@ -411,12 +419,11 @@ class IntelCapturePopup:
 
     def bring_to_front(self, anchor=None):
         """A second "Intel" while open: lift this one instead of a new popup.
-        It is never moved."""
-        if anchor:
-            self._anchor = anchor
-        pos = self._pos()
+        It is never moved. `anchor` is accepted for caller compatibility and
+        unused. While Pick area / a capture hides the window, do nothing."""
+        if self._busy or self._closed:
+            return
         try:
-            self._restore_pos(pos)
             self.win.deiconify()
             self.win.lift()
             self.win.focus_force()
