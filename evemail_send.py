@@ -19,11 +19,21 @@ ASSUMES, and every one of them fails safe):
   mail from strangers: never auto-approved, reported and skipped.
 * Rate-limit group: ESI's token buckets apply per application + character;
   sends are sequential and spaced, so one press of SEND cannot exhaust it.
+* HTTP 420 (error limit) / 429 (rate limit): the same mail waits and retries,
+  like a spam 520, instead of failing and burning the error budget on the
+  rest. The wait is the server's own (``X-ESI-Error-Limit-Reset`` + 1 s for a
+  420, ``Retry-After`` for a 429 - the headers ``infra_scan._governor`` and
+  ``fleet_executor._retry_after`` read), else the queue's ``backoff_s``,
+  clamped to [:data:`LIMIT_MIN_WAIT_S`, :data:`LIMIT_MAX_WAIT_S`]. Past
+  :data:`MAX_RETRIES` the mail fails and the queue stops.
+* ``on_done`` fires exactly once per run, even when a callback or the send
+  raises (the in-flight mail then counts as failed and the queue stops).
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -34,6 +44,12 @@ log = logging.getLogger(__name__)
 SPACING_S = 4.0
 SPAM_BACKOFF_S = 60.0
 MAX_RETRIES = 2
+# 420/429 wait bounds. ESI's error-limit window is 60 s, so twice the spam
+# back-off covers any reset; a longer Retry-After is waited only this long
+# (the retry then most likely fails and stops the queue, which is the point).
+LIMIT_MIN_WAIT_S = 1.0          # cf. market_esi.RATE_LIMIT_MIN_WAIT
+LIMIT_MAX_WAIT_S = 2 * SPAM_BACKOFF_S
+LIMIT_STATUSES = (420, 429)
 TIMEOUT_S = 15
 
 
@@ -43,6 +59,9 @@ class SendOutcome:
     status: int | None
     detail: str = ""
     mail_id: int | None = None
+    # Seconds the server asked to wait before a retry (420/429 only; None =
+    # no usable header). Unclamped: MailQueue applies the bounds.
+    retry_after: float | None = None
 
     @property
     def spam_blocked(self) -> bool:
@@ -64,6 +83,55 @@ def _detail(resp) -> str:
     return str(getattr(resp, "text", "") or "").strip()[:300]
 
 
+def _where(exc: BaseException) -> str:
+    """``Type@file:line`` of the innermost frame - logged instead of the
+    message, which can carry pilot names (same as ``overview_scan_wiring``)."""
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    if tb is None:
+        return type(exc).__name__
+    return (f"{type(exc).__name__}@{tb.tb_frame.f_code.co_filename.replace(chr(92), '/').rsplit('/', 1)[-1]}"
+            f":{tb.tb_lineno}")
+
+
+def _header(resp, name: str):
+    """Case-insensitive header read; None when absent (or no headers)."""
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    try:
+        val = headers.get(name)
+    except Exception:
+        val = None
+    if val is None:
+        low = name.lower()
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == low:
+                return v
+    return val
+
+
+def _seconds(raw) -> float | None:
+    """A header as non-negative finite seconds; None otherwise (an HTTP date
+    included)."""
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _limit_wait(resp) -> float | None:
+    """The wait a 420/429 asks for: a 420's ``X-ESI-Error-Limit-Reset`` + 1 s
+    (the margin ``infra_scan._governor`` adds), else ``Retry-After``."""
+    if resp.status_code == 420:
+        reset = _seconds(_header(resp, "X-ESI-Error-Limit-Reset"))
+        if reset is not None:
+            return reset + 1.0
+    return _seconds(_header(resp, "Retry-After"))
+
+
 def send_one(auth, subject: str, body: str, recipients: Sequence[int],
              session=None) -> SendOutcome:
     """One mail from ``auth``'s character. Never raises."""
@@ -75,12 +143,16 @@ def send_one(auth, subject: str, body: str, recipients: Sequence[int],
     token = getattr(auth, "access_token", None)
     if not cid or not token:
         return SendOutcome(False, None, "not logged in")
+    try:
+        recips = [{"recipient_id": int(r), "recipient_type": "character"}
+                  for r in recipients]
+    except Exception:
+        return SendOutcome(False, None, "bad recipient id")
     payload = {
         "approved_cost": 0,
         "subject": subject,
         "body": body,
-        "recipients": [{"recipient_id": int(r), "recipient_type": "character"}
-                       for r in recipients],
+        "recipients": recips,
     }
     sess = session or getattr(auth, "_session", None)
     if sess is None:
@@ -106,7 +178,8 @@ def send_one(auth, subject: str, body: str, recipients: Sequence[int],
         return SendOutcome(True, resp.status_code, "", mail_id)
     detail = _detail(resp)
     log.warning("[evemail] send returned %s: %s", resp.status_code, detail[:120])
-    return SendOutcome(False, resp.status_code, detail)
+    wait = _limit_wait(resp) if resp.status_code in LIMIT_STATUSES else None
+    return SendOutcome(False, resp.status_code, detail, retry_after=wait)
 
 
 @dataclass
@@ -122,8 +195,9 @@ class MailQueue:
 
     ``on_progress(index, total, outcome_or_None, message)`` is called from the
     worker thread (wrap it with the host's ``_post_ui``): ``outcome`` None
-    means "about to send / waiting". ``on_done(sent, failed, stopped)`` last.
-    :meth:`cancel` stops before the next mail."""
+    means "about to send / waiting". ``on_done(sent, failed, stopped)`` last,
+    exactly once, even if a callback or the send raises. :meth:`cancel`
+    stops before the next mail (and interrupts any wait)."""
 
     def __init__(self, auth, mails: Sequence[QueuedMail],
                  on_progress: Callable, on_done: Callable,
@@ -138,6 +212,8 @@ class MailQueue:
         self._sleep = sleep
         self.spacing_s = SPACING_S if spacing_s is None else spacing_s
         self.backoff_s = SPAM_BACKOFF_S if backoff_s is None else backoff_s
+        self.limit_min_s = LIMIT_MIN_WAIT_S
+        self.limit_max_s = LIMIT_MAX_WAIT_S
         self._cancel = threading.Event()
         self.thread: threading.Thread | None = None
 
@@ -158,38 +234,70 @@ class MailQueue:
             self._sleep(min(0.25, max(0.0, end - time.monotonic())))
         return not self._cancel.is_set()
 
+    def _limit_wait_s(self, out: SendOutcome) -> float:
+        """How long a 420/429 waits: the server's ask, else ``backoff_s``,
+        clamped to [limit_min_s, limit_max_s] (header) / limit_max_s (backoff)."""
+        if out.retry_after is None:
+            return min(self.backoff_s, self.limit_max_s)
+        return min(max(out.retry_after, self.limit_min_s), self.limit_max_s)
+
     def run(self) -> None:
         sent, failed, stopped = 0, [], False
         total = len(self.mails)
-        for i, mail in enumerate(self.mails, 1):
-            if self._cancel.is_set():
-                stopped = True
-                break
-            if i > 1 and not self._wait(self.spacing_s):
-                stopped = True
-                break
-            tries = 0
-            while True:
-                self.on_progress(i, total, None, f"Sending {i}/{total}: {mail.subject}")
-                out = self._send(self.auth, mail.subject, mail.body, mail.recipients)
-                if out.spam_blocked and tries < MAX_RETRIES:
+        mail, in_flight = None, False
+        try:
+            for i, mail in enumerate(self.mails, 1):
+                if self._cancel.is_set():
+                    stopped = True
+                    break
+                if i > 1 and not self._wait(self.spacing_s):
+                    stopped = True
+                    break
+                in_flight = True
+                tries = 0
+                while True:
+                    self.on_progress(i, total, None, f"Sending {i}/{total}: {mail.subject}")
+                    out = self._send(self.auth, mail.subject, mail.body, mail.recipients)
+                    if tries >= MAX_RETRIES:
+                        break
+                    if out.spam_blocked:
+                        wait = self.backoff_s
+                        what = "EVE's mail spam limit"
+                    elif out.status in LIMIT_STATUSES:
+                        wait = self._limit_wait_s(out)
+                        what = ("ESI error limit" if out.status == 420
+                                else "ESI rate limit")
+                    else:
+                        break
                     tries += 1
                     self.on_progress(i, total, None,
-                                     f"EVE's mail spam limit hit; waiting "
-                                     f"{int(self.backoff_s)} s, then retry {tries}/{MAX_RETRIES}")
-                    if not self._wait(self.backoff_s):
+                                     f"{what} hit; waiting {math.ceil(wait)} s, "
+                                     f"then retry {tries}/{MAX_RETRIES}")
+                    if not self._wait(wait):
                         stopped = True
                         break
-                    continue
-                break
-            if stopped:
-                break
-            self.on_progress(i, total, out, "")
-            if out.ok:
-                sent += 1
-            else:
-                failed.append((mail, out))
-                if out.spam_blocked or out.status in (401, 403):
-                    stopped = True      # retrying the rest would fail the same way
+                if stopped:
+                    break           # cancelled mid-wait: dropped, not failed
+                # Count BEFORE reporting: a raising report must not re-count
+                # a mail that already went out.
+                if out.ok:
+                    sent += 1
+                else:
+                    failed.append((mail, out))
+                in_flight = False
+                self.on_progress(i, total, out, "")
+                if not out.ok and (out.spam_blocked or out.status in (401, 403)
+                                   or out.status in LIMIT_STATUSES):
+                    stopped = True  # retrying the rest would fail the same way
                     break
-        self.on_done(sent, failed, stopped)
+        except Exception as exc:
+            log.warning("[evemail] send queue failed: %s", _where(exc))
+            if in_flight and mail is not None:
+                failed.append((mail, SendOutcome(
+                    False, None, f"unexpected error ({type(exc).__name__})")))
+            stopped = True
+        finally:
+            try:
+                self.on_done(sent, failed, stopped)
+            except Exception as exc:
+                log.warning("[evemail] on_done failed: %s", _where(exc))
