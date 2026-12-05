@@ -23,10 +23,16 @@ The pipeline, and the decision each step can get silently wrong:
 3. **Ships are fuzzy-matched against the catalogue, never trusted verbatim.**
    Overview text is truncated with "..." when a column is narrow, and the OCR
    makes near-misses. :meth:`ShipIndex.match` accepts an exact name, a unique
-   prefix for truncated text, then a close match (difflib ratio >= 0.82). A
-   row whose type matches NO ship (drones, NPCs, wrecks, structures) is not a
-   pilot: it is counted in ``ParsedScan.ignored`` and disclosed, never dropped
-   quietly.
+   prefix for truncated text, then a close match (difflib ratio >= 0.82).
+   **Non-ships are excluded by the Type column.** The index also holds a
+   non-ship vocabulary (celestials, structures, deployables, and the
+   catalogue's drones and fighters). An exact non-ship, a type with a non-ship
+   word in it ("Sun G5 (Yellow)"), a type that scores at least as close to a
+   non-ship as to any hull ("Celestial" vs the Celestis), or an unellipsised
+   type that could be a CLIPPED non-ship ("Amarr Se") is not a ship. A row
+   whose name equals its type, or prefixes it either way (an NPC or object:
+   "Amarr Sentry" / "Amarr Se"), is not a pilot either. Every such row is
+   counted in ``ParsedScan.ignored`` and disclosed, never dropped quietly.
 4. **Pilots are deduplicated across captures.** An overview longer than the
    window takes several captures, and the user re-scans as the fight evolves.
    :class:`ScanSession` keys pilots by normalised name and folds in:
@@ -105,18 +111,64 @@ def strip_ellipsis(text: str) -> tuple[str, bool]:
     return stripped, stripped != text.rstrip()
 
 
+# Overview Type-column texts that are never a player's ship: celestials, NPC
+# objects, structures, deployables. Pragmatic, not exhaustive. What matters is
+# the rule in ShipIndex.match: a text closer to one of these than to any hull
+# is not a pilot. ``overview_scan_wiring`` adds the catalogue's drone,
+# deployable and fighter names on top.
+NON_SHIP_TYPES: tuple[str, ...] = (
+    # celestials and NPC objects
+    "Celestial", "Sun", "Planet", "Moon", "Asteroid Belt", "Asteroid",
+    "Stargate", "Station", "Beacon", "Cosmic Signature", "Cosmic Anomaly",
+    "Wreck", "Cargo Container", "Secure Cargo Container",
+    "Jettisoned Cargo Container", "Biomass", "Cynosural Field",
+    "Customs Office", "Customs Office Gantry", "Control Tower", "Force Field",
+    "Sentry Gun", "Billboard", "Infrastructure Hub", "Territorial Claim Unit",
+    "Sovereignty Hub",
+    # deployables
+    "Mobile Depot", "Mobile Tractor Unit", "Mobile Cyno Inhibitor",
+    "Mobile Cynosural Inhibitor", "Mobile Scan Inhibitor", "Mobile Siphon Unit",
+    "Mobile Warp Disruptor", "Interdiction Sphere", "Warp Disruption Probe",
+    # Upwell and other structures
+    "Astrahus", "Fortizar", "Keepstar", "Raitaru", "Azbel", "Sotiyo",
+    "Athanor", "Tatara", "Ansiblex Jump Gate", "Ansiblex Jump Bridge",
+    "Pharolux Cyno Beacon", "Tenebrex Cyno Jammer", "Metenox Moon Drill",
+    "Orbital Skyhook", "Mercenary Den", "Upwell Palatine Keepstar",
+    "'Moreau' Fortizar", "'Draccous' Fortizar", "'Horizon' Fortizar",
+    "'Marginis' Fortizar", "'Prometheus' Fortizar",
+)
+
+# A whole word that marks a type text as a non-ship however the rest reads
+# ("Sun G5 (Yellow)", "Caldari Navy Sentry Gun", "Planet IV - Station").
+# ShipIndex drops any word that also occurs in a real ship name.
+NON_SHIP_WORDS: frozenset[str] = frozenset({
+    "celestial", "sun", "planet", "moon", "asteroid", "stargate", "station",
+    "beacon", "wreck", "container", "sentry", "billboard", "biomass",
+    "astrahus", "fortizar", "keepstar", "raitaru", "azbel", "sotiyo",
+    "athanor", "tatara", "ansiblex", "pharolux", "tenebrex", "metenox",
+    "skyhook",
+})
+
+
 class ShipIndex:
-    """Name -> :class:`Ship` lookup tolerant of OCR and truncation."""
+    """Name -> :class:`Ship` lookup tolerant of OCR and truncation, that
+    refuses text which reads more like a non-ship (see :meth:`match`)."""
 
     MIN_PREFIX = 4        # a truncated cell must keep at least this many chars
     FUZZY_CUTOFF = 0.82
 
-    def __init__(self, ships: Iterable[Ship]):
+    def __init__(self, ships: Iterable[Ship], not_ships: Iterable[str] = ()):
         self._by_key: dict[str, Ship] = {}
         for ship in ships:
             if ship.name:
                 self._by_key.setdefault(_norm(ship.name), ship)
         self._keys = sorted(self._by_key)
+        # Ships win on exact equality: a real hull name is never a non-ship.
+        ns = {_norm(t) for t in (*NON_SHIP_TYPES, *not_ships) if t}
+        self._ns_keys = sorted(k for k in ns if k and k not in self._by_key)
+        self._ns_set = frozenset(self._ns_keys)
+        ship_words = {w for k in self._keys for w in k.split()}
+        self._ns_words = NON_SHIP_WORDS - ship_words
 
     def __len__(self) -> int:
         return len(self._by_key)
@@ -126,7 +178,41 @@ class ShipIndex:
         no truncation, no fuzz."""
         return self._by_key.get(_norm(text))
 
+    def _best(self, key: str, truncated: bool, keys: Sequence[str],
+              unique: bool) -> tuple[str, float] | None:
+        """``(candidate, score)`` for ``key`` among ``keys``: a prefix of a
+        truncated text scores 1.0, otherwise the difflib ratio. With
+        ``unique`` an ambiguous answer (two prefixes, two near-equal fuzzy
+        candidates) is None; without it any candidate will do."""
+        if truncated and len(key) >= self.MIN_PREFIX:
+            cands = [k for k in keys if k.startswith(key)]
+            if cands:
+                if unique and len(cands) > 1:
+                    return None   # ambiguous prefix: refuse rather than guess
+                return cands[0], 1.0
+        close = difflib.get_close_matches(key, keys, n=2,
+                                          cutoff=self.FUZZY_CUTOFF)
+        if not close:
+            return None
+        r0 = difflib.SequenceMatcher(None, key, close[0]).ratio()
+        # Two near-equal candidates ("Sabre"/"Sabr" style) = not confident.
+        if unique and len(close) == 2:
+            r1 = difflib.SequenceMatcher(None, key, close[1]).ratio()
+            if r0 - r1 < 0.05:
+                return None
+        return close[0], r0
+
     def match(self, text: str) -> Ship | None:
+        """The ship ``text`` names, or None.
+
+        An exact ship name wins. An exact non-ship, or a text with a non-ship
+        word in it, is None. Otherwise the best ship candidate (unique prefix
+        of "..."-truncated text, else difflib ratio >= FUZZY_CUTOFF) must beat
+        the best non-ship candidate scored the same way, so "Celestial" is not
+        fuzzed into the Celestis. EVE also CLIPS a narrow column without an
+        ellipsis ("Amarr Se"), so a text of MIN_PREFIX+ chars that prefixes a
+        non-ship is refused too: it is ambiguous, and refusing costs one
+        unnamed hull, while guessing adds a phantom hostile."""
         body, truncated = strip_ellipsis(text)
         key = _norm(body)
         if not key:
@@ -134,23 +220,18 @@ class ShipIndex:
         hit = self._by_key.get(key)
         if hit is not None:
             return hit
-        if truncated and len(key) >= self.MIN_PREFIX:
-            cands = [k for k in self._keys if k.startswith(key)]
-            if len(cands) == 1:
-                return self._by_key[cands[0]]
-            if cands:
-                return None   # ambiguous prefix: refuse rather than guess
-        close = difflib.get_close_matches(key, self._keys, n=2,
-                                          cutoff=self.FUZZY_CUTOFF)
-        if not close:
+        if key in self._ns_set or not self._ns_words.isdisjoint(key.split()):
             return None
-        # Two near-equal candidates ("Sabre"/"Sabr" style) = not confident.
-        if len(close) == 2:
-            r0 = difflib.SequenceMatcher(None, key, close[0]).ratio()
-            r1 = difflib.SequenceMatcher(None, key, close[1]).ratio()
-            if r0 - r1 < 0.05:
-                return None
-        return self._by_key[close[0]]
+        ship = self._best(key, truncated, self._keys, unique=True)
+        if ship is None:
+            return None
+        other = self._best(key, truncated, self._ns_keys, unique=False)
+        if other is not None and other[1] >= ship[1]:
+            return None
+        if not truncated and len(key) >= self.MIN_PREFIX \
+                and any(k.startswith(key) for k in self._ns_keys):
+            return None
+        return self._by_key[ship[0]]
 
 
 def tier_of(group: str, tiers: Mapping[str, int] | None = None) -> int:
@@ -258,6 +339,27 @@ def clean_pilot_name(text: str) -> tuple[str, bool]:
     return body, truncated
 
 
+def is_npc_row(name_text: str, type_text: str, ships: ShipIndex) -> bool:
+    """NPCs and objects show their type (or a variant) as their name:
+    Name "Amarr Sentry" / Type "Amarr Se", Name "Blinding Leshak" / Type
+    "Blinding Leshak". True when the two are equal, or the shorter (5+ chars,
+    ellipsis stripped) prefixes the longer. A pilot named after his hull
+    ("Raven Lord" in a Raven: the shorter side is the exact, unclipped hull
+    name) stays a pilot."""
+    name_key = _norm(clean_pilot_name(name_text)[0])
+    type_body, type_trunc = strip_ellipsis(type_text)
+    type_key = _norm(type_body)
+    if not name_key or not type_key:
+        return False
+    if name_key == type_key:
+        return True
+    short, long_ = sorted((name_key, type_key), key=len)
+    if len(short) < 5 or not long_.startswith(short):
+        return False
+    return not (short == type_key and not type_trunc
+                and ships.exact(type_key) is not None)
+
+
 @dataclass(frozen=True)
 class ScanRow:
     name: str            # "" when the capture carried no readable name
@@ -271,7 +373,7 @@ class ScanRow:
 @dataclass(frozen=True)
 class ParsedScan:
     rows: tuple[ScanRow, ...]
-    ignored: tuple[str, ...]     # type texts that matched no ship
+    ignored: tuple[str, ...]     # type texts of non-ship / NPC rows
     mode: str                    # "header" | "content" | "empty"
     columns: tuple[str, ...] = ()  # header roles found, left to right
 
@@ -320,6 +422,9 @@ def _content_parse(rows, ships: ShipIndex):
         cell = None
         if name_x is not None:
             cell = next((c for c in free if name_x[0] <= c.x0 <= name_x[1]), None)
+        if cell is not None and is_npc_row(cell.text, raw_type, ships):
+            ignored.append(raw_type)
+            continue
         name, trunc = clean_pilot_name(cell.text) if cell else ("", False)
         out.append(ScanRow(name, trunc, cell.conf if cell else 0.0,
                            ship, distance, raw_type))
@@ -360,6 +465,10 @@ def _header_parse(rows, header_idx, ships: ShipIndex):
             ignored.append(type_cell.text)
             continue
         name_cell = by_role.get("name")
+        if name_cell is not None and is_npc_row(name_cell.text, type_cell.text,
+                                                ships):
+            ignored.append(type_cell.text)
+            continue
         name, trunc = clean_pilot_name(name_cell.text) if name_cell else ("", False)
         dist = by_role.get("distance")
         out.append(ScanRow(name, trunc, name_cell.conf if name_cell else 0.0,

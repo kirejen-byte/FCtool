@@ -317,6 +317,15 @@ class TypeCatalog:
         out.sort()
         return out[:limit]
 
+    def type_names_in_categories(self, categories) -> list[str]:
+        """Every known type name whose categoryID is in ``categories``,
+        sorted and de-duplicated. Offline: the bundled table plus the on-disk
+        cache, never ESI (the overview scan's non-ship vocabulary)."""
+        cats = set(categories)
+        names = {entry.get("n") for entry in self._by_id.values()
+                 if isinstance(entry, dict) and entry.get("c") in cats}
+        return sorted(n for n in names if isinstance(n, str) and n)
+
     def ship_group_names(self) -> list[str]:
         """Distinct ship group NAMES for the overlay rule "ship_group" value
         autocomplete, sorted.

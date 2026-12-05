@@ -79,8 +79,15 @@ _HOTKEY_POLL_MS = 100
 _where = exc_where
 
 
+# Catalogue categories whose types show in an overview's Type column but are
+# never a pilot's ship: drones (18), deployables (22), fighters (87).
+NON_SHIP_CATEGORIES = frozenset({18, 22, 87})
+
+
 def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
-    """Every category-6 type in the bundled catalogue, with its group name."""
+    """Every category-6 type in the bundled catalogue, with its group name.
+    Drone, deployable and fighter names join the index's non-ship vocabulary,
+    so an OCR'd "Hornet I" is never fuzzed into a hull."""
     from type_catalog import SHIP_GROUP_NAMES
     ships = []
     for name in catalog.ship_type_names(limit=100000):
@@ -89,7 +96,8 @@ def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
             continue
         gid = catalog.group_of(tid, offline=True)
         ships.append(ovs.Ship(int(tid), name, SHIP_GROUP_NAMES.get(gid, "")))
-    return ovs.ShipIndex(ships)
+    return ovs.ShipIndex(
+        ships, not_ships=catalog.type_names_in_categories(NON_SHIP_CATEGORIES))
 
 
 def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
