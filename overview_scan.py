@@ -29,10 +29,14 @@ The pipeline, and the decision each step can get silently wrong:
    catalogue's drones and fighters). An exact non-ship, a type with a non-ship
    word in it ("Sun G5 (Yellow)"), a type that scores at least as close to a
    non-ship as to any hull ("Celestial" vs the Celestis), or an unellipsised
-   type that could be a CLIPPED non-ship ("Amarr Se") is not a ship. A row
-   whose name equals its type, or prefixes it either way (an NPC or object:
-   "Amarr Sentry" / "Amarr Se"), is not a pilot either. Every such row is
-   counted in ``ParsedScan.ignored`` and disclosed, never dropped quietly.
+   type that could be a CLIPPED non-ship ("Celesti") is not a ship. Drones
+   and fighters show their type as their Name, so they never contest a
+   "..."-truncated hull ("Federati..." stays the Federation Navy Comet, not
+   the Federation Navy Hammerhead): the name rule below drops their rows. A
+   row whose name equals its type, or prefixes it either way (an NPC or
+   object: "Amarr Sentry" / "Amarr Se"), is not a pilot either. Every such
+   row is counted in ``ParsedScan.ignored`` and disclosed, never dropped
+   quietly.
 4. **Pilots are deduplicated across captures.** An overview longer than the
    window takes several captures, and the user re-scans as the fight evolves.
    :class:`ScanSession` keys pilots by normalised name and folds in:
@@ -114,8 +118,9 @@ def strip_ellipsis(text: str) -> tuple[str, bool]:
 # Overview Type-column texts that are never a player's ship: celestials, NPC
 # objects, structures, deployables. Pragmatic, not exhaustive. What matters is
 # the rule in ShipIndex.match: a text closer to one of these than to any hull
-# is not a pilot. ``overview_scan_wiring`` adds the catalogue's drone,
-# deployable and fighter names on top.
+# is not a pilot. ``overview_scan_wiring`` adds the catalogue's deployable
+# names on top (``not_ships``), and its drone and fighter names
+# (``self_named``).
 NON_SHIP_TYPES: tuple[str, ...] = (
     # celestials and NPC objects
     "Celestial", "Sun", "Planet", "Moon", "Asteroid Belt", "Asteroid",
@@ -157,15 +162,24 @@ class ShipIndex:
     MIN_PREFIX = 4        # a truncated cell must keep at least this many chars
     FUZZY_CUTOFF = 0.82
 
-    def __init__(self, ships: Iterable[Ship], not_ships: Iterable[str] = ()):
+    def __init__(self, ships: Iterable[Ship], not_ships: Iterable[str] = (),
+                 self_named: Iterable[str] = ()):
+        """``not_ships`` join the built-in non-ship vocabulary. ``self_named``
+        are non-ships whose overview Name IS their type (drones, fighters):
+        their rows already go by :func:`is_npc_row`, so they refuse an exact,
+        word or fuzzy match but never contest a truncated hull."""
         self._by_key: dict[str, Ship] = {}
         for ship in ships:
             if ship.name:
                 self._by_key.setdefault(_norm(ship.name), ship)
         self._keys = sorted(self._by_key)
         # Ships win on exact equality: a real hull name is never a non-ship.
-        ns = {_norm(t) for t in (*NON_SHIP_TYPES, *not_ships) if t}
-        self._ns_keys = sorted(k for k in ns if k and k not in self._by_key)
+        contest = {_norm(t) for t in (*NON_SHIP_TYPES, *not_ships) if t}
+        named = {_norm(t) for t in self_named if t}
+        self._contest_keys = sorted(k for k in contest
+                                    if k and k not in self._by_key)
+        self._ns_keys = sorted(k for k in contest | named
+                               if k and k not in self._by_key)
         self._ns_set = frozenset(self._ns_keys)
         ship_words = {w for k in self._keys for w in k.split()}
         self._ns_words = NON_SHIP_WORDS - ship_words
@@ -210,9 +224,17 @@ class ShipIndex:
         of "..."-truncated text, else difflib ratio >= FUZZY_CUTOFF) must beat
         the best non-ship candidate scored the same way, so "Celestial" is not
         fuzzed into the Celestis. EVE also CLIPS a narrow column without an
-        ellipsis ("Amarr Se"), so a text of MIN_PREFIX+ chars that prefixes a
-        non-ship is refused too: it is ambiguous, and refusing costs one
-        unnamed hull, while guessing adds a phantom hostile."""
+        ellipsis ("Celesti"), so a text of MIN_PREFIX+ chars that prefixes a
+        non-ship is refused too: it is ambiguous, and guessing adds a phantom
+        hostile, while refusing drops the row into ``ParsedScan.ignored``
+        where the count is disclosed.
+
+        A ``self_named`` non-ship (drone, fighter) never ties a truncated
+        hull: when the ship candidate is a "..."-prefix, and in the clip rule,
+        only the built-ins and ``not_ships`` compete. Their own rows go by
+        :func:`is_npc_row` (Name "Federation Navy Hammerhead" / Type
+        "Federati..."), so a pilot in a Federation Navy Comet keeps his
+        hull."""
         body, truncated = strip_ellipsis(text)
         key = _norm(body)
         if not key:
@@ -225,11 +247,13 @@ class ShipIndex:
         ship = self._best(key, truncated, self._keys, unique=True)
         if ship is None:
             return None
-        other = self._best(key, truncated, self._ns_keys, unique=False)
+        pool = (self._contest_keys if truncated and ship[1] == 1.0
+                else self._ns_keys)
+        other = self._best(key, truncated, pool, unique=False)
         if other is not None and other[1] >= ship[1]:
             return None
         if not truncated and len(key) >= self.MIN_PREFIX \
-                and any(k.startswith(key) for k in self._ns_keys):
+                and any(k.startswith(key) for k in self._contest_keys):
             return None
         return self._by_key[ship[0]]
 
@@ -344,11 +368,12 @@ def is_npc_row(name_text: str, type_text: str, ships: ShipIndex) -> bool:
     Name "Amarr Sentry" / Type "Amarr Se", Name "Blinding Leshak" / Type
     "Blinding Leshak". True when the two are equal, or the shorter (5+ chars,
     ellipsis stripped) prefixes the longer. A pilot named after his hull
-    ("Raven Lord" in a Raven: the shorter side is the exact, unclipped hull
-    name) stays a pilot."""
+    stays a pilot: when the Type is the shorter side and the name runs on
+    past the full name of the hull it matches ("Hurricane Joe" in a
+    "Hurrican" clip of the Hurricane). An ambiguous "Raven..." Type matches
+    no hull, so "Raven Lord" there is left out."""
     name_key = _norm(clean_pilot_name(name_text)[0])
-    type_body, type_trunc = strip_ellipsis(type_text)
-    type_key = _norm(type_body)
+    type_key = _norm(strip_ellipsis(type_text)[0])
     if not name_key or not type_key:
         return False
     if name_key == type_key:
@@ -356,8 +381,12 @@ def is_npc_row(name_text: str, type_text: str, ships: ShipIndex) -> bool:
     short, long_ = sorted((name_key, type_key), key=len)
     if len(short) < 5 or not long_.startswith(short):
         return False
-    return not (short == type_key and not type_trunc
-                and ships.exact(type_key) is not None)
+    if short != type_key:
+        return True
+    hit = ships.match(type_text)
+    hull = _norm(hit.name) if hit is not None else ""
+    return not (hull and len(name_key) > len(hull)
+                and name_key.startswith(hull))
 
 
 @dataclass(frozen=True)
@@ -385,9 +414,13 @@ def _content_parse(rows, ships: ShipIndex):
     free_all: list[Cell] = []
     for row in rows:
         best = None
+        hulls = []           # every cell that reads as a hull
         for c in row:
             hit = ships.match(c.text)
-            if hit is not None and (best is None or c.conf > best[1].conf):
+            if hit is None:
+                continue
+            hulls.append(c)
+            if best is None or c.conf > best[1].conf:
                 best = (hit, c)
         distance = next((c.text for c in row if _DISTANCE.match(c.text.strip())), "")
         if best is None:
@@ -395,6 +428,15 @@ def _content_parse(rows, ships: ShipIndex):
             # or noise. Disclose the longest text as the "type" it had.
             if len(row) >= 2:
                 ignored.append(max(row, key=lambda c: len(c.text)).text)
+            continue
+        # Name and Type both read as the hull (an NPC "Guardian" / Guardian):
+        # without a header either could be the name, so it is an NPC only
+        # when it is one both ways round. The real Type cell may sit outside
+        # the name column, so the column test below would miss it.
+        if any(c is not best[1]
+               and is_npc_row(c.text, best[1].text, ships)
+               and is_npc_row(best[1].text, c.text, ships) for c in hulls):
+            ignored.append(best[1].text)
             continue
         free = [c for c in row if c is not best[1]
                 and not _DISTANCE.match(c.text.strip())
@@ -554,7 +596,7 @@ class ScanSession:
         self.tiers = dict(tiers or DEFAULT_TIERS)
         self.pilots: list[Pilot] = []
         self.unnamed: list[ScanRow] = []   # latest capture's nameless ship rows
-        self.ignored: list[str] = []       # latest capture's non-ship rows
+        self.ignored: list[str] = []       # latest capture's non-ship / NPC rows
         self.scans = 0
         self.last_mode = ""
         # Highest pilot number ever handed out. Numbers are never reused

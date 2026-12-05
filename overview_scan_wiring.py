@@ -80,14 +80,17 @@ _where = exc_where
 
 
 # Catalogue categories whose types show in an overview's Type column but are
-# never a pilot's ship: drones (18), deployables (22), fighters (87).
-NON_SHIP_CATEGORIES = frozenset({18, 22, 87})
+# never a pilot's ship. Deployables (22) carry an owner-given Name; drones
+# (18) and fighters (87) show their type as their Name (ShipIndex self_named).
+NON_SHIP_CATEGORIES = frozenset({22})
+SELF_NAMED_CATEGORIES = frozenset({18, 87})
 
 
 def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
     """Every category-6 type in the bundled catalogue, with its group name.
-    Drone, deployable and fighter names join the index's non-ship vocabulary,
-    so an OCR'd "Hornet I" is never fuzzed into a hull."""
+    Deployable, drone and fighter names join the index's non-ship
+    vocabulary, so an OCR'd "Hornet I" is never fuzzed into a hull. A
+    catalogue that cannot list them costs only that vocabulary."""
     from type_catalog import SHIP_GROUP_NAMES
     ships = []
     for name in catalog.ship_type_names(limit=100000):
@@ -96,8 +99,13 @@ def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
             continue
         gid = catalog.group_of(tid, offline=True)
         ships.append(ovs.Ship(int(tid), name, SHIP_GROUP_NAMES.get(gid, "")))
-    return ovs.ShipIndex(
-        ships, not_ships=catalog.type_names_in_categories(NON_SHIP_CATEGORIES))
+    try:
+        not_ships = catalog.type_names_in_categories(NON_SHIP_CATEGORIES)
+        self_named = catalog.type_names_in_categories(SELF_NAMED_CATEGORIES)
+    except Exception as exc:
+        log.warning("[ovscan] non-ship vocabulary unavailable: %s", _where(exc))
+        not_ships = self_named = ()
+    return ovs.ShipIndex(ships, not_ships=not_ships, self_named=self_named)
 
 
 def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
@@ -426,14 +434,20 @@ class OverviewScanMixin(IntelFlowMixin):
         cfg = self._ovscan_cfg()
         self._ovscan_busy = True
         self._ovscan_status(status)
-        auth = self._active_auth_for_intel() if cfg.get("resolve_esi") else None
-        snapshot = dict(
-            ships=self._ovscan_ship_index(),
-            auth=auth,
-            friendly_ids=set(getattr(self._standings_cache, "friendly_ids", ()) or ()),
-            own_ids=set(self._own_character_ids() or ()),
-            want_esi=bool(cfg.get("resolve_esi")),
-        )
+        try:
+            auth = self._active_auth_for_intel() if cfg.get("resolve_esi") else None
+            snapshot = dict(
+                ships=self._ovscan_ship_index(),
+                auth=auth,
+                friendly_ids=set(getattr(self._standings_cache, "friendly_ids", ())
+                                 or ()),
+                own_ids=set(self._own_character_ids() or ()),
+                want_esi=bool(cfg.get("resolve_esi")),
+            )
+        except Exception as exc:   # never leave every later capture "busy"
+            log.warning("[ovscan] %s job setup failed: %s", kind, _where(exc))
+            self._ovscan_failed("Reading that failed (see fctool.log).")
+            return
         threading.Thread(target=self._ovscan_worker, args=(kind, payload, snapshot),
                          daemon=True, name="overview-scan").start()
 
@@ -500,7 +514,7 @@ class OverviewScanMixin(IntelFlowMixin):
                    else "No ships read. Is the region still over the overview? "
                         "'Pick region…' to redo it.")
             if parsed.ignored:
-                msg += f" ({len(parsed.ignored)} non-ship rows seen)"
+                msg += f" ({len(parsed.ignored)} non-pilot rows seen)"
             self._ovscan_status(msg, "#ff8c00")
             return
         what = "Import" if parsed.mode == "import" else "Capture"
@@ -509,7 +523,7 @@ class OverviewScanMixin(IntelFlowMixin):
         if stats["unnamed"]:
             bits.append(f"{stats['unnamed']} without a readable name")
         if stats["ignored"]:
-            bits.append(f"{stats['ignored']} non-ship rows skipped")
+            bits.append(f"{stats['ignored']} non-pilot rows skipped")
         unresolved = sum(1 for v in buckets.values() if v == "unresolved")
         if unresolved:
             bits.append(f"{unresolved} name(s) unknown to ESI (yellow)")

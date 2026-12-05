@@ -320,10 +320,16 @@ class TypeCatalog:
     def type_names_in_categories(self, categories) -> list[str]:
         """Every known type name whose categoryID is in ``categories``,
         sorted and de-duplicated. Offline: the bundled table plus the on-disk
-        cache, never ESI (the overview scan's non-ship vocabulary)."""
+        cache, never ESI (the overview scan's non-ship vocabulary). A
+        hand-edited cache entry with a non-int categoryID is skipped."""
         cats = set(categories)
-        names = {entry.get("n") for entry in self._by_id.values()
-                 if isinstance(entry, dict) and entry.get("c") in cats}
+        names = set()
+        for entry in list(self._by_id.values()):
+            if not isinstance(entry, dict):
+                continue
+            c = entry.get("c")
+            if isinstance(c, int) and not isinstance(c, bool) and c in cats:
+                names.add(entry.get("n"))
         return sorted(n for n in names if isinstance(n, str) and n)
 
     def ship_group_names(self) -> list[str]:
