@@ -612,6 +612,7 @@ class AssignWindow:
                             f"{outcome.detail}", FG_RED)
 
     def _on_done(self, sent, failed, stopped):
+        paid = getattr(self._queue, "cspa_paid_isk", 0)
         self._queue = None
         if not self.exists():
             return
@@ -623,6 +624,8 @@ class AssignWindow:
                 f"{m.subject}: {o.status} {o.detail}"[:120] for m, o in failed[:3]) + ")")
         if stopped:
             bits.append("stopped before the rest")
+        if isinstance(paid, int) and paid > 0:
+            bits.append(f"{paid:,} ISK CSPA paid")
         self.set_status(". ".join(bits) + ".",
                         FG_GREEN if not failed and not stopped else FG_ORANGE)
 
