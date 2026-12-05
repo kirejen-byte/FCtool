@@ -109,8 +109,9 @@ class RegionPicker:
     def _focus(self):
         try:
             self.win.focus_force()
-            # Deliberate grab (reviewed 2026-12-04): a grab deafens FCPreview tiles, but this
-            # topmost full-desktop overlay covers them anyway and _finish releases it (Esc/right-click/drag).
+            # Deliberate, short-lived grab (reviewed 2026-12-04): released by _finish on Esc /
+            # right-click / completed drag. While up, FCPreview tiles stay visible above the
+            # dimmed overlay but take no clicks (a drag started on a tile is ignored).
             self.win.grab_set()
         except tk.TclError:
             pass
