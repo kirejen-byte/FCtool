@@ -371,7 +371,7 @@ class IntelFlowMixin:
             if blank:
                 notes.append(f"{blank} blank capture(s) skipped")
             if session.ignored_total:       # disclosed, never dropped quietly
-                notes.append(f"{session.ignored_total} non-pilot rows skipped")
+                notes.append(f"{session.ignored_total} non-pilot row(s) skipped")
             if session.last_mode == "content":
                 notes.append("no header row: columns guessed")
         except Exception as exc:
@@ -414,7 +414,8 @@ class IntelFlowMixin:
             ep.status, ep.note = "ready", note
             if not pilots:
                 self._intelflow_set_status(
-                    "No pilots read. Is the area still over the overview? "
+                    "No pilots read" + (f" ({note})" if note else "")
+                    + ". Is the area still over the overview? "
                     "Type Intel again and use 'Pick area'.", "#ff8c00")
             else:
                 self._intelflow_set_status(

@@ -202,6 +202,19 @@ class ShipIndex:
         return len(key) >= self.MIN_PREFIX and any(
             k != key and k.startswith(key) for k in self._named_keys)
 
+    def spells_same_self_named(self, a: str, b: str) -> bool:
+        """True when ``a`` and ``b`` (ellipsis stripped, MIN_PREFIX+ chars)
+        both prefix (or equal) one ``self_named`` name: two clips of the same
+        drone or fighter ("Caldari" and "Caldari Navy..." of a Caldari Navy
+        Hornet), not a pilot's Alliance "Federation Pact" beside a
+        "Federati..." clip of his Comet."""
+        ka = _norm(strip_ellipsis(a)[0])
+        kb = _norm(strip_ellipsis(b)[0])
+        if min(len(ka), len(kb)) < self.MIN_PREFIX:
+            return False
+        return any(k.startswith(ka) and k.startswith(kb)
+                   for k in self._named_keys)
+
     def _best(self, key: str, truncated: bool, keys: Sequence[str],
               unique: bool) -> tuple[str, float] | None:
         """``(candidate, score)`` for ``key`` among ``keys``: a prefix of a
@@ -463,13 +476,18 @@ def _content_parse(rows, ships: ShipIndex):
         # self-named types never contest a truncated hull (ShipIndex.match),
         # so Name "Caldari Navy..." reads as the Hookbill while its Type
         # "Caldari" reads as nothing. When the chosen text prefixes such a
-        # name, every other text cell is a rival too. Only then: always doing
-        # it would drop real pilots (pilot "Algos Navy Issue Fan" next to an
-        # "Algos Na" clip of his hull passes the test both ways round).
+        # name, every other text cell that spells the SAME drone is a rival
+        # too. Only then: always doing it would drop real pilots (pilot
+        # "Algos Navy Issue Fan" next to an "Algos Na" clip of his hull passes
+        # the test both ways round), and so would any cell (a Comet pilot's
+        # Alliance "Federation Pact" beside his "Federati..." Type).
         rivals = hulls
         if ships.prefixes_self_named(best[1].text):
             rivals = [c for c in row if not _DISTANCE.match(c.text.strip())
-                      and not _TICKER.match(c.text.strip())]
+                      and not _TICKER.match(c.text.strip())
+                      and (c in hulls
+                           or ships.spells_same_self_named(c.text,
+                                                           best[1].text))]
         if any(c is not best[1]
                and is_npc_row(c.text, best[1].text, ships)
                and is_npc_row(best[1].text, c.text, ships) for c in rivals):
