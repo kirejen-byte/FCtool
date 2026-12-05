@@ -14,10 +14,13 @@ The file is the owner's only copy of the lists, so a load never lets a later
 save destroy it: a refused open is retried (``app_io.read_bytes_retrying``,
 the config loader's helper) and, if it stays refused, the store opens empty
 with :attr:`EpisodeStore.save_blocked` set, so this session never writes over
-the file. A file that was read but cannot be used (torn / not JSON / wrong
-shape) is first copied, byte for byte, to ``intel_episodes.json.corrupt``
-(``.corrupt.1``, ``.2``, ... when an older backup is there; never overwritten),
-then the store starts empty and saves normally.
+the file. An ENOENT on a file that was just seen is not taken as "missing"
+(this box's AV filter fails opens of existing files that way) unless the
+directory listing agrees. A file that was read but cannot be used (torn / not
+JSON / wrong shape / a format newer than this module's) is first copied, byte
+for byte, to ``intel_episodes.json.corrupt`` (``.corrupt.1``, ``.2``, ... when
+an older backup is there; never overwritten; a backup already holding the same
+bytes is reused), then replaced by an empty store, which saves normally.
 
 Export formats
 --------------
@@ -182,19 +185,72 @@ def _as_list(value) -> list:
     return value if isinstance(value, list) else []
 
 
-def _write_backup(path: str, raw: bytes) -> str:
-    """Write ``raw`` to the first free ``<path>.corrupt`` / ``.corrupt.N`` and
-    return that name. An existing backup is never replaced (exclusive create).
-    Raises ``OSError`` when none could be written."""
-    for n in range(_MAX_BACKUPS):
-        backup = path + BACKUP_SUFFIX + (f".{n}" if n else "")
+def _why(exc: BaseException) -> str:
+    """An exception for the log: its type (and errno), never ``str(exc)``,
+    which carries the user's full path."""
+    errno_ = getattr(exc, "errno", None)
+    return type(exc).__name__ + (f" errno {errno_}" if errno_ else "")
+
+
+def _may_exist(path: str) -> bool:
+    """False only when ``path`` is verifiably gone. This box's AV filter
+    fails opens (and stats) of EXISTING files with ENOENT for a moment, and
+    ``os.path.isfile`` / ``lexists`` turn any stat error into False, so an
+    ENOENT is checked against the directory listing (which does not open the
+    file); any other doubt counts as "there"."""
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    try:
+        names = os.listdir(os.path.dirname(os.path.abspath(path)) or ".")
+    except OSError:
+        return True
+    want = os.path.normcase(os.path.basename(path))
+    return any(os.path.normcase(n) == want for n in names)
+
+
+def _same_bytes(path: str, raw: bytes) -> bool:
+    try:
+        if os.path.getsize(path) != len(raw):
+            return False
+        with open(path, "rb") as fh:
+            return fh.read() == raw
+    except OSError:
+        return False
+
+
+def _write_backup(path: str, raw: bytes) -> tuple[str, bool]:
+    """Keep ``raw`` in a ``<path>.corrupt`` / ``.corrupt.N`` backup; return
+    ``(name, created)``. A backup already holding exactly these bytes is
+    reused (a bad file seen on every launch is copied once); otherwise the
+    first free name is created exclusively and fsync'd, so an existing backup
+    is never replaced. Raises ``OSError`` when none could be written."""
+    names = [path + BACKUP_SUFFIX + (f".{n}" if n else "") for n in range(_MAX_BACKUPS)]
+    for backup in names:
+        if _same_bytes(backup, raw):
+            return backup, False
+    for backup in names:
         try:
-            with open(backup, "xb") as fh:
-                fh.write(raw)
-            return backup
+            fh = open(backup, "xb")
         except FileExistsError:
             continue
-    raise OSError(f"no free backup name for {path}")
+        try:
+            with fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            try:
+                os.remove(backup)       # ours, half-written: not a usable copy
+            except OSError:
+                pass
+            raise
+        return backup, True
+    raise OSError(f"no free backup name ({_MAX_BACKUPS} taken)")
 
 
 def _pilot_from(d: dict) -> EpisodePilot | None:
@@ -207,12 +263,14 @@ def _pilot_from(d: dict) -> EpisodePilot | None:
             group=str(d.get("group", "")), char_id=int(d.get("char_id") or 0),
             standing=str(d.get("standing", "")), distance=str(d.get("distance", "")),
             uncertain=bool(d.get("uncertain", False)),
-            previous_ships=[str(x) for x in d.get("previous_ships") or []])
+            previous_ships=[str(x) for x in _as_list(d.get("previous_ships"))])
     except (TypeError, ValueError):
         return None
 
 
-def _episode_from(d: dict) -> Episode | None:
+def _episode_from(d: dict, drops: dict | None = None) -> Episode | None:
+    """One episode from its JSON; None when it is malformed. ``drops`` (when
+    given) counts the malformed pilots left out under ``"pilots"``."""
     if not isinstance(d, dict) or not d.get("id"):
         return None
     try:
@@ -220,7 +278,10 @@ def _episode_from(d: dict) -> Episode | None:
                      str(d.get("source", "")), int(d.get("captures") or 0))
     except (TypeError, ValueError):
         return None
-    ep.pilots = [p for p in (_pilot_from(x) for x in _as_list(d.get("pilots"))) if p]
+    raw_pilots = _as_list(d.get("pilots"))
+    ep.pilots = [p for p in (_pilot_from(x) for x in raw_pilots) if p]
+    if drops is not None:
+        drops["pilots"] = drops.get("pilots", 0) + len(raw_pilots) - len(ep.pilots)
     ep.unnamed = [str(x) for x in _as_list(d.get("unnamed"))]
     status = str(d.get("status", "ready"))
     # A "processing" episode on disk is one the app closed under: its
@@ -236,8 +297,9 @@ class EpisodeStore:
     guards the file write against an overlapping save.
 
     ``save_blocked`` is True after a load that could not READ an existing
-    file (it stayed locked through the retries): the episodes still work in
-    memory, but :meth:`save` writes nothing, so the unread file survives."""
+    file (it stayed locked through the retries), or could not back up an
+    unusable one: the episodes still work in memory, but :meth:`save` writes
+    nothing, so the file survives."""
 
     def __init__(self, path: str | None = None, limit: int = MAX_EPISODES):
         self.path = path
@@ -250,43 +312,64 @@ class EpisodeStore:
     def load(self) -> None:
         self.episodes = []
         self.save_blocked = False
-        if not self.path or not os.path.isfile(self.path):
+        if not self.path:
+            return
+        name = os.path.basename(self.path)
+        # isfile() says False on ANY stat error: only a verifiably absent
+        # file is a first run; anything else is read (or blocks saves).
+        if not os.path.isfile(self.path) and not _may_exist(self.path):
             return                              # first run: nothing to keep
         try:
             raw = app_io.read_bytes_retrying(self.path)
-        except FileNotFoundError:
-            return                              # gone since the check: missing
         except OSError as e:
+            if isinstance(e, FileNotFoundError) and not _may_exist(self.path):
+                return                          # really gone since the check
             self.save_blocked = True
             log.warning("%s could not be read (%s); starting with an empty list "
-                        "and NOT saving over the file this session", self.path, e)
+                        "and NOT saving over the file this session", name, _why(e))
             return
         try:
             data = json.loads(app_io.decode_bom_text(raw))
         except (ValueError, RecursionError) as e:    # incl. JSON / Unicode errors
-            self._set_aside(raw, f"not readable JSON ({e})")
+            self._set_aside(raw, f"not readable JSON ({type(e).__name__})")
+            return
+        version = data.get("version") if isinstance(data, dict) else None
+        if type(version) is int and version > _VERSION:
+            # Read as v1 and saved back as v1 it would lose what the newer
+            # format added: keep the bytes, start empty.
+            self._set_aside(raw, f"format {version} is newer than {_VERSION}")
             return
         items = data.get("episodes") if isinstance(data, dict) else None
         if not isinstance(items, list):
             self._set_aside(raw, "no episode list in it")
             return
-        eps = [e for e in (_episode_from(x) for x in items) if e]
+        drops: dict = {}
+        eps = [e for e in (_episode_from(x, drops) for x in items) if e]
+        bad_eps, bad_pilots = len(items) - len(eps), drops.get("pilots", 0)
+        if bad_eps or bad_pilots:
+            log.warning("%s: dropped %d malformed episode(s) and %d malformed "
+                        "pilot(s) while loading", name, bad_eps, bad_pilots)
         eps.sort(key=lambda e: -e.created)
         self.episodes = eps[: self.limit]
 
     def _set_aside(self, raw: bytes, why: str) -> None:
         """Keep the unusable file's bytes before the store starts empty; if no
-        copy can be kept, block saves instead (the file is the only copy)."""
+        copy can be kept, block saves instead (the file is the only copy).
+        With the copy kept, the file is replaced by the empty store at once,
+        so the next launch does not find (and back up) the same bad file."""
+        name = os.path.basename(self.path)
         try:
-            backup = _write_backup(self.path, raw)
+            backup, created = _write_backup(self.path, raw)
         except OSError as e:
             self.save_blocked = True
             log.warning("%s is unusable (%s) and could not be backed up (%s); "
                         "starting with an empty list and NOT saving over the file "
-                        "this session", self.path, why, e)
+                        "this session", name, why, _why(e))
             return
-        log.warning("%s is unusable (%s); backed up to %s, starting with an "
-                    "empty list", self.path, why, backup)
+        log.warning("%s is unusable (%s); %s %s, starting with an empty list",
+                    name, why, "backed up to" if created else "already backed up in",
+                    os.path.basename(backup))
+        self.save()
 
     def save(self) -> None:
         if not self.path or self.save_blocked:
