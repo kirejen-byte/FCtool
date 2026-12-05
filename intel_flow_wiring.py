@@ -333,14 +333,20 @@ class IntelFlowMixin:
         ep = self._intelflow_store.add(ie.new_episode(source, len(captures)))
         self._intelflow_toggle_body(expand=True)
         self._intelflow_render(select=ep.id)
-        cfg = self._ovscan_cfg()
-        auth = self._active_auth_for_intel() if cfg.get("resolve_esi") else None
-        snap = dict(
-            ships=self._ovscan_ship_index(), auth=auth,
-            friendly_ids=set(getattr(self._standings_cache, "friendly_ids", ()) or ()),
-            own_ids=set(self._own_character_ids() or ()),
-            want_esi=bool(cfg.get("resolve_esi")))
         self._intelflow_jobs += 1
+        try:
+            cfg = self._ovscan_cfg()
+            auth = self._active_auth_for_intel() if cfg.get("resolve_esi") else None
+            snap = dict(
+                ships=self._ovscan_ship_index(), auth=auth,
+                friendly_ids=set(getattr(self._standings_cache, "friendly_ids", ())
+                                 or ()),
+                own_ids=set(self._own_character_ids() or ()),
+                want_esi=bool(cfg.get("resolve_esi")))
+        except Exception as exc:   # never leave the episode "reading..." forever
+            log.warning("[intel] capture setup failed: %s", _where(exc))
+            self._intelflow_finished(ep.id, None, [], "reading failed", 0.0)
+            return
         self._intelflow_set_status(f"Reading {len(captures)} capture(s)…")
         threading.Thread(target=self._intelflow_worker, args=(ep.id, captures, snap),
                          daemon=True, name="intel-episode").start()
@@ -364,6 +370,8 @@ class IntelFlowMixin:
                 session.add(ovs.parse_overview(engine.read(rgb), snap["ships"]))
             if blank:
                 notes.append(f"{blank} blank capture(s) skipped")
+            if session.ignored_total:       # disclosed, never dropped quietly
+                notes.append(f"{session.ignored_total} non-pilot rows skipped")
             if session.last_mode == "content":
                 notes.append("no header row: columns guessed")
         except Exception as exc:
