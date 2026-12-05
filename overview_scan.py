@@ -121,6 +121,11 @@ class ShipIndex:
     def __len__(self) -> int:
         return len(self._by_key)
 
+    def exact(self, text: str) -> Ship | None:
+        """The ship whose name is exactly ``text`` (case / spacing folded):
+        no truncation, no fuzz."""
+        return self._by_key.get(_norm(text))
+
     def match(self, text: str) -> Ship | None:
         body, truncated = strip_ellipsis(text)
         key = _norm(body)
@@ -443,6 +448,10 @@ class ScanSession:
         self.ignored: list[str] = []       # latest capture's non-ship rows
         self.scans = 0
         self.last_mode = ""
+        # Highest pilot number ever handed out. Numbers are never reused
+        # within a session (a stale "ECM on #3" must not retarget onto a
+        # different pilot after #3 was removed); only clear() restarts them.
+        self._last_number = 0
 
     def clear(self) -> None:
         self.pilots.clear()
@@ -450,6 +459,7 @@ class ScanSession:
         self.ignored.clear()
         self.scans = 0
         self.last_mode = ""
+        self._last_number = 0
 
     # -- matching --------------------------------------------------------
     def find(self, name: str, truncated: bool, ship: Ship) -> Pilot | None:
@@ -485,24 +495,32 @@ class ScanSession:
         self.last_mode = parsed.mode
         self.unnamed = [r for r in parsed.rows if not r.name]
         self.ignored = list(parsed.ignored)
-        new, updated = [], 0
+        new: list[Pilot] = []
+        updated: set[int] = set()     # id() of KNOWN pilots this capture touched
         for row in parsed.rows:
             if not row.name:
                 continue
             p = self.find(row.name, row.name_truncated, row.ship)
-            if p is None:
+            if p is not None:
+                updated.add(id(p))
+            else:
+                # A second sighting inside this same capture: still one NEW
+                # pilot, not "1 new + 1 updated".
                 p = next((q for q in new if q.key == _norm(row.name)), None)
             if p is None:
                 new.append(Pilot(0, row.name, row.name_truncated, row.name_conf,
                                  row.ship, row.distance, self.scans, self.scans))
                 continue
-            updated += 1
             self._merge(p, row)
-        start = max((p.number for p in self.pilots), default=0)
+        # Monotonic: never below a number already handed out, even if that
+        # pilot has since been removed or folded into another by rename().
+        start = max(self._last_number,
+                    max((p.number for p in self.pilots), default=0))
         for i, p in enumerate(sorted(new, key=self._sort_key), 1):
             p.number = start + i
+        self._last_number = start + len(new)
         self.pilots.extend(new)
-        return {"new": len(new), "updated": updated,
+        return {"new": len(new), "updated": len(updated),
                 "unnamed": len(self.unnamed), "ignored": len(self.ignored)}
 
     def _merge(self, p: Pilot, row: ScanRow) -> None:
@@ -605,13 +623,14 @@ class Assignment:
 
 def parse_ewar_pilots(text: str) -> list[tuple[str, str]]:
     """One pilot per line, optionally ``Name: label`` or ``Name - label``.
+    A separator with nothing after it (``Name:``) means no label (``""``).
     Blank lines and ``#`` comments are skipped; duplicates keep the first."""
     out, seen = [], set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        m = re.match(r"^(.*?)\s*(?::|\s-\s|=)\s*(.+)$", line)
+        m = re.match(r"^(.*?)\s*(?::|\s-(?=\s|$)|=)\s*(.*)$", line)
         name, label = (m.group(1).strip(), m.group(2).strip()) if m else (line, "")
         if name and _norm(name) not in seen:
             seen.add(_norm(name))
@@ -747,8 +766,38 @@ def table_csv(session: ScanSession, include_friendly: bool = False) -> str:
 # -- import: a table another FCTool (a scout) produced ----------------------
 
 _DISCORD_LINE = re.compile(r"^\s*(\d+)x\s+(.+?)\s{2,}(.*)$")
+_DISCORD_ROW = re.compile(r"^\s*(\d+)x\s+(\S.*?)\s*$")
+_DISCORD_HEAD = re.compile(r"^\s*Hostiles:\s*\d+\s*$", re.IGNORECASE)
+_DISCORD_REST = re.compile(r"^(#\d|\d+ unnamed\b)")
 _DISCORD_PILOT = re.compile(r"^#?\d*\s*(.+?)$")
 _LOOSE_SPLIT = re.compile(r"\t+|\s+[|\u2014\u2013]\s+|\s+-\s+|\s*,\s*|\s{2,}")
+# The pre-fix exporter padded the hull to this width + ONE space, so only a
+# hull at least this long was ever followed by a single space.
+_DISCORD_OLD_PAD = 22
+
+
+def _discord_split(line: str, ships: ShipIndex) -> tuple[int, str, str] | None:
+    """``(count, hull, rest)`` for one Discord block line, else None.
+
+    The exporter puts 2+ spaces after the hull. Exports written before that
+    fix put ONE space after a hull of 22+ characters; such a line is read
+    only when that prefix is EXACTLY a known hull of 22+ characters and the
+    rest starts like the exporter's own output (``#N ...`` / ``N unnamed``),
+    so a multi-word hull is never split at a guessed single space."""
+    m = _DISCORD_LINE.match(line)
+    if m and ships.match(m.group(2).strip()) is not None:
+        return int(m.group(1)), m.group(2).strip(), m.group(3)
+    r = _DISCORD_ROW.match(line)
+    if r:
+        body = r.group(2)
+        for i, ch in enumerate(body):
+            if (ch == " " and i >= _DISCORD_OLD_PAD
+                    and ships.exact(body[:i]) is not None
+                    and _DISCORD_REST.match(body[i + 1:])):
+                return int(r.group(1)), body[:i], body[i + 1:]
+    if m:   # 2+ spaces but an unknown hull: the caller discloses the hull
+        return int(m.group(1)), m.group(2).strip(), m.group(3)
+    return None
 
 
 def _imported(name: str, ship: Ship, distance: str = "") -> ScanRow:
@@ -808,12 +857,16 @@ def parse_shared_table(text: str, ships: ShipIndex) -> ParsedScan:
             return ParsedScan(tuple(rows), tuple(ignored), "import")
 
     # 2. Discord block.
-    discord = [_DISCORD_LINE.match(ln) for ln in lines]
+    discord = [_discord_split(ln, ships) for ln in lines]
     if sum(1 for m in discord if m) >= max(1, len(lines) // 2):
-        for m in discord:
+        for ln, m in zip(lines, discord):
             if not m:
+                # Never swallow a line silently; only the block's own
+                # "Hostiles: N" header carries nothing to import.
+                if not _DISCORD_HEAD.match(ln):
+                    ignored.append(ln.strip()[:60])
                 continue
-            count, hull, rest = int(m.group(1)), m.group(2).strip(), m.group(3)
+            count, hull, rest = m
             ship = ships.match(hull)
             if ship is None:
                 ignored.append(hull)
@@ -855,12 +908,15 @@ def table_discord(session: ScanSession, include_friendly: bool = False) -> str:
     by_ship: dict[int, list[Pilot]] = {}
     for p in session.table(include_friendly):
         by_ship.setdefault(p.ship.type_id, []).append(p)
+    # The import side splits hull from pilots at 2+ spaces: pad every hull
+    # to one block-wide column at least 2 spaces past the longest hull name.
+    width = max([22] + [len(ship.name) + 1 for ship, _ in counts])
     for ship, n in counts:
         pilots = by_ship.get(ship.type_id, [])
         names = ", ".join(f"#{p.number} {p.display_name}" for p in pilots)
         unnamed = n - len(pilots)
         if unnamed:
             names += (", " if names else "") + f"{unnamed} unnamed"
-        out.append(f"{n:>3}x {ship.name:<22} {names}")
+        out.append(f"{n:>3}x {ship.name:<{width}} {names}")
     out.append("```")
     return "\n".join(out)
