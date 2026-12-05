@@ -64,6 +64,22 @@ def _where(exc):
     return w(exc)
 
 
+def elide(text: str, avail: int, measure) -> str:
+    """``text`` cut to fit ``avail`` px with a trailing "…" (``measure(s)`` ->
+    px). Unchanged when it fits or when ``avail`` is not known yet (<= 1)."""
+    text = str(text or "")
+    if avail <= 1 or measure(text) <= avail:
+        return text
+    lo, hi = 0, len(text)          # largest n whose prefix + "…" fits
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure(text[:mid].rstrip() + "…") <= avail:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "…"
+
+
 def hostiles_of(ep: ie.Episode) -> list[ia.Hostile]:
     """The episode's hostile side as ``intel_assign.Hostile`` (blues out)."""
     return [ia.Hostile(p.name, p.char_id, p.ship, p.ship_type_id, p.group)
@@ -94,6 +110,7 @@ class IntelFlowMixin:
         self._intelflow_popup = None
         self._intelflow_tree = None
         self._intelflow_status_lbl = None
+        self._intelflow_status_text = ""
         self._intelflow_assign = {}
         self._intelflow_jobs = 0
         self._intelcmd_stop = threading.Event()
@@ -416,9 +433,21 @@ class IntelFlowMixin:
         ttk.Button(row, text="New capture…", style="Dark.TButton",
                    command=lambda: self._intelflow_open_popup()).pack(
                        side=tk.RIGHT, padx=(0, 6))
+        # Status on the HEADER, so it shows while the drawer is collapsed (the
+        # first-run hint, "Reading N capture(s)…"). Packed LAST with width=1:
+        # it takes only the room left between the checkbox and the buttons and
+        # never widens the row; the text is elided to that room and the full
+        # copy is the tooltip.
+        from ui_helpers import attach_tooltip
+        lbl = self._intelflow_status_lbl = tk.Label(
+            row, text="", width=1, font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
+            anchor="w")
+        lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(12, 6))
+        attach_tooltip(lbl, "")
+        lbl.bind("<Configure>", lambda e: self._intelflow_fit_status(), add="+")
 
         body = self._intelflow_body = tk.Frame(frame, bg=BG_PANEL)   # packed by the toggle
-        tf =tk.Frame(body, bg=BG_PANEL)
+        tf = tk.Frame(body, bg=BG_PANEL)
         tf.pack(fill=tk.X)
         tree = ttk.Treeview(tf, columns=("ship", "group", "standing"), height=9,
                             style="Dark.Treeview", selectmode="browse")
@@ -459,9 +488,6 @@ class IntelFlowMixin:
                        fg="#e0e0e0", bg=BG_PANEL, selectcolor="#0f3460",
                        activebackground=BG_PANEL, activeforeground="#e0e0e0"
                        ).pack(side=tk.LEFT, padx=(6, 0))
-        self._intelflow_status_lbl = tk.Label(body, text="", font=("Consolas", 9),
-                                              fg=FG_DIM, bg=BG_PANEL, anchor="w")
-        self._intelflow_status_lbl.pack(fill=tk.X)
         self._intelflow_render()
         if not self._intelflow_store.episodes:
             self._intelflow_set_status(
@@ -473,9 +499,10 @@ class IntelFlowMixin:
         self._save_config()
 
     def _intelflow_toggle_body(self, expand=None):
-        """Flip the drawer, or force it open/closed with ``expand``. Packed
-        state comes from ``winfo_manager`` -- ``winfo_ismapped`` is False for
-        a packed body while another notebook tab is showing."""
+        """Flip the drawer, or force it open/closed with ``expand`` (a no-op
+        when already in that state). The state is read from ``winfo_manager``,
+        which reports the packed state itself, independent of whether the Intel
+        tab is visible or the body is mapped. A destroyed body is a no-op."""
         body = getattr(self, "_intelflow_body", None)
         if body is None:
             return
@@ -499,12 +526,33 @@ class IntelFlowMixin:
                 pass
 
     def _intelflow_set_status(self, text, color="#888899"):
+        """Show ``text`` on the drawer's header (elided to fit; the full copy
+        is the label's tooltip)."""
+        self._intelflow_status_text = str(text or "")
         lbl = self._intelflow_status_lbl
         if lbl is not None:
             try:
-                lbl.config(text=text, fg=color)
+                lbl.config(fg=color)
             except Exception:
-                pass
+                return
+            self._intelflow_fit_status()
+
+    def _intelflow_fit_status(self):
+        lbl = self._intelflow_status_lbl
+        if lbl is None:
+            return
+        full = getattr(self, "_intelflow_status_text", "") or ""
+        try:
+            font = lbl.cget("font")
+            avail = lbl.winfo_width() - 2 * (int(lbl.cget("padx"))
+                                             + int(lbl.cget("bd")))
+            shown = elide(full, avail, lambda s: int(lbl.tk.call(
+                "font", "measure", font, "-displayof", lbl, s)))
+            lbl.config(text=shown)
+        except Exception:
+            return
+        from ui_helpers import update_tooltip
+        update_tooltip(lbl, full if shown != full else "")
 
     def _intelflow_blues_changed(self):
         self._ovscan_cfg()["episodes_include_friendly"] = bool(self._intelflow_blues.get())
