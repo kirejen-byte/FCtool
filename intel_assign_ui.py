@@ -30,6 +30,7 @@ from tkinter import messagebox, ttk
 from typing import Callable, Sequence
 
 import intel_assign as ia
+from ui_helpers import center_over
 from ui_theme import (BG_DARK, BG_ENTRY, BG_PANEL, BORDER_COLOR, FG_ACCENT,
                       FG_DIM, FG_GREEN, FG_ORANGE, FG_RED, FG_TEXT, FG_WHITE)
 
@@ -317,6 +318,9 @@ class AssignWindow:
         self._build(title, fleet_note)
         self.add_list("ewar")
         self.recompute_now()
+        # Built and sized: open over the main window, not in Windows' cascade
+        # corner. No grab -- a grab would deafen the FCPreview tiles.
+        center_over(win, parent)
 
     # -- hostile picker data ------------------------------------------------
     def picker_tree(self):

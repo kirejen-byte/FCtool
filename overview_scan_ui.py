@@ -33,7 +33,7 @@ from typing import Callable
 
 import overview_scan as ovs
 from hotkey_service import capture_hint, event_to_hotkey
-from ui_helpers import attach_tooltip
+from ui_helpers import attach_tooltip, center_over
 from ui_theme import (BG_DARK, BG_ENTRY, BG_PANEL, BG_SELECT, BORDER_COLOR,
                       FG_ACCENT, FG_DIM, FG_GREEN, FG_ORANGE, FG_RED, FG_TEXT,
                       FG_YELLOW)
@@ -194,6 +194,9 @@ class OverviewScanWindow:
         win.bind("<Control-v>", self._on_paste_key)
         win.bind("<Control-V>", self._on_paste_key)
         self._load_settings()
+        # Built: open over the main window. Created once and only hidden /
+        # shown afterwards, so a position the user moves it to is kept.
+        center_over(win, parent)
 
     # -- life cycle ------------------------------------------------------
     def exists(self) -> bool:
@@ -706,6 +709,8 @@ class ImageCropDialog:
         win.bind("<Return>", lambda e: self._scan_box() if self._box else None)
         win.protocol("WM_DELETE_WINDOW", lambda: self._finish(None))
         win.transient(parent)
+        # Over the Overview Scan window that opened it (clamped on-screen).
+        center_over(win, parent)
         win.lift()
         win.focus_force()
 
