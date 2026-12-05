@@ -16,11 +16,14 @@ the config loader's helper) and, if it stays refused, the store opens empty
 with :attr:`EpisodeStore.save_blocked` set, so this session never writes over
 the file. An ENOENT on a file that was just seen is not taken as "missing"
 (this box's AV filter fails opens of existing files that way) unless the
-directory listing agrees. A file that was read but cannot be used (torn / not
-JSON / wrong shape / a format newer than this module's) is first copied, byte
-for byte, to ``intel_episodes.json.corrupt`` (``.corrupt.1``, ``.2``, ... when
-an older backup is there; never overwritten; a backup already holding the same
-bytes is reused), then replaced by an empty store, which saves normally.
+directory listing agrees. A file in a format newer than this module's is left
+untouched (store empty, saves blocked), so a downgrade never rewrites it. A
+file that was read but cannot be used (torn / not JSON / wrong shape) is first
+copied, byte for byte, to ``intel_episodes.json.corrupt`` (``.corrupt.1``,
+``.2``, ... when an older backup is there; never overwritten; a backup already
+holding the same bytes is reused), then replaced by an empty store, which
+saves normally. Inside a usable file, an entry with a number FCTool cannot use
+(Infinity, a 400-digit int, a time the clock rejects) is dropped on its own.
 
 Export formats
 --------------
@@ -37,6 +40,7 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -81,10 +85,19 @@ class Episode:
         return [p for p in self.pilots if p.standing != "friendly"]
 
     def stamp(self) -> str:
-        return time.strftime("%H:%M", time.localtime(self.created))
+        """Local ``HH:MM``; ``?`` for a time the clock cannot show (never
+        raises: the Intel tab draws this while FCTool starts)."""
+        try:
+            return time.strftime("%H:%M", time.localtime(self.created))
+        except (OverflowError, OSError, ValueError, TypeError):
+            return "?"
 
     def eve_stamp(self) -> str:
-        return time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.created)) + " EVE"
+        try:
+            when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.created))
+        except (OverflowError, OSError, ValueError, TypeError):
+            when = "?"
+        return when + " EVE"
 
     def summary(self) -> str:
         hostile = self.hostiles()
@@ -253,18 +266,44 @@ def _write_backup(path: str, raw: bytes) -> tuple[str, bool]:
     raise OSError(f"no free backup name ({_MAX_BACKUPS} taken)")
 
 
+# A number JSON accepts but FCTool cannot use (Infinity, 1e999, a 400-digit
+# int, a NaN or out-of-range time) makes its entry malformed: these are what
+# int() / float() / the clock raise on such values.
+_BAD_NUMBER = (TypeError, ValueError, OverflowError, OSError)
+_INT_LIMIT = 2 ** 63                    # ESI ids and counts fit a signed int64
+
+
+def _int_field(value) -> int:
+    n = int(value or 0)
+    if not -_INT_LIMIT <= n < _INT_LIMIT:
+        raise OverflowError("integer out of range")
+    return n
+
+
+def _time_field(value) -> float:
+    """Epoch seconds the clock can show (``stamp()`` / ``eve_stamp()``):
+    finite, not before 1970, and accepted by ``localtime`` and ``gmtime``
+    (Windows stops at year 3000); anything else raises."""
+    t = float(value or 0.0)
+    if not math.isfinite(t) or t < 0:
+        raise ValueError("unusable time")
+    time.localtime(t)
+    time.gmtime(t)
+    return t
+
+
 def _pilot_from(d: dict) -> EpisodePilot | None:
     if not isinstance(d, dict) or not d.get("ship") and not d.get("name"):
         return None
     try:
         return EpisodePilot(
             name=str(d.get("name", "")), ship=str(d.get("ship", "")),
-            ship_type_id=int(d.get("ship_type_id") or 0),
-            group=str(d.get("group", "")), char_id=int(d.get("char_id") or 0),
+            ship_type_id=_int_field(d.get("ship_type_id")),
+            group=str(d.get("group", "")), char_id=_int_field(d.get("char_id")),
             standing=str(d.get("standing", "")), distance=str(d.get("distance", "")),
             uncertain=bool(d.get("uncertain", False)),
             previous_ships=[str(x) for x in _as_list(d.get("previous_ships"))])
-    except (TypeError, ValueError):
+    except _BAD_NUMBER:
         return None
 
 
@@ -274,9 +313,9 @@ def _episode_from(d: dict, drops: dict | None = None) -> Episode | None:
     if not isinstance(d, dict) or not d.get("id"):
         return None
     try:
-        ep = Episode(str(d["id"]), float(d.get("created") or 0.0),
-                     str(d.get("source", "")), int(d.get("captures") or 0))
-    except (TypeError, ValueError):
+        ep = Episode(str(d["id"]), _time_field(d.get("created")),
+                     str(d.get("source", "")), _int_field(d.get("captures")))
+    except _BAD_NUMBER:
         return None
     raw_pilots = _as_list(d.get("pilots"))
     ep.pilots = [p for p in (_pilot_from(x) for x in raw_pilots) if p]
@@ -297,9 +336,9 @@ class EpisodeStore:
     guards the file write against an overlapping save.
 
     ``save_blocked`` is True after a load that could not READ an existing
-    file (it stayed locked through the retries), or could not back up an
-    unusable one: the episodes still work in memory, but :meth:`save` writes
-    nothing, so the file survives."""
+    file (it stayed locked through the retries), could not back up an
+    unusable one, or found one made by a newer FCTool: the episodes still
+    work in memory, but :meth:`save` writes nothing, so the file survives."""
 
     def __init__(self, path: str | None = None, limit: int = MAX_EPISODES):
         self.path = path
@@ -307,6 +346,7 @@ class EpisodeStore:
         self.episodes: list[Episode] = []
         self.save_blocked = False
         self._lock = threading.Lock()
+        self._save_failures_logged: set[str] = set()
         self.load()
 
     def load(self) -> None:
@@ -336,8 +376,13 @@ class EpisodeStore:
         version = data.get("version") if isinstance(data, dict) else None
         if type(version) is int and version > _VERSION:
             # Read as v1 and saved back as v1 it would lose what the newer
-            # format added: keep the bytes, start empty.
-            self._set_aside(raw, f"format {version} is newer than {_VERSION}")
+            # format added. Not damaged, just newer: leave it exactly as it is
+            # (no backup, no rewrite), so going back to the newer build later
+            # finds its list intact. This session starts empty and saves nothing.
+            self.save_blocked = True
+            log.warning("%s was made by a newer FCTool (format %d, this one reads "
+                        "%d); starting with an empty list and not saving this "
+                        "session", name, version, _VERSION)
             return
         items = data.get("episodes") if isinstance(data, dict) else None
         if not isinstance(items, list):
@@ -386,8 +431,14 @@ class EpisodeStore:
                     with open(tmp, "w", encoding="utf-8") as f:
                         json.dump(data, f)
                     os.replace(tmp, self.path)
-                except OSError:
-                    pass
+                except OSError as e:
+                    # The previous file stays; say so once per kind of failure
+                    # (a save runs on every change), by type only: no path.
+                    kind = type(e).__name__
+                    if kind not in self._save_failures_logged:
+                        self._save_failures_logged.add(kind)
+                        log.warning("%s could not be saved (%s); the previous "
+                                    "file is kept", os.path.basename(self.path), kind)
 
     def add(self, ep: Episode) -> Episode:
         self.episodes.insert(0, ep)
