@@ -323,7 +323,13 @@ class IntelCapturePopup:
                 self.set_status("Area pick cancelled.")
             self._refresh_state()
 
-        self.win.after(120, lambda: self._pick(done))
+        def start():
+            try:
+                self._pick(done)
+            except Exception:
+                done(None)      # a picker that fails is a cancel, never a stranded popup
+
+        self.win.after(120, start)
 
     def capture(self):
         region = self._get_region()
