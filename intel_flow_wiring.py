@@ -68,8 +68,9 @@ SAVE_BLOCKED_STATUS = "Not saving"
 #: The lead's explanation: always the first line of the header's tooltip while
 #: blocked (the block can come from an unreadable file, a failed backup or a
 #: file made by a newer FCTool -- the log names which).
-SAVE_BLOCKED_TIP = ("Captures won't be saved this session — the capture list "
-                    "file couldn't be used safely; see the log.")
+SAVE_BLOCKED_TIP = ("Captures won't be saved this session. Your saved capture "
+                    "list couldn't be loaded safely and has been left "
+                    "untouched — see fctool.log.")
 SAVE_BLOCKED_FG = FG_ORANGE        # the warning colour; an error keeps FG_RED
 
 
@@ -508,10 +509,14 @@ class IntelFlowMixin:
         self._intelflow_render()
         # A save-blocked store always loads EMPTY (every blocking path in
         # EpisodeStore.load leaves no episodes), so the first-run hint below
-        # is what carries the "Not saving" lead at build.
+        # is what carries the "Not saving" lead at build. A store is only
+        # blocked when a saved file EXISTS, so that hint must not say "No
+        # captures yet".
         if not self._intelflow_store.episodes:
+            lead = ("Saved captures not loaded."
+                    if self._intelflow_save_blocked() else "No captures yet.")
             self._intelflow_set_status(
-                f"No captures yet. Type {kw!r} in any EVE chat channel (or press "
+                f"{lead} Type {kw!r} in any EVE chat channel (or press "
                 "New capture…), pick the overview area once, Capture, Done.")
 
     def _intelflow_cmd_changed(self):
@@ -622,7 +627,10 @@ class IntelFlowMixin:
             opened = {i for i in tree.get_children("") if tree.item(i, "open")}
             current = select or self._intelflow_selected_episode_id()
             tree.delete(*tree.get_children(""))
-        except Exception:
+        except Exception as exc:
+            if not getattr(self, "_intelflow_render_logged", False):
+                self._intelflow_render_logged = True
+                log.warning("[intel] capture list render failed: %s", _where(exc))
             return
         blues = self._intelflow_include_blues()
         for ep in self._intelflow_store.episodes:

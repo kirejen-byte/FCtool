@@ -313,7 +313,9 @@ def _episode_from(d: dict, drops: dict | None = None) -> Episode | None:
     if not isinstance(d, dict) or not d.get("id"):
         return None
     try:
-        ep = Episode(str(d["id"]), _time_field(d.get("created")),
+        ep_id = str(d["id"])
+        ep_id.encode("utf-8")      # a lone surrogate would break every re-render
+        ep = Episode(ep_id, _time_field(d.get("created")),
                      str(d.get("source", "")), _int_field(d.get("captures")))
     except _BAD_NUMBER:
         return None
