@@ -59,10 +59,17 @@ log = logging.getLogger(__name__)
 COOLDOWN_S = 3.0
 CMD_POLL_S = 1.0
 _PIN_MAX_IDLE_S = 12 * 3600
-#: The drawer's header while the capture list could not be read at load
+#: The drawer header's lead while the capture list is save-blocked
 #: (``EpisodeStore.save_blocked``): shown ahead of every status this session.
-SAVE_BLOCKED_STATUS = ("Captures won't be saved this session: the capture "
-                       "list couldn't be read (see log).")
+#: SHORT on purpose -- at the 1000x700 minimum the header has ~317 px, and a
+#: long lead left every capture result readable only in the tooltip (even
+#: "Not saving (see log)" cut "12 hostile(s) read in 0.8s." by ~33 px there).
+SAVE_BLOCKED_STATUS = "Not saving"
+#: The lead's explanation: always the first line of the header's tooltip while
+#: blocked (the block can come from an unreadable file, a failed backup or a
+#: file made by a newer FCTool -- the log names which).
+SAVE_BLOCKED_TIP = ("Captures won't be saved this session — the capture list "
+                    "file couldn't be used safely; see the log.")
 SAVE_BLOCKED_FG = FG_ORANGE        # the warning colour; an error keeps FG_RED
 
 
@@ -119,6 +126,8 @@ class IntelFlowMixin:
         self._intelflow_status_lbl = None
         self._intelflow_status_text = ""
         self._intelflow_status_base = ("", "#888899")
+        self._intelflow_status_blocked = False
+        self._intelflow_bad_eps = set()       # episode ids whose row failed (logged once)
         self._intelflow_assign = {}
         self._intelflow_jobs = 0
         self._intelcmd_stop = threading.Event()
@@ -497,12 +506,13 @@ class IntelFlowMixin:
                        activebackground=BG_PANEL, activeforeground="#e0e0e0"
                        ).pack(side=tk.LEFT, padx=(6, 0))
         self._intelflow_render()
+        # A save-blocked store always loads EMPTY (every blocking path in
+        # EpisodeStore.load leaves no episodes), so the first-run hint below
+        # is what carries the "Not saving" lead at build.
         if not self._intelflow_store.episodes:
             self._intelflow_set_status(
                 f"No captures yet. Type {kw!r} in any EVE chat channel (or press "
                 "New capture…), pick the overview area once, Capture, Done.")
-        elif self._intelflow_save_blocked():
-            self._intelflow_set_status("")
 
     def _intelflow_cmd_changed(self):
         self._ovscan_cfg()["intel_command"] = bool(self._intelflow_cmd_var.get())
@@ -540,23 +550,26 @@ class IntelFlowMixin:
         return bool(getattr(store, "save_blocked", False))
 
     def _intelflow_save(self):
-        """Save the capture list. When the store refuses (``save_blocked``),
-        the header's warning is put back if a status replaced it. Tk thread."""
+        """Save the capture list. If the store became save-blocked after the
+        header's status was set (today it only blocks at load; this guards a
+        store that learns it later), the status is re-shown with the lead.
+        Tk thread."""
         self._intelflow_store.save()
         if (self._intelflow_save_blocked()
-                and not (getattr(self, "_intelflow_status_text", "") or "")
-                .startswith(SAVE_BLOCKED_STATUS)):
+                and not getattr(self, "_intelflow_status_blocked", False)):
             self._intelflow_set_status(*getattr(
                 self, "_intelflow_status_base", ("", "#888899")))
 
     def _intelflow_set_status(self, text, color="#888899"):
         """Show ``text`` on the drawer's header (elided to fit; the full copy
         is the label's tooltip). While the capture list is save-blocked, the
-        :data:`SAVE_BLOCKED_STATUS` warning leads every status, in the warning
-        colour (an error keeps its red), so no later status can hide it."""
+        short :data:`SAVE_BLOCKED_STATUS` lead lands ahead of every status, in
+        the warning colour (an error keeps its red), so no later status can
+        hide it; the tooltip then opens with :data:`SAVE_BLOCKED_TIP`."""
         text = str(text or "")
         self._intelflow_status_base = (text, color)
-        if self._intelflow_save_blocked():
+        blocked = self._intelflow_status_blocked = self._intelflow_save_blocked()
+        if blocked:
             text = f"{SAVE_BLOCKED_STATUS} · {text}" if text else SAVE_BLOCKED_STATUS
             color = color if color == FG_RED else SAVE_BLOCKED_FG
         self._intelflow_status_text = text
@@ -582,8 +595,12 @@ class IntelFlowMixin:
             lbl.config(text=shown)
         except Exception:
             return
+        tip = full if shown != full else ""
+        if getattr(self, "_intelflow_status_blocked", False):
+            base = (getattr(self, "_intelflow_status_base", ("",)) or ("",))[0]
+            tip = SAVE_BLOCKED_TIP + (f"\n{base}" if base else "")
         from ui_helpers import update_tooltip
-        update_tooltip(lbl, full if shown != full else "")
+        update_tooltip(lbl, tip)
 
     def _intelflow_blues_changed(self):
         self._ovscan_cfg()["episodes_include_friendly"] = bool(self._intelflow_blues.get())
@@ -609,24 +626,48 @@ class IntelFlowMixin:
             return
         blues = self._intelflow_include_blues()
         for ep in self._intelflow_store.episodes:
-            tag = ("processing" if ep.status == "processing"
-                   else "failed" if ep.status == "failed" else "episode")
-            iid = tree.insert("", "end", iid=f"ep:{ep.id}", text=ep.summary(),
-                              tags=(tag,), open=(ep.id == select or f"ep:{ep.id}" in opened))
-            pilots = ep.pilots if blues else ep.hostiles()
-            for i, p in enumerate(pilots):
-                ptag = ("friendly" if p.standing == "friendly"
-                        else "unresolved" if p.uncertain else "")
-                tree.insert(iid, "end", iid=f"p:{ep.id}:{i}:{p.name}",
-                            text=p.name + ("?" if p.uncertain else ""),
-                            values=(p.ship, p.group, p.standing or "?"),
-                            tags=(ptag,) if ptag else ())
-            for j, hull in enumerate(ep.unnamed):
-                tree.insert(iid, "end", iid=f"u:{ep.id}:{j}", text="(no readable name)",
-                            values=(hull, "", "?"), tags=("unresolved",))
+            # One bad episode (a timestamp localtime() rejects, a malformed
+            # pilot) must not take the list -- or the Intel tab build, and with
+            # it FCTool's start -- down with it: skip its row, log it once.
+            iid = f"ep:{getattr(ep, 'id', '')}"
+            ours = False             # never delete a row another episode owns
+            try:
+                ours = not tree.exists(iid)
+                self._intelflow_render_episode(tree, ep, iid, blues, select, opened)
+            except Exception as exc:
+                try:
+                    if ours and tree.exists(iid):
+                        tree.delete(iid)
+                except Exception:
+                    pass
+                bad = getattr(self, "_intelflow_bad_eps", None)
+                if bad is None:
+                    bad = self._intelflow_bad_eps = set()
+                if iid not in bad:
+                    bad.add(iid)
+                    log.warning("[intel] capture list row skipped: %s", _where(exc))
         if current and tree.exists(f"ep:{current}"):
             tree.selection_set(f"ep:{current}")
             tree.see(f"ep:{current}")
+
+    @staticmethod
+    def _intelflow_render_episode(tree, ep, iid, blues, select, opened):
+        """One episode's row and its pilot rows (``_intelflow_render``)."""
+        tag = ("processing" if ep.status == "processing"
+               else "failed" if ep.status == "failed" else "episode")
+        tree.insert("", "end", iid=iid, text=ep.summary(), tags=(tag,),
+                    open=(ep.id == select or iid in opened))
+        pilots = ep.pilots if blues else ep.hostiles()
+        for i, p in enumerate(pilots):
+            ptag = ("friendly" if p.standing == "friendly"
+                    else "unresolved" if p.uncertain else "")
+            tree.insert(iid, "end", iid=f"p:{ep.id}:{i}:{p.name}",
+                        text=p.name + ("?" if p.uncertain else ""),
+                        values=(p.ship, p.group, p.standing or "?"),
+                        tags=(ptag,) if ptag else ())
+        for j, hull in enumerate(ep.unnamed):
+            tree.insert(iid, "end", iid=f"u:{ep.id}:{j}", text="(no readable name)",
+                        values=(hull, "", "?"), tags=("unresolved",))
 
     def _intelflow_selected_episode_id(self):
         tree = self._intelflow_tree
