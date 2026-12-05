@@ -469,24 +469,12 @@ def mail_line(a: Assignment) -> tuple[str, str]:
 
 
 def mail_header(result: Result, sender: str = "", stamp: str = "") -> tuple[str, str]:
-    """``(markup, plain)`` header block for one list's mail."""
+    """``(markup, plain)`` header block for one list's mail: just
+    ``<MODE> ASSIGNMENTS - <kind>``. ``sender``/``stamp`` are accepted for
+    caller compatibility but no longer shown."""
     plan = result.plan
-    picked = sorted(plan.selected)
-    what = ", ".join(picked[:8]) + (f" +{len(picked) - 8} more" if len(picked) > 8 else "")
     first = f"{MODE_LABEL.get(plan.mode, plan.mode).upper()} ASSIGNMENTS - {kind_label(plan.kind)}"
-    bits = [f"{len(result.assignments)} pilots on {len(result.covered)} of "
-            f"{len(result.targets)} targets ({result.cover_pct}% cover)"]
-    if what:
-        bits.append(f"Targets: {what}")
-    if result.mandatory:
-        bits.append("Always tackled: " + ", ".join(
-            f"{h.name} ({h.ship})" for h in result.mandatory[:6]))
-    tail = " ".join(x for x in (f"From {sender}" if sender else "",
-                                f"at {stamp}" if stamp else "") if x)
-    plain_lines = [first] + bits + ([tail] if tail else [])
-    markup = (f"<b>{_esc(first)}</b><br>"
-              + "".join(f"{_esc(b)}<br>" for b in plain_lines[1:]) + "<br>")
-    return markup, "\n".join(plain_lines)
+    return f"<b>{_esc(first)}</b><br><br>", first
 
 
 def build_mails(result: Result, sender: str = "", stamp: str = "",
