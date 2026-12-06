@@ -59,7 +59,7 @@ from __future__ import annotations
 import difflib
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping, Sequence
+from typing import Container, Iterable, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
 # Ship catalogue + priority
@@ -545,6 +545,24 @@ def clean_pilot_name(text: str) -> tuple[str, bool]:
     return body, truncated
 
 
+#: EVE's shortest character name. A shorter cleaned read is a fragment (the
+#: "A" of a split "Axel Corbo", a stray "km"), never a pilot: both parse
+#: modes leave that row unnamed.
+MIN_NAME_LEN = 3
+
+
+def _row_name(cell: Cell | None) -> tuple[str, bool, float]:
+    """``(name, truncated, conf)`` of a row's Name cell; ``("", False, 0.0)``
+    when there is none or it cleans to fewer than :data:`MIN_NAME_LEN`
+    characters."""
+    if cell is None:
+        return "", False, 0.0
+    name, truncated = clean_pilot_name(cell.text)
+    if len(name) < MIN_NAME_LEN:
+        return "", False, 0.0
+    return name, truncated, cell.conf
+
+
 def is_npc_row(name_text: str, type_text: str, ships: ShipIndex) -> bool:
     """NPCs and objects show their type (or a variant) as their name:
     Name "Amarr Sentry" / Type "Amarr Se", Name "Blinding Leshak" / Type
@@ -761,9 +779,8 @@ def _content_parse(rows, ships: ShipIndex):
         if cell is not None and is_npc_row(cell.text, raw_type, ships):
             ignored.append(raw_type)
             continue
-        name, trunc = clean_pilot_name(cell.text) if cell else ("", False)
-        out.append(ScanRow(name, trunc, cell.conf if cell else 0.0,
-                           ship, distance, raw_type))
+        name, trunc, conf = _row_name(cell)
+        out.append(ScanRow(name, trunc, conf, ship, distance, raw_type))
     return out, ignored
 
 
@@ -818,13 +835,12 @@ def _header_parse(rows, header_idx, ships: ShipIndex):
                                                 ships):
             ignored.append(type_cell.text)
             continue
-        name, trunc = clean_pilot_name(name_cell.text) if name_cell else ("", False)
+        name, trunc, conf = _row_name(name_cell)
         clipped = (bool(name) and not trunc and name_end is not None
                    and name_end - name_cell.x1 <= _CLIP_ZONE * header_h)
         dist = by_role.get("distance")
-        out.append(ScanRow(name, trunc, name_cell.conf if name_cell else 0.0,
-                           ship, dist.text if dist else "", type_cell.text,
-                           clipped))
+        out.append(ScanRow(name, trunc, conf, ship, dist.text if dist else "",
+                           type_cell.text, clipped))
     return out, ignored, tuple(r for _, r in cols if r)
 
 
@@ -872,6 +888,10 @@ class Pilot:
     # The spelling is known whole (ESI resolved it, or the user typed it):
     # a later cut read of the same text never re-cuts it (_merge).
     name_confirmed: bool = False
+    # One capture read this spelling for two rows in different hulls (D2):
+    # kept as separate pilots, told apart only by hull (find), and uncertain
+    # until a rename gives this one a spelling no other pilot shares.
+    duplicate_read: bool = False
 
     @property
     def key(self) -> str:
@@ -883,10 +903,11 @@ class Pilot:
 
     @property
     def uncertain(self) -> bool:
-        """Name the OCR was unsure of, that may be cut off, or that ESI
-        could not resolve."""
+        """Name the OCR was unsure of, that may be cut off, that ESI could
+        not resolve, or that one capture read for two pilots."""
         return (self.name_truncated or self.name_clipped
-                or self.name_conf < 0.85 or self.standing == "unresolved")
+                or self.name_conf < 0.85 or self.standing == "unresolved"
+                or self.duplicate_read)
 
 
 def edit_distance(a: str, b: str, limit: int = 3) -> int:
@@ -940,19 +961,29 @@ class ScanSession:
 
     # -- matching --------------------------------------------------------
     def find(self, name: str, truncated: bool, ship: Ship,
-             clipped: bool = False) -> Pilot | None:
+             clipped: bool = False,
+             exclude: Container[int] = ()) -> Pilot | None:
+        """The known pilot a read of ``name`` in ``ship`` is, or ``None``.
+        ``exclude``: ``id()`` of pilots never returned (add(): the pilots
+        this capture already placed)."""
         key = _norm(name)
         if not key:
             return None
-        for p in self.pilots:
-            if p.key == key:
+        pilots = [p for p in self.pilots if id(p) not in exclude]
+        # A duplicate_read pilot shares his spelling with another one, so
+        # only his hull tells them apart: every route to him needs it.
+        for p in pilots:
+            if p.key == key and (not p.duplicate_read
+                                 or p.ship.type_id == ship.type_id):
                 return p
         # Truncation, either direction: a cut-off name is the prefix of a full
         # one. A geometry clip (no "...") is only inferred, so it must keep
         # more of the name AND sit in the same hull ("Mira Ke" in a Sabre is
         # not "Mira Kell" in a Muninn).
-        for p in self.pilots:
+        for p in pilots:
             same_hull = p.ship.type_id == ship.type_id
+            if p.duplicate_read and not same_hull:
+                continue
             if p.key.startswith(key) and (
                     (truncated and len(key) >= 4)
                     or (clipped and same_hull and len(key) >= _MIN_CLIP_KEY)):
@@ -965,7 +996,7 @@ class ScanSession:
         budget = _fuzzy_budget(key)
         if budget:
             best = None
-            for p in self.pilots:
+            for p in pilots:
                 if p.ship.type_id != ship.type_id:
                     continue
                 d = edit_distance(key, p.key, budget)
@@ -985,22 +1016,65 @@ class ScanSession:
         self.ignored_total += len(self.ignored)
         new: list[Pilot] = []
         updated: set[int] = set()     # id() of KNOWN pilots this capture touched
-        for row in parsed.rows:
-            if not row.name:
-                continue
+        # The hull each pilot took in THIS capture (id() -> type_id). One
+        # overview lists a pilot once, so a second row that matches a pilot
+        # this capture already placed in ANOTHER hull is somebody else: never
+        # a reship. Same spelling = a duplicate read (D2): both are kept and
+        # flagged. A same-hull second row is a detector echo and merges.
+        placed: dict[int, int] = {}
+
+        def same_hull_hit(row: ScanRow) -> bool:
             p = self.find(row.name, row.name_truncated, row.ship,
                           row.name_clipped)
-            if p is not None:
-                updated.add(id(p))
-            else:
-                # A second sighting inside this same capture: still one NEW
-                # pilot, not "1 new + 1 updated".
-                p = next((q for q in new if q.key == _norm(row.name)), None)
+            return p is not None and p.ship.type_id == row.ship.type_id
+
+        # Rows that re-read a known pilot in his own hull go first, so the
+        # other row of a same-name pair can never reship him (stable sort).
+        named = sorted((r for r in parsed.rows if r.name),
+                       key=lambda r: not same_hull_hit(r))
+
+        def blocked(p: Pilot | None, row: ScanRow) -> bool:
+            return p is not None and placed.get(id(p), row.ship.type_id) \
+                != row.ship.type_id
+
+        for row in named:
+            key = _norm(row.name)
+            p = self.find(row.name, row.name_truncated, row.ship,
+                          row.name_clipped)
+            if blocked(p, row) and p.key != key:
+                # Another spelling (a "..." prefix) hit a pilot already placed
+                # in another hull: try once more among the unplaced ones. The
+                # same spelling never retries: that is a duplicate read.
+                p = self.find(row.name, row.name_truncated, row.ship,
+                              row.name_clipped, exclude=placed)
+            known = p is not None
             if p is None:
-                new.append(Pilot(0, row.name, row.name_truncated, row.name_conf,
-                                 row.ship, row.distance, self.scans, self.scans,
-                                 name_clipped=row.name_clipped))
+                # A second sighting inside this same capture: still one NEW
+                # pilot, not "1 new + 1 updated". The same hull first.
+                same = [q for q in new if q.key == key]
+                p = next((q for q in same if q.ship.type_id == row.ship.type_id),
+                         same[0] if same else None)
+            duplicate = False
+            if blocked(p, row):
+                if p.key == key:
+                    p.duplicate_read = duplicate = True
+                p = None
+            if p is None:
+                # A later read of a duplicated spelling in a third hull cannot
+                # be told apart either: it is a duplicate too.
+                duplicate = duplicate or any(
+                    q.duplicate_read and q.key == key
+                    for q in (*self.pilots, *new))
+                p = Pilot(0, row.name, row.name_truncated, row.name_conf,
+                          row.ship, row.distance, self.scans, self.scans,
+                          name_clipped=row.name_clipped,
+                          duplicate_read=duplicate)
+                new.append(p)
+                placed[id(p)] = row.ship.type_id
                 continue
+            if known:
+                updated.add(id(p))
+            placed[id(p)] = row.ship.type_id
             self._merge(p, row)
         # Monotonic: never below a number already handed out, even if that
         # pilot has since been removed or folded into another by rename().
@@ -1099,13 +1173,22 @@ class ScanSession:
         """A user correction: the typed name is authoritative (confidence 1,
         not truncated) and its standing is unknown again until re-checked.
         If the corrected name is a pilot the session already has, the two
-        rows are the same person: the edited row is folded into that one."""
+        rows are the same person: the edited row is folded into that one.
+
+        Duplicate reads (D2): retyping a pilot's own spelling never folds
+        him into a pilot sharing it, and a twin that is a duplicate read
+        only takes a row in its own hull. After a rename without a fold,
+        ``duplicate_read`` says whether another pilot still shares the
+        spelling."""
         name, _ = clean_pilot_name(name)
         p = next((q for q in self.pilots if q.number == number), None)
         if p is None or not name:
             return None
-        twin = next((q for q in self.pilots
-                     if q is not p and q.key == _norm(name)), None)
+        key = _norm(name)
+        twin = None if key == p.key else next(
+            (q for q in self.pilots if q is not p and q.key == key
+             and (not q.duplicate_read or q.ship.type_id == p.ship.type_id)),
+            None)
         if twin is not None:
             self.pilots.remove(p)
             twin.name, twin.name_truncated, twin.name_conf = name, False, 1.0
@@ -1113,6 +1196,7 @@ class ScanSession:
             return twin
         p.name, p.name_truncated, p.name_conf = name, False, 1.0
         p.name_clipped, p.name_confirmed = False, True
+        p.duplicate_read = any(q is not p and q.key == key for q in self.pilots)
         p.standing = ""
         return p
 
