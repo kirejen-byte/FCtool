@@ -20,6 +20,12 @@ The pipeline, and the decision each step can get silently wrong:
    leftmost free-text column that most rows populate. That is right for the
    default overview layout, and the result window shows which mode was used
    (``ParsedScan.mode``) so a wrong guess is visible, not silent.
+   Before either mode runs, the detector's splits and fusions are undone:
+   ``"924"`` + ``"km"`` becomes one distance, ``"924 km Axel Corbo"`` two
+   cells. A name read in pieces is rejoined in both modes (header: every
+   piece in the Name column; content: pieces within ``_WORD_GAP`` that do
+   not belong to another column, up to a clipped "..." piece), a lone
+   split-off glyph within ``_GLYPH_GAP`` without a space.
 3. **Ships are fuzzy-matched against the catalogue, never trusted verbatim.**
    Overview text is truncated with "..." when a column is narrow, and the OCR
    makes near-misses. :meth:`ShipIndex.match` accepts an exact name, a unique
@@ -306,6 +312,34 @@ _TICKER = re.compile(r"^[\[<(].{1,8}[\]>)]?$")
 # spell one ("[RAVEN]"). A lone leading "[" may be OCR junk on a Type cell.
 _CLOSED_TICKER = re.compile(r"^[\[<(].{1,8}[\]>)]$")
 _NAME_CHARS = re.compile(r"[^0-9A-Za-z' \-.]")
+# A distance the detector split in two ("924" | "km"). A unit cell is never a
+# name or a free-text cell: six of them once won the header-less name-column
+# vote, naming six pilots "km". Same number grammar as _DISTANCE ("1 882",
+# "~ 5,000"). Only "km" / "AU" are units on their own: a lone "m" / "M" is a
+# unit only after a number (see _unit_ids), else it is a letter of a name.
+_NUMBER_ONLY = re.compile(r"^[<>~]?\s*\d[\d,.\s]*$")
+_UNIT_ONLY = re.compile(r"^(m|km|au)$", re.IGNORECASE)
+_LONG_UNIT = re.compile(r"^(km|au)$", re.IGNORECASE)
+_DISTANCE_JOIN = 1.5     # max number -> unit gap, in median text heights
+# ... or fused with the cell beside it ("924 km Axel Corbo"): the detector
+# bridges a right-aligned distance and a narrow column gap.
+_FUSED_DISTANCE = re.compile(
+    r"^([<>~]?\s*\d[\d,.\s]*?\s*(?:m|km|au))\s+(\S.*)$", re.IGNORECASE)
+# Max gap between two pieces of ONE name in header-less mode, in median text
+# heights (box coordinates). The detector's boxes are unclipped, so a split's
+# box gap is NOT the ink gap: forced splits of rendered names (Tahoma, Segoe
+# UI, Verdana, Arial at 11-13 px) measured -0.53 h .. +0.60 h, letter and
+# word splits alike. 1.2 h keeps a 2x margin over that; a neighbouring
+# column is held off by the column rule in _join_name_pieces, not by the gap.
+_WORD_GAP = 1.2
+# The measured maximum split gap above (+0.60 h). A lone glyph farther than
+# this from its neighbour is no letter the detector cut off (a Tag column's
+# "1"), and a one-row capture, which has no other row to show a column,
+# joins nothing farther than this.
+_GLYPH_GAP = 0.6
+# Never an EVE name character: a piece holding one (a garbled ticker
+# "{WINGS]", a velocity "1,234 m/s") ends a header-less name join.
+_NOT_NAME = re.compile(r"[\[\]{}()<>|/]")
 
 
 @dataclass(frozen=True)
@@ -365,6 +399,113 @@ def group_rows(cells: Sequence[Cell]) -> list[list[Cell]]:
     return [sorted(r, key=lambda c: c.x0) for r in rows]
 
 
+def _number_ids(row: Sequence[Cell]) -> set[int]:
+    """id()s of the cells in ``row`` (left to right) that are distance
+    numbers: number-only, and not a digit glyph of a name (a ONE-character
+    number-only piece within ``_GLYPH_GAP`` of a letter-bearing piece on its
+    left, the "0" of "D" | "0" | "m"). A longer number beside a name
+    ("Quintessential O" | "1,882" | "km") is a distance number."""
+    glyph = _GLYPH_GAP * _median([c.y1 - c.y0 for c in row])
+    out: set[int] = set()
+    for i, c in enumerate(row):
+        text = c.text.strip()
+        if not _NUMBER_ONLY.match(text):
+            continue
+        prev = row[i - 1] if i else None
+        if (len(text) == 1 and prev is not None
+                and re.search(r"[A-Za-z]", prev.text)
+                and c.x0 - prev.x1 <= glyph):
+            continue
+        out.add(id(c))
+    return out
+
+
+def _unit_ids(row: Sequence[Cell]) -> set[int]:
+    """id()s of the unit cells in ``row`` (left to right): ``km`` / ``AU``
+    alone, or ``m`` / ``M`` right after a distance number. A lone "M"
+    anywhere else is a letter the detector cut off a name ("M" | "ira")."""
+    numbers = _number_ids(row)
+    out: set[int] = set()
+    for i, c in enumerate(row):
+        text = c.text.strip()
+        if _LONG_UNIT.match(text) or (
+                _UNIT_ONLY.match(text) and i and id(row[i - 1]) in numbers):
+            out.add(id(c))
+    return out
+
+
+def merge_split_distances(row: Sequence[Cell]) -> list[Cell]:
+    """``row`` (left to right) with each distance-number cell that is
+    followed, within ``_DISTANCE_JOIN`` median text heights, by a unit-only
+    cell (``m`` / ``km`` / ``AU``) folded into ONE ``"<num> <unit>"`` cell."""
+    cells = list(row)
+    if not cells:
+        return []
+    limit = _DISTANCE_JOIN * _median([c.y1 - c.y0 for c in cells])
+    numbers = _number_ids(cells)
+    out: list[Cell] = []
+    i = 0
+    while i < len(cells):
+        c = cells[i]
+        nxt = cells[i + 1] if i + 1 < len(cells) else None
+        if (nxt is not None and id(c) in numbers
+                and _UNIT_ONLY.match(nxt.text.strip())
+                and nxt.x0 - c.x1 <= limit):
+            out.append(Cell(c.x0, min(c.y0, nxt.y0), max(c.x1, nxt.x1),
+                            max(c.y1, nxt.y1),
+                            c.text.strip() + " " + nxt.text.strip(),
+                            min(c.conf, nxt.conf)))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return out
+
+
+def split_fused_distances(row: Sequence[Cell]) -> list[Cell]:
+    """``row`` with each cell that reads ``"<distance> <rest>"`` (the
+    detector fused a right-aligned distance with the name beside it:
+    ``"924 km Axel Corbo"``) split in two. The x span is apportioned by
+    character count, so header mode's cell-centre test can file each part
+    in its own column. A name that only starts with digits ("88 Dragons")
+    has no unit and stays whole."""
+    out: list[Cell] = []
+    for c in row:
+        text = c.text.strip()
+        m = _FUSED_DISTANCE.match(text)
+        if m is None:
+            out.append(c)
+            continue
+        per = (c.x1 - c.x0) / float(len(text))
+        out.append(Cell(c.x0, c.y0, c.x0 + per * m.end(1), c.y1,
+                        m.group(1), c.conf))
+        out.append(Cell(c.x0 + per * m.start(2), c.y0, c.x1, c.y1,
+                        m.group(2), c.conf))
+    return sorted(out, key=lambda c: c.x0)
+
+
+def _piece_sep(prev_piece: str, piece: str, gap: float,
+               height: float) -> str | None:
+    """Separator between two pieces of one split cell, ``gap`` px apart
+    (box gap; ``height`` = median text height). A lone glyph within
+    ``_GLYPH_GAP`` heights is a letter the detector cut off its word (after
+    an open "A" / "C", around a round "O" / "0"), so it is glued on (``""``).
+    A lone glyph farther off is no split-off letter: ``None``, which ends a
+    header-less join and becomes a space in header mode. Anything longer is
+    a word, joined with a space. Box geometry cannot tell a letter split
+    from a word split (see _WORD_GAP).
+
+    Known limitation: a lone glyph at a word boundary whose space also split
+    glues the two words, "Mira" | "C" | "orvane" -> "MiraCorvane". The name
+    rescue compensates: its spelling variants insert a space or a round
+    glyph at any position. A lone glyph whose spaces BOTH split loses two
+    spaces, "Joe" | "A" | "Smith" -> "JoeASmith"; the rescue's single-edit
+    variants cannot restore that, accepted as rare."""
+    if len(prev_piece.strip()) == 1 or len(piece.strip()) == 1:
+        return "" if gap <= _GLYPH_GAP * height else None
+    return " "
+
+
 def header_role(text: str) -> str | None:
     key = _norm(text)
     if key in HEADER_WORDS:
@@ -404,12 +545,18 @@ def is_npc_row(name_text: str, type_text: str, ships: ShipIndex) -> bool:
     "Hurrican" clip of the Hurricane), and "Raven Lord" with Type "Raven..."
     (an exact hull name wins over the ellipsis) is kept. A Type that matches
     no hull (an ambiguous or non-ship clip) gives the name nothing to run
-    past, so that row is left out."""
+    past, so that row is left out.
+
+    Equality is also tested with every space removed, so an NPC name the
+    detector split mid-word ("Guard" | "ian") still matches. The prefix test
+    is not: a squashed "Raven Na..." clip ("ravenna") would prefix pilot
+    "Ravenna Blackwood"."""
     name_key = _norm(clean_pilot_name(name_text)[0])
     type_key = _norm(strip_ellipsis(type_text)[0])
     if not name_key or not type_key:
         return False
-    if name_key == type_key:
+    if name_key == type_key \
+            or name_key.replace(" ", "") == type_key.replace(" ", ""):
         return True
     short, long_ = sorted((name_key, type_key), key=len)
     if len(short) < 5 or not long_.startswith(short):
@@ -418,8 +565,7 @@ def is_npc_row(name_text: str, type_text: str, ships: ShipIndex) -> bool:
         return True
     hit = ships.match(type_text)
     hull = _norm(hit.name) if hit is not None else ""
-    return not (hull and len(name_key) > len(hull)
-                and name_key.startswith(hull))
+    return not (hull and len(name_key) > len(hull) and name_key.startswith(hull))
 
 
 @dataclass(frozen=True)
@@ -440,19 +586,64 @@ class ParsedScan:
     columns: tuple[str, ...] = ()  # header roles found, left to right
 
 
+def _join_name_pieces(first: Cell, row: Sequence[Cell], type_cell: Cell,
+                      columns: set[int], max_gap: float = _WORD_GAP) -> Cell:
+    """``first`` (the name-column cell) plus every piece to its right whose
+    gap to the previous piece is at most ``max_gap`` median text heights.
+    Stops at the Type cell, a distance, a ticker, a unit, a piece holding a
+    character no name has (``_NOT_NAME``), a letterless piece of two or more
+    characters (a split velocity "345", a security status "-5.2"; a lone
+    "..." still joins), a cell of another populated text column
+    (``columns``: ids), or a lone glyph past ``_GLYPH_GAP``. A clipped
+    piece ("Quintessenti..." or a lone "...") ends the name: whatever
+    follows it is another column. So a numeric word split off a name
+    ("Agent" | "47") is lost, the accepted trade-off. A text cell of a
+    column that only ONE row populates is not in ``columns`` and joins
+    when within the gap (see _content_parse)."""
+    if strip_ellipsis(first.text)[1]:
+        return first
+    height = _median([c.y1 - c.y0 for c in row])
+    limit = max_gap * height
+    units = _unit_ids(row)
+    start = next(i for i, c in enumerate(row) if c is first)
+    joined, last = first, first
+    for c in row[start + 1:]:
+        text = c.text.strip()
+        gap = c.x0 - last.x1
+        if (c is type_cell or _DISTANCE.match(text) or _TICKER.match(text)
+                or id(c) in units or id(c) in columns
+                or _NOT_NAME.search(text) or gap > limit
+                or (len(strip_ellipsis(text)[0]) > 1
+                    and not re.search(r"[A-Za-z]", text))):
+            break
+        body, clipped = strip_ellipsis(text)
+        sep = "" if not body else _piece_sep(last.text, text, gap, height)
+        if sep is None:
+            break
+        joined = Cell(joined.x0, min(joined.y0, c.y0), max(joined.x1, c.x1),
+                      max(joined.y1, c.y1), joined.text.rstrip() + sep + text,
+                      min(joined.conf, c.conf))
+        last = c
+        if clipped:
+            break
+    return joined
+
+
 def _content_parse(rows, ships: ShipIndex):
     """No header: classify each cell by what it says (see module docstring)."""
-    staged = []          # (ship, ship_text, distance, [free cells])
+    staged = []          # (ship, type cell, distance, [free cells], row)
     ignored = []
-    free_all: list[Cell] = []
+    free_all: list[tuple[Cell, int]] = []      # (free cell, staged index)
     for row in rows:
         best = None
         hulls = []           # every cell that reads as a hull
+        units = _unit_ids(row)
         for c in row:
             # A distance or a ticker is never the Type, even when it reads
             # as one: pilot "Pilot Gamma" in a Raven with ticker [RAVEN].
             text = c.text.strip()
-            if _DISTANCE.match(text) or _CLOSED_TICKER.match(text):
+            if _DISTANCE.match(text) or _CLOSED_TICKER.match(text) \
+                    or id(c) in units:
                 continue
             hit = ships.match(c.text)
             if hit is None:
@@ -496,29 +687,63 @@ def _content_parse(rows, ships: ShipIndex):
         free = [c for c in row if c is not best[1]
                 and not _DISTANCE.match(c.text.strip())
                 and not _TICKER.match(c.text.strip())
+                and id(c) not in units
                 and re.search(r"[A-Za-z]", c.text)]
-        free_all.extend(free)
-        staged.append((best[0], best[1].text, distance, free))
+        free_all.extend((c, len(staged)) for c in free)
+        staged.append((best[0], best[1], distance, free, row))
     # The name column = leftmost cluster of free-text left edges that at least
     # half as many rows populate as the most populated cluster.
     name_x = None
+    columns: set[int] = set()   # id() of free cells in ANOTHER text column
     if free_all:
-        tol = max(4.0, 0.8 * _median([c.y1 - c.y0 for c in free_all]))
-        xs = sorted(c.x0 for c in free_all)
-        clusters: list[list[float]] = [[xs[0]]]
-        for x in xs[1:]:
-            if x - clusters[-1][-1] <= tol:
-                clusters[-1].append(x)
+        height = _median([c.y1 - c.y0 for c, _ in free_all])
+        tol = max(4.0, 0.8 * height)
+        ordered = sorted(free_all, key=lambda ci: ci[0].x0)
+        clusters: list[list[tuple[Cell, int]]] = [[ordered[0]]]
+        for ci in ordered[1:]:
+            if ci[0].x0 - clusters[-1][-1][0].x0 <= tol:
+                clusters[-1].append(ci)
             else:
-                clusters.append([x])
+                clusters.append([ci])
         top = max(len(c) for c in clusters)
         chosen = next(c for c in clusters if len(c) * 2 >= top)
-        name_x = (min(chosen) - tol, max(chosen) + tol)
+        name_x = (chosen[0][0].x0 - tol, chosen[-1][0].x0 + tol)
+        # Another column (Corporation, Alliance) = a cluster at least half
+        # the rows populate, or at least two rows do and one of its cells
+        # sits more than a word gap clear of its left neighbour (a sparse
+        # Alliance column after the shorter names). Second pieces of split
+        # names that happen to line up are a minority within split gaps, so
+        # they still join their names.
+        #
+        # Declared limit: a cluster on ONE row is never a column, so an
+        # Alliance / Corp cell that a single row populates joins its name
+        # when it sits within _WORD_GAP of it, in a capture of any size
+        # ("Quintessential O" + "Cold Harbour" 6 px on). Only the gap
+        # differs: a one-row capture joins within _GLYPH_GAP (max_gap below).
+        need = max(2, (len(staged) + 1) // 2)
+
+        def left_gap(cell: Cell, row) -> float:
+            lefts = [x.x1 for x in row if x.x0 < cell.x0]
+            return cell.x0 - max(lefts) if lefts else float("inf")
+
+        for cl in clusters:
+            rows_in = {i for _, i in cl}
+            if cl is chosen or len(rows_in) < 2:
+                continue
+            if len(rows_in) >= need or any(
+                    left_gap(c, staged[i][4]) > _WORD_GAP * height
+                    for c, i in cl):
+                columns.update(id(c) for c, _ in cl)
+    # One row: no other row can show a column, so only a split-sized gap joins.
+    max_gap = _WORD_GAP if len(staged) >= 2 else _GLYPH_GAP
     out = []
-    for ship, raw_type, distance, free in staged:
+    for ship, type_cell, distance, free, row in staged:
+        raw_type = type_cell.text
         cell = None
         if name_x is not None:
             cell = next((c for c in free if name_x[0] <= c.x0 <= name_x[1]), None)
+        if cell is not None:
+            cell = _join_name_pieces(cell, row, type_cell, columns, max_gap)
         if cell is not None and is_npc_row(cell.text, raw_type, ships):
             ignored.append(raw_type)
             continue
@@ -544,16 +769,23 @@ def _header_parse(rows, header_idx, ships: ShipIndex):
     out, ignored = [], []
     for row in rows[header_idx + 1:]:
         by_role: dict[str, Cell] = {}
+        last: dict[str, Cell] = {}     # each column's latest piece
+        height = _median([c.y1 - c.y0 for c in row])
         for c in row:
             role = column_of(c)
             if role and role not in by_role:
                 by_role[role] = c
             elif role:   # two cells in one column = one cell the detector split
                 prev = by_role[role]
+                sep = _piece_sep(last[role].text, c.text,
+                                 c.x0 - last[role].x1, height)
                 by_role[role] = Cell(prev.x0, min(prev.y0, c.y0), c.x1,
                                      max(prev.y1, c.y1),
-                                     prev.text + " " + c.text,
+                                     prev.text + (" " if sep is None else sep)
+                                     + c.text,
                                      min(prev.conf, c.conf))
+            if role:
+                last[role] = c
         type_cell = by_role.get("type")
         if type_cell is None:
             continue
@@ -576,7 +808,9 @@ def _header_parse(rows, header_idx, ships: ShipIndex):
 def parse_overview(lines: Iterable, ships: ShipIndex) -> ParsedScan:
     """OCR lines of one capture -> :class:`ParsedScan`."""
     cells = as_cells(lines)
-    rows = group_rows(cells)
+    # Undo the detector's splits and fusions before any cell is classified.
+    rows = [merge_split_distances(split_fused_distances(r))
+            for r in group_rows(cells)]
     if not rows:
         return ParsedScan((), (), "empty")
     h = find_header(rows)
