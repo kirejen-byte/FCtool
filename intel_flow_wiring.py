@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 
@@ -100,6 +101,63 @@ def hostiles_of(ep: ie.Episode) -> list[ia.Hostile]:
     """The episode's hostile side as ``intel_assign.Hostile`` (blues out)."""
     return [ia.Hostile(p.name, p.char_id, p.ship, p.ship_type_id, p.group)
             for p in ep.hostiles() if p.name]
+
+
+#: ``config["overview_scan"]["save_captures"]``: the debug-save folder under
+#: ``app_dir()`` and how many episode folders it keeps (newest by mtime).
+DEBUG_DIR = "ocr_debug"
+DEBUG_KEEP = 10
+
+
+def save_debug_captures(root: str, ep_id: str, captures: list, reads: list) -> None:
+    """Write each capture as ``<root>/ocr_debug/<ep_id>/<n>.png`` (1-based)
+    with its OCR lines as ``<n>.json`` (``[{"box": [x0, y0, x1, y1], "text",
+    "conf"}, ...]``; ``null`` for a capture never read -- ``reads`` shorter
+    than ``captures``, or a ``None`` entry -- after a failed read), then keep
+    only the :data:`DEBUG_KEEP` newest episode folders (this one always among
+    them). ``ep_id`` must be 1-64 of ``[0-9A-Za-z_-]`` (``ValueError``
+    otherwise, before anything is written). Worker thread; raises on failure
+    (the caller logs). Local-only pilot data, opt-in, no UI."""
+    import json
+    import shutil
+
+    import numpy as np
+    from PIL import Image
+
+    ep_id = str(ep_id)
+    if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", ep_id):
+        raise ValueError("bad episode id")
+    base = os.path.join(root, DEBUG_DIR)
+    folder = os.path.join(base, ep_id)
+    os.makedirs(folder, exist_ok=True)
+    for n, rgb in enumerate(captures, 1):
+        lines = reads[n - 1] if n <= len(reads) else None
+        Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8)).save(
+            os.path.join(folder, f"{n}.png"), compress_level=1)   # speed > size
+        rows = None if lines is None else [
+            {"box": [float(ln.x0), float(ln.y0), float(ln.x1), float(ln.y1)],
+             "text": str(ln.text), "conf": float(ln.conf)} for ln in lines]
+        with open(os.path.join(folder, f"{n}.json"), "w", encoding="utf-8") as fh:
+            json.dump(rows, fh, ensure_ascii=False, indent=1)
+    others = []
+    with os.scandir(base) as it:
+        for entry in it:
+            if entry.name != ep_id and entry.is_dir(follow_symlinks=False):
+                others.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
+    others.sort(reverse=True)                     # newest first
+    for _mtime, path in others[DEBUG_KEEP - 1:]:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _debug_save(ep_id: str, captures: list, reads: list) -> None:
+    """The worker's opt-in debug save, run AFTER the episode result is posted
+    (success or failure) so it never delays it. Never raises: logs
+    ``[intel] debug save failed: <where>`` (no message -- it can name paths)."""
+    try:
+        from app_path import app_dir
+        save_debug_captures(app_dir(), ep_id, captures, reads)
+    except Exception as exc:
+        log.warning("[intel] debug save failed: %s", _where(exc))
 
 
 def episode_pilots(session: ovs.ScanSession, ids: dict) -> list[ie.EpisodePilot]:
@@ -374,7 +432,8 @@ class IntelFlowMixin:
                 friendly_ids=set(getattr(self._standings_cache, "friendly_ids", ())
                                  or ()),
                 own_ids=set(self._own_character_ids() or ()),
-                want_esi=bool(cfg.get("resolve_esi")))
+                want_esi=bool(cfg.get("resolve_esi")),
+                save_captures=bool(cfg.get("save_captures")))
         except Exception as exc:   # never leave the episode "reading..." forever
             log.warning("[intel] capture setup failed: %s", _where(exc))
             self._intelflow_finished(ep.id, None, [], "reading failed", 0.0)
@@ -390,6 +449,7 @@ class IntelFlowMixin:
         t0 = time.monotonic()
         session = ovs.ScanSession()
         notes = []
+        reads = []                  # each capture's OCR lines ([] = blank)
         try:
             import overview_ocr
             from screen_capture import looks_blank
@@ -398,8 +458,11 @@ class IntelFlowMixin:
             for rgb in captures:
                 if looks_blank(rgb):
                     blank += 1
+                    reads.append([])
                     continue
-                session.add(ovs.parse_overview(engine.read(rgb), snap["ships"]))
+                lines = engine.read(rgb)
+                reads.append(list(lines))   # a copy: the parser can't change it
+                session.add(ovs.parse_overview(lines, snap["ships"]))
             if blank:
                 notes.append(f"{blank} blank capture(s) skipped")
             if session.ignored_total:       # disclosed, never dropped quietly
@@ -412,6 +475,8 @@ class IntelFlowMixin:
             if not isinstance(exc, OcrUnavailable):
                 log.warning("[intel] OCR failed: %s", _where(exc))
             self._post_ui(self._intelflow_finished, ep_id, None, [], msg, 0.0)
+            if snap.get("save_captures"):   # keep the capture that broke the read
+                _debug_save(ep_id, captures, reads)
             return
         ids = {}
         names = [p.name for p in session.pilots if p.name and not p.name_truncated]
@@ -432,6 +497,8 @@ class IntelFlowMixin:
         unnamed = [r.ship.name for r in session.unnamed]
         self._post_ui(self._intelflow_finished, ep_id, pilots, unnamed,
                       ", ".join(notes), time.monotonic() - t0)
+        if snap.get("save_captures"):   # opt-in, after the result: never delays it
+            _debug_save(ep_id, captures, reads)
 
     def _intelflow_finished(self, ep_id, pilots, unnamed, note, seconds):
         self._intelflow_jobs = max(0, self._intelflow_jobs - 1)

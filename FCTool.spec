@@ -61,7 +61,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    # Pillow is here only to DECODE screenshots (image_source.py). Its AVIF
+    # Pillow DECODES screenshots (image_source.py) and PNG-encodes the opt-in
+    # OCR debug save (intel_flow_wiring; PngImagePlugin + zlib stay). Its AVIF
     # codec (~8 MB), colour management, font rendering, ImageMath and the
     # ImageTk glue are unused; Image.open() imports format plugins inside
     # try/except, so leaving them out only drops those formats.

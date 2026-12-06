@@ -69,6 +69,10 @@ DEFAULTS: dict = {
     # scope on every SSO login (esi_auth.enable_optional_scope).
     "mail_scope": False,
     "episodes_include_friendly": False,
+    # Debug only (no UI): keep each Intel episode's raw captures + OCR lines
+    # under ``<app_dir>/ocr_debug/<episode id>/`` (newest 10 episodes kept).
+    # Local-only pilot data: a release zip must never carry ``ocr_debug/``.
+    "save_captures": False,
 }
 _HOTKEY_ID = 1
 _HOTKEY_POLL_MS = 100
