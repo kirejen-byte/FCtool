@@ -945,6 +945,12 @@ class ScanSession:
         self.ignored_total = 0             # ... counted over every capture
         self.scans = 0
         self.last_mode = ""
+        # Across every capture (the episode note must not judge them all by
+        # the last one): captures per parse mode, and per hull the most
+        # unnamed rows any ONE capture held (the same nameless ship read
+        # again is not a second one).
+        self.mode_counts: dict[str, int] = {}
+        self.unnamed_by_hull: dict[str, int] = {}
         # Highest pilot number ever handed out. Numbers are never reused
         # within a session (a stale "ECM on #3" must not retarget onto a
         # different pilot after #3 was removed); only clear() restarts them.
@@ -957,6 +963,8 @@ class ScanSession:
         self.ignored_total = 0
         self.scans = 0
         self.last_mode = ""
+        self.mode_counts.clear()
+        self.unnamed_by_hull.clear()
         self._last_number = 0
 
     # -- matching --------------------------------------------------------
@@ -1011,7 +1019,13 @@ class ScanSession:
         "unnamed": n, "ignored": n}`` for the status line."""
         self.scans += 1
         self.last_mode = parsed.mode
+        self.mode_counts[parsed.mode] = self.mode_counts.get(parsed.mode, 0) + 1
         self.unnamed = [r for r in parsed.rows if not r.name]
+        here: dict[str, int] = {}
+        for r in self.unnamed:
+            here[r.ship.name] = here.get(r.ship.name, 0) + 1
+        for hull, n in here.items():
+            self.unnamed_by_hull[hull] = max(self.unnamed_by_hull.get(hull, 0), n)
         self.ignored = list(parsed.ignored)
         self.ignored_total += len(self.ignored)
         new: list[Pilot] = []

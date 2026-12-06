@@ -465,10 +465,18 @@ class IntelFlowMixin:
                 session.add(ovs.parse_overview(lines, snap["ships"]))
             if blank:
                 notes.append(f"{blank} blank capture(s) skipped")
+            empty = session.mode_counts.get("empty", 0)   # not blank, no text
+            if empty:
+                notes.append(f"{empty} unreadable capture(s)")
             if session.ignored_total:       # disclosed, never dropped quietly
                 notes.append(f"{session.ignored_total} non-pilot row(s) skipped")
-            if session.last_mode == "content":
-                notes.append("no header row: columns guessed")
+            guessed = session.mode_counts.get("content", 0)
+            read = session.scans - empty    # captures that had rows to judge
+            if guessed:      # every capture counts, not just the last one
+                notes.append("the capture had no header: columns guessed"
+                             if read == 1 else
+                             f"{guessed} of {read} captures had no header: "
+                             "columns guessed")
         except Exception as exc:
             from overview_ocr import OcrUnavailable
             msg = str(exc) if isinstance(exc, OcrUnavailable) else "reading failed"
@@ -498,7 +506,8 @@ class IntelFlowMixin:
                         log.warning("[intel] ESI check failed: %s", _where(exc))
                         notes.append("ESI check failed")
             pilots = episode_pilots(session, ids)
-            unnamed = [r.ship.name for r in session.unnamed]
+            unnamed = sorted(hull for hull, n in session.unnamed_by_hull.items()
+                             for _ in range(n))
         except Exception as exc:
             log.warning("[intel] episode build failed: %s", _where(exc))
             self._post_ui(self._intelflow_finished, ep_id, None, [],
