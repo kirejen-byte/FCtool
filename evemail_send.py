@@ -16,7 +16,15 @@ ASSUMES, and every one of them fails safe):
   apart, and a 520 waits :data:`SPAM_BACKOFF_S` and retries the same mail up
   to :data:`MAX_RETRIES` times before stopping the queue with the rest unsent.
 * A 520 about CSPA ("ContactCostNotApproved") means a recipient charges for
-  mail from strangers: never auto-approved, reported and skipped.
+  mail from strangers. The charge ESI asks for (``totalCost``) is paid by
+  re-sending that mail once with ``approved_cost`` set, but only within
+  :data:`CSPA_MAX_PER_PILOT_ISK` per recipient and :data:`CSPA_MAX_TOTAL_ISK`
+  across one queue run; over a cap (or an unreadable cost) the mail is
+  reported failed with the reason and the queue goes on. The per-pilot limit
+  is checked as ``totalCost <= 1M x recipients`` (ESI reports only the mail's
+  total, and EVE itself caps one pilot's CSPA charge at 1M). A paid send whose
+  outcome is unknown (network error, 5xx other than 520) still counts toward
+  the run limit. Mails are never split and recipients never dropped.
 * Rate-limit group: ESI's token buckets apply per application + character;
   sends are sequential and spaced, so one press of SEND cannot exhaust it.
 * HTTP 420 (error limit) / 429 (rate limit): the same mail waits and retries,
@@ -34,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -53,6 +62,8 @@ LIMIT_MIN_WAIT_S = 1.0          # cf. market_esi.RATE_LIMIT_MIN_WAIT
 LIMIT_MAX_WAIT_S = 2 * SPAM_BACKOFF_S
 LIMIT_STATUSES = (420, 429)
 TIMEOUT_S = 15
+CSPA_MAX_PER_PILOT_ISK = 1_000_000
+CSPA_MAX_TOTAL_ISK = 10_000_000
 
 
 @dataclass
@@ -64,6 +75,9 @@ class SendOutcome:
     # Seconds the server asked to wait before a retry (420/429 only; None =
     # no usable header). Unclamped: MailQueue applies the bounds.
     retry_after: float | None = None
+    # The totalCost (ISK) ESI asked for in a CSPA 520; None = not a CSPA
+    # answer or unreadable.
+    cspa_cost: int | None = None
 
     @property
     def spam_blocked(self) -> bool:
@@ -73,6 +87,25 @@ class SendOutcome:
     def cspa(self) -> bool:
         return self.status == 520 and ("cost" in self.detail.lower()
                                        or "cspa" in self.detail.lower())
+
+
+_COST_RE = re.compile(r'"totalCost"\s*:\s*(\d+)')
+
+
+def parse_cspa_cost(text) -> int | None:
+    """The ``totalCost`` in a CSPA error text / JSON body; None if absent or
+    unreadable. Never raises."""
+    try:
+        text = text if isinstance(text, str) else json.dumps(text)
+        m = _COST_RE.search(text)
+        if m:
+            return int(m.group(1))
+        body = json.loads(text)
+        if isinstance(body, dict) and "totalCost" in body:
+            return int(body["totalCost"])
+    except Exception:
+        pass
+    return None
 
 
 def _detail(resp) -> str:
@@ -131,7 +164,7 @@ def _limit_wait(resp) -> float | None:
 
 
 def send_one(auth, subject: str, body: str, recipients: Sequence[int],
-             session=None) -> SendOutcome:
+             session=None, approved_cost: int = 0) -> SendOutcome:
     """One mail from ``auth``'s character. Never raises."""
     try:
         from esi_constants import ESI_BASE, ESI_HEADERS
@@ -147,7 +180,7 @@ def send_one(auth, subject: str, body: str, recipients: Sequence[int],
     except Exception:
         return SendOutcome(False, None, "bad recipient id")
     payload = {
-        "approved_cost": 0,
+        "approved_cost": int(approved_cost),
         "subject": subject,
         "body": body,
         "recipients": recips,
@@ -177,7 +210,15 @@ def send_one(auth, subject: str, body: str, recipients: Sequence[int],
     detail = _detail(resp)
     log.warning("[evemail] send returned %s: %s", resp.status_code, detail[:120])
     wait = _limit_wait(resp) if resp.status_code in LIMIT_STATUSES else None
-    return SendOutcome(False, resp.status_code, detail, retry_after=wait)
+    out = SendOutcome(False, resp.status_code, detail, retry_after=wait)
+    if out.cspa:
+        out.cspa_cost = parse_cspa_cost(detail)
+        if out.cspa_cost is None:
+            try:
+                out.cspa_cost = parse_cspa_cost(resp.json())
+            except Exception:
+                pass
+    return out
 
 
 @dataclass
@@ -212,6 +253,9 @@ class MailQueue:
         self.backoff_s = SPAM_BACKOFF_S if backoff_s is None else backoff_s
         self.limit_min_s = LIMIT_MIN_WAIT_S
         self.limit_max_s = LIMIT_MAX_WAIT_S
+        self.cspa_max_per_pilot = CSPA_MAX_PER_PILOT_ISK
+        self.cspa_max_total = CSPA_MAX_TOTAL_ISK
+        self.cspa_paid_isk = 0
         self._cancel = threading.Event()
         self.thread: threading.Thread | None = None
 
@@ -239,6 +283,31 @@ class MailQueue:
             return min(self.backoff_s, self.limit_max_s)
         return min(max(out.retry_after, self.limit_min_s), self.limit_max_s)
 
+    @staticmethod
+    def _ambiguous(out: SendOutcome) -> bool:
+        """True when a failed send may still have been delivered (and paid)."""
+        if out.ok:
+            return False
+        st = out.status
+        return st is None or (isinstance(st, int) and 500 <= st < 600
+                              and st != 520)
+
+    def _cspa_decision(self, mail: QueuedMail, out: SendOutcome):
+        """(cost, None) to pay, or (None, refusal detail)."""
+        cost = out.cspa_cost
+        if not isinstance(cost, int) or cost <= 0:
+            return None, None            # unreadable: fail with ESI's own text
+        per = self.cspa_max_per_pilot * max(1, len(mail.recipients))
+        left = self.cspa_max_total - self.cspa_paid_isk
+        if cost > per:
+            return None, (f"CSPA charge {cost:,} ISK is over the "
+                          f"{self.cspa_max_per_pilot:,} ISK per pilot limit")
+        if cost > left:
+            return None, (f"CSPA charge {cost:,} ISK is over the "
+                          f"{self.cspa_max_total:,} ISK limit "
+                          f"({max(0, left):,} ISK left)")
+        return cost, None
+
     def run(self) -> None:
         sent, failed, stopped = 0, [], False
         total = len(self.mails)
@@ -253,9 +322,35 @@ class MailQueue:
                     break
                 in_flight = True
                 tries = 0
+                approved, cspa_tried, counted = 0, False, False
                 while True:
                     self.on_progress(i, total, None, f"Sending {i}/{total}: {mail.subject}")
-                    out = self._send(self.auth, mail.subject, mail.body, mail.recipients)
+                    if approved > 0:
+                        out = self._send(self.auth, mail.subject, mail.body,
+                                         mail.recipients, approved_cost=approved)
+                    else:
+                        out = self._send(self.auth, mail.subject, mail.body,
+                                         mail.recipients)
+                    if out.cspa and not cspa_tried:
+                        cspa_tried = True
+                        cost, why = self._cspa_decision(mail, out)
+                        if cost is not None:
+                            approved = cost
+                            self.on_progress(i, total, None,
+                                             f"Mail {i}/{total}: paying CSPA charge "
+                                             f"of {cost:,} ISK")
+                            continue
+                        if why:
+                            out = SendOutcome(False, out.status, why,
+                                              cspa_cost=out.cspa_cost)
+                    # A paid send that went out OR whose outcome is unknown
+                    # (network error / 5xx other than 520) may have charged
+                    # the ISK: count it, once per mail, so the run limit
+                    # stays a true upper bound.
+                    if (approved > 0 and not counted
+                            and (out.ok or self._ambiguous(out))):
+                        self.cspa_paid_isk += approved
+                        counted = True
                     if tries >= MAX_RETRIES:
                         break
                     if out.spam_blocked:
