@@ -179,6 +179,20 @@ COLUMNS = (("num", "#", 40, "e"), ("pilot", "Pilot", 190, "w"),
            ("dist", "Distance", 80, "e"), ("standing", "Standing", 80, "w"))
 
 
+def rename_wanted(text: str, shown: str, enter: bool) -> bool:
+    """The in-place name edit's commit rule. ``shown``: the Pilot cell as
+    rendered (``" ?"`` = uncertain). A changed name is renamed; an UNCHANGED
+    one only when it is uncertain, whole (no "...") and submitted with Enter
+    -- the user confirming the read (a D4 suspect match is often a real
+    pilot), never a mere focus-out."""
+    current = shown.rstrip(" ?")
+    if not text:
+        return False
+    if text != current:
+        return True
+    return enter and shown.endswith("?") and not current.endswith(("...", "…"))
+
+
 class OverviewScanWindow:
     """The results window. Create once, :meth:`show` to raise, :meth:`render`
     after every session change."""
@@ -524,7 +538,8 @@ class OverviewScanWindow:
         if not bbox:
             return
         x, y, w, h = bbox
-        current = self.tree.set(iid, "pilot").rstrip(" ?")
+        shown = self.tree.set(iid, "pilot")
+        current = shown.rstrip(" ?")
         ent = tk.Entry(self.tree, font=FONT, bg=BG_ENTRY, fg=FG_TEXT,
                        insertbackground=FG_TEXT, relief=tk.FLAT)
         ent.insert(0, current)
@@ -533,17 +548,17 @@ class OverviewScanWindow:
         ent.focus_set()
         done = [False]
 
-        def commit(_e=None, keep=True):
+        def commit(_e=None, keep=True, enter=False):
             if done[0]:
                 return
             done[0] = True
             text = ent.get().strip()
             ent.destroy()
-            if keep and text and text != current:
+            if keep and rename_wanted(text, shown, enter):
                 self.a.rename(int(iid[1:]), text)
 
-        ent.bind("<Return>", commit)
-        ent.bind("<KP_Enter>", commit)
+        ent.bind("<Return>", lambda _e: commit(enter=True))
+        ent.bind("<KP_Enter>", lambda _e: commit(enter=True))
         ent.bind("<Escape>", lambda _e: commit(keep=False))
         ent.bind("<FocusOut>", commit)
 

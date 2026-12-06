@@ -1251,6 +1251,11 @@ class Pilot:
     # Every org tag seen on this pilot's rows, per capture (ScanSession.add,
     # _merge, and a rename fold union them).
     orgs: set[SeenTag] = field(default_factory=set)
+    # ESI matched this one-word name to a character in an NPC corp (D4):
+    # most likely the first word of a longer name, so the match is not
+    # trusted -- uncertain, unconfirmed, left for the rescue. A later check
+    # that does not flag it, a rename, or a new spelling clears it.
+    esi_suspect: bool = False
 
     @property
     def key(self) -> str:
@@ -1263,10 +1268,11 @@ class Pilot:
     @property
     def uncertain(self) -> bool:
         """Name the OCR was unsure of, that may be cut off, that ESI could
-        not resolve, or that one capture read for two pilots."""
+        not resolve or matched only suspectly, or that one capture read for
+        two pilots."""
         return (self.name_truncated or self.name_clipped
                 or self.name_conf < 0.85 or self.standing == "unresolved"
-                or self.duplicate_read)
+                or self.duplicate_read or self.esi_suspect)
 
 
 def edit_distance(a: str, b: str, limit: int = 3) -> int:
@@ -1314,6 +1320,9 @@ class ScanSession:
         # within a session (a stale "ECM on #3" must not retarget onto a
         # different pilot after #3 was removed); only clear() restarts them.
         self._last_number = 0
+        # Name keys the user typed or confirmed (rename): trusted, so a later
+        # capture's ESI check never flags them esi_suspect again (D4).
+        self.user_named: set[str] = set()
 
     def clear(self) -> None:
         self.pilots.clear()
@@ -1325,6 +1334,7 @@ class ScanSession:
         self.mode_counts.clear()
         self.unnamed_by_hull.clear()
         self._last_number = 0
+        self.user_named.clear()
 
     # -- matching --------------------------------------------------------
     def find(self, name: str, truncated: bool, ship: Ship,
@@ -1494,6 +1504,8 @@ class ScanSession:
         clipped = not truncated and (p.name_clipped or row.name_clipped)
         if better and not confirmed_same:
             p.name_confirmed = False      # a new spelling is unconfirmed
+            if not same_text:             # ...and not the suspect one (D4)
+                p.esi_suspect = False
             p.name, p.name_truncated, p.name_conf, p.name_clipped = (
                 row.name, row.name_truncated, row.name_conf, row.name_clipped)
         if same_text and not confirmed_same:
@@ -1525,21 +1537,32 @@ class ScanSession:
                     p.name_truncated = True
 
     def apply_standings(self, buckets: Mapping[str, str],
-                        canonical: Mapping[str, str] | None = None) -> None:
+                        canonical: Mapping[str, str] | None = None,
+                        suspect: Iterable[str] = frozenset()) -> None:
         """``buckets``: pilot name -> "ours" / "allies" / "enemies", or
         "unresolved" (ESI knows no such character). Names absent stay unknown.
         ``canonical``: name -> ESI's own spelling. ESI matches names
         case-insensitively, so a resolved name is known to be READ right and
-        takes ESI's capitalisation (the OCR's casing is the least reliable part)."""
+        takes ESI's capitalisation (the OCR's casing is the least reliable part).
+        ``suspect``: resolved names whose match is not trusted (D4, a one-word
+        name in an NPC corp): the pilot takes the standing but stays
+        ``esi_suspect`` -- uncertain, NOT confirmed, its OCR spelling and
+        confidence kept, eligible for the rescue. A checked name not in
+        ``suspect`` clears the flag, and a name the user typed or confirmed
+        (``user_named``) is never flagged."""
         folded = {_norm(k): v for k, v in buckets.items()}
         spelled = {_norm(k): v for k, v in (canonical or {}).items()}
+        doubted = {_norm(n) for n in suspect} - self.user_named
         for p in self.pilots:
             b = folded.get(p.key)
             if b is None:
                 continue
             p.standing = ("friendly" if b in FRIENDLY_BUCKETS
                           else "unresolved" if b == "unresolved" else "hostile")
-            if p.key in spelled and b != "unresolved":
+            p.esi_suspect = b != "unresolved" and p.key in doubted
+            if p.esi_suspect:
+                p.name_confirmed = False
+            elif p.key in spelled and b != "unresolved":
                 p.name, p.name_truncated = spelled[p.key], False
                 p.name_clipped, p.name_confirmed = False, True
                 p.name_conf = max(p.name_conf, 0.99)
@@ -1564,6 +1587,7 @@ class ScanSession:
         if p is None or not name:
             return None
         key = _norm(name)
+        self.user_named.add(key)       # trusted from now on (D4)
         twin = None if key == p.key else next(
             (q for q in self.pilots if q is not p and q.key == key
              and (not q.duplicate_read or q.ship.type_id == p.ship.type_id)),
@@ -1573,9 +1597,11 @@ class ScanSession:
             twin.orgs |= p.orgs        # the same person: keep both sightings
             twin.name, twin.name_truncated, twin.name_conf = name, False, 1.0
             twin.name_clipped, twin.name_confirmed = False, True
+            twin.esi_suspect = False
             return twin
         p.name, p.name_truncated, p.name_conf = name, False, 1.0
         p.name_clipped, p.name_confirmed = False, True
+        p.esi_suspect = False
         p.duplicate_read = any(q is not p and q.key == key for q in self.pilots)
         p.standing = ""
         return p

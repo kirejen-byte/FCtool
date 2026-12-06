@@ -496,12 +496,16 @@ class IntelFlowMixin:
                     notes.append("no SSO character: names not checked")
                 else:
                     try:
-                        buckets, canonical, ids = resolve_names(
+                        buckets, canonical, ids, suspect = resolve_names(
                             names, snap["auth"], snap["friendly_ids"],
                             snap["own_ids"], is_friendly)
-                        session.resolve_clipped(set(canonical))   # = resolved
-                        session.apply_standings(buckets, canonical)
-                        ids = {canonical.get(n, n): cid for n, cid in ids.items()}
+                        # = resolved; a suspect match (D4) proves nothing, so
+                        # its clip is taken as cut off
+                        session.resolve_clipped(set(canonical) - suspect)
+                        session.apply_standings(buckets, canonical, suspect)
+                        # ...nor its char_id: probably the wrong character
+                        ids = {canonical.get(n, n): cid for n, cid in ids.items()
+                               if n not in suspect}
                     except Exception as exc:
                         log.warning("[intel] ESI check failed: %s", _where(exc))
                         notes.append("ESI check failed")
@@ -791,8 +795,12 @@ class IntelFlowMixin:
                else "failed" if ep.status == "failed" else "episode")
         tree.insert("", "end", iid=iid, text=ep.summary(), tags=(tag,),
                     open=(ep.id == select or iid in opened))
-        pilots = ep.pilots if blues else ep.hostiles()
-        for i, p in enumerate(pilots):
+        # A row id numbers the pilot by its place in ep.pilots, NOT in the
+        # filtered list: an id held by an open menu stays valid when the
+        # blues filter or a standing changes (_intelflow_row_pilot).
+        for i, p in enumerate(ep.pilots):
+            if not blues and p.standing == "friendly":     # = ep.hostiles()
+                continue
             ptag = ("friendly" if p.standing == "friendly"
                     else "unresolved" if p.uncertain else "")
             tree.insert(iid, "end", iid=f"p:{ep.id}:{i}:{p.name}",
@@ -910,22 +918,33 @@ class IntelFlowMixin:
         """Fix an OCR misread: the typed name replaces the read one and is
         re-checked with ESI (standing + character id for the mail link)."""
         from tkinter import simpledialog
-        _, ep_id, _idx, old = iid.split(":", 3)
+        _, ep_id, idx, old = iid.split(":", 3)
         ep = self._intelflow_store.get(ep_id)
         if ep is None:
             return
-        pilot = next((p for p in ep.pilots if p.name == old), None)
+        pilot = self._intelflow_row_pilot(ep, idx, old)
         if pilot is None:
             return
         typed = simpledialog.askstring("Fix name", f"Correct name for {old}:",
                                        initialvalue=old, parent=self.root)
         name, _ = ovs.clean_pilot_name(typed or "")
-        if not name or name == old:
+        if not name:
             return
-        pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = name, 0, "", True
-        self._intelflow_save()
-        self._intelflow_render(select=ep_id)
+        # An unchanged "?" name is the user confirming the read (a D4 suspect
+        # match is often a real pilot): re-checked, then trusted. Never a
+        # cut-off one ("Solo..." confirms nothing).
+        same = name == old or (typed or "").strip() == old
+        if same and (not pilot.uncertain or old.endswith(("...", "…"))):
+            return
+        # A confirm leaves the pilot as it is (without an SSO character, then,
+        # nothing at all happens): only the re-check's result applies.
+        confirm = name == old
         auth = self._active_auth_for_intel()
+        if not confirm:
+            pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = (
+                name, 0, "", True)
+            self._intelflow_save()
+            self._intelflow_render(select=ep_id)
         if auth is None:
             return
         friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
@@ -939,15 +958,32 @@ class IntelFlowMixin:
             except Exception as exc:
                 log.warning("[intel] recheck failed: %s", _where(exc))
                 return
-            self._post_ui(self._intelflow_apply_recheck, ep_id, name, res)
+            self._post_ui(self._intelflow_apply_recheck, ep_id, name, res, pilot)
 
         threading.Thread(target=work, daemon=True, name="intel-recheck").start()
 
-    def _intelflow_apply_recheck(self, ep_id, name, res):
-        buckets, canonical, ids = res
+    def _intelflow_row_pilot(self, ep, idx, name):
+        """The pilot a drawer row ``p:<ep>:<idx>:<name>`` shows: by its index
+        in ``ep.pilots`` (two D2 duplicate reads share a name), else -- a
+        stale row id (an open menu, the list changed since) or a bad index --
+        the first pilot of that name."""
+        try:
+            p = ep.pilots[int(idx)]
+        except (ValueError, IndexError):
+            p = None
+        if p is not None and p.name == name:
+            return p
+        return next((p for p in ep.pilots if p.name == name), None)
+
+    def _intelflow_apply_recheck(self, ep_id, name, res, pilot=None):
+        # the user typed this name: a suspect match (D4) is still taken
+        buckets, canonical, ids, _suspect = res
         ep = self._intelflow_store.get(ep_id)
-        pilot = ep and next((p for p in ep.pilots if p.name == name), None)
-        if pilot is None:
+        if ep is None:
+            return
+        if pilot is None or not any(p is pilot for p in ep.pilots):
+            pilot = next((p for p in ep.pilots if p.name == name), None)
+        if pilot is None or pilot.name != name:
             return
         bucket = buckets.get(name)
         if bucket == "unresolved" or bucket is None:

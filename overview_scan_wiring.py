@@ -113,28 +113,35 @@ def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
 
 
 def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
-    """:func:`resolve_names` without the character ids."""
-    buckets, canonical, _ids = resolve_names(names, auth, friendly_ids, own_ids,
-                                             is_friendly)
+    """:func:`resolve_names` without the character ids or the suspect set:
+    for a name the user typed, which is trusted as typed (D4)."""
+    buckets, canonical, _ids, _suspect = resolve_names(
+        names, auth, friendly_ids, own_ids, is_friendly)
     return buckets, canonical
+
+
+#: NPC corporation ids (starter / faction corps): ``range(1_000_000, 2_000_000)``.
+NPC_CORP_IDS = range(1_000_000, 2_000_000)
 
 
 def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
     """ESI: ``({name: "friendly"|"enemies"|"unresolved"}, {name: canonical},
-    {name: character_id})``.
+    {name: character_id}, suspect)``.
 
     Two public POSTs (``/universe/ids/``, ``/characters/affiliation/``) for the
     whole batch, the same pair the Local-scan analysis uses. A name ESI does
     not know is "unresolved": almost always an OCR misread, which the window
-    flags for a manual fix."""
+    flags for a manual fix. ``suspect`` (a set of the asked names): a
+    one-word name whose match sits in an NPC corp -- most likely the first
+    word of a longer name that happens to be some idle character (D4)."""
     names = [n for n in dict.fromkeys(names) if 3 <= len(n) <= 37]
     if not names:
-        return {}, {}, {}
+        return {}, {}, {}, set()
     found = auth.resolve_names_to_ids(names) or {}
     by_fold = {k.casefold(): (k, v) for k, v in found.items()}
     affs = auth.get_affiliations(list(found.values())) if found else []
     aff = {a.get("character_id"): a for a in affs or [] if isinstance(a, dict)}
-    buckets, canonical, ids = {}, {}, {}
+    buckets, canonical, ids, suspect = {}, {}, {}, set()
     for n in names:
         hit = by_fold.get(n.casefold())
         if hit is None:
@@ -147,7 +154,11 @@ def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
         friendly = is_friendly(cid, a.get("corporation_id"),
                                a.get("alliance_id"), friendly_ids, own_ids)
         buckets[n] = "friendly" if friendly else "enemies"
-    return buckets, canonical, ids
+        corp = a.get("corporation_id")
+        # type(...) is int: "x in range" scans the whole range for a non-int
+        if " " not in n.strip() and type(corp) is int and corp in NPC_CORP_IDS:
+            suspect.add(n)
+    return buckets, canonical, ids, suspect
 
 
 class OverviewScanMixin(IntelFlowMixin):
@@ -485,33 +496,35 @@ class OverviewScanMixin(IntelFlowMixin):
                               "Reading that failed (see fctool.log).")
             return
         t_ocr = time.monotonic() - t0
-        buckets, canonical, esi_note = {}, {}, ""
+        buckets, canonical, suspect, esi_note = {}, {}, set(), ""
         names = [r.name for r in parsed.rows if r.name and not r.name_truncated]
         if snap["want_esi"] and names:
             if snap["auth"] is None:
                 esi_note = "no SSO character, names not checked"
             else:
                 try:
-                    buckets, canonical = resolve_buckets(
+                    buckets, canonical, _ids, suspect = resolve_names(
                         names, snap["auth"], snap["friendly_ids"],
                         snap["own_ids"], is_friendly)
                 except Exception as exc:
                     log.warning("[ovscan] ESI check failed: %s", _where(exc))
                     esi_note = "ESI check failed"
         self._post_ui(self._ovscan_finish, parsed, buckets, canonical,
-                      t_ocr, esi_note)
+                      t_ocr, esi_note, suspect)
 
     def _ovscan_failed(self, message):
         self._ovscan_busy = False
         self._ovscan_status(message, "#ff8c00")
 
-    def _ovscan_finish(self, parsed, buckets, canonical, t_ocr, esi_note):
+    def _ovscan_finish(self, parsed, buckets, canonical, t_ocr, esi_note,
+                       suspect=frozenset()):
         self._ovscan_busy = False
         s = self._ovscan_session
         stats = s.add(parsed)
         if buckets:   # clips ESI resolved are whole; the rest get "..."
-            s.resolve_clipped(canonical, checked=buckets)
-            s.apply_standings(buckets, canonical)
+            # a suspect match (D4) proves nothing: its clip stays cut off
+            s.resolve_clipped(set(canonical) - set(suspect), checked=buckets)
+            s.apply_standings(buckets, canonical, suspect)
         win = self._ovscan_get_window()
         win.render(s)
         if not parsed.rows:
@@ -533,6 +546,11 @@ class OverviewScanMixin(IntelFlowMixin):
         unresolved = sum(1 for v in buckets.values() if v == "unresolved")
         if unresolved:
             bits.append(f"{unresolved} name(s) unknown to ESI (yellow)")
+        doubtful = sum(1 for p in s.pilots     # friendlies are never yellow
+                       if p.esi_suspect and p.last_scan == s.scans
+                       and p.standing != "friendly")
+        if doubtful:      # D4: a one-word match in an NPC corp
+            bits.append(f"{doubtful} doubtful match(es) (yellow)")
         if esi_note:
             bits.append(esi_note)
         if parsed.mode != "import":
