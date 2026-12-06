@@ -1824,12 +1824,10 @@ class ESIAuth:
 
         # Failure — split chunk in half and retry
         if len(chunk) <= 1:
-            # Single name failure: log and drop
-            print(
-                f"[esi_auth] /universe/ids/ rejected single name: "
-                f"{chunk[0] if chunk else '<empty>'}",
-                file=sys.stderr,
-            )
+            # Single name failure: log and drop. Never the name itself: it is
+            # often a pilot's (an OCR read), and stderr reaches the logs.
+            print("[esi_auth] /universe/ids/ rejected a single name (dropped)",
+                  file=sys.stderr)
             return
         mid = len(chunk) // 2
         self._resolve_chunk_recursive(chunk[:mid], out)
@@ -1913,11 +1911,9 @@ class ESIAuth:
 
         # Failure — split chunk in half and retry.
         if len(chunk) <= 1:
-            print(
-                f"[esi_auth] /universe/ids/ rejected single name: "
-                f"{chunk[0] if chunk else '<empty>'}",
-                file=sys.stderr,
-            )
+            # Never the name itself (a pilot / org name reaches the logs).
+            print("[esi_auth] /universe/ids/ rejected a single name (dropped)",
+                  file=sys.stderr)
             return
         mid = len(chunk) // 2
         self._resolve_ids_chunk_recursive(chunk[:mid], out)
@@ -2169,6 +2165,35 @@ class ESIAuth:
         except Exception as e:
             log.warning("search_character_ids failed: %s", exc_where(e))
             return []
+
+    def search_character_hits(self, query: str) -> list:
+        """ESI's RAW answer to the non-strict character search of
+        :meth:`search_character_ids` (same endpoint, delegate and scope): the
+        ``character`` list exactly as sent -- no dedup, no id cleaning, no
+        limit -- so its length is ESI's own hit count (500 = ESI cut the
+        list at its cap). For a caller that must tell "no hits" from "no
+        answer" (the Intel name rescue). ``[]`` for a query under 3
+        characters (after strip) or no hits.
+
+        RAISES ``RuntimeError`` (endpoint and HTTP status only, never the
+        query) when no authenticated character is available, ESI does not
+        answer OK, or the body is malformed."""
+        q = query.strip() if isinstance(query, str) else ""
+        if len(q) < 3:
+            return []
+        auth = self._any_authenticated_auth()
+        if auth is None or not auth.character_id:
+            raise RuntimeError("character search: no authenticated character")
+        body, status, _headers = auth.esi_get_ex(
+            f"/characters/{auth.character_id}/search/",
+            params={"categories": "character", "search": q, "strict": "false"},
+        )
+        if not isinstance(body, dict):
+            raise RuntimeError(f"character search failed (HTTP {status})")
+        hits = body.get("character", [])
+        if not isinstance(hits, list):
+            raise RuntimeError("character search: malformed answer")
+        return list(hits)
 
     def get_org_tickers(self, corp_ids: list[int],
                         alliance_ids: list[int]) -> dict[int, str]:

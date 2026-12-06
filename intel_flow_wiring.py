@@ -18,7 +18,9 @@ Flow
 2. PROCESSING. Done hands the screenshots to a worker: OCR each, merge the
    pilots across captures (``overview_scan.ScanSession``), check the names
    with ESI (hostile / blue / unknown, and the character ids the mail links
-   need). The result is an EPISODE in the Intel tab's capture list
+   need), then rescue misread / cut-off names whose corp or alliance ticker
+   confirms one real character (``intel_name_rescue``, :func:`rescue_names`).
+   The result is an EPISODE in the Intel tab's capture list
    (``intel_episodes``), newest first, kept across restarts.
 3. UTILIZATION. "Assign…" on an episode opens ``intel_assign_ui``: targets
    by role / class / hull, the fleet from the latest fleet ESI pull with each
@@ -47,9 +49,11 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 
 import intel_assign as ia
 import intel_episodes as ie
+import intel_name_rescue as inr
 import overview_scan as ovs
 from app_log import exc_where
 from ui_theme import FG_ORANGE, FG_RED
@@ -161,17 +165,72 @@ def _debug_save(ep_id: str, captures: list, reads: list) -> None:
 
 
 def episode_pilots(session: ovs.ScanSession, ids: dict) -> list[ie.EpisodePilot]:
-    """The worker's merged session -> stored pilots (priority order)."""
+    """The worker's merged session -> stored pilots (priority order). A pilot
+    the name rescue renamed carries his OWN id (``Pilot.char_id``; 0 for a D5
+    guess), never one looked up by name: a same-named row in another hull (an
+    unfolded D2 duplicate read) must not pick it up."""
     folded = {k.casefold(): v for k, v in (ids or {}).items()}
     out = []
     for p in session.table(include_friendly=True):
+        char_id = p.char_id if p.rescued else folded.get(p.name.casefold(), 0)
         out.append(ie.EpisodePilot(
             name=p.display_name if p.name_truncated else p.name,
             ship=p.ship.name, ship_type_id=p.ship.type_id, group=p.ship.group,
-            char_id=int(folded.get(p.name.casefold(), 0) or 0),
+            char_id=int(char_id or 0),
             standing=p.standing, distance=p.distance, uncertain=p.uncertain,
             previous_ships=list(p.previous_ships)))
     return out
+
+
+#: The episode rescue's ESI search budget (``intel_name_rescue.rescue``).
+RESCUE_MAX_SEARCHES = 25
+
+
+def context_alliances(session: ovs.ScanSession, ids_full: dict,
+                      affs: dict) -> Counter:
+    """D5's vouchers: alliance id -> resolved, NON-suspect, HOSTILE pilots
+    in it. A friendly (or the FC's own) alliance never counts: D5 could
+    otherwise rename a hostile onto a friendly variant and hide him."""
+    folded = {str(k).casefold(): v for k, v in (ids_full or {}).items()}
+    out: Counter = Counter()
+    for p in session.pilots:
+        if p.standing != "hostile" or p.esi_suspect:
+            continue
+        cid = folded.get((p.name or "").casefold())
+        aff = (affs or {}).get(cid) if cid else None
+        alliance_id = aff.get("alliance_id") if isinstance(aff, dict) else None
+        if type(alliance_id) is int and alliance_id > 0:
+            out[alliance_id] += 1
+    return out
+
+
+def rescue_names(session: ovs.ScanSession, snap: dict, ids_full: dict,
+                 affs: dict, status) -> int:
+    """The episode worker's ticker rescue (``intel_name_rescue``), run after
+    the ESI check SUCCEEDED (its D4 flags are known). ``ids_full``: canonical
+    name -> char_id of every name ESI resolved, suspects INCLUDED; ``affs``:
+    char_id -> affiliation for those. ``status(text)`` posts the drawer's
+    status line. Applies the rescues to ``session`` (each rescued pilot
+    carries his own ``Pilot.char_id`` into ``episode_pilots``; 0 for a D5
+    guess) and returns how many applied. Never raises: a failure logs ONE
+    warning (``Type@file:line``, never a name) and rescues nothing."""
+    try:
+        if not inr.worth_rescuing(session.pilots):
+            return 0
+        from standings_cache import is_friendly
+        from overview_scan_wiring import EsiRescueAdapter
+        n = sum(1 for p in session.pilots if inr.worth_rescuing([p]))
+        status(f"Checking {n} name(s) by ticker…")
+        rescues = inr.rescue(session.pilots, EsiRescueAdapter(snap["auth"]),
+                             affs, context_alliances(session, ids_full, affs),
+                             max_searches=RESCUE_MAX_SEARCHES, resolved_ids=ids_full)
+        buckets = {r.new_name: "friendly" if is_friendly(
+            r.char_id, r.corp_id or None, r.alliance_id, snap["friendly_ids"],
+            snap["own_ids"]) else "enemies" for r in rescues}
+        return session.apply_rescues(rescues, buckets) if rescues else 0
+    except Exception as exc:
+        log.warning("[intel] name rescue failed: %s", _where(exc))
+        return 0
 
 
 class IntelFlowMixin:
@@ -488,6 +547,7 @@ class IntelFlowMixin:
             return
         try:      # one bad pilot must never leave the episode "reading..."
             ids = {}
+            checked = None      # (ids_full, affs) once the ESI check succeeded
             # Geometry-clipped names go too (D3): ESI decides complete or cut.
             names = [p.name for p in session.pilots
                      if p.name and not p.name_truncated]
@@ -496,19 +556,37 @@ class IntelFlowMixin:
                     notes.append("no SSO character: names not checked")
                 else:
                     try:
-                        buckets, canonical, ids, suspect = resolve_names(
+                        buckets, canonical, ids, suspect, affs = resolve_names(
                             names, snap["auth"], snap["friendly_ids"],
                             snap["own_ids"], is_friendly)
                         # = resolved; a suspect match (D4) proves nothing, so
                         # its clip is taken as cut off
                         session.resolve_clipped(set(canonical) - suspect)
                         session.apply_standings(buckets, canonical, suspect)
-                        # ...nor its char_id: probably the wrong character
+                        # every resolved id, suspects included: the rescue's
+                        # held ids and capture-kind evidence...
+                        ids_full = {canonical.get(n, n): cid for n, cid in ids.items()}
+                        # ...but a suspect's char_id never reaches the
+                        # episode: probably the wrong character
                         ids = {canonical.get(n, n): cid for n, cid in ids.items()
                                if n not in suspect}
+                        checked = (ids_full, affs or {})
                     except Exception as exc:
                         log.warning("[intel] ESI check failed: %s", _where(exc))
                         notes.append("ESI check failed")
+            elif snap["want_esi"] and snap["auth"] is not None:
+                checked = ({}, {})     # only cut-off reads: nothing to check
+            if checked is not None:    # the rescue never runs on a failed check
+                rescue_names(
+                    session, snap, *checked,
+                    lambda text: self._post_ui(self._intelflow_set_status, text))
+                fixed = sum(1 for p in session.pilots
+                            if p.rescued in ("ticker", "org-name"))
+                guessed = sum(1 for p in session.pilots if p.rescued == "context")
+                if fixed:
+                    notes.append(f"{fixed} name(s) fixed by ticker")
+                if guessed:
+                    notes.append(f"{guessed} name(s) guessed from alliance")
             pilots = episode_pilots(session, ids)
             unnamed = sorted(hull for hull, n in session.unnamed_by_hull.items()
                              for _ in range(n))
@@ -977,7 +1055,9 @@ class IntelFlowMixin:
 
     def _intelflow_apply_recheck(self, ep_id, name, res, pilot=None):
         # the user typed this name: a suspect match (D4) is still taken
-        buckets, canonical, ids, _suspect = res
+        # (``res`` = resolve_names' result; its suspect set and affiliations
+        # are not needed here)
+        buckets, canonical, ids = res[:3]
         ep = self._intelflow_store.get(ep_id)
         if ep is None:
             return

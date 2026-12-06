@@ -1256,6 +1256,13 @@ class Pilot:
     # trusted -- uncertain, unconfirmed, left for the rescue. A later check
     # that does not flag it, a rename, or a new spelling clears it.
     esi_suspect: bool = False
+    # The Intel name rescue renamed this pilot (apply_rescues): its basis,
+    # "ticker" / "org-name" (confirmed) or "context" (D5: guessed from
+    # alliance mates, so still uncertain); "" = not rescued. ``char_id`` is
+    # the rescued character (0 for a "context" guess). A new spelling or a
+    # rename clears both.
+    rescued: str = ""
+    char_id: int = 0
 
     @property
     def key(self) -> str:
@@ -1268,11 +1275,12 @@ class Pilot:
     @property
     def uncertain(self) -> bool:
         """Name the OCR was unsure of, that may be cut off, that ESI could
-        not resolve or matched only suspectly, or that one capture read for
-        two pilots."""
+        not resolve or matched only suspectly, that one capture read for two
+        pilots, or that the rescue only guessed from alliance mates (D5)."""
         return (self.name_truncated or self.name_clipped
                 or self.name_conf < 0.85 or self.standing == "unresolved"
-                or self.duplicate_read or self.esi_suspect)
+                or self.duplicate_read or self.esi_suspect
+                or self.rescued == "context")
 
 
 def edit_distance(a: str, b: str, limit: int = 3) -> int:
@@ -1505,7 +1513,8 @@ class ScanSession:
         if better and not confirmed_same:
             p.name_confirmed = False      # a new spelling is unconfirmed
             if not same_text:             # ...and not the suspect one (D4)
-                p.esi_suspect = False
+                p.esi_suspect = False     # ...nor the rescued one
+                p.rescued, p.char_id = "", 0
             p.name, p.name_truncated, p.name_conf, p.name_clipped = (
                 row.name, row.name_truncated, row.name_conf, row.name_clipped)
         if same_text and not confirmed_same:
@@ -1598,13 +1607,86 @@ class ScanSession:
             twin.name, twin.name_truncated, twin.name_conf = name, False, 1.0
             twin.name_clipped, twin.name_confirmed = False, True
             twin.esi_suspect = False
+            twin.rescued, twin.char_id = "", 0
             return twin
         p.name, p.name_truncated, p.name_conf = name, False, 1.0
         p.name_clipped, p.name_confirmed = False, True
         p.esi_suspect = False
+        p.rescued, p.char_id = "", 0
         p.duplicate_read = any(q is not p and q.key == key for q in self.pilots)
         p.standing = ""
         return p
+
+    def apply_rescues(self, rescues: Iterable, buckets: Mapping[str, str]) -> int:
+        """Apply ``intel_name_rescue.Rescue`` results; returns how many applied.
+
+        Each renames pilot ``number`` (still named ``old_name``; a stale one
+        is skipped) to ``new_name``, which is whole: ``name_truncated`` and
+        ``name_clipped`` go. ``new_name`` may equal ``old_name`` (a cut read
+        that is a whole name). ``rescued`` takes the basis and ``char_id``
+        the character -- never for a ``"context"`` guess (it stays 0, so a
+        guessed id never reaches the episode's mail links). ``buckets``: new
+        name -> "friendly" / "enemies" (the ``is_friendly`` rule of
+        :meth:`apply_standings`); a name absent keeps its standing.
+
+        Basis ``"ticker"`` / ``"org-name"``: confirmed -- confidence 0.99,
+        ``name_confirmed``, no longer ``esi_suspect``. Basis ``"context"``
+        (D5, a guess from alliance mates): the pilot stays ``uncertain``.
+
+        Every rename of the batch is applied FIRST (each matched by number
+        and ``old_name`` before any other changes a name), THEN a new name
+        another pilot already has folds the rescued row into that twin, as
+        :meth:`rename` does (a duplicate read only in its own hull) -- but
+        never into a pilot rescued in this batch: ``rescue()`` never gives
+        one character to two pilots, so that twin is someone else. The
+        result does not depend on the batch's order. ``duplicate_read`` is
+        recomputed for every pilot touched."""
+        folded = {_norm(k): v for k, v in (buckets or {}).items()}
+
+        def take(target: Pilot, name: str, r) -> None:
+            target.name, target.name_truncated, target.name_clipped = name, False, False
+            # a D5 guess never carries a char_id (it would reach mail links)
+            target.rescued = r.basis
+            target.char_id = int(r.char_id) if r.basis != "context" else 0
+            b = folded.get(_norm(name))
+            if b is not None and b != "unresolved":
+                target.standing = "friendly" if b in FRIENDLY_BUCKETS else "hostile"
+            if r.basis != "context":
+                target.name_conf = max(target.name_conf, 0.99)
+                target.name_confirmed, target.esi_suspect = True, False
+
+        # 1. every rename, against the names as they were before the batch
+        renamed: list[tuple[Pilot, str, object, str]] = []   # + the old key
+        for r in rescues:
+            p = next((q for q in self.pilots if q.number == r.number), None)
+            name = (r.new_name or "").strip()
+            if (p is None or p.name != r.old_name or not name
+                    or any(p is q for q, _n, _r, _k in renamed)):
+                continue
+            renamed.append((p, name, r, p.key))
+        for p, name, r, _k in renamed:
+            take(p, name, r)
+        # 2. folds, only into pilots this batch did not rescue; a pilot whose
+        # spelling did not change never folds (as rename: his own spelling)
+        in_batch = {id(p) for p, _n, _r, _k in renamed}
+        touched: list[Pilot] = []
+        for p, name, r, old_key in renamed:
+            twin = None if p.key == old_key else next(
+                (q for q in self.pilots
+                 if id(q) not in in_batch and q.key == p.key
+                 and (not q.duplicate_read or q.ship.type_id == p.ship.type_id)),
+                None)
+            if twin is None:
+                touched.append(p)
+                continue
+            self.pilots.remove(p)
+            twin.orgs |= p.orgs            # the same person: keep both sightings
+            take(twin, name, r)
+            touched.append(twin)
+        # 3. who still shares a spelling with another pilot
+        for p in touched:
+            p.duplicate_read = any(q is not p and q.key == p.key for q in self.pilots)
+        return len(renamed)
 
     # -- views -----------------------------------------------------------
     def _sort_key(self, p: Pilot):

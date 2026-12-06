@@ -113,9 +113,10 @@ def ship_index_from_catalog(catalog) -> ovs.ShipIndex:
 
 
 def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
-    """:func:`resolve_names` without the character ids or the suspect set:
-    for a name the user typed, which is trusted as typed (D4)."""
-    buckets, canonical, _ids, _suspect = resolve_names(
+    """:func:`resolve_names` without the character ids, the suspect set or
+    the affiliations: for a name the user typed, which is trusted as typed
+    (D4)."""
+    buckets, canonical, _ids, _suspect, _affs = resolve_names(
         names, auth, friendly_ids, own_ids, is_friendly)
     return buckets, canonical
 
@@ -126,17 +127,20 @@ NPC_CORP_IDS = range(1_000_000, 2_000_000)
 
 def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
     """ESI: ``({name: "friendly"|"enemies"|"unresolved"}, {name: canonical},
-    {name: character_id}, suspect)``.
+    {name: character_id}, suspect, {character_id: affiliation})``.
 
     Two public POSTs (``/universe/ids/``, ``/characters/affiliation/``) for the
     whole batch, the same pair the Local-scan analysis uses. A name ESI does
     not know is "unresolved": almost always an OCR misread, which the window
     flags for a manual fix. ``suspect`` (a set of the asked names): a
     one-word name whose match sits in an NPC corp -- most likely the first
-    word of a longer name that happens to be some idle character (D4)."""
+    word of a longer name that happens to be some idle character (D4). The
+    affiliations (ESI's dicts: ``character_id``, ``corporation_id``,
+    ``alliance_id``?) are the ones fetched for the buckets, suspects
+    included: the Intel name rescue reuses them instead of asking ESI again."""
     names = [n for n in dict.fromkeys(names) if 3 <= len(n) <= 37]
     if not names:
-        return {}, {}, {}, set()
+        return {}, {}, {}, set(), {}
     found = auth.resolve_names_to_ids(names) or {}
     by_fold = {k.casefold(): (k, v) for k, v in found.items()}
     affs = auth.get_affiliations(list(found.values())) if found else []
@@ -158,7 +162,125 @@ def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
         # type(...) is int: "x in range" scans the whole range for a non-int
         if " " not in n.strip() and type(corp) is int and corp in NPC_CORP_IDS:
             suspect.add(n)
-    return buckets, canonical, ids, suspect
+    return buckets, canonical, ids, suspect, aff
+
+
+class RescueEsiError(RuntimeError):
+    """A batch the name rescue cannot judge from: failed or incomplete. The
+    message carries the endpoint and HTTP status only, never a name."""
+
+
+def _pos_id(v) -> int | None:
+    return v if type(v) is int and v > 0 else None
+
+
+class EsiRescueAdapter:
+    """``intel_name_rescue.RescueEsi`` over an ``ESIAuth`` (the Intel episode
+    worker's; never the Tk thread).
+
+    ONE request per chunk, never a split-and-retry: ``ESIAuth``'s
+    ``resolve_names_to_ids`` / ``get_affiliations`` halve a failing batch
+    down to single items -- for 500 spelling variants about 1000 requests,
+    which can 420 the whole app. :meth:`exact_ids`, :meth:`search_ids` and
+    :meth:`names` RAISE (:class:`RescueEsiError`) on a failed or incomplete
+    answer: the rescue must never pick from half a candidate list.
+    :meth:`affiliations`, :meth:`tickers` and :meth:`org_ids` return what they
+    got -- an unknown affiliation / ticker / org leaves the rescue unsure."""
+
+    #: /universe/ids/ takes at most 500 names per POST; /universe/names/ and
+    #: /characters/affiliation/ 1000 ids.
+    IDS_CHUNK = 500
+    NAMES_CHUNK = 1000
+
+    def __init__(self, auth):
+        self._auth = auth
+
+    def _post(self, path: str, body: list):
+        return self._auth.esi_post_public_ex(path, body)
+
+    @staticmethod
+    def _name_list(names) -> list[str]:
+        """3-37 characters (no EVE name is outside), deduplicated
+        case-insensitively (ESI matches that way), first spelling kept."""
+        out: dict[str, str] = {}
+        for n in names or ():
+            if isinstance(n, str) and 3 <= len(n) <= 37:
+                out.setdefault(n.casefold(), n)
+        return list(out.values())
+
+    def _universe_ids(self, names, *, strict: bool) -> list[dict]:
+        """``/universe/ids/`` answers, chunk by chunk. ``strict``: a failed
+        chunk raises; otherwise it is skipped."""
+        names = self._name_list(names)
+        out = []
+        for i in range(0, len(names), self.IDS_CHUNK):
+            data, status = self._post("/universe/ids/", names[i:i + self.IDS_CHUNK])
+            if isinstance(data, dict):
+                out.append(data)
+            elif strict:
+                raise RescueEsiError(f"/universe/ids/ failed (HTTP {status})")
+        return out
+
+    @staticmethod
+    def _entries(answers: list[dict], *categories: str) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for data in answers:
+            for cat in categories:
+                for e in data.get(cat) or ():
+                    if isinstance(e, dict) and isinstance(e.get("name"), str) \
+                            and _pos_id(e.get("id")):
+                        out[e["name"]] = e["id"]
+        return out
+
+    def exact_ids(self, names: list[str]) -> dict[str, int]:
+        """Character name (ESI's spelling) -> id, exact, case-insensitive."""
+        return self._entries(self._universe_ids(names, strict=True), "characters")
+
+    def search_ids(self, query: str) -> list:
+        """ESI's RAW hit list (duplicates and odd entries kept): its length
+        is ESI's own count, so the rescue can see the 500-hit cap."""
+        hits = self._auth.search_character_hits(query)
+        if not isinstance(hits, list):
+            raise RescueEsiError("character search: no list")
+        return hits
+
+    def names(self, ids: list[int]) -> dict[int, str]:
+        """Id -> name for EVERY id asked (else :class:`RescueEsiError`)."""
+        want = list(dict.fromkeys(i for i in ids or () if _pos_id(i)))
+        out: dict[int, str] = {}
+        for i in range(0, len(want), self.NAMES_CHUNK):
+            chunk = want[i:i + self.NAMES_CHUNK]
+            data, status = self._post("/universe/names/", chunk)
+            if not isinstance(data, list):
+                raise RescueEsiError(f"/universe/names/ failed (HTTP {status})")
+            got = {e["id"]: e["name"] for e in data
+                   if isinstance(e, dict) and _pos_id(e.get("id"))
+                   and isinstance(e.get("name"), str) and e["name"]}
+            if any(c not in got for c in chunk):
+                raise RescueEsiError("/universe/names/ answer incomplete")
+            out.update((c, got[c]) for c in chunk)
+        return out
+
+    def affiliations(self, ids: list[int]) -> list[dict]:
+        """ESI affiliation dicts; a failed chunk is skipped (unknown)."""
+        want = list(dict.fromkeys(i for i in ids or () if _pos_id(i)))
+        out: list[dict] = []
+        for i in range(0, len(want), self.NAMES_CHUNK):
+            data, _status = self._post("/characters/affiliation/",
+                                       want[i:i + self.NAMES_CHUNK])
+            if isinstance(data, list):
+                out.extend(a for a in data if isinstance(a, dict))
+        return out
+
+    def tickers(self, corp_ids: list[int], alliance_ids: list[int]) -> dict[int, str]:
+        """``ESIAuth.get_org_tickers``: cached, capped, may be partial."""
+        return self._auth.get_org_tickers(list(corp_ids), list(alliance_ids)) or {}
+
+    def org_ids(self, names: list[str]) -> dict[str, int]:
+        """Corporation / alliance name (ESI's spelling) -> id; a failed chunk
+        is skipped (an unknown org name stays neutral)."""
+        return self._entries(self._universe_ids(names, strict=False),
+                             "corporations", "alliances")
 
 
 class OverviewScanMixin(IntelFlowMixin):
@@ -503,7 +625,7 @@ class OverviewScanMixin(IntelFlowMixin):
                 esi_note = "no SSO character, names not checked"
             else:
                 try:
-                    buckets, canonical, _ids, suspect = resolve_names(
+                    buckets, canonical, _ids, suspect, _affs = resolve_names(
                         names, snap["auth"], snap["friendly_ids"],
                         snap["own_ids"], is_friendly)
                 except Exception as exc:
