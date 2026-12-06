@@ -25,7 +25,10 @@ The pipeline, and the decision each step can get silently wrong:
    cells. A name read in pieces is rejoined in both modes (header: every
    piece in the Name column; content: pieces within ``_WORD_GAP`` that do
    not belong to another column, up to a clipped "..." piece), a lone
-   split-off glyph within ``_GLYPH_GAP`` without a space.
+   split-off glyph within ``_GLYPH_GAP`` without a space. Corp / alliance
+   tickers, brackets OCR-garbled ("{WINGS]"), are split off the name they
+   are glued to and kept per row (``ScanRow.orgs``); they are never a name
+   or a hull. Header Corporation / Alliance columns fill it too.
 3. **Ships are fuzzy-matched against the catalogue, never trusted verbatim.**
    Overview text is truncated with "..." when a column is narrow, and the OCR
    makes near-misses. :meth:`ShipIndex.match` accepts an exact name, a unique
@@ -305,12 +308,22 @@ HEADER_WORDS: dict[str, str] = {
     "faction": "faction", "militia": "militia", "size": "size",
 }
 _DISTANCE = re.compile(r"^[<>~]?\s*\d[\d,.\s]*\s*(m|km|au)$", re.IGNORECASE)
-# A corp / alliance ticker ("[GOON]", "<HORDE>"). The closing bracket is
-# optional: OCR loses it at a column edge. Such a cell is never a pilot name.
-_TICKER = re.compile(r"^[\[<(].{1,8}[\]>)]?$")
+# A Velocity cell ("1,234 m/s", "<1 m/s", "0 m/s"), or its unit split off
+# ("m/s"): never a name, a hull or a ticker. Read as free text it once named
+# pilots "0 m s" / "1 m s" in header-less captures.
+_VELOCITY = re.compile(r"^[<>~]?[\d,.\s]*m\s*/\s*s(?:ec)?$", re.IGNORECASE)
+# A corp / alliance ticker ("[GOON]", "<HORDE>"), its brackets as the OCR
+# garbles them ("{GOON]", "(GOON}", "|GOON|"). The closing bracket is
+# optional: OCR loses it at a column edge, and so is the opening one, but a
+# half-bracketed ticker is upper case, as parse_org_tag reads it ("GOON]",
+# "{GOON"): "[Rex" is the name "Rex" behind a stray bracket. A "|" opens one
+# only with a closer: alone it is an overview icon misread before a name
+# ("|Xan Vortan"). Such a cell is never a pilot name.
+_TICKER = re.compile(r"^(?:[\[<({|].{1,8}[\]>)}|]|[\[<({][A-Z0-9.\-]{1,5}"
+                     r"|[A-Z0-9.\-]{1,5}[\]>)}])$")
 # The same with BOTH brackets read: never a hull either, even when its letters
 # spell one ("[RAVEN]"). A lone leading "[" may be OCR junk on a Type cell.
-_CLOSED_TICKER = re.compile(r"^[\[<(].{1,8}[\]>)]$")
+_CLOSED_TICKER = re.compile(r"^[\[<({|].{1,8}[\]>)}|]$")
 _NAME_CHARS = re.compile(r"[^0-9A-Za-z' \-.]")
 # A distance the detector split in two ("924" | "km"). A unit cell is never a
 # name or a free-text cell: six of them once won the header-less name-column
@@ -344,6 +357,155 @@ _CLIP_ZONE = 0.6
 # Never an EVE name character: a piece holding one (a garbled ticker
 # "{WINGS]", a velocity "1,234 m/s") ends a header-less name join.
 _NOT_NAME = re.compile(r"[\[\]{}()<>|/]")
+
+
+@dataclass(frozen=True)
+class OrgTag:
+    """A corporation / alliance the overview showed beside a pilot.
+
+    ``text``: the ticker, upper-cased ("WINGS"), or for ``kind == "name"``
+    the full corporation / alliance name as read. ``kind``: ``"corp"``
+    (closing ``]``), ``"alliance"`` (closing ``>``), ``"any"`` (closing
+    bracket unreadable or garbled), ``"name"`` (a full name from a header
+    Corporation / Alliance column). The bracket kind is only a HINT: one
+    episode's captures can come from overview tabs that show corp tickers
+    and tabs that show alliance tickers, and OCR garbles the brackets that
+    would tell them apart. Only a header Corporation / Alliance column sets
+    the kind with authority (``ScanRow.header_orgs``).
+
+    ``partial``: the closing bracket is MISSING ("{WNG", the column or the
+    OCR may have cut the ticker short), so ``text`` is only a PREFIX of the
+    real ticker: compare it as a prefix, never count it as a contradiction.
+    A garbled closer (``}`` ``)`` ``|``) is still a closer, and a 5-character
+    ticker (EVE's maximum) cannot have been cut, so neither is partial."""
+    text: str
+    kind: str
+    partial: bool = False
+
+
+_ORG_OPENERS = "[{(<|"
+_ORG_CLOSERS = "]})>|"
+_ORG_KIND = {"]": "corp", ">": "alliance"}
+_TICKER_MAX = 5           # EVE's longest ticker
+# A ticker glued to the front or back of a name cell ("[WINGS] Axel Corbo",
+# "Axel Corbo <SNIGG>"). A glued ticker must be upper case (EVE's are), so
+# a type text's "(Blue)" stays put. Half-bracketed forms must also stand
+# apart by a space: a name never holds a bracket, but "Bob]" may be a name
+# with edge junk, while "WINGS]" is a ticker that lost its opener. A fully
+# bracketed span (_LEAD_SPAN / _TRAIL_SPAN) at an end that is no ticker
+# ("[ABC DE]", "(Blue)") ends the peeling at that end: its halves are never
+# tickers of their own.
+_LEAD_SPAN = re.compile(r"\s*([\[{(<|][^\[\]{}()<>|]{1,12}[\]})>|])")
+_TRAIL_SPAN = re.compile(r"([\[{(<|][^\[\]{}()<>|]{1,12}[\]})>|])\s*$")
+_GLUED_CLOSED = re.compile(r"[\[{(<|][A-Z0-9.\- ]{1,9}[\]})>|]")
+_LEAD_HALF = re.compile(r"\s*([\[{(<][A-Z0-9.\-]{1,5}|[A-Z0-9.\-]{1,5}[\]>)}])"
+                        r"(?=\s+\S)")
+_TRAIL_HALF = re.compile(r"(?<=\s)([\[{(<][A-Z0-9.\-]{1,5}|[A-Z0-9.\-]{1,5}[\]>)}])"
+                         r"\s*$")
+# A trailing ticker the column cut off ("Axel Corbo <SN..."): the "..." is
+# the ticker's, so the name before it is whole. Dropped, never a tag. Not
+# after "(": a type text is cut inside its parentheses ("Sun G5 (Y..."), nor
+# after a lone "|": an icon misread before a cut name ("|AXEL...").
+_CUT_TAG = re.compile(r"(?:(?<=\s)|^)([\[{<][A-Z0-9.\-]{1,5}?(?:\.\.\.|…|\.\.))"
+                      r"\s*$")
+# A name beside a HALF-bracketed ticker ("[AXE Corbo": ticker AXE + "Corbo",
+# or the name "AXE Corbo" behind a stray "["), peeled off one cell or split
+# off by the detector, reads below Pilot.uncertain's 0.85, so it stays
+# uncertain and goes to the rescue.
+_HALF_TAG_CONF = 0.84
+
+
+def parse_org_tag(text: str) -> OrgTag | None:
+    """The ticker ``text`` reads as, or None. Openers ``[ { ( < |`` and
+    closers ``] } ) > |`` (OCR garbles them), 1-5 ticker characters (any case
+    when both brackets are read, else upper case and no space), upper-cased.
+    A "|" counts only beside another bracket. A "..." clip is never a
+    ticker, nor is a distance ("<500 m", "<5AU"), a velocity ("(0 m/s)")
+    or a bare number ("<500",
+    a velocity that lost its unit). Linear: no regex backtracking."""
+    t = (text or "").strip()
+    if not t or _DISTANCE.match(t) or _NUMBER_ONLY.match(t):
+        return None
+    opener = t[0] if t[0] in _ORG_OPENERS else ""
+    body = t[1:] if opener else t
+    closer = body[-1] if body and body[-1] in _ORG_CLOSERS else ""
+    body = re.sub(r"\s+", " ", (body[:-1] if closer else body).strip())
+    if not (opener or closer) or not 1 <= len(body) <= _TICKER_MAX \
+            or _VELOCITY.match(body):
+        return None
+    if (not re.fullmatch(r"[A-Za-z0-9.\- ]+", body)
+            or not re.search(r"[A-Za-z0-9]", body) or body.endswith("..")):
+        return None
+    if not (opener and closer) and (
+            (opener or closer) == "|"
+            or not re.fullmatch(r"[A-Z0-9.\-]+", body)):
+        return None
+    return OrgTag(body.upper(), _ORG_KIND.get(closer, "any"),
+                  partial=not closer and len(body) < _TICKER_MAX)
+
+
+def _is_half_tag(text: str) -> bool:
+    """A ticker that misses its opener or its closer ("[AXE", "CORBO]")."""
+    t = text.strip()
+    return (parse_org_tag(t) is not None
+            and not (t[0] in _ORG_OPENERS and t[-1] in _ORG_CLOSERS))
+
+
+def _peel_org_tags(text: str) -> tuple[int, int, list]:
+    """``(start, end, pieces)``: ``text[start:end]`` is what is left of a
+    cell once the tickers glued to its front and back are peeled off;
+    ``pieces`` = ``(start, end, OrgTag | None, half)`` per peeled span, None
+    for a cut-off trailing ticker (dropped), ``half`` for a half-bracketed
+    one. A whole-cell ticker is one piece and an empty rest."""
+    n = len(text)
+    whole = parse_org_tag(text)
+    if whole is not None:
+        return n, n, [(0, n, whole, _is_half_tag(text))]
+    pieces: list = []
+    s, e = 0, n
+
+    def closed(m) -> OrgTag | None:
+        span = m.group(1)
+        return parse_org_tag(span) if _GLUED_CLOSED.fullmatch(span) else None
+
+    while s < e:            # leading tickers
+        m = _LEAD_SPAN.match(text, s, e)
+        half = m is None
+        if half:
+            m = _LEAD_HALF.match(text, s, e)
+        tag = None if m is None else (parse_org_tag(m.group(1)) if half
+                                      else closed(m))
+        if tag is None:
+            break
+        pieces.append((m.start(1), m.end(1), tag, half))
+        s = m.end(1)
+    m = _CUT_TAG.search(text[s:e])
+    if m is not None:
+        pieces.append((s + m.start(1), s + m.end(1), None, False))
+        e = s + m.start(1)
+    while s < e:            # trailing tickers
+        seg = text[s:e]
+        m = _TRAIL_SPAN.search(seg)
+        half = m is None
+        if half:
+            m = _TRAIL_HALF.search(seg)
+        tag = None if m is None else (parse_org_tag(m.group(1)) if half
+                                      else closed(m))
+        if tag is None:
+            break
+        pieces.append((s + m.start(1), s + m.end(1), tag, half))
+        e = s + m.start(1)
+    return s, e, pieces
+
+
+def split_org_tags(text: str) -> tuple[str, tuple[OrgTag, ...]]:
+    """``(rest, tags)``: ``text`` with the tickers glued to its front and
+    back split off (``"[WINGS] Axel Corbo <SNIGG>"`` -> ``"Axel Corbo"``,
+    WINGS and SNIGG). A cut-off trailing ticker is dropped."""
+    s, e, pieces = _peel_org_tags(text)
+    tags = tuple(p[2] for p in sorted(pieces, key=lambda p: p[0])
+                 if p[2] is not None)
+    return text[s:e].strip(), tags
 
 
 @dataclass(frozen=True)
@@ -488,6 +650,56 @@ def split_fused_distances(row: Sequence[Cell]) -> list[Cell]:
     return sorted(out, key=lambda c: c.x0)
 
 
+#: split_glued_tags's anchors: ``id(cell) -> (cell, x0)``. The cell itself
+#: is kept so a lookup checks identity (:func:`_anchor_x`): an id() can be
+#: reused once its cell is gone (merge_split_distances replaces cells).
+Anchors = dict[int, tuple[Cell, float]]
+
+
+def _anchor_x(anchors: Mapping[int, tuple[Cell, float]], cell: Cell,
+              default: float) -> float:
+    hit = anchors.get(id(cell))
+    return hit[1] if hit is not None and hit[0] is cell else default
+
+
+def split_glued_tags(row: Sequence[Cell]) -> tuple[list[Cell], Anchors]:
+    """``(cells, anchors)``: ``row`` with each ticker glued to the front or
+    back of a cell (``"[WINGS] Axel Corbo <SNIGG>"``) split into its own
+    cell, x span apportioned by character count (as split_fused_distances),
+    so header mode files each part and a name never carries a ticker. A
+    trailing ticker the column cut off ("<SN...") is dropped. A rest that
+    lost a HALF-bracketed ticker keeps at most ``_HALF_TAG_CONF``: the split
+    is a guess ("[AXE Corbo"). ``anchors``: each rest cell that lost a
+    LEADING ticker -> the x0 the detector box started at, so header-less
+    mode can align names behind tickers of different widths (_content_parse
+    votes with and without them)."""
+    out: list[Cell] = []
+    anchors: Anchors = {}
+    for c in row:
+        text = c.text.strip()
+        s, e, pieces = _peel_org_tags(text)
+        if not pieces or (len(pieces) == 1 and pieces[0][2] is not None
+                          and (pieces[0][0], pieces[0][1]) == (0, len(text))):
+            out.append(c)
+            continue
+        per = (c.x1 - c.x0) / float(len(text))
+        out.extend(Cell(c.x0 + per * a, c.y0, c.x0 + per * b, c.y1,
+                        text[a:b], c.conf) for a, b, tag, _ in pieces if tag)
+        rest = text[s:e]
+        a = s + len(rest) - len(rest.lstrip())
+        b = e - (len(rest) - len(rest.rstrip()))
+        if b > a:
+            conf = c.conf
+            if any(half for *_, half in pieces):
+                conf = min(conf, _HALF_TAG_CONF)
+            cell = Cell(c.x0 + per * a, c.y0, c.x0 + per * b, c.y1,
+                        text[a:b], conf)
+            out.append(cell)
+            if s > 0:
+                anchors[id(cell)] = (cell, c.x0)
+    return sorted(out, key=lambda c: c.x0), anchors
+
+
 def _piece_sep(prev_piece: str, piece: str, gap: float,
                height: float) -> str | None:
     """Separator between two pieces of one split cell, ``gap`` px apart
@@ -538,8 +750,10 @@ def find_header(rows: Sequence[Sequence[Cell]]) -> int | None:
 def clean_pilot_name(text: str) -> tuple[str, bool]:
     """``(name, truncated)``. Keeps only EVE's character-name alphabet
     (letters, digits, space, apostrophe, hyphen, period). Edge junk such as
-    an overview icon misread as ``|`` is dropped."""
-    body, truncated = strip_ellipsis(text.replace("’", "'"))
+    an overview icon misread as ``|`` is dropped, and so are tickers glued
+    to either end (:func:`split_org_tags`)."""
+    text, _ = split_org_tags(text.replace("’", "'").strip())
+    body, truncated = strip_ellipsis(text)
     body = _NAME_CHARS.sub(" ", body)
     body = re.sub(r"\s+", " ", body).strip(" -.'")
     return body, truncated
@@ -608,6 +822,12 @@ class ScanRow:
     # Possibly cut off with no readable "...": header mode saw the Name cell
     # run up to the next column (_CLIP_ZONE). Content mode never sets it.
     name_clipped: bool = False
+    # Every ticker / org name the row showed, left to right: tickers glued to
+    # the name or in a cell of their own, and header Corporation / Alliance
+    # columns. Never a Tag column. header_orgs = the subset read from a header
+    # Corporation / Alliance column (kind authoritative, SeenTag.from_header).
+    orgs: tuple[OrgTag, ...] = ()
+    header_orgs: tuple[OrgTag, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -643,7 +863,7 @@ def _join_name_pieces(first: Cell, row: Sequence[Cell], type_cell: Cell,
         text = c.text.strip()
         gap = c.x0 - last.x1
         if (c is type_cell or _DISTANCE.match(text) or _TICKER.match(text)
-                or id(c) in units or id(c) in columns
+                or _VELOCITY.match(text) or id(c) in units or id(c) in columns
                 or _NOT_NAME.search(text) or gap > limit
                 or (len(strip_ellipsis(text)[0]) > 1
                     and not re.search(r"[A-Za-z]", text))):
@@ -661,8 +881,51 @@ def _join_name_pieces(first: Cell, row: Sequence[Cell], type_cell: Cell,
     return joined
 
 
-def _content_parse(rows, ships: ShipIndex):
-    """No header: classify each cell by what it says (see module docstring)."""
+def _dedup(tags: Iterable[OrgTag]) -> tuple[OrgTag, ...]:
+    return tuple(dict.fromkeys(tags))
+
+
+def _half_tag_beside(row: Sequence[Cell], name: Cell) -> bool:
+    """A half-bracketed ticker cell ("[AXE", "CORBO]") within ``_WORD_GAP``
+    of the (joined) ``name`` cell, either side: the detector split a read
+    such as "[AXE Corbo" at the space, so the ticker / name boundary is a
+    guess, as when split_glued_tags peels it (``_HALF_TAG_CONF``)."""
+    lim = _WORD_GAP * _median([c.y1 - c.y0 for c in row])
+    for c in row:
+        if c is name or not _is_half_tag(c.text):
+            continue
+        if c.x0 < name.x0 and name.x0 - c.x1 <= lim:
+            return True
+        if c.x0 > name.x0 and c.x0 - name.x1 <= lim:
+            return True
+    return False
+
+
+def _content_parse(rows, ships: ShipIndex, anchors: Anchors | None = None):
+    """No header: classify each cell by what it says (see module docstring).
+    ``anchors``: split_glued_tags's (a name cell -> the x0 its detector box
+    started at, before a leading ticker was peeled off)."""
+    anchors = anchors or {}
+    # A label "[TICK] Name" starts its NAME at a different x on every row
+    # (tickers differ in width). Anchored, a name sits at its label's start:
+    # split_glued_tags's anchor, or the x0 of a ticker within a word gap on
+    # its left (the detector split the label at the space).
+    adj: dict[int, tuple[Cell, float]] = {}
+    for row in rows:
+        h = _median([c.y1 - c.y0 for c in row])
+        for p, c in zip(row, row[1:]):
+            if (parse_org_tag(p.text) is not None
+                    and c.x0 - p.x1 <= _WORD_GAP * h):
+                start = _anchor_x(adj, p, _anchor_x(anchors, p, p.x0))
+                adj[id(c)] = (c, start)
+
+    def anchored(c: Cell) -> float:
+        return _anchor_x(adj, c, _anchor_x(anchors, c, c.x0))
+
+    def raw(c: Cell) -> float:
+        return c.x0
+
+    left = raw
     staged = []          # (ship, type cell, distance, [free cells], row)
     ignored = []
     free_all: list[tuple[Cell, int]] = []      # (free cell, staged index)
@@ -671,11 +934,12 @@ def _content_parse(rows, ships: ShipIndex):
         hulls = []           # every cell that reads as a hull
         units = _unit_ids(row)
         for c in row:
-            # A distance or a ticker is never the Type, even when it reads
-            # as one: pilot "Pilot Gamma" in a Raven with ticker [RAVEN].
+            # A distance, a velocity or a ticker is never the Type, even when
+            # it reads as one: pilot "Pilot Gamma" in a Raven with [RAVEN].
             text = c.text.strip()
             if _DISTANCE.match(text) or _CLOSED_TICKER.match(text) \
-                    or id(c) in units:
+                    or _VELOCITY.match(text) \
+                    or parse_org_tag(text) is not None or id(c) in units:
                 continue
             hit = ships.match(c.text)
             if hit is None:
@@ -719,27 +983,43 @@ def _content_parse(rows, ships: ShipIndex):
         free = [c for c in row if c is not best[1]
                 and not _DISTANCE.match(c.text.strip())
                 and not _TICKER.match(c.text.strip())
+                and not _VELOCITY.match(c.text.strip())
                 and id(c) not in units
                 and re.search(r"[A-Za-z]", c.text)]
         free_all.extend((c, len(staged)) for c in free)
         staged.append((best[0], best[1], distance, free, row))
     # The name column = leftmost cluster of free-text left edges that at least
     # half as many rows populate as the most populated cluster.
+    #
+    # Voted twice: on the raw left edges and on the anchored ones (above),
+    # keeping whichever finds a name on more rows (raw on a tie). Neither
+    # alone is safe: anchored, a ticker COLUMN that a few rows' names are
+    # fused with (or that only some rows populate) drags those names to the
+    # ticker's x and can win the leftmost vote; raw, label names behind
+    # tickers of different widths scatter into several clusters.
     name_x = None
     columns: set[int] = set()   # id() of free cells in ANOTHER text column
     if free_all:
         height = _median([c.y1 - c.y0 for c, _ in free_all])
         tol = max(4.0, 0.8 * height)
-        ordered = sorted(free_all, key=lambda ci: ci[0].x0)
-        clusters: list[list[tuple[Cell, int]]] = [[ordered[0]]]
-        for ci in ordered[1:]:
-            if ci[0].x0 - clusters[-1][-1][0].x0 <= tol:
-                clusters[-1].append(ci)
-            else:
-                clusters.append([ci])
-        top = max(len(c) for c in clusters)
-        chosen = next(c for c in clusters if len(c) * 2 >= top)
-        name_x = (chosen[0][0].x0 - tol, chosen[-1][0].x0 + tol)
+
+        def vote(pos):
+            ordered = sorted(free_all, key=lambda ci: pos(ci[0]))
+            clusters: list[list[tuple[Cell, int]]] = [[ordered[0]]]
+            for ci in ordered[1:]:
+                if pos(ci[0]) - pos(clusters[-1][-1][0]) <= tol:
+                    clusters[-1].append(ci)
+                else:
+                    clusters.append([ci])
+            top = max(len(c) for c in clusters)
+            chosen = next(c for c in clusters if len(c) * 2 >= top)
+            span = (pos(chosen[0][0]) - tol, pos(chosen[-1][0]) + tol)
+            found = sum(any(span[0] <= pos(c) <= span[1] for c in st[3])
+                        for st in staged)
+            return found, clusters, chosen, span, pos
+
+        _, clusters, chosen, name_x, left = max(
+            (vote(raw), vote(anchored)), key=lambda v: v[0])
         # Another column (Corporation, Alliance) = a cluster at least half
         # the rows populate, or at least two rows do and one of its cells
         # sits more than a word gap clear of its left neighbour (a sparse
@@ -773,15 +1053,30 @@ def _content_parse(rows, ships: ShipIndex):
         raw_type = type_cell.text
         cell = None
         if name_x is not None:
-            cell = next((c for c in free if name_x[0] <= c.x0 <= name_x[1]), None)
+            cell = next((c for c in free if name_x[0] <= left(c) <= name_x[1]),
+                        None)
         if cell is not None:
             cell = _join_name_pieces(cell, row, type_cell, columns, max_gap)
         if cell is not None and is_npc_row(cell.text, raw_type, ships):
             ignored.append(raw_type)
             continue
         name, trunc, conf = _row_name(cell)
-        out.append(ScanRow(name, trunc, conf, ship, distance, raw_type))
+        if name and _half_tag_beside(row, cell):
+            conf = min(conf, _HALF_TAG_CONF)
+        # Every ticker in the row is the pilot's (one row = one entity). A
+        # full corp / alliance NAME cannot be told from other free text here,
+        # and a Tag column holds no brackets: neither is an org.
+        orgs = _dedup(t for t in (parse_org_tag(c.text) for c in row
+                                  if c is not type_cell) if t is not None)
+        out.append(ScanRow(name, trunc, conf, ship, distance, raw_type,
+                           orgs=orgs))
     return out, ignored
+
+
+#: Header columns whose tickers are the pilot's, and the columns whose kind
+#: is authoritative. A Tag column (fleet / target tags) is never an org.
+_ORG_ROLES = frozenset({"name", "type", "corporation", "alliance"})
+_ORG_COLUMN_KIND = {"corporation": "corp", "alliance": "alliance"}
 
 
 def _header_parse(rows, header_idx, ships: ShipIndex):
@@ -796,20 +1091,51 @@ def _header_parse(rows, header_idx, ships: ShipIndex):
     name_end = (None if name_x is None
                 else next((x for x, _ in cols if x > name_x), None))
 
-    def column_of(cell: Cell) -> str | None:
-        role = None
-        for start, (_, r) in zip(starts, cols):
+    def column_of(cell: Cell) -> int | None:
+        index = None
+        for i, start in enumerate(starts):
             if cell.cx >= start:
-                role = r
-        return role
+                index = i
+        return index
+
+    # Each column's end: the next header cell's text start (None = last).
+    col_end = {r: (cols[i + 1][0] if i + 1 < len(cols) else None)
+               for i, (_, r) in enumerate(cols) if r}
+
+    def at_edge(role: str, cell: Cell) -> bool:
+        """``cell`` ends within _CLIP_ZONE of its column's end: the column
+        may have cut it with no "..." left to show it."""
+        end = col_end.get(role)
+        return end is not None and end - cell.x1 <= _CLIP_ZONE * header_h
 
     out, ignored = [], []
     for row in rows[header_idx + 1:]:
         by_role: dict[str, Cell] = {}
         last: dict[str, Cell] = {}     # each column's latest piece
+        tags: list[OrgTag] = []        # tickers, left to right
+        header_tags: list[OrgTag] = []
+        # The Name column held a half-bracketed ticker ("[AXE" | "Corbo"):
+        # where the ticker ends and the name starts is a guess.
+        half_in_name = False
         height = _median([c.y1 - c.y0 for c in row])
         for c in row:
-            role = column_of(c)
+            index = column_of(c)
+            role = None if index is None else cols[index][1]
+            text = c.text.strip()
+            tag = parse_org_tag(text) if role in _ORG_ROLES else None
+            if tag is not None:
+                half_in_name = half_in_name or (role == "name"
+                                                and _is_half_tag(text))
+                if tag.partial and at_edge(role, c):
+                    continue   # unclosed at the column edge: maybe cut short
+                if role in _ORG_COLUMN_KIND:
+                    tag = OrgTag(tag.text, _ORG_COLUMN_KIND[role], tag.partial)
+                    header_tags.append(tag)
+                # Under Type a ticker is still the pilot's, never the hull.
+                tags.append(tag)
+                continue
+            if role == "type" and _CLOSED_TICKER.match(text):
+                continue
             if role and role not in by_role:
                 by_role[role] = c
             elif role:   # two cells in one column = one cell the detector split
@@ -836,20 +1162,38 @@ def _header_parse(rows, header_idx, ships: ShipIndex):
             ignored.append(type_cell.text)
             continue
         name, trunc, conf = _row_name(name_cell)
+        if name and half_in_name:
+            conf = min(conf, _HALF_TAG_CONF)
         clipped = (bool(name) and not trunc and name_end is not None
                    and name_end - name_cell.x1 <= _CLIP_ZONE * header_h)
         dist = by_role.get("distance")
+        # A Corporation / Alliance cell that is no ticker is the org's full
+        # name. A cut one ("Wandering Fo...", or one running up to the next
+        # column with its "..." lost) could never resolve exactly.
+        for role in _ORG_COLUMN_KIND:
+            cell = by_role.get(role)
+            body, cut = strip_ellipsis(cell.text) if cell else ("", True)
+            body = re.sub(r"\s+", " ", body).strip()
+            if (not cut and not at_edge(role, cell)
+                    and re.search(r"[A-Za-z0-9]", body)):
+                header_tags.append(OrgTag(body, "name"))
+                tags.append(header_tags[-1])
         out.append(ScanRow(name, trunc, conf, ship, dist.text if dist else "",
-                           type_cell.text, clipped))
+                           type_cell.text, clipped, orgs=_dedup(tags),
+                           header_orgs=_dedup(header_tags)))
     return out, ignored, tuple(r for _, r in cols if r)
 
 
 def parse_overview(lines: Iterable, ships: ShipIndex) -> ParsedScan:
     """OCR lines of one capture -> :class:`ParsedScan`."""
     cells = as_cells(lines)
-    # Undo the detector's splits and fusions before any cell is classified.
-    rows = [merge_split_distances(split_fused_distances(r))
-            for r in group_rows(cells)]
+    # Undo the detector's splits and fusions before any cell is classified,
+    # and split glued tickers off their names.
+    rows, anchors = [], {}
+    for r in group_rows(cells):
+        split, anchored = split_glued_tags(split_fused_distances(r))
+        anchors.update(anchored)
+        rows.append(merge_split_distances(split))
     if not rows:
         return ParsedScan((), (), "empty")
     h = find_header(rows)
@@ -859,7 +1203,7 @@ def parse_overview(lines: Iterable, ships: ShipIndex) -> ParsedScan:
             parsed, ignored, columns = _header_parse(rows, h, ships)
             return ParsedScan(tuple(parsed), tuple(ignored), "header", columns)
         rows = rows[h + 1:]   # a header without Type: fall back, minus the header
-    parsed, ignored = _content_parse(rows, ships)
+    parsed, ignored = _content_parse(rows, ships, anchors)
     return ParsedScan(tuple(parsed), tuple(ignored), "content")
 
 
@@ -868,6 +1212,18 @@ def parse_overview(lines: Iterable, ships: ShipIndex) -> ParsedScan:
 # ---------------------------------------------------------------------------
 
 FRIENDLY_BUCKETS = frozenset({"ours", "allies", "friendly"})
+
+
+@dataclass(frozen=True)
+class SeenTag:
+    """One org tag of one capture: ``capture`` = ScanSession.scans when it
+    was added (parse_overview does not know it). The same ticker read in two
+    captures is two entries: they may come from a corp-ticker tab and an
+    alliance-ticker tab. ``from_header``: read from a header Corporation /
+    Alliance column, so ``tag.kind`` is authoritative, not a bracket hint."""
+    capture: int
+    tag: OrgTag
+    from_header: bool = False
 
 
 @dataclass
@@ -892,6 +1248,9 @@ class Pilot:
     # kept as separate pilots, told apart only by hull (find), and uncertain
     # until a rename gives this one a spelling no other pilot shares.
     duplicate_read: bool = False
+    # Every org tag seen on this pilot's rows, per capture (ScanSession.add,
+    # _merge, and a rename fold union them).
+    orgs: set[SeenTag] = field(default_factory=set)
 
     @property
     def key(self) -> str:
@@ -1082,7 +1441,7 @@ class ScanSession:
                 p = Pilot(0, row.name, row.name_truncated, row.name_conf,
                           row.ship, row.distance, self.scans, self.scans,
                           name_clipped=row.name_clipped,
-                          duplicate_read=duplicate)
+                          duplicate_read=duplicate, orgs=self._seen(row))
                 new.append(p)
                 placed[id(p)] = row.ship.type_id
                 continue
@@ -1101,7 +1460,13 @@ class ScanSession:
         return {"new": len(new), "updated": len(updated),
                 "unnamed": len(self.unnamed), "ignored": len(self.ignored)}
 
+    def _seen(self, row: ScanRow) -> set[SeenTag]:
+        """``row``'s org tags, stamped with the current capture."""
+        return {SeenTag(self.scans, t, t in row.header_orgs)
+                for t in (*row.orgs, *row.header_orgs)}
+
     def _merge(self, p: Pilot, row: ScanRow) -> None:
+        p.orgs |= self._seen(row)
         # A full spelling beats a clipped one (possibly whole), which beats a
         # truncated one; otherwise the more confident reading wins. One
         # exception: a truncated read LONGER than a clipped one it extends
@@ -1205,6 +1570,7 @@ class ScanSession:
             None)
         if twin is not None:
             self.pilots.remove(p)
+            twin.orgs |= p.orgs        # the same person: keep both sightings
             twin.name, twin.name_truncated, twin.name_conf = name, False, 1.0
             twin.name_clipped, twin.name_confirmed = False, True
             return twin
