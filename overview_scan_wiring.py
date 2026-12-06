@@ -509,7 +509,8 @@ class OverviewScanMixin(IntelFlowMixin):
         self._ovscan_busy = False
         s = self._ovscan_session
         stats = s.add(parsed)
-        if buckets:
+        if buckets:   # clips ESI resolved are whole; the rest get "..."
+            s.resolve_clipped(canonical, checked=buckets)
             s.apply_standings(buckets, canonical)
         win = self._ovscan_get_window()
         win.render(s)

@@ -108,6 +108,6 @@ tools/probe_*
 diag_python.bat
 # Intel capture episodes (intel_episodes.py): the owner's REAL hostile lists.
 intel_episodes.json*
+chat_monitor_state_cmd.json
 # overview_scan.save_captures debug save: local-only pilot screenshots.
 ocr_debug/
-chat_monitor_state_cmd.json

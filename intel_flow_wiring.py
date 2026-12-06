@@ -478,25 +478,34 @@ class IntelFlowMixin:
             if snap.get("save_captures"):   # keep the capture that broke the read
                 _debug_save(ep_id, captures, reads)
             return
-        ids = {}
-        names = [p.name for p in session.pilots if p.name and not p.name_truncated]
-        if snap["want_esi"] and names:
-            if snap["auth"] is None:
-                notes.append("no SSO character: names not checked")
-            else:
-                try:
-                    buckets, canonical, ids = resolve_names(
-                        names, snap["auth"], snap["friendly_ids"], snap["own_ids"],
-                        is_friendly)
-                    session.apply_standings(buckets, canonical)
-                    ids = {canonical.get(n, n): cid for n, cid in ids.items()}
-                except Exception as exc:
-                    log.warning("[intel] ESI check failed: %s", _where(exc))
-                    notes.append("ESI check failed")
-        pilots = episode_pilots(session, ids)
-        unnamed = [r.ship.name for r in session.unnamed]
-        self._post_ui(self._intelflow_finished, ep_id, pilots, unnamed,
-                      ", ".join(notes), time.monotonic() - t0)
+        try:      # one bad pilot must never leave the episode "reading..."
+            ids = {}
+            # Geometry-clipped names go too (D3): ESI decides complete or cut.
+            names = [p.name for p in session.pilots
+                     if p.name and not p.name_truncated]
+            if snap["want_esi"] and names:
+                if snap["auth"] is None:
+                    notes.append("no SSO character: names not checked")
+                else:
+                    try:
+                        buckets, canonical, ids = resolve_names(
+                            names, snap["auth"], snap["friendly_ids"],
+                            snap["own_ids"], is_friendly)
+                        session.resolve_clipped(set(canonical))   # = resolved
+                        session.apply_standings(buckets, canonical)
+                        ids = {canonical.get(n, n): cid for n, cid in ids.items()}
+                    except Exception as exc:
+                        log.warning("[intel] ESI check failed: %s", _where(exc))
+                        notes.append("ESI check failed")
+            pilots = episode_pilots(session, ids)
+            unnamed = [r.ship.name for r in session.unnamed]
+        except Exception as exc:
+            log.warning("[intel] episode build failed: %s", _where(exc))
+            self._post_ui(self._intelflow_finished, ep_id, None, [],
+                          "reading failed", 0.0)
+        else:
+            self._post_ui(self._intelflow_finished, ep_id, pilots, unnamed,
+                          ", ".join(notes), time.monotonic() - t0)
         if snap.get("save_captures"):   # opt-in, after the result: never delays it
             _debug_save(ep_id, captures, reads)
 

@@ -337,6 +337,10 @@ _WORD_GAP = 1.2
 # "1"), and a one-row capture, which has no other row to show a column,
 # joins nothing farther than this.
 _GLYPH_GAP = 0.6
+# Header mode: a Name cell whose right edge comes within this many header
+# heights of the next column's header text may be cut off with its "..."
+# lost (ScanRow.name_clipped). Its ESI check decides (ScanSession.resolve_clipped).
+_CLIP_ZONE = 0.6
 # Never an EVE name character: a piece holding one (a garbled ticker
 # "{WINGS]", a velocity "1,234 m/s") ends a header-less name join.
 _NOT_NAME = re.compile(r"[\[\]{}()<>|/]")
@@ -493,7 +497,10 @@ def _piece_sep(prev_piece: str, piece: str, gap: float,
     A lone glyph farther off is no split-off letter: ``None``, which ends a
     header-less join and becomes a space in header mode. Anything longer is
     a word, joined with a space. Box geometry cannot tell a letter split
-    from a word split (see _WORD_GAP).
+    from a word split (see _WORD_GAP). A piece's trailing ellipsis does not
+    count as glyphs: a split-off last letter carrying the clip ("0...") is a
+    lone glyph too, and past the split gap it stays a word (a space), since
+    the "..." already ends the name.
 
     Known limitation: a lone glyph at a word boundary whose space also split
     glues the two words, "Mira" | "C" | "orvane" -> "MiraCorvane". The name
@@ -501,8 +508,11 @@ def _piece_sep(prev_piece: str, piece: str, gap: float,
     glyph at any position. A lone glyph whose spaces BOTH split loses two
     spaces, "Joe" | "A" | "Smith" -> "JoeASmith"; the rescue's single-edit
     variants cannot restore that, accepted as rare."""
-    if len(prev_piece.strip()) == 1 or len(piece.strip()) == 1:
-        return "" if gap <= _GLYPH_GAP * height else None
+    body, clipped = strip_ellipsis(piece)
+    if len(prev_piece.strip()) == 1 or len(body.strip()) == 1:
+        if gap <= _GLYPH_GAP * height:
+            return ""
+        return " " if clipped else None
     return " "
 
 
@@ -565,7 +575,8 @@ def is_npc_row(name_text: str, type_text: str, ships: ShipIndex) -> bool:
         return True
     hit = ships.match(type_text)
     hull = _norm(hit.name) if hit is not None else ""
-    return not (hull and len(name_key) > len(hull) and name_key.startswith(hull))
+    return not (hull and len(name_key) > len(hull)
+                and name_key.startswith(hull))
 
 
 @dataclass(frozen=True)
@@ -576,6 +587,9 @@ class ScanRow:
     ship: Ship
     distance: str
     raw_type: str
+    # Possibly cut off with no readable "...": header mode saw the Name cell
+    # run up to the next column (_CLIP_ZONE). Content mode never sets it.
+    name_clipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -756,8 +770,14 @@ def _content_parse(rows, ships: ShipIndex):
 def _header_parse(rows, header_idx, ships: ShipIndex):
     header = rows[header_idx]
     cols = [(c.x0, header_role(c.text)) for c in header]
-    pad = 0.5 * _median([c.y1 - c.y0 for c in header])
+    header_h = _median([c.y1 - c.y0 for c in header])
+    pad = 0.5 * header_h
     starts = [x - pad for x, _ in cols]
+    # Where the Name column ends: the next header cell's text start (None
+    # when Name is the last column, or absent). The header row is in x order.
+    name_x = next((x for x, r in cols if r == "name"), None)
+    name_end = (None if name_x is None
+                else next((x for x, _ in cols if x > name_x), None))
 
     def column_of(cell: Cell) -> str | None:
         role = None
@@ -799,9 +819,12 @@ def _header_parse(rows, header_idx, ships: ShipIndex):
             ignored.append(type_cell.text)
             continue
         name, trunc = clean_pilot_name(name_cell.text) if name_cell else ("", False)
+        clipped = (bool(name) and not trunc and name_end is not None
+                   and name_end - name_cell.x1 <= _CLIP_ZONE * header_h)
         dist = by_role.get("distance")
         out.append(ScanRow(name, trunc, name_cell.conf if name_cell else 0.0,
-                           ship, dist.text if dist else "", type_cell.text))
+                           ship, dist.text if dist else "", type_cell.text,
+                           clipped))
     return out, ignored, tuple(r for _, r in cols if r)
 
 
@@ -843,6 +866,12 @@ class Pilot:
     last_scan: int = 0
     previous_ships: list[str] = field(default_factory=list)
     standing: str = ""      # "" unknown, "hostile", "friendly", "unresolved"
+    # ScanRow.name_clipped, until resolve_clipped settles it: a name ESI
+    # resolves is complete, any other becomes name_truncated.
+    name_clipped: bool = False
+    # The spelling is known whole (ESI resolved it, or the user typed it):
+    # a later cut read of the same text never re-cuts it (_merge).
+    name_confirmed: bool = False
 
     @property
     def key(self) -> str:
@@ -854,9 +883,10 @@ class Pilot:
 
     @property
     def uncertain(self) -> bool:
-        """Name the OCR was unsure of, or that ESI could not resolve."""
-        return (self.name_truncated or self.name_conf < 0.85
-                or self.standing == "unresolved")
+        """Name the OCR was unsure of, that may be cut off, or that ESI
+        could not resolve."""
+        return (self.name_truncated or self.name_clipped
+                or self.name_conf < 0.85 or self.standing == "unresolved")
 
 
 def edit_distance(a: str, b: str, limit: int = 3) -> int:
@@ -872,6 +902,11 @@ def edit_distance(a: str, b: str, limit: int = 3) -> int:
             return limit + 1
         prev = cur
     return prev[-1]
+
+
+#: Shortest name key a geometry-clipped read prefix-matches with (a "..."
+#: truncation needs 4): the clip is only inferred.
+_MIN_CLIP_KEY = 6
 
 
 def _fuzzy_budget(key: str) -> int:
@@ -904,18 +939,28 @@ class ScanSession:
         self._last_number = 0
 
     # -- matching --------------------------------------------------------
-    def find(self, name: str, truncated: bool, ship: Ship) -> Pilot | None:
+    def find(self, name: str, truncated: bool, ship: Ship,
+             clipped: bool = False) -> Pilot | None:
         key = _norm(name)
         if not key:
             return None
         for p in self.pilots:
             if p.key == key:
                 return p
-        # Truncation, either direction: a cut-off name is the prefix of a full one.
+        # Truncation, either direction: a cut-off name is the prefix of a full
+        # one. A geometry clip (no "...") is only inferred, so it must keep
+        # more of the name AND sit in the same hull ("Mira Ke" in a Sabre is
+        # not "Mira Kell" in a Muninn).
         for p in self.pilots:
-            if truncated and len(key) >= 4 and p.key.startswith(key):
+            same_hull = p.ship.type_id == ship.type_id
+            if p.key.startswith(key) and (
+                    (truncated and len(key) >= 4)
+                    or (clipped and same_hull and len(key) >= _MIN_CLIP_KEY)):
                 return p
-            if p.name_truncated and len(p.key) >= 4 and key.startswith(p.key):
+            if key.startswith(p.key) and (
+                    (p.name_truncated and len(p.key) >= 4)
+                    or (p.name_clipped and same_hull
+                        and len(p.key) >= _MIN_CLIP_KEY)):
                 return p
         budget = _fuzzy_budget(key)
         if budget:
@@ -943,7 +988,8 @@ class ScanSession:
         for row in parsed.rows:
             if not row.name:
                 continue
-            p = self.find(row.name, row.name_truncated, row.ship)
+            p = self.find(row.name, row.name_truncated, row.ship,
+                          row.name_clipped)
             if p is not None:
                 updated.add(id(p))
             else:
@@ -952,7 +998,8 @@ class ScanSession:
                 p = next((q for q in new if q.key == _norm(row.name)), None)
             if p is None:
                 new.append(Pilot(0, row.name, row.name_truncated, row.name_conf,
-                                 row.ship, row.distance, self.scans, self.scans))
+                                 row.ship, row.distance, self.scans, self.scans,
+                                 name_clipped=row.name_clipped))
                 continue
             self._merge(p, row)
         # Monotonic: never below a number already handed out, even if that
@@ -967,20 +1014,62 @@ class ScanSession:
                 "unnamed": len(self.unnamed), "ignored": len(self.ignored)}
 
     def _merge(self, p: Pilot, row: ScanRow) -> None:
-        # A full spelling beats a truncated one; otherwise the more confident
-        # reading wins.
-        better = ((p.name_truncated and not row.name_truncated)
-                  or (p.name_truncated == row.name_truncated
-                      and row.name_conf > p.name_conf))
-        if better:
-            p.name, p.name_truncated, p.name_conf = (
-                row.name, row.name_truncated, row.name_conf)
+        # A full spelling beats a clipped one (possibly whole), which beats a
+        # truncated one; otherwise the more confident reading wins. One
+        # exception: a truncated read LONGER than a clipped one it extends
+        # wins (its "..." ends at a glyph, so all of it is a proven prefix).
+        # Two clipped reads go by confidence: a fused cell ("Axel Corbo
+        # WINGS") or a partial glyph also runs into the next column.
+        def cut(truncated: bool, clipped: bool) -> int:
+            return 2 if truncated else (1 if clipped else 0)
+        p_cut = cut(p.name_truncated, p.name_clipped)
+        row_cut = cut(row.name_truncated, row.name_clipped)
+        row_key = _norm(row.name)
+        same_text = row_key == p.key
+        if p_cut + row_cut == 3 and not same_text and (
+                row_key.startswith(p.key) or p.key.startswith(row_key)):
+            better = len(row_key) > len(p.key)
+        else:
+            better = (row_cut < p_cut
+                      or (row_cut == p_cut and row.name_conf > p.name_conf))
+        # The same text read twice: one "..." proves it cut; a header-less
+        # read carries no geometry, so its missing clip is no evidence the
+        # name is whole. A name ESI or the user confirmed is never re-cut,
+        # and an OCR read of the same text never replaces its spelling.
+        confirmed_same = same_text and p.name_confirmed
+        truncated = p.name_truncated or row.name_truncated
+        clipped = not truncated and (p.name_clipped or row.name_clipped)
+        if better and not confirmed_same:
+            p.name_confirmed = False      # a new spelling is unconfirmed
+            p.name, p.name_truncated, p.name_conf, p.name_clipped = (
+                row.name, row.name_truncated, row.name_conf, row.name_clipped)
+        if same_text and not confirmed_same:
+            p.name_truncated, p.name_clipped = truncated, clipped
         if row.ship.type_id != p.ship.type_id:
             p.previous_ships.append(p.ship.name)
             p.ship = row.ship
         if row.distance:
             p.distance = row.distance
         p.last_scan = self.scans
+
+    def resolve_clipped(self, resolved: Iterable[str],
+                        checked: Iterable[str] | None = None) -> None:
+        """Settle every geometry-clipped pilot after its ESI check:
+        ``resolved`` = the names ESI knows (any spelling). A clipped name ESI
+        resolves is complete; any other is taken as cut off
+        (``name_truncated``: shown with "...", prefix-merges from 4 chars).
+        ``checked``: the names this ESI call was asked about; a clipped pilot
+        outside it (seen in an earlier, unchecked capture) is left as it is.
+        ``None`` = every pilot was checked."""
+        known = {_norm(n) for n in resolved}
+        asked = None if checked is None else {_norm(n) for n in checked}
+        for p in self.pilots:
+            if p.name_clipped and (asked is None or p.key in asked):
+                p.name_clipped = False
+                if p.key in known:
+                    p.name_confirmed = True
+                else:
+                    p.name_truncated = True
 
     def apply_standings(self, buckets: Mapping[str, str],
                         canonical: Mapping[str, str] | None = None) -> None:
@@ -999,6 +1088,7 @@ class ScanSession:
                           else "unresolved" if b == "unresolved" else "hostile")
             if p.key in spelled and b != "unresolved":
                 p.name, p.name_truncated = spelled[p.key], False
+                p.name_clipped, p.name_confirmed = False, True
                 p.name_conf = max(p.name_conf, 0.99)
 
     def remove(self, numbers: Iterable[int]) -> None:
@@ -1019,8 +1109,10 @@ class ScanSession:
         if twin is not None:
             self.pilots.remove(p)
             twin.name, twin.name_truncated, twin.name_conf = name, False, 1.0
+            twin.name_clipped, twin.name_confirmed = False, True
             return twin
         p.name, p.name_truncated, p.name_conf = name, False, 1.0
+        p.name_clipped, p.name_confirmed = False, True
         p.standing = ""
         return p
 
