@@ -6,6 +6,7 @@ Handles login flow, token storage, and refresh for ESI API access.
 import base64
 import hashlib
 import json
+import math
 import os
 import secrets
 import sys
@@ -18,13 +19,232 @@ from datetime import datetime, timezone, timedelta
 
 import requests
 
+import app_io
 from app_path import app_dir
 from app_io import atomic_write_json
-from app_log import get_logger
+from app_log import exc_where, get_logger
 from esi_constants import ESI_BASE, ESI_HEADERS as HEADERS
 from rate_limiter import rate_limit
 
 log = get_logger(__name__)
+
+
+# ── Org ticker cache (intel name rescue) ─────────────────────────────────────
+# Corp/alliance tickers change rarely; one shared on-disk cache serves every
+# ESIAuth instance. Shape: {"corporation": {"<id>": ["TICK", ts]},
+# "alliance": {...}} with ts in epoch seconds (``_now()``).
+ORG_TICKERS_CACHE_NAME = "org_tickers_cache.json"
+ORG_TICKERS_TTL_S = 7 * 24 * 3600.0         # fresh: served, never re-fetched
+ORG_TICKERS_MAX_STALE_S = 30 * 24 * 3600.0  # expired: served while a re-fetch fails; pruned past this
+ORG_TICKERS_FETCH_CAP = 60          # ids fetched per get_org_tickers call
+ORG_TICKERS_RETRY_FAILED_AFTER_S = 600.0   # an id's own failure (404, OK without ticker) sits out
+ORG_TICKERS_RETRY_TRANSIENT_AFTER_S = 60.0  # an outage-flavoured failure sits out
+# A failure record is kept (its id queues behind never-failed ids once its
+# sit-out has passed) until a success -- never dropped for age, so a released
+# dead id does not jump back to the front of the queue at any call cadence
+# while fewer than _MAX ids are failing. At most _MAX records, the least
+# recently failed dropped.
+ORG_TICKERS_FAILURE_MEMORY_MAX = 2000
+ORG_TICKERS_MAX_CONSECUTIVE_FAILURES = 3   # outage-flavoured failures that end a pass
+ORG_TICKERS_FUTURE_SKEW_S = 300.0          # a cached stamp later than now + this is bad
+# 420/429 (and error-floor) hold: Retry-After (a 420 / the floor without one:
+# X-ESI-Error-Limit-Reset + 1 s), else the default; bounded like MailQueue's waits.
+ORG_TICKERS_HOLD_DEFAULT_S = 60.0
+ORG_TICKERS_HOLD_MIN_S = 1.0
+ORG_TICKERS_HOLD_MAX_S = 120.0
+ORG_TICKERS_MIN_ERROR_REMAIN = 10   # X-ESI-Error-Limit-Remain at or below this ends a pass
+_ORG_TICKERS_STOP_STATUSES = frozenset((420, 429))   # ESI error-limited / rate-limited
+# Fetch order: alliances first -- few ids, each covering many pilots, and the
+# rescue's tab-kind inference needs them.
+_ORG_KINDS = (("alliance", "/alliances/{}/"), ("corporation", "/corporations/{}/"))
+_org_tickers_lock = threading.Lock()
+# {(kind, id): (_mono() of the failure, sit-out seconds)} -- in-session memory
+# only, never written to disk; read and written under _org_tickers_lock.
+_org_tickers_failed_at: dict[tuple[str, int], tuple[float, float]] = {}
+# _mono() before which get_org_tickers makes no request (a 420/429 hold);
+# read and written under _org_tickers_lock.
+_org_tickers_hold_until = 0.0
+
+
+def _now() -> float:
+    """Wall clock for the on-disk ticker-cache stamps (a seam: tests inject a clock)."""
+    return time.time()
+
+
+def _mono() -> float:
+    """Monotonic clock for the in-session failure memory and the 420/429 hold
+    (a seam: tests inject a clock). A wall-clock jump never moves either."""
+    return time.monotonic()
+
+
+# Near-copy of evemail_send's _header / _seconds / _limit_wait: a future shared-helper candidate.
+def _org_header(headers, name: str):
+    """Case-insensitive header read from a mapping; None when absent or
+    unreadable. Never raises."""
+    try:
+        if not headers:
+            return None
+        val = headers.get(name)
+        if val is None:
+            low = name.lower()
+            for k, v in headers.items():
+                if isinstance(k, str) and k.lower() == low:
+                    return v
+        return val
+    except Exception:
+        return None
+
+
+def _header_seconds(headers, name: str) -> float | None:
+    """A header as non-negative finite seconds; None otherwise (an HTTP date
+    included). Never raises."""
+    try:
+        val = float(str(_org_header(headers, name)).strip())
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _org_tickers_hold_seconds(status, headers) -> float:
+    """How long a 420/429 (the error floor passes 420) holds the ticker
+    fetches: ``Retry-After``; for a 420 without one, ``X-ESI-Error-Limit-Reset`` + 1 s; else
+    ``ORG_TICKERS_HOLD_DEFAULT_S``. Bounded to ``ORG_TICKERS_HOLD_MIN_S`` ..
+    ``ORG_TICKERS_HOLD_MAX_S``. Never raises."""
+    wait = _header_seconds(headers, "Retry-After")
+    if wait is None and status == 420:
+        reset = _header_seconds(headers, "X-ESI-Error-Limit-Reset")
+        if reset is not None:
+            wait = reset + 1.0
+    if wait is None:
+        wait = ORG_TICKERS_HOLD_DEFAULT_S
+    return min(max(wait, ORG_TICKERS_HOLD_MIN_S), ORG_TICKERS_HOLD_MAX_S)
+
+
+def _error_limit_low(headers) -> bool:
+    """``X-ESI-Error-Limit-Remain`` is present and at or below
+    ``ORG_TICKERS_MIN_ERROR_REMAIN``. Never raises."""
+    remain = _header_seconds(headers, "X-ESI-Error-Limit-Remain")
+    return remain is not None and remain <= ORG_TICKERS_MIN_ERROR_REMAIN
+
+
+def _sitting_out(rec, mono: float) -> bool:
+    """A failure-memory record ``(failed_at, sit_out)`` still applies at
+    ``mono``. A malformed record does not. Never raises."""
+    try:
+        failed_at, sit_out = rec
+        return mono - failed_at < sit_out
+    except Exception:
+        return False
+
+
+def _failed_at(rec) -> float | None:
+    """A failure-memory record's ``_mono()`` failure time; None for a
+    malformed record. Never raises."""
+    try:
+        val = float(rec[0])
+    except Exception:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _org_tickers_cache_path() -> str:
+    return os.path.join(app_dir(), ORG_TICKERS_CACHE_NAME)
+
+
+def _new_session():
+    """One ``requests.Session`` for a ticker pass, or None when it cannot be
+    built (each GET then opens its own connection). Never raises."""
+    try:
+        return requests.Session()
+    except Exception as e:
+        log.warning("org ticker session unavailable: %s", exc_where(e))
+        return None
+
+
+def _read_org_tickers_cache(retry: bool = False) -> tuple[dict, bool]:
+    """``(cache, overwritable)``: the on-disk ticker cache normalised to
+    ``{kind: {id: (ticker, ts)}}``, and whether a rewrite may replace the file.
+
+    ``retry``: read through ``app_io.read_bytes_retrying`` (a refused open is
+    retried a few times, sub-second) -- the FIRST read of a call, so a brief
+    AV / OneDrive lock does not make it run cold. A missing file is checked
+    first and never retried (no cache yet must not cost a wait per call).
+    The write path's re-read under the lock is a single open.
+
+    Read side: a missing file reads as empty and IS overwritable; an
+    ``OSError`` (a lock that outlasted the retries: ``PermissionError``, ...)
+    reads as empty and is NOT -- rewriting then would drop a week of entries
+    for only this call's fetches; so is any other failure before the bytes
+    are in hand (nothing was parsed, nothing proves the file bad). Parse side:
+    ANY failure (bad UTF-8 / JSON, ``RecursionError`` from deep nesting, ...)
+    means corrupt -- empty and overwritable. Malformed entries, a non-finite
+    stamp and a stamp more than ``ORG_TICKERS_FUTURE_SKEW_S`` ahead of
+    ``_now()`` are dropped. Never raises."""
+    try:
+        path = _org_tickers_cache_path()
+        if retry:
+            if not os.path.exists(path):    # read_bytes_retrying would retry this too
+                return _empty_org_tickers(), True
+            data = app_io.read_bytes_retrying(path)
+        else:
+            with open(path, "rb") as f:
+                data = f.read()
+    except FileNotFoundError:
+        return _empty_org_tickers(), True
+    except Exception as e:
+        log.warning("org ticker cache unreadable (%s); treating as empty", exc_where(e))
+        return _empty_org_tickers(), False
+    try:
+        return _normalise_org_tickers(json.loads(data.decode("utf-8"))), True
+    except Exception as e:
+        log.warning("org ticker cache corrupt (%s); treating as empty", exc_where(e))
+        return _empty_org_tickers(), True
+
+
+def _empty_org_tickers() -> dict:
+    return {kind: {} for kind, _ in _ORG_KINDS}
+
+
+def _normalise_org_tickers(raw) -> dict:
+    """Parsed cache JSON -> ``{kind: {id: (ticker, ts)}}``; see
+    ``_read_org_tickers_cache``. May raise on input it cannot walk (the
+    caller then treats the file as corrupt)."""
+    out = _empty_org_tickers()
+    if not isinstance(raw, dict):
+        return out
+    latest = _now() + ORG_TICKERS_FUTURE_SKEW_S
+    for kind, _ in _ORG_KINDS:
+        bucket = raw.get(kind)
+        if not isinstance(bucket, dict):
+            continue
+        for key, val in bucket.items():
+            try:
+                oid = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not (isinstance(val, list) and len(val) == 2
+                    and isinstance(val[0], str) and val[0]
+                    and isinstance(val[1], (int, float))
+                    and not isinstance(val[1], bool)):
+                continue
+            try:
+                ts = float(val[1])          # a 400-digit int overflows
+            except (OverflowError, ValueError):
+                continue
+            if math.isfinite(ts) and ts <= latest:
+                out[kind][oid] = (val[0], ts)
+    return out
+
+
+def _clean_ids(ids) -> list[int]:
+    """Positive ints only (bools excluded), de-duplicated, order kept."""
+    seen: set[int] = set()
+    out: list[int] = []
+    for i in ids or ():
+        if isinstance(i, int) and not isinstance(i, bool) and i > 0 and i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
 
 
 def describe_write_failure(status, detail="") -> str:
@@ -1088,6 +1308,39 @@ class ESIAuth:
         return None
 
     @staticmethod
+    def esi_get_public_ex(path: str, session=None
+                          ) -> tuple[dict | list | None, int | None, dict]:
+        """Public ESI GET (no auth, e.g. /corporations/{id}/) -> ``(body,
+        status, headers)``, the shape of the authenticated ``esi_get_ex``.
+
+        Shared ``rate_limit('esi')`` bucket, house headers, 10 s timeout.
+        ``session`` is an optional ``requests.Session`` so a batch reuses one
+        connection; omitted, the module-level ``requests.get`` is used.
+        ``body`` is the parsed JSON for an OK response, else ``None`` (an
+        error body is not parsed; bad JSON on an OK response gives ``None``).
+        ``status`` is the HTTP status, ``None`` when no response was received.
+        ``headers`` is a plain dict copy (keys as ESI sent them; read them
+        case-insensitively), ``{}`` when there was no response or it carried
+        none. Never raises."""
+        status = None
+        headers: dict = {}
+        try:
+            rate_limit('esi')
+            getter = session.get if session is not None else requests.get
+            resp = getter(ESI_BASE + path, headers=HEADERS, timeout=10)
+            status = resp.status_code
+            try:
+                headers = dict(getattr(resp, "headers", None) or {})
+            except Exception as e:          # an odd headers object: the body still counts
+                log.warning("[ESI] public GET headers unreadable: %s", exc_where(e))
+                headers = {}
+            if resp.ok:
+                return resp.json(), status, headers
+        except Exception as e:
+            log.warning("[ESI] public GET failed: %s", exc_where(e))
+        return None, status, headers
+
+    @staticmethod
     def esi_post_public_ex(path: str, body) -> tuple[dict | list | None, int | None]:
         """Status-aware sibling of ``esi_post_public`` -> ``(body, status)``.
 
@@ -1884,6 +2137,248 @@ class ESIAuth:
                 "category": id_to_category.get(cid, ""),
             })
         return out
+
+    def search_character_ids(self, query: str, limit: int = 500) -> list[int]:
+        """Character ids matching ``query`` via the authenticated NON-strict
+        GET /characters/{id}/search/?categories=character (substring/prefix
+        match; ESI itself caps a search at 500 hits). Uses the same
+        ``_any_authenticated_auth()`` delegate as ``search_entities`` and the
+        ``esi-search.search_structures.v1`` scope already in SCOPES.
+
+        Returns at most ``limit`` unique ids in ESI's order -- unlike
+        ``search_entities`` there is no 20 cap and no name resolution. Returns
+        [] for a query under 3 characters (after strip), a non-positive limit,
+        no authenticated character, or any failure. Never raises."""
+        try:
+            q = query.strip() if isinstance(query, str) else ""
+            if len(q) < 3 or not isinstance(limit, int) or limit <= 0:
+                return []
+            auth = self._any_authenticated_auth()
+            if auth is None or not auth.character_id:
+                return []
+            results = auth.esi_get(
+                f"/characters/{auth.character_id}/search/",
+                params={"categories": "character", "search": q, "strict": "false"},
+            )
+            if not isinstance(results, dict):
+                return []
+            ids = results.get("character")
+            if not isinstance(ids, list):
+                return []
+            return _clean_ids(ids)[:limit]
+        except Exception as e:
+            log.warning("search_character_ids failed: %s", exc_where(e))
+            return []
+
+    def get_org_tickers(self, corp_ids: list[int],
+                        alliance_ids: list[int]) -> dict[int, str]:
+        """``{id: ticker}`` for the given corporation and alliance ids (EVE's
+        corp and alliance id ranges are disjoint, so one dict holds both).
+
+        Served from the shared on-disk cache
+        (``app_dir()/org_tickers_cache.json``). A FRESH entry (under
+        ``ORG_TICKERS_TTL_S``, 7 days) is never re-fetched. Uncached and
+        EXPIRED ids are fetched from the public GET /alliances/{id}/ and
+        /corporations/{id}/ over ONE ``requests.Session`` per call, at most
+        ``ORG_TICKERS_FETCH_CAP`` (60) per call: uncached before expired (an
+        expired one is served anyway), ALLIANCES first within each (few ids,
+        each covering many pilots) -- the rest come on a later call.
+        Stale-while-revalidate: an expired entry younger than
+        ``ORG_TICKERS_MAX_STALE_S`` (30 days) is still returned when its
+        re-fetch fails, is not reached (cap, stopped pass) or is held off.
+
+        A failed fetch is not cached. It is remembered for this session only
+        (never on disk, ``_mono()`` clock) and sits out without taking a cap
+        slot: an id's OWN failure (404, or an OK body without a ticker)
+        ``ORG_TICKERS_RETRY_FAILED_AFTER_S`` (600 s); an outage-flavoured
+        failure (no response, or a status >= 400 other than 404)
+        ``ORG_TICKERS_RETRY_TRANSIENT_AFTER_S`` (60 s). Once its sit-out
+        has passed, a failed id queues BEHIND the never-failed ones, least
+        recently failed first (across kinds), so dead ids -- re-stamped each
+        time they fail again -- cannot starve live ones at any call cadence
+        while fewer than ``ORG_TICKERS_FAILURE_MEMORY_MAX`` (2000) ids are
+        failing. The record is forgotten on a success, never for age; at
+        most ``ORG_TICKERS_FAILURE_MEMORY_MAX`` records are kept (the least
+        recently failed dropped).
+        ``ORG_TICKERS_MAX_CONSECUTIVE_FAILURES`` (3) outage-flavoured failures
+        in a row (404s between them neither count nor break the run; a
+        success does) STOP the pass.
+
+        A 420 / 429 stops the pass (that id is not remembered) and HOLDS the
+        fetches for ``Retry-After`` (a 420 without it: the error-limit reset
+        + 1 s; default 60 s; bounded 1-120 s): while held, a call serves the
+        cache (fresh and stale) and makes no request. A response whose
+        ``X-ESI-Error-Limit-Remain`` is at or below
+        ``ORG_TICKERS_MIN_ERROR_REMAIN`` (10) ends the pass after it is
+        counted and holds the same way a 420 does. What was fetched so far
+        is kept.
+
+        The cache is written atomically, entries older than 30 days pruned; a
+        corrupt cache reads as empty. The first read retries a brief file
+        lock. Safe from worker threads: the read-modify-write, the failure
+        memory and the hold are merged under a module lock (fetches run
+        outside it). Never raises."""
+        out: dict[int, str] = {}
+        try:
+            wanted = {"corporation": _clean_ids(corp_ids),
+                      "alliance": _clean_ids(alliance_ids)}
+            if not wanted["corporation"] and not wanted["alliance"]:
+                return out
+            now = _now()
+            mono = _mono()
+            with _org_tickers_lock:
+                cache = _read_org_tickers_cache(retry=True)[0]
+                failed_at = dict(_org_tickers_failed_at)
+                held = mono < _org_tickers_hold_until
+            missing: list[tuple[str, str, int]] = []
+            expired: list[tuple[str, str, int]] = []
+            retried: list[tuple[str, str, int]] = []
+            for kind, path_fmt in _ORG_KINDS:        # alliances first
+                bucket = cache[kind]
+                for oid in wanted[kind]:
+                    queue = missing
+                    hit = bucket.get(oid)
+                    if hit is not None:
+                        age = now - hit[1]
+                        if age < ORG_TICKERS_TTL_S:
+                            out[oid] = hit[0]
+                            continue
+                        if age < ORG_TICKERS_MAX_STALE_S:
+                            out[oid] = hit[0]        # stale: a successful re-fetch replaces it
+                            queue = expired
+                    rec = failed_at.get((kind, oid))
+                    if _sitting_out(rec, mono):
+                        continue                     # sits out; takes no cap slot
+                    (retried if rec is not None else queue).append((kind, path_fmt, oid))
+            # least recently failed first, across kinds (a stable sort)
+            retried.sort(key=lambda e: _failed_at(failed_at[(e[0], e[2])]) or 0.0)
+            todo = (missing + expired + retried)[:ORG_TICKERS_FETCH_CAP]
+            if held or not todo:
+                return out
+            fetched, failures, hold_s = self._fetch_org_tickers(todo, out)
+            cleared = [(kind, oid) for kind, oid, _ in fetched if (kind, oid) in failed_at]
+            if failures or hold_s is not None or cleared:
+                self._remember_org_ticker_failures(failures, _mono(), hold_s, cleared)
+            if fetched:
+                self._store_org_tickers(fetched, _now())
+        except Exception as e:
+            log.warning("get_org_tickers failed: %s", exc_where(e))
+        return out
+
+    @staticmethod
+    def _fetch_org_tickers(todo: list[tuple[str, str, int]], out: dict[int, str]
+                           ) -> tuple[list[tuple[str, int, str]],
+                                      list[tuple[str, int, float]], float | None]:
+        """One fetch pass over ``todo`` on one session (see ``get_org_tickers``
+        for the breaker, the sit-outs and the hold). Fills ``out``; returns
+        ``(fetched, failures, hold_s)``: ``fetched`` = ``[(kind, id, ticker)]``,
+        ``failures`` = ``[(kind, id, sit_out_s)]`` to remember (a 420/429 id
+        excluded), ``hold_s`` the 420/429 / error-floor hold or None. Never
+        raises; the session is always closed."""
+        fetched: list[tuple[str, int, str]] = []
+        failures: list[tuple[str, int, float]] = []
+        streak = 0                           # outage-flavoured failures since a success
+        hold_s = None
+        session = None
+        try:
+            session = _new_session()
+            for kind, path_fmt, oid in todo:
+                try:
+                    body, status, headers = ESIAuth.esi_get_public_ex(
+                        path_fmt.format(oid), session=session)
+                except Exception as e:
+                    log.warning("org ticker fetch failed: %s", exc_where(e))
+                    body, status, headers = None, None, {}
+                if status in _ORG_TICKERS_STOP_STATUSES:
+                    hold_s = _org_tickers_hold_seconds(status, headers)
+                    log.warning("org ticker pass stopped: ESI status %s, holding %.0f s",
+                                status, hold_s)
+                    break
+                ticker = body.get("ticker") if isinstance(body, dict) else None
+                if isinstance(ticker, str) and ticker:
+                    out[oid] = ticker
+                    fetched.append((kind, oid, ticker))
+                    streak = 0
+                elif isinstance(status, int) and (status < 400 or status == 404):
+                    failures.append((kind, oid, ORG_TICKERS_RETRY_FAILED_AFTER_S))
+                else:
+                    failures.append((kind, oid, ORG_TICKERS_RETRY_TRANSIENT_AFTER_S))
+                    streak += 1
+                if _error_limit_low(headers):        # before the breaker: it always holds
+                    hold_s = _org_tickers_hold_seconds(420, headers)
+                    log.warning("org ticker pass stopped: ESI error budget low, "
+                                "holding %.0f s", hold_s)
+                    break
+                if streak >= ORG_TICKERS_MAX_CONSECUTIVE_FAILURES:
+                    log.warning("org ticker pass stopped after %d consecutive "
+                                "failures", streak)
+                    break
+        except Exception as e:
+            log.warning("org ticker pass failed: %s", exc_where(e))
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception as e:
+                    log.warning("org ticker session close failed: %s", exc_where(e))
+        return fetched, failures, hold_s
+
+    @staticmethod
+    def _remember_org_ticker_failures(failures: list[tuple[str, int, float]], now: float,
+                                      hold_s: float | None = None,
+                                      cleared: list[tuple[str, int]] = ()) -> None:
+        """Update the in-session failure memory at ``now`` (``_mono()``):
+        forget ``cleared`` (``(kind, id)`` fetched successfully) and malformed
+        records (never one for its age: a still-failing id must keep its
+        place behind the never-failed ones), record ``failures`` (``(kind,
+        id, sit_out_s)``), then keep at most ``ORG_TICKERS_FAILURE_MEMORY_MAX``
+        records (least recently failed dropped). Extend the 420/429 hold to
+        ``now + hold_s`` (a hold is never shortened). All under the
+        lock; never written to disk. Never raises."""
+        global _org_tickers_hold_until
+        try:
+            with _org_tickers_lock:
+                mem = _org_tickers_failed_at
+                for key in cleared:
+                    mem.pop(key, None)
+                for key in [k for k, rec in mem.items() if _failed_at(rec) is None]:
+                    del mem[key]
+                for kind, oid, sit_out in failures:
+                    mem[(kind, oid)] = (now, sit_out)
+                excess = len(mem) - ORG_TICKERS_FAILURE_MEMORY_MAX
+                if excess > 0:
+                    for key in sorted(mem, key=lambda k: _failed_at(mem[k]))[:excess]:
+                        del mem[key]
+                if hold_s is not None:
+                    _org_tickers_hold_until = max(_org_tickers_hold_until, now + hold_s)
+        except Exception as e:
+            log.warning("org ticker failure memory update failed: %s", exc_where(e))
+
+    @staticmethod
+    def _store_org_tickers(fetched: list[tuple[str, int, str]], now: float) -> None:
+        """Merge ``fetched`` into the on-disk cache (re-read under the lock so
+        a concurrent caller's entries survive), prune entries older than
+        ``ORG_TICKERS_MAX_STALE_S`` (expired-but-younger ones stay: they are
+        served stale), write atomically. If the re-read failed for any reason
+        other than a missing file or a corrupt file (e.g. a transient AV /
+        OneDrive lock), the write is SKIPPED -- overwriting would drop the
+        entries on disk. A write failure is logged, never raised."""
+        try:
+            with _org_tickers_lock:
+                cache, overwritable = _read_org_tickers_cache()
+                if not overwritable:
+                    log.warning("org ticker cache write skipped: re-read failed")
+                    return
+                for kind, oid, ticker in fetched:
+                    cache[kind][oid] = (ticker, now)
+                data = {
+                    kind: {str(oid): [t, ts] for oid, (t, ts) in cache[kind].items()
+                           if now - ts < ORG_TICKERS_MAX_STALE_S}
+                    for kind, _ in _ORG_KINDS
+                }
+                atomic_write_json(_org_tickers_cache_path(), data, indent=None, fsync=False)
+        except Exception as e:
+            log.warning("org ticker cache write failed: %s", exc_where(e))
 
     def search_structures(self, term: str) -> list[dict]:
         """Live structure search via the authenticated
