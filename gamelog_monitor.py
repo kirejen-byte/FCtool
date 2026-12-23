@@ -561,7 +561,7 @@ def parse_miss_line(line: str, character_name: str = "",
         plain = plain.split("(combat)", 1)[1].strip()
     m = _MISS_OUT_RE.search(plain)
     if m:
-        weapon = m.group("weapon").strip()
+        weapon = re.sub(r"^group\s+of\s+", "", m.group("weapon").strip(), flags=re.IGNORECASE)
         target_raw = m.group("target").strip()
         name, _corp, ship = parse_peer_fields(target_raw)
         return CombatMissEvent(
@@ -702,7 +702,7 @@ class GamelogMonitor:
     def __init__(self, on_event, logs_dir=None, state_path=STATE_FILE_PATH,
                  poll_interval=1.0, on_decloak=None, on_cyno_active=None,
                  on_ewar=None, on_damage_out=None, on_miss=None,
-                 on_ewar_out=None):
+                 on_ewar_out=None, live_only_all: bool = False):
         self._on_event = on_event
         self._on_decloak = on_decloak        # optional DecloakEvent sink (parallel of on_event)
         # optional CynoActiveEvent sink ("Watch my ozone"); same shape again.
@@ -720,6 +720,9 @@ class GamelogMonitor:
         self._on_damage_out = on_damage_out
         self._on_miss = on_miss
         self._on_ewar_out = on_ewar_out
+        # When True (FCToolPilot), gate on_event/on_decloak/on_cyno_active on
+        # live_ok (_caught_up) as well so history never replays to telemetry.
+        self._live_only_all = bool(live_only_all)
         self._logs_dir = logs_dir            # resolved lazily (see B6 wiring)
         self._state_path = state_path
         self._poll_interval = poll_interval
@@ -1358,6 +1361,9 @@ class GamelogMonitor:
         # every other headerless character's tile. A nameless event is one
         # the consumer cannot use, so it is dropped here instead.
         live_ok = bool(listener and path in self._caught_up)
+        event_sink = self._on_event if (live_ok or not self._live_only_all) else None
+        decloak_sink = self._on_decloak if (live_ok or not self._live_only_all) else None
+        cyno_sink = self._on_cyno_active if (live_ok or not self._live_only_all) else None
         ewar_sink = self._on_ewar if live_ok else None
         dmg_out_sink = self._on_damage_out if live_ok else None
         miss_sink = self._on_miss if live_ok else None
@@ -1372,30 +1378,31 @@ class GamelogMonitor:
                 confirmed = player_name_of(attacker)
                 if confirmed is not None:
                     self._remember_player(confirmed)
-                source = classify_damage_source(attacker, weapon,
-                                                self._known_players)
-                self._on_event(DamageEvent(timestamp=_ts_of(ln),
+                if event_sink is not None:
+                    source = classify_damage_source(attacker, weapon,
+                                                    self._known_players)
+                    event_sink(DamageEvent(timestamp=_ts_of(ln),
                                            character_name=listener,
                                            amount=dmg, attacker=attacker,
                                            source=source))
             # Decloak notify (same pass; short-circuited inside parse_decloak_line
             # so it's ~free on the overwhelming majority of lines).
-            if self._on_decloak is not None:
+            if decloak_sink is not None:
                 cause = parse_decloak_line(ln)
                 if cause is not None:
-                    self._on_decloak(DecloakEvent(timestamp=_ts_of(ln),
-                                                  character_name=listener,
-                                                  cause=cause))
+                    decloak_sink(DecloakEvent(timestamp=_ts_of(ln),
+                                              character_name=listener,
+                                              cause=cause))
             # Cyno-is-burning ("Watch my ozone"); same pass, same deal — the
             # parser short-circuits on two cheap substrings, and no sink means
             # not even that runs. The event is NOT filtered to cyno generators
             # here: "is already active" is emitted for any module and the name
             # is the identification, so the consumer filters
             # (ozone_watch.is_generator_name).
-            if self._on_cyno_active is not None:
+            if cyno_sink is not None:
                 ev = parse_cyno_active_line(ln, listener)
                 if ev is not None:
-                    self._on_cyno_active(ev)
+                    cyno_sink(ev)
             # Incoming EWAR (the preview tiles' icon bar); same pass. The only
             # sink this read may shut (see `ewar_sink` above).
             #

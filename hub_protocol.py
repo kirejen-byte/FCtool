@@ -7,16 +7,25 @@ FCToolPilot.exe gain zero extra dependencies. Mirrors
 from __future__ import annotations
 
 import gzip
+import ipaddress
 import json
+import math
 import re
 import secrets
 from typing import Any
+from urllib.parse import urlsplit
 
 PROTO_VERSION = 1
 MAX_INGEST_BYTES = 32_768
 MAX_LIST_ITEMS = 100
 MAX_TEXT_LEN = 500
 MAX_NAME_LEN = 80
+MAX_COMBAT_DMG = 500_000
+MAX_COMBAT_SHOTS = 500
+MAX_COMBAT_MISSES = 500
+MAX_INTEL_ROW_KEYS = 12
+MAX_INTEL_KEY_LEN = 32
+MAX_INTEL_VAL_STR_LEN = 120
 
 # Crockford-style Base32 omitting visually ambiguous 0, 1, I, L, O.
 CROCKFORD_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -50,6 +59,111 @@ QUALITY_WORD_MAP: dict[str, str] = {
 }
 
 _TAG_RE = re.compile(r"<[^>]*>")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def sanitize_text(text: Any, max_len: int = MAX_TEXT_LEN, *, allow_newline: bool = False) -> str:
+    """Strip lone surrogates, ASCII control chars, and BiDi overrides, then clip."""
+    if text is None:
+        return ""
+    s = str(text)
+    if not s:
+        return ""
+    # Drop lone UTF-16 surrogates so JSON/UTF-8 encoding never chokes.
+    s = s.encode("utf-8", errors="ignore").decode("utf-8")
+    s = _CTRL_RE.sub("", s)
+    s = _BIDI_RE.sub("", s)
+    if not allow_newline:
+        s = s.replace("\r", " ").replace("\n", " ")
+    else:
+        s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = s.strip()
+    return s[: max(0, int(max_len))]
+
+
+def sanitize_intel_rows(rows: Any) -> list[dict[str, Any]]:
+    """Enforce strict flat dict rows for ``scout_intel[].rows``.
+
+    At most ``MAX_LIST_ITEMS`` rows, max 12 keys per row (1..32 chars), and
+    scalar values only (``str`` <= 120 chars, ``int``, finite ``float``,
+    ``bool``, ``None``). Non-conforming entries are dropped.
+    """
+    if not isinstance(rows, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw_row in rows:
+        if len(out) >= MAX_LIST_ITEMS:
+            break
+        if not isinstance(raw_row, dict):
+            continue
+        clean_row: dict[str, Any] = {}
+        for raw_k, raw_v in raw_row.items():
+            if len(clean_row) >= MAX_INTEL_ROW_KEYS:
+                break
+            if not isinstance(raw_k, str):
+                continue
+            k = sanitize_text(raw_k, MAX_INTEL_KEY_LEN, allow_newline=False)
+            if not k:
+                continue
+            if raw_v is None or isinstance(raw_v, bool):
+                clean_row[k] = raw_v
+            elif isinstance(raw_v, int):
+                clean_row[k] = raw_v
+            elif isinstance(raw_v, float):
+                if math.isfinite(raw_v):
+                    clean_row[k] = raw_v
+            elif isinstance(raw_v, str):
+                clean_row[k] = sanitize_text(raw_v, MAX_INTEL_VAL_STR_LEN, allow_newline=False)
+        if clean_row:
+            out.append(clean_row)
+    return out
+
+
+def is_valid_hub_url(url: str) -> tuple[bool, str]:
+    """Validate Hub ingest URL.
+
+    Allows ``https://...`` or ``http://`` strictly for loopback hosts
+    (``localhost``, ``127.0.0.1``, ``[::1]``). Rejects plain ``http://`` to
+    remote hosts and all non-HTTP schemes.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "Hub URL is empty"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False, "Hub URL contains invalid whitespace or control characters"
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False, "Hub URL is malformed"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        return False, "Hub URL must use https:// (or http://localhost)"
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False, "Hub URL is missing a hostname"
+    if scheme == "http":
+        is_loopback = host in ("localhost", "127.0.0.1", "::1")
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            return False, "Plain http:// is only allowed for localhost/loopback; use https://"
+    try:
+        _ = parts.port
+    except ValueError:
+        return False, "Hub URL has an invalid port"
+    return True, ""
+
+
+def is_valid_header_code(code: str) -> bool:
+    """Return True iff ``code`` is safe to place in an HTTP header."""
+    if not isinstance(code, str):
+        return False
+    c = code.strip()
+    return bool(c) and len(c) <= 40 and c.isascii() and c.isalnum()
 
 
 def _clean_prefix(prefix: str) -> str:
@@ -114,15 +228,16 @@ def extract_member_code(
     if length < 4 or length > 16:
         return None
     plain = _TAG_RE.sub(" ", text)
+    # Case-sensitive uppercase match so names like "McKenney" / "Mcdonald"
+    # are never misclassified as member codes (P21).
     pattern = re.compile(
         rf"(?<![A-Za-z0-9]){re.escape(clean_prefix)}"
-        rf"[{CROCKFORD_ALPHABET}]{{{length}}}(?![A-Za-z0-9])",
-        re.IGNORECASE,
+        rf"[{CROCKFORD_ALPHABET}]{{{length}}}(?![A-Za-z0-9])"
     )
     matches = pattern.findall(plain)
     if not matches:
         return None
-    return matches[-1].upper()
+    return matches[-1]
 
 
 def compute_adaptive_interval_ms(active_pilots: int, tidi: float = 1.0) -> int:
@@ -146,9 +261,8 @@ def compute_adaptive_interval_ms(active_pilots: int, tidi: float = 1.0) -> int:
     return base
 
 
-def _clip(value: Any, limit: int) -> str:
-    s = str(value or "").strip()
-    return s[:limit]
+def _clip(value: Any, limit: int, *, allow_newline: bool = False) -> str:
+    return sanitize_text(value, limit, allow_newline=allow_newline)
 
 
 def _int_nonneg(value: Any, default: int = 0) -> int:

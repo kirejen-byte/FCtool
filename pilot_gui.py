@@ -26,6 +26,7 @@ import threading
 import time
 import tkinter as tk
 from copy import deepcopy
+from datetime import datetime, timezone
 from tkinter import filedialog, ttk
 from typing import Any
 
@@ -71,17 +72,40 @@ from ui_theme import (
 
 PILOT_VERSION = "0.1.0"
 PILOT_CONFIG_NAME = "pilot_config.json"
+PILOT_EPISODES_NAME = "pilot_intel_episodes.json"
+PILOT_CMD_STATE_NAME = "pilot_chat_state_cmd.json"
+_MOTD_MAX_AGE_S = 6 * 3600
 
 log = logging.getLogger(__name__)
 
 # Pilot-only Fleet Command Line categories (explicitly excludes FC-only refit & form).
 PILOT_CMD_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("xup", "X-up"),
-    ("range", "Range check"),
     ("help", "Help"),
     ("fcmap", "Map"),
     ("intel", "Intel"),
 )
+
+
+def _motd_is_stale(motd: Any, max_age_s: float = _MOTD_MAX_AGE_S) -> bool:
+    """Return True if ``motd.timestamp`` is older than ``max_age_s`` (UTC)."""
+    ts = getattr(motd, "timestamp", None)
+    if not isinstance(ts, datetime):
+        return False
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    ts_utc = ts.astimezone(timezone.utc).replace(tzinfo=None) if ts.tzinfo is not None else ts
+    return (now_utc - ts_utc).total_seconds() > max_age_s
+
+
+def _is_real_fleet_motd(motd: Any) -> bool:
+    """Accept only authentic Fleet channel MOTDs with a fleet_ channel ID (P8)."""
+    channel = str(getattr(motd, "channel", "") or "").strip()
+    if channel != "Fleet":
+        return False
+    channel_id = str(getattr(motd, "channel_id", "") or "").strip()
+    if not channel_id or not channel_id.startswith("fleet_"):
+        return False
+    return True
 
 
 def pilot_optional_modules_default() -> dict[str, bool]:
@@ -184,9 +208,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._charge_tracker = charge_tracker.ChargeTracker()
         self._role_slots: list[dict[str, Any]] = []
 
-        # Telemetry & MOTD auto-link
+        # Telemetry & MOTD auto-link (default inactive until linked & valid pilot set - P3/P4)
         hub_cfg = self.config.get("hub", {})
         self.collector = telemetry_collector.TelemetryCollector(
+            active=False,
+            pilot_filter=str(self.config.get("tracked_character") or ""),
             send_combat=bool(hub_cfg.get("send_combat", True)),
             send_ewar=bool(hub_cfg.get("send_ewar", True)),
             send_events=bool(hub_cfg.get("send_events", True)),
@@ -199,6 +225,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self.collector,
             client_ver=f"pilot-{PILOT_VERSION}",
             on_status=lambda st: self._post_ui(self._apply_beacon_status, st),
+            on_room_closed=lambda code: self._post_ui(self._on_beacon_room_closed, code),
         )
         self.beacon.configure(
             hub_url=str(hub_cfg.get("url") or ""),
@@ -209,18 +236,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         # Monitors
         self.chat_monitor: chat_monitor.ChatMonitor | None = None
         self.gamelog_monitor: gamelog_monitor.GamelogMonitor | None = None
-        self._chat_stop = threading.Event()
+        self._chat_stop: threading.Event | None = None
         self._chat_thread: threading.Thread | None = None
+        self._linked_fleet_file: str = ""
         self._preview_ctrl = None
         self._inspector_win = None
         self._map_tab_obj = None
         self._current_system_name = ""
+        self._role_seen_keys: dict[tuple[str, str], str] = {}
+        self._monitors_started = False
 
         # Overview scan mixin init (reuses v7.9.0 local PP-OCRv6 pipeline)
         self._ovscan_init()
 
         # Root window
         self.root = tk.Tk()
+        app_log.install_tk_exception_hook(self.root)
         self.root.title(f"FCToolPilot v{PILOT_VERSION}")
         self.root.geometry("980x700")
         self.root.minsize(780, 560)
@@ -236,9 +267,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._clock_after = self.root.after(1000, self._tick_ui)
 
         if start_monitors:
+            self._monitors_started = True
             self.beacon.start()
             self._start_monitors()
-            self._ovscan_start()
+            # P16: start Intel command tail / hotkey ONLY when Intel tab is ON.
+            if self.config.get("optional_modules", {}).get("intel", False):
+                self._ovscan_start()
 
     # -- config & UI dispatch -----------------------------------------------
 
@@ -281,7 +315,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             try:
                 fn(*args, **kwargs)
             except Exception:
-                log.debug("[pilot] ui callback failed", exc_info=True)
+                log.warning("[pilot] ui callback failed", exc_info=True)
         if self._running:
             self._drain_after = self.root.after(50, self._drain_ui_q)
 
@@ -312,7 +346,52 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         fieldbackground=BG_ENTRY, rowheight=22)
         style.configure("Dark.Treeview.Heading", background=BG_PANEL, foreground=FG_ACCENT)
 
-    # -- OverviewScanMixin host hooks ---------------------------------------
+    # -- OverviewScanMixin / IntelFlowMixin host hooks (P7, P14) ------------
+
+    def _intelflow_init(self):
+        super()._intelflow_init()
+        self._intelflow_store = ie.EpisodeStore(
+            os.path.join(app_path.app_dir(), PILOT_EPISODES_NAME)
+        )
+
+    def _intelcmd_loop(self, stop: threading.Event):
+        """Pilot-scoped command tail using pilot_chat_state_cmd.json (P14)."""
+        built_for = None
+        while not stop.is_set():
+            try:
+                logs = self.config.get("eve_logs_path", "") or ""
+                if not self._intelcmd_keyword() or not logs or not os.path.isdir(logs):
+                    self._intelcmd_monitor, built_for = None, None
+                elif built_for != logs:
+                    mon = chat_monitor.ChatMonitor(
+                        logs_path=logs,
+                        poll_interval=1.0,
+                        listener_filter=None,
+                        state_path=os.path.join(app_path.app_dir(), PILOT_CMD_STATE_NAME),
+                        pin_max_idle_s=12 * 3600,
+                    )
+                    mon.on_message(self._intelcmd_observe)
+                    self._intelcmd_monitor, built_for = mon, logs
+                mon = self._intelcmd_monitor
+                if mon is not None:
+                    mon.poll()
+            except Exception as exc:
+                log.warning("[pilot] intel command tail pass failed: %s", type(exc).__name__)
+            stop.wait(1.0)
+        mon = self._intelcmd_monitor
+        if mon is not None:
+            try:
+                mon.flush_state()
+            except Exception:
+                pass
+
+    def _intelcmd_own(self, sender: str):
+        """Count configured tracked_character as own character (zero ESI - P7)."""
+        key = " ".join(str(sender or "").split()).casefold()
+        tracked = " ".join(str(self.config.get("tracked_character", "") or "").split()).casefold()
+        if key and tracked and key == tracked:
+            return True, None
+        return super()._intelcmd_own(sender)
 
     def _active_auth_for_intel(self):
         return self.esi_auth
@@ -370,6 +449,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     def _build_notebook(self) -> None:
         self._nb = ttk.Notebook(self.root)
         self._nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self._nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         self._tab_fleet = tk.Frame(self._nb, bg=BG_DARK)
         self._nb.add(self._tab_fleet, text="Fleet")
@@ -455,6 +535,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         rh.pack(fill=tk.X, padx=8, pady=(6, 2))
         tk.Label(rh, text="Role Tracker", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
+        ttk.Button(rh, text="Clear", style="Dark.TButton",
+                   command=self._clear_roles).pack(side=tk.RIGHT)
         self._role_tree = ttk.Treeview(
             role_box, columns=("role", "pilot", "note"), show="headings",
             height=8, style="Dark.Treeview",
@@ -524,15 +606,37 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             import map_tab as _map_tab_mod
             self._map_tab_obj = _map_tab_mod.MapTab(
                 parent,
-                config=self.config,
-                save_config=self._save_config,
+                cfg=self.config.setdefault("map", {}),
+                save_cfg=lambda d: self._save_config(),
+                callbacks={},
+                theme={
+                    "bg": BG_DARK,
+                    "panel": BG_PANEL,
+                    "entry_bg": BG_ENTRY,
+                    "fg": FG_TEXT,
+                    "accent": FG_ACCENT,
+                    "border": BORDER_COLOR,
+                },
             )
+            self._map_tab_obj.frame.pack(fill="both", expand=True)
         except Exception as exc:
+            log.warning("[pilot] Star Map failed to load: %s: %s", type(exc).__name__, exc)
             tk.Label(
                 parent,
                 text=f"Star Map unavailable: {type(exc).__name__}: {exc}",
                 font=("Consolas", 10), fg=FG_ORANGE, bg=BG_DARK,
             ).pack(padx=20, pady=20)
+
+    def _on_tab_changed(self, _event=None) -> None:
+        if self._map_tab_obj is None or self._tab_map is None:
+            return
+        try:
+            if self._nb.select() == str(self._tab_map):
+                self._map_tab_obj.on_shown()
+            else:
+                self._map_tab_obj.on_hidden()
+        except Exception as exc:
+            log.warning("[pilot] map tab visibility hook failed: %s", type(exc).__name__)
 
     def _build_chars_tab(self, parent: tk.Frame) -> None:
         box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
@@ -550,14 +654,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             fg=FG_TEXT, bg=BG_PANEL,
         )
         self._lbl_chars_status.pack(anchor="w", padx=10, pady=4)
-        ttk.Button(box, text="Add Character (EVE SSO)", style="Dark.TButton",
-                   command=self._opt_in_esi_hint).pack(anchor="w", padx=10, pady=6)
-
-    def _opt_in_esi_hint(self) -> None:
-        self._lbl_chars_status.configure(
-            text="Use FCTool SSO flow via esi_auth.ESIAuth to link an optional character.",
-            fg=FG_ACCENT,
-        )
+        btn = ttk.Button(box, text="Add Character (EVE SSO - Coming soon)",
+                         style="Dark.TButton", state=tk.DISABLED)
+        btn.pack(anchor="w", padx=10, pady=6)
+        tk.Label(
+            box,
+            text="Optional ESI login is not yet wired in FCToolPilot.",
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
+        ).pack(anchor="w", padx=10, pady=(0, 8))
 
     def _build_settings_tab(self, parent: tk.Frame) -> None:
         # 1. Paths & Character
@@ -581,6 +685,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             if browse:
                 ttk.Button(pbox, text="Browse", style="Dark.TButton", command=browse).grid(row=r, column=2, padx=6, pady=2)
         pbox.columnconfigure(1, weight=1)
+        tk.Label(
+            pbox,
+            text="Note: English EVE client required for gamelog telemetry.",
+            font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        ).grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 6))
 
         # 2. Optional Modules
         mbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
@@ -651,10 +760,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         )
         for key, desc in (
             ("xup", "Type your trigger word (default 'x') in fleet chat to increment x-ups."),
-            ("range", "Type 'range check' in fleet chat to check jump ranges."),
             ("help", "Type 'help FCT' in fleet chat to list active pilot commands."),
-            ("fcmap", "Type 'fcmap' in fleet chat (requires Navigation & Map tab)."),
-            ("intel", "Type 'intel' in any chat channel to open OCR capture popup."),
+            ("fcmap", "Type 'fcmap' in fleet chat (requires Navigation & Map tab enabled)."),
+            ("intel", "Type 'intel' in any chat channel to open OCR capture popup (Intelligence tab ON)."),
         ):
             tk.Label(
                 self._pilot_cmd_pills.panels[key], text=desc,
@@ -683,7 +791,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._build_intel_tab(self._tab_intel)
             self._nb.insert(idx_settings, self._tab_intel, text="Intelligence")
             idx_settings = self._nb.index(self._tab_settings)
+            if self._monitors_started:
+                self._ovscan_start()
         elif not want_intel and self._tab_intel is not None:
+            if self._monitors_started:
+                try:
+                    self._ovscan_shutdown()
+                except Exception:
+                    log.warning("[pilot] ovscan shutdown failed", exc_info=True)
             self._nb.forget(self._tab_intel)
             self._tab_intel.destroy()
             self._tab_intel = None
@@ -694,6 +809,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._nb.insert(idx_settings, self._tab_map, text="Navigation & Map")
             idx_settings = self._nb.index(self._tab_settings)
         elif not want_map and self._tab_map is not None:
+            if self._map_tab_obj is not None:
+                try:
+                    self._map_tab_obj.on_hidden()
+                    self._map_tab_obj.save_state()
+                except Exception:
+                    log.warning("[pilot] map tab cleanup failed", exc_info=True)
             self._nb.forget(self._tab_map)
             self._tab_map.destroy()
             self._tab_map = None
@@ -772,19 +893,48 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     def _on_manual_unlink(self) -> None:
         self._manual_code_var.set("")
-        _act, code = self.motd_linker.set_manual_code("")
-        if code:
-            self.beacon.link_code(code, from_motd=False)
-        else:
-            self.beacon.unlink()
+        self.motd_linker.unlink_current()
+        self._linked_fleet_file = ""
+        self.beacon.unlink()
+
+    def _on_beacon_room_closed(self, closed_code: str) -> None:
+        """Clear manual/auto code for a room closed with HTTP 410 (P15)."""
+        closed = hub_protocol.normalize_member_code(closed_code)
+        cleared_manual = False
+        if self.motd_linker.manual_code and (not closed or self.motd_linker.manual_code == closed):
+            self._manual_code_var.set("")
+            self.motd_linker.set_manual_code("")
+            cleared_manual = True
+        if self.motd_linker.auto_code and (not closed or self.motd_linker.auto_code == closed):
+            self.motd_linker.clear_auto()
+        self._linked_fleet_file = ""
+        if cleared_manual:
+            fallback = self.motd_linker.effective_code
+            if fallback and fallback != closed:
+                self.beacon.link_code(fallback, from_motd=False)
 
     def _apply_beacon_status(self, st: dict[str, Any]) -> None:
         state = str(st.get("state") or "idle")
         code = str(st.get("room_code") or "")
+        last_err = str(st.get("last_error") or "")
+        last_status = st.get("last_http_status")
         src = self.motd_linker.source
         if state == "linked" and code:
-            self._lbl_hub_badge.configure(text=f"HUB: {code}", fg=FG_GREEN)
-            self._lbl_beacon_status.configure(text=f"Linked ({src}): {code}", fg=FG_GREEN)
+            if last_err or (last_status is not None and last_status != 204):
+                detail = last_err or f"HTTP {last_status}"
+                self._lbl_hub_badge.configure(text=f"HUB: ERR", fg=FG_ORANGE)
+                self._lbl_beacon_status.configure(
+                    text=f"Linked ({src}): {code} - {detail}",
+                    fg=FG_ORANGE if (last_status == 429 or last_status is None or last_status >= 500) else FG_RED,
+                )
+            else:
+                self._lbl_hub_badge.configure(text=f"HUB: {code}", fg=FG_GREEN)
+                self._lbl_beacon_status.configure(text=f"Linked ({src}): {code}", fg=FG_GREEN)
+        elif state == "insecure_url":
+            self._lbl_hub_badge.configure(text="HUB: INSECURE", fg=FG_RED)
+            self._lbl_beacon_status.configure(
+                text=last_err or "Hub URL must use https://", fg=FG_RED
+            )
         elif state == "closed":
             self._lbl_hub_badge.configure(text="HUB: CLOSED", fg=FG_ORANGE)
             self._lbl_beacon_status.configure(text="Room closed (410) - waiting", fg=FG_ORANGE)
@@ -844,12 +994,32 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     # -- scout send actions -------------------------------------------------
 
     def _send_episode_to_fc(self, ep: ie.Episode) -> None:
-        payload = hub_protocol.serialize_episode(ep, system=self._current_system_name)
-        self.collector.queue_scout_episode(payload)
-        self.beacon.trigger_flush()
+        include_friendly = bool(
+            self.config.get("overview_scan", {}).get("episodes_include_friendly", False)
+        )
+        ep_to_send = ep
+        hostiles = ep.hostiles()
+        if not include_friendly:
+            ep_to_send = ie.Episode(
+                id=ep.id,
+                created=ep.created,
+                source=ep.source,
+                captures=ep.captures,
+                pilots=list(hostiles),
+                unnamed=list(ep.unnamed),
+                status=ep.status,
+                note=ep.note,
+            )
+        payload = hub_protocol.serialize_episode(ep_to_send, system=self._current_system_name)
         lbl = getattr(self, "_lbl_intel_send", None)
+        if not self.collector.queue_scout_episode(payload):
+            if lbl is not None:
+                lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+            return
+        self.beacon.trigger_flush()
         if lbl is not None:
-            lbl.configure(text=f"Queued capture ({len(ep.hostiles())} hostile(s)).", fg=FG_GREEN)
+            sent_n = len(ep_to_send.pilots)
+            lbl.configure(text=f"Queued capture ({sent_n} pilot(s)).", fg=FG_GREEN)
 
     def _send_selected_episode(self) -> None:
         tree = getattr(self, "_intelflow_tree", None)
@@ -859,20 +1029,27 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         sel = tree.selection()
         if not sel:
             return
-        item_id = sel[0]
-        ep = store.get(item_id)
+        item_id = str(sel[0])
+        ep_id = item_id[3:] if item_id.startswith("ep:") else item_id
+        ep = store.get(ep_id)
         if ep is None:
-            parent_id = tree.parent(item_id)
-            ep = store.get(parent_id) if parent_id else None
+            parent_id = str(tree.parent(item_id) or "")
+            if parent_id:
+                parent_ep_id = parent_id[3:] if parent_id.startswith("ep:") else parent_id
+                ep = store.get(parent_ep_id)
         if ep is not None:
             self._send_episode_to_fc(ep)
 
     def _send_quick_intel(self) -> None:
         sys_name = self._scout_sys_var.get().strip()
         summary = self._scout_msg_var.get().strip()
+        if sys_name:
+            self._current_system_name = sys_name
         if not sys_name and not summary:
             return
-        self.collector.queue_scout_intel(sys_name, summary, kind="chat")
+        if not self.collector.queue_scout_intel(sys_name, summary, kind="chat"):
+            self._lbl_intel_send.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+            return
         self.beacon.trigger_flush()
         self._scout_msg_var.set("")
         self._lbl_intel_send.configure(text="Intel sent to FC queue.", fg=FG_GREEN)
@@ -881,9 +1058,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         raw = self._txt_paste.get("1.0", tk.END).strip()
         if not raw:
             return
+        sys_name = self._scout_sys_var.get().strip()
+        if sys_name:
+            self._current_system_name = sys_name
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         summary = f"Paste intel ({len(lines)} lines): " + "; ".join(lines[:4])
-        self.collector.queue_scout_intel(self._scout_sys_var.get().strip(), summary[:480], kind="paste")
+        if not self.collector.queue_scout_intel(sys_name, summary[:480], kind="paste"):
+            self._lbl_intel_send.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+            return
         self.beacon.trigger_flush()
         self._lbl_intel_send.configure(text=f"Paste summary queued ({len(lines)} lines).", fg=FG_GREEN)
 
@@ -899,9 +1081,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 gamelogs_path = ""
         tracked = (self.config.get("tracked_character", "") or "").strip() or None
         channel = str(self.config.get("xup", {}).get("channel_name", "Fleet") or "Fleet")
+        self.collector.set_pilot_filter(tracked or "")
 
-        # 1. Shared GamelogMonitor feeding TelemetryCollector (and FCPreview if enabled)
-        if gamelogs_path and os.path.isdir(gamelogs_path):
+        # 1. Shared GamelogMonitor feeding TelemetryCollector (P4: NEVER start when
+        # tracked_character is blank so alts can never be attributed; P12: live_only_all=True).
+        if not tracked:
+            log.info("[pilot] tracked_character is blank; gamelog monitor not started")
+        elif gamelogs_path and os.path.isdir(gamelogs_path):
             mon = gamelog_monitor.GamelogMonitor(
                 on_event=self.collector.observe_damage_in,
                 logs_dir=gamelogs_path,
@@ -912,9 +1098,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 on_damage_out=self.collector.observe_damage_out,
                 on_miss=self.collector.observe_miss,
                 on_ewar_out=self.collector.observe_ewar_out,
+                live_only_all=True,
             )
-            if tracked:
-                mon.set_tracked_characters([tracked])
+            mon.set_tracked_characters([tracked])
             mon.start()
             self.gamelog_monitor = mon
 
@@ -936,20 +1122,33 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 args=(logs_path, channel, tracked),
                 daemon=True, name="pilot-chat-backfill",
             ).start()
-            self._chat_stop.clear()
+            chat_stop = threading.Event()
+            self._chat_stop = chat_stop
             self._chat_thread = threading.Thread(
-                target=self._chat_loop, args=(self._chat_stop, cm),
+                target=self._chat_loop, args=(chat_stop, cm, channel, tracked),
                 daemon=True, name="pilot-chat-poll",
             )
             self._chat_thread.start()
 
     def _startup_chat_backfill(self, logs_path: str, channel: str, tracked: str | None) -> None:
         try:
-            motd = chat_monitor.read_current_session_motd(logs_path, channel, tracked)
-            if motd is not None:
-                self._on_fleet_motd(motd)
+            fp = chat_monitor.find_current_session_file(
+                logs_path,
+                channel,
+                tracked,
+                exact_channel="Fleet",
+                channel_id_prefix="fleet_",
+            )
+            if fp:
+                self._linked_fleet_file = fp
+                motd = chat_monitor.read_latest_motd(fp)
+                if motd is not None:
+                    if _motd_is_stale(motd):
+                        log.info("[pilot] ignoring stale Fleet MOTD older than 6h")
+                    else:
+                        self._on_fleet_motd(motd)
         except Exception:
-            log.debug("[pilot] MOTD backfill failed", exc_info=True)
+            log.warning("[pilot] MOTD backfill failed", exc_info=True)
         try:
             chat_monitor.backfill_current_session(
                 logs_path, channel, tracked,
@@ -957,17 +1156,44 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             )
             self._post_ui(self._refresh_links_ui)
         except Exception:
-            log.debug("[pilot] links backfill failed", exc_info=True)
+            log.warning("[pilot] links backfill failed", exc_info=True)
 
-    def _chat_loop(self, stop: threading.Event, cm: chat_monitor.ChatMonitor) -> None:
+    def _chat_loop(
+        self,
+        stop: threading.Event,
+        cm: chat_monitor.ChatMonitor,
+        channel: str = "Fleet",
+        tracked: str | None = None,
+    ) -> None:
         while not stop.is_set():
             try:
                 cm.poll()
+                # P5: detect rollover to a newer Fleet session file.
+                pinned = cm.pinned_session_file(channel, tracked)
+                if pinned is not None:
+                    fp, ch_id = pinned
+                    if fp and fp != self._linked_fleet_file:
+                        prev_fp = self._linked_fleet_file
+                        self._linked_fleet_file = fp
+                        if prev_fp and self.motd_linker.source == "motd":
+                            if ch_id and ch_id.startswith("fleet_"):
+                                latest = chat_monitor.read_latest_motd(fp)
+                                if latest is None or _motd_is_stale(latest):
+                                    log.info("[pilot] new Fleet session without active code; auto-unlinking")
+                                    self.motd_linker.clear_auto()
+                                    self.beacon.unlink()
+                                else:
+                                    self._on_fleet_motd(latest)
             except Exception:
-                log.debug("[pilot] chat poll failed", exc_info=True)
+                log.warning("[pilot] chat poll failed", exc_info=True)
             stop.wait(1.0)
 
     def _on_fleet_motd(self, motd: chat_monitor.MotdEvent) -> None:
+        # P8: reject non-Fleet or non-fleet_* player channels.
+        if not _is_real_fleet_motd(motd):
+            log.warning("[pilot] ignoring non-Fleet MOTD channel=%r id=%r",
+                        getattr(motd, "channel", ""), getattr(motd, "channel_id", ""))
+            return
         action, code = self.motd_linker.observe_motd(motd)
         if action in ("linked", "changed"):
             log.info("[pilot] MOTD auto-link %s -> %s", action, code)
@@ -982,6 +1208,53 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._xup_counter.process_message(msg)
         if self._charge_tracker.record(msg.sender, msg.message):
             self._post_ui(self._refresh_links_ui)
+        self._match_role_callout(msg)
+
+    def _match_role_callout(self, msg: chat_monitor.ChatMessage) -> None:
+        text = str(msg.message or "").strip()
+        if not text:
+            return
+        low = text.casefold()
+        tokens = low.split()
+        first = tokens[0] if tokens else ""
+        matched_role = ""
+        for _label, letter, title, _cap in role_presets.default_presets(self.config):
+            lt = str(letter or "").strip().casefold()
+            tt = str(title or "").strip().casefold()
+            if lt and (first == lt or (first.startswith(lt) and len(first) <= len(lt) + 1 and first[len(lt):].isdigit())):
+                matched_role = str(title)
+                break
+            if tt and (first == tt or tt in low):
+                matched_role = str(title)
+                break
+        if matched_role:
+            pilot = str(msg.sender or "").strip()
+            if pilot:
+                self._post_ui(self._upsert_role_row, matched_role, pilot, text[:160])
+
+    def _upsert_role_row(self, role: str, pilot: str, note: str) -> None:
+        tree = getattr(self, "_role_tree", None)
+        if tree is None:
+            return
+        key = (role.casefold(), pilot.casefold())
+        iid = self._role_seen_keys.get(key)
+        if iid and tree.exists(iid):
+            tree.item(iid, values=(role, pilot, note))
+            return
+        if len(self._role_seen_keys) >= 200:
+            oldest_key = next(iter(self._role_seen_keys))
+            old_iid = self._role_seen_keys.pop(oldest_key)
+            if tree.exists(old_iid):
+                tree.delete(old_iid)
+        iid = tree.insert("", 0, values=(role, pilot, note))
+        self._role_seen_keys[key] = iid
+
+    def _clear_roles(self) -> None:
+        tree = getattr(self, "_role_tree", None)
+        if tree is not None:
+            for iid in tree.get_children():
+                tree.delete(iid)
+        self._role_seen_keys.clear()
 
     def _refresh_xup_ui(self, state) -> None:
         cnt = getattr(state, "count", 0)
@@ -1005,7 +1278,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._lbl_links.configure(text="  ".join(parts))
 
     def _stop_monitors(self) -> None:
-        self._chat_stop.set()
+        stop_ev = self._chat_stop
+        self._chat_stop = None
+        if stop_ev is not None:
+            stop_ev.set()
+        t = self._chat_thread
+        self._chat_thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
         if self.chat_monitor is not None:
             try:
                 self.chat_monitor.stop()
@@ -1051,16 +1331,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
 
 def main() -> int:
-    app_log.setup()
-    guard = single_instance.acquire()
-    if guard is None:
+    # P14: isolate FCToolPilot single-instance lock from FCTool so both run side-by-side.
+    os.environ.setdefault(single_instance.SCOPE_ENV, "pilot")
+    global log
+    log = app_log.get_logger("pilot")
+    app_log.install_exception_hooks()
+    if not single_instance.claim():
         return 0
     try:
         app = FCToolPilotGUI()
+        single_instance.publish_window(getattr(app, "root", None))
         app.run()
         return 0
     finally:
-        guard.release()
+        single_instance.release()
 
 
 if __name__ == "__main__":

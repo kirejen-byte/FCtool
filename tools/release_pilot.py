@@ -14,6 +14,7 @@ from pathlib import Path
 
 PILOT_FILES: tuple[str, ...] = (
     # Entry point + packaging
+    ".gitignore",
     "pilot_gui.py",
     "FCToolPilot.spec",
     "FCToolPilot.bat",
@@ -168,13 +169,63 @@ def check_transitive_imports(repo_root: Path, listed_files: tuple[str, ...]) -> 
     return sorted(f"{m}.py" for m in (visited - listed_mods))
 
 
+def check_pilot_entry_attrs(repo_root: Path) -> list[str]:
+    """Verify ``pilot_gui.main()`` references only real attributes of
+    ``app_log`` and ``single_instance`` (prevents P1 launch-crash regressions)."""
+    import importlib
+
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    errors: list[str] = []
+    pilot_path = repo_root / "pilot_gui.py"
+    if not pilot_path.is_file():
+        return ["pilot_gui.py not found"]
+
+    tree = ast.parse(pilot_path.read_text(encoding="utf-8", errors="replace"), filename=str(pilot_path))
+    main_fn = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            main_fn = node
+            break
+    if main_fn is None:
+        return ["pilot_gui.main() not found"]
+
+    modules: dict[str, object] = {}
+    for mod_name in ("app_log", "single_instance"):
+        try:
+            modules[mod_name] = importlib.import_module(mod_name)
+        except Exception as exc:
+            errors.append(f"cannot import {mod_name}: {type(exc).__name__}: {exc}")
+
+    for node in ast.walk(main_fn):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            mod_name = node.value.id
+            if mod_name in modules and not hasattr(modules[mod_name], node.attr):
+                errors.append(f"pilot_gui.main references missing attribute {mod_name}.{node.attr}")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export FCToolPilot allowlist.")
     parser.add_argument("--out", default="", help="Destination directory")
     parser.add_argument("--dry-run", action="store_true", help="Validate only")
+    parser.add_argument("--check-imports", action="store_true",
+                        help="Verify pilot_gui.main() attribute refs against app_log/single_instance")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
+    entry_errors = check_pilot_entry_attrs(repo_root)
+    if entry_errors:
+        print(f"ENTRY CHECK FAILED ({len(entry_errors)}):", file=sys.stderr)
+        for err in entry_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    if args.check_imports:
+        print("OK: pilot_gui.main() attribute checks passed.")
+        if not args.dry_run and not args.out:
+            return 0
+
     missing = [rel for rel in PILOT_FILES if not (repo_root / rel).is_file()]
     if missing:
         print(f"MISSING {len(missing)} file(s):", file=sys.stderr)

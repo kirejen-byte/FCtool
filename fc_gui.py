@@ -3158,7 +3158,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # second parse of the bundled table.
                 type_catalog=self.type_catalog,
                 # Optional FCToolHub telemetry snapshot for live combat/EWAR tiles.
-                hub_snapshot=self._hub_snapshot)
+                hub_snapshot=getattr(self, "_hub_snapshot", info_tiles._none))
             self._info_tiles = info_tiles.InfoTileController(
                 self.root, self._hud_host,
                 # A PULL, not a push: the beat reads whatever the aggregator
@@ -3697,7 +3697,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hub_status = tk.Label(self._status_frame, text="HUB: --",
                                     font=("Consolas", 9, "bold"), fg=FG_DIM,
                                     bg=BG_DARK, cursor="hand2")
-        self._hub_status.pack(side=tk.LEFT, padx=8)
         self._hub_status.bind("<Button-1>", lambda e: self._hub_open_panel())
 
         # Update-available link. Built here but NOT packed: it stays invisible
@@ -15376,7 +15375,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             refit_active=refit_active,
             follows_temp=follows_temp,
             refit_name=refit_name,
-            hub_member_code=self._hub_motd_code(),
+            hub_member_code=(
+                self._hub_motd_code()
+                if callable(getattr(self, "_hub_motd_code", None))
+                else ""
+            ),
         )
 
     def _motd_resolve_token_label(self, run):
@@ -20496,6 +20499,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hud_button = info_tiles.build_hud_button(
             self._hud_button_frame, self._open_hud_settings)
         self._hud_button.pack(side=tk.LEFT)
+        self._hub_settings_button = ttk.Button(
+            self._hud_button_frame, text="Hub Telemetry...",
+            style="Dark.TButton", command=self._hub_open_panel)
+        self._hub_settings_button.pack(side=tk.LEFT, padx=(8, 0))
 
         # ── Autostart ────────────────────────────────────────────────────
         # Seeded from the ACTUAL Startup shortcut, not config["autostart"]'s
@@ -37778,7 +37785,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             on_motd_set=self._motd_record_manual_push,   # the new baseline
             on_done=lambda res: (
                 temp_fit_wiring.notify(self, "disband", res),
-                self._hub_on_fleet_ended() if res else None,
+                self._hub_on_fleet_disbanded(res),
             ),
             status=lambda text: self._screenshot_link.config(text=text,
                                                              fg=FG_DIM))
@@ -39869,7 +39876,11 @@ $bmp.Dispose()
         self._post_ui(self._intel_stream_ingest, msg, spans, report, priority)
 
     def _passes_view_filter(self, msg) -> bool:
-        if msg.channel not in self._intel_channels_enabled:
+        is_hub = (
+            bool(getattr(self, "_hub_room", None))
+            and str(getattr(msg, "channel", "")).startswith("HUB - ")
+        )
+        if not is_hub and msg.channel not in self._intel_channels_enabled:
             return False
         needle = self._intel_find_var.get().strip().lower()
         if needle:

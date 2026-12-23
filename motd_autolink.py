@@ -24,6 +24,7 @@ class MotdAutoLinker:
         self.auto_enabled = bool(auto_enabled)
         self.auto_code: str = ""
         self.manual_code: str = ""
+        self._suppressed_auto_code: str = ""
         self.last_channel: str = ""
         self.last_motd_at: float = 0.0
 
@@ -56,7 +57,25 @@ class MotdAutoLinker:
 
     def set_manual_code(self, raw: str) -> tuple[str, str]:
         before = self.effective_code
-        self.manual_code = hp.normalize_member_code(raw)
+        norm = hp.normalize_member_code(raw)
+        self.manual_code = norm
+        if norm:
+            self._suppressed_auto_code = ""
+        after = self.effective_code
+        return self._transition(before, after), after
+
+    def unlink_current(self) -> tuple[str, str]:
+        """Unlink both manual and current auto-detected code.
+
+        Suppresses the current auto-detected code so subsequent re-reads of
+        the same MOTD do not immediately re-link until a different code
+        appears, 'Fleet is over' is seen, or the user manually links.
+        """
+        before = self.effective_code
+        if self.auto_code:
+            self._suppressed_auto_code = self.auto_code
+        self.manual_code = ""
+        self.auto_code = ""
         after = self.effective_code
         return self._transition(before, after), after
 
@@ -83,9 +102,14 @@ class MotdAutoLinker:
 
         found = hp.extract_member_code(text, prefix=self.prefix)
         if found:
-            self.auto_code = found
+            if found == self._suppressed_auto_code:
+                self.auto_code = ""
+            else:
+                self._suppressed_auto_code = ""
+                self.auto_code = found
         elif "fleet is over" in text.casefold():
             self.auto_code = ""
+            self._suppressed_auto_code = ""
         else:
             # A fresh MOTD with no code supersedes the prior auto-linked room.
             self.auto_code = ""

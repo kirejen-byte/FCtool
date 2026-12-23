@@ -2850,10 +2850,29 @@ def _fmt_ewar_codes(effects: dict) -> str:
     return " ".join(parts)
 
 
+def _hub_stale_status(snap: dict) -> str:
+    """Return a status banner when a Hub snapshot is stale or disconnected."""
+    state = snap.get("_stream_state")
+    if state is not None and str(state) != "connected":
+        return f"HUB {str(state).upper()}"
+    age = snap.get("_age_s")
+    if age is not None:
+        try:
+            age_f = float(age)
+        except (TypeError, ValueError):
+            return "HUB STALE"
+        if age_f > 5.0:
+            return f"HUB STALE ({int(age_f)}s)"
+    return ""
+
+
 def build_combat_tile_model(snap) -> CombatTileModel:
     """Pure adapter turning a Hub snapshot dict into ``CombatTileModel``."""
     if not isinstance(snap, dict) or snap.get("status") != "open":
         return CombatTileModel(status="No Hub room")
+    stale = _hub_stale_status(snap)
+    if stale:
+        return CombatTileModel(status=stale)
     combat = snap.get("combat") or {}
     track = combat.get("fleet_tracking") or {}
     dps_out = float(combat.get("applied_dps_10s") or 0.0)
@@ -2898,6 +2917,9 @@ def build_ewar_tile_model(snap) -> EwarTileModel:
     """Pure adapter turning a Hub snapshot dict into ``EwarTileModel``."""
     if not isinstance(snap, dict) or snap.get("status") != "open":
         return EwarTileModel(status="No Hub room")
+    stale = _hub_stale_status(snap)
+    if stale:
+        return EwarTileModel(status=stale)
     ewar = snap.get("ewar") or {}
     out_rows = []
     for r in (ewar.get("outgoing_by_target") or ())[:4]:

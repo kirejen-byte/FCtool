@@ -43,6 +43,7 @@ class MotdEvent:
     listener: str
     text: str
     raw_lines: list[str]
+    channel_id: str = ""
 
 
 MOTD_START_PREFIX = "Channel MOTD:"
@@ -68,6 +69,7 @@ MESSAGE_PATTERN = re.compile(
     r"^\ufeff?\[\s*(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\s*\]\s+(.+?)\s+>\s+(.*)"
 )
 
+HEADER_CHANNEL_ID_PATTERN = re.compile(r"Channel ID:\s+(.+)")
 HEADER_CHANNEL_PATTERN = re.compile(r"Channel Name:\s+(.+)")
 HEADER_LISTENER_PATTERN = re.compile(r"Listener:\s+(.+)")
 
@@ -185,6 +187,7 @@ class ChatLogFile:
 
     def __init__(self, filepath: str):
         self.filepath = filepath
+        self.channel_id = ""
         self.channel_name = ""
         self.listener = ""
         # Tiering state (see the module-level note). ``last_mtime`` is the wall
@@ -246,6 +249,7 @@ class ChatLogFile:
                 listener=self.listener,
                 text="\n".join(lines),
                 raw_lines=lines,
+                channel_id=self.channel_id,
             ))
             self._motd_dirty = False
         if close:
@@ -264,6 +268,9 @@ class ChatLogFile:
 
     def _parse_header(self, lines: list[str]):
         for line in lines:
+            m = HEADER_CHANNEL_ID_PATTERN.search(line)
+            if m:
+                self.channel_id = m.group(1).strip()
             m = HEADER_CHANNEL_PATTERN.search(line)
             if m:
                 self.channel_name = m.group(1).strip()
@@ -564,6 +571,31 @@ def _stamp_clock_offset_s(newest_age: float | None) -> float:
     return 0.0
 
 
+def _header_meta(filepath: str) -> tuple[str, str, str] | None:
+    """Return ``(listener, channel_name, channel_id)`` from a log's header,
+    or ``None`` when the header could not be READ."""
+    try:
+        with open(filepath, "rb") as f:
+            header_bytes = f.read(4096)
+    except OSError:
+        return None
+    header = header_bytes.decode("utf-16-le", errors="replace")
+    listener = ""
+    channel_name = ""
+    channel_id = ""
+    for line in header.split("\n"):
+        m = HEADER_LISTENER_PATTERN.search(line)
+        if m:
+            listener = m.group(1).strip()
+        m = HEADER_CHANNEL_PATTERN.search(line)
+        if m:
+            channel_name = m.group(1).strip()
+        m = HEADER_CHANNEL_ID_PATTERN.search(line)
+        if m:
+            channel_id = m.group(1).strip()
+    return (listener, channel_name, channel_id)
+
+
 def _header_listener(filepath: str) -> str | None:
     """Listener (character) name from a log's header — three distinct answers.
 
@@ -575,21 +607,15 @@ def _header_listener(filepath: str) -> str | None:
     is kept (the ``_discover_files`` mirror — the filter can only exclude what
     it can positively read).
     """
-    try:
-        with open(filepath, "rb") as f:
-            header_bytes = f.read(4096)
-    except OSError:
-        return None
-    header = header_bytes.decode("utf-16-le", errors="replace")
-    for line in header.split("\n"):
-        m = HEADER_LISTENER_PATTERN.search(line)
-        if m:
-            return m.group(1).strip()
-    return ""
+    meta = _header_meta(filepath)
+    return None if meta is None else meta[0]
 
 
 def find_current_session_file(logs_path: str, channel_prefix: str,
-                              listener: str | None = None) -> str | None:
+                              listener: str | None = None,
+                              *,
+                              exact_channel: str | None = None,
+                              channel_id_prefix: str | None = None) -> str | None:
     """Newest session log for a channel, or None when nothing matches.
 
     Channel matching is a case-insensitive basename prefix (the
@@ -626,16 +652,24 @@ def find_current_session_file(logs_path: str, channel_prefix: str,
         return None
 
     candidates.sort(key=_session_sort_key, reverse=True)
-    if not listener:
+    if not listener and not exact_channel and not channel_id_prefix:
         return candidates[0]
 
-    wanted = listener.strip().lower()
+    wanted = listener.strip().lower() if listener else ""
+    want_ch = exact_channel.strip().lower() if exact_channel else ""
+    want_cid_prefix = channel_id_prefix.strip().lower() if channel_id_prefix else ""
     for fp in candidates:
-        found = _header_listener(fp)
-        if found is None:
+        meta = _header_meta(fp)
+        if meta is None:
             raise OSError(f"newest candidate header unreadable: {fp}")
-        if not found or found.lower() == wanted:
-            return fp
+        found_listener, found_ch, found_cid = meta
+        if want_ch and found_ch.lower() != want_ch:
+            continue
+        if want_cid_prefix and not found_cid.lower().startswith(want_cid_prefix):
+            continue
+        if wanted and found_listener and found_listener.lower() != wanted:
+            continue
+        return fp
     return None
 
 
@@ -672,10 +706,19 @@ def read_latest_motd(filepath: str) -> MotdEvent | None:
 
 
 def read_current_session_motd(logs_path: str, channel_prefix: str = "Fleet",
-                              listener: str | None = None) -> MotdEvent | None:
+                              listener: str | None = None,
+                              *,
+                              exact_channel: str | None = None,
+                              channel_id_prefix: str | None = None) -> MotdEvent | None:
     """Return the latest MOTD from the current session's log file, or None."""
     try:
-        filepath = find_current_session_file(logs_path, channel_prefix, listener)
+        filepath = find_current_session_file(
+            logs_path,
+            channel_prefix,
+            listener,
+            exact_channel=exact_channel,
+            channel_id_prefix=channel_id_prefix,
+        )
         if not filepath:
             return None
         return read_latest_motd(filepath)
@@ -875,6 +918,26 @@ class ChatMonitor:
         self._save_state()
         self._last_state_flush = time.time()
         self._state_dirty = False
+
+    def pinned_session_file(self, channel_name: str = "Fleet",
+                            listener: str | None = None) -> tuple[str, str] | None:
+        """Return ``(filepath, channel_id)`` of the newest pinned tracked file
+        matching ``channel_name`` (and optional ``listener``), or ``None``."""
+        want_ch = (channel_name or "").strip().lower()
+        want_ln = (listener or "").strip().lower() if listener else None
+        best = None
+        for log_file in list(self._tracked_files.values()):
+            if not log_file.pinned:
+                continue
+            if want_ch and log_file.group_key[0] != want_ch:
+                continue
+            if want_ln is not None and log_file.listener and log_file.listener.strip().lower() != want_ln:
+                continue
+            if best is None or log_file.pin_rank > best.pin_rank:
+                best = log_file
+        if best is None:
+            return None
+        return (best.filepath, best.channel_id)
 
     def tier_of(self, filepath: str) -> str:
         """``"fast"`` or ``"slow"`` for a tracked path (observability seam).

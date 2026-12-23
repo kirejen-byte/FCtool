@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from tkinter import ttk
 from typing import Any, Callable
 
+import ui_helpers
 from ui_theme import (
     BG_DARK,
     BG_ENTRY,
@@ -49,6 +50,7 @@ class HubTelemetryPanel:
     def __init__(self, parent: tk.Misc, callbacks: HubPanelCallbacks) -> None:
         self._cb = callbacks
         self._show_token = False
+        self._show_cofc_secret = False
         self._room_meta: dict[str, Any] = {}
         self._latest_snap: dict[str, Any] | None = None
 
@@ -66,6 +68,7 @@ class HubTelemetryPanel:
         self._build_status_strip()
         self._build_tabs()
         self._apply_cfg_vars(cfg)
+        ui_helpers.center_over(self.win, parent)
 
     def exists(self) -> bool:
         try:
@@ -127,8 +130,8 @@ class HubTelemetryPanel:
 
         row2 = tk.Frame(box, bg=BG_PANEL)
         row2.pack(fill=tk.X, padx=8, pady=3)
-        tk.Label(row2, text="FC Token:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
-                 width=10, anchor="w").pack(side=tk.LEFT)
+        tk.Label(row2, text="Org FC Key:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
+                 width=12, anchor="w").pack(side=tk.LEFT)
         self._token_var = tk.StringVar()
         self._token_entry = tk.Entry(
             row2, textvariable=self._token_var, font=_FONT, bg=BG_ENTRY,
@@ -139,11 +142,27 @@ class HubTelemetryPanel:
         ttk.Button(row2, text="Show", style="Dark.TButton",
                    command=self._toggle_token_vis).pack(side=tk.LEFT, padx=(0, 12))
 
-        tk.Label(row2, text="Join Room:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        row2b = tk.Frame(box, bg=BG_PANEL)
+        row2b.pack(fill=tk.X, padx=8, pady=3)
+        tk.Label(row2b, text="Join Room:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
+                 width=12, anchor="w").pack(side=tk.LEFT)
         self._join_room_var = tk.StringVar()
-        tk.Entry(row2, textvariable=self._join_room_var, font=_FONT, bg=BG_ENTRY,
+        tk.Entry(row2b, textvariable=self._join_room_var, font=_FONT, bg=BG_ENTRY,
                  fg=FG_WHITE, insertbackground=FG_WHITE, width=16,
-                 relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 0))
+                 relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(0, 12))
+
+        tk.Label(row2b, text="Co-FC Secret:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._cofc_secret_var = tk.StringVar()
+        self._cofc_secret_entry = tk.Entry(
+            row2b, textvariable=self._cofc_secret_var, font=_FONT, bg=BG_ENTRY,
+            fg=FG_WHITE, insertbackground=FG_WHITE, width=22, show="*",
+            relief=tk.RIDGE, bd=1,
+        )
+        self._cofc_secret_entry.pack(side=tk.LEFT, padx=(4, 6))
+        ttk.Button(row2b, text="Show", style="Dark.TButton",
+                   command=self._toggle_cofc_vis).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(row2b, text="(unsaved, join only)", font=_FONT, fg=FG_DIM,
+                 bg=BG_PANEL).pack(side=tk.LEFT)
 
         row3 = tk.Frame(box, bg=BG_PANEL)
         row3.pack(fill=tk.X, padx=8, pady=3)
@@ -312,11 +331,16 @@ class HubTelemetryPanel:
         self._show_token = not self._show_token
         self._token_entry.configure(show="" if self._show_token else "*")
 
+    def _toggle_cofc_vis(self) -> None:
+        self._show_cofc_secret = not self._show_cofc_secret
+        self._cofc_secret_entry.configure(show="" if self._show_cofc_secret else "*")
+
     def _save_settings(self) -> None:
+        raw_prefix = "".join(ch for ch in self._prefix_var.get().strip().upper() if ch.isalnum())[:8]
         self._cb.save_cfg({
             "url": self._url_var.get().strip(),
             "fc_api_key": self._token_var.get().strip(),
-            "motd_prefix": (self._prefix_var.get().strip().upper() or "MC"),
+            "motd_prefix": (raw_prefix or "MC"),
             "auto_create_room": bool(self._auto_room_var.get()),
             "auto_embed_motd": bool(self._auto_motd_var.get()),
             "toasts_enabled": bool(self._toasts_var.get()),
@@ -325,7 +349,9 @@ class HubTelemetryPanel:
 
     def _on_start_join(self) -> None:
         self._save_settings()
-        self._cb.start_room(self._join_room_var.get().strip(), self._token_var.get().strip())
+        rid = self._join_room_var.get().strip()
+        cofc_secret = self._cofc_secret_var.get().strip() if rid else ""
+        self._cb.start_room(rid, cofc_secret)
 
     def _on_tidi_change(self, _event: Any = None) -> None:
         try:
@@ -395,6 +421,26 @@ class HubTelemetryPanel:
         tree.delete(*tree.get_children())
         for r in rows:
             tree.insert("", tk.END, values=r)
+
+    @staticmethod
+    def _sync_beacon_rows(tree: ttk.Treeview, rows: list[tuple[str, tuple[Any, ...]]]) -> None:
+        """Update beacon rows in place by stable ``iid`` to preserve selection & scroll."""
+        existing = set(tree.get_children())
+        keep: set[str] = set()
+        for idx, (iid, vals) in enumerate(rows):
+            if iid in keep:
+                n = 2
+                while f"{iid}#{n}" in keep:
+                    n += 1
+                iid = f"{iid}#{n}"
+            keep.add(iid)
+            if iid in existing:
+                tree.item(iid, values=vals)
+                tree.move(iid, "", idx)
+            else:
+                tree.insert("", idx, iid=iid, values=vals)
+        for stale in existing - keep:
+            tree.delete(stale)
 
     def update_snapshot(self, snap: dict[str, Any] | None) -> None:
         if not self.exists():
@@ -479,14 +525,19 @@ class HubTelemetryPanel:
         ]
         self._replace_rows(self._tree_conf, conf_rows)
 
-        beacon_rows = []
-        for b in snap.get("beacons") or ():
+        beacon_rows: list[tuple[str, tuple[Any, ...]]] = []
+        for idx, b in enumerate(snap.get("beacons") or ()):
+            pilot = str(b.get("pilot", ""))
+            iid = pilot.casefold() or f"__anon_{idx}"
             state_str = "muted" if b.get("muted") else ("active" if b.get("active") else "idle")
             age = b.get("last_seen_age_s")
             beacon_rows.append((
-                b.get("pilot", ""), b.get("ship", ""), b.get("role", ""),
-                "yes" if b.get("in_fleet") else "quarantine",
-                state_str, f"{age:.0f}" if age is not None else "--",
-                b.get("packets", 0),
+                iid,
+                (
+                    pilot, b.get("ship", ""), b.get("role", ""),
+                    "yes" if b.get("in_fleet") else "quarantine",
+                    state_str, f"{age:.0f}" if age is not None else "--",
+                    b.get("packets", 0),
+                ),
             ))
-        self._replace_rows(self._tree_beacons, beacon_rows)
+        self._sync_beacon_rows(self._tree_beacons, beacon_rows)

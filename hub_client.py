@@ -7,16 +7,75 @@ secret.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import socket
 import threading
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import requests
 
 log = logging.getLogger(__name__)
 
 _RECONNECT_STEPS_S = (1.0, 2.0, 4.0, 8.0, 15.0)
+_BAD_URL_MSG = "Hub URL must use https:// (http:// allowed only for localhost)"
+
+
+def is_https_or_loopback(url: str) -> bool:
+    """Return True iff *url* uses ``https://`` or ``http://`` to loopback."""
+    try:
+        parsed = urlsplit((url or "").strip())
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if scheme == "https":
+        return True
+    if scheme != "http":
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _sanitize_motd_prefix(prefix: str) -> str:
+    return "".join(ch for ch in str(prefix or "").strip() if ch.isalnum())[:8]
+
+
+def _shutdown_response_socket(resp: requests.Response | None, *, close_resp: bool = True) -> None:
+    """Force-shutdown the underlying TCP socket of a streaming response."""
+    if resp is None:
+        return
+    raw = getattr(resp, "raw", None)
+    socks = []
+    conn = getattr(raw, "_connection", None)
+    if conn is not None:
+        s1 = getattr(conn, "sock", None)
+        if s1 is not None:
+            socks.append(s1)
+    fp = getattr(raw, "_fp", None)
+    fp_inner = getattr(fp, "fp", None)
+    fp_raw = getattr(fp_inner, "raw", None)
+    s2 = getattr(fp_raw, "_sock", None)
+    if s2 is not None and s2 not in socks:
+        socks.append(s2)
+    for sock in socks:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+    if close_resp:
+        try:
+            resp.close()
+        except Exception:
+            pass
 
 
 class HubClientError(RuntimeError):
@@ -70,6 +129,8 @@ class HubClient:
             tok = (token_override or self._token).strip()
         if not url:
             raise HubClientError(0, "Hub URL is not configured")
+        if not is_https_or_loopback(url):
+            raise HubClientError(0, _BAD_URL_MSG)
         headers = {"Accept": "application/json"}
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
@@ -91,10 +152,13 @@ class HubClient:
         full = f"{url}{path}"
         try:
             resp = self._session.request(
-                method, full, json=body, headers=headers, timeout=timeout
+                method, full, json=body, headers=headers, timeout=timeout,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise HubClientError(0, f"Hub unreachable ({type(exc).__name__})") from exc
+        if 300 <= resp.status_code < 400:
+            raise HubClientError(resp.status_code, "Hub redirect rejected")
         if resp.status_code >= 400:
             detail = ""
             try:
@@ -124,7 +188,7 @@ class HubClient:
         body: dict[str, Any] = {
             "eve_fleet_id": int(eve_fleet_id) if eve_fleet_id else None,
             "fc_character": str(fc_character or "").strip(),
-            "motd_prefix": str(motd_prefix or "").strip(),
+            "motd_prefix": _sanitize_motd_prefix(motd_prefix),
         }
         return self._request_json("POST", "/fc/v1/rooms", body=body)
 
@@ -150,7 +214,7 @@ class HubClient:
     ) -> dict[str, Any]:
         body = {
             "members": list(members)[:500],
-            "doctrine_name": str(doctrine_name or "").strip(),
+            "doctrine_name": str(doctrine_name or "").strip()[:80],
             "allowed_weapons": dict(allowed_weapons or {}),
             "allowed_ammo": dict(allowed_ammo or {}),
         }
@@ -205,6 +269,11 @@ class HubClient:
             if on_state:
                 on_state("unconfigured")
             return
+        if not is_https_or_loopback(url):
+            log.warning("[hub] rejected non-https non-loopback Hub URL")
+            if on_state:
+                on_state("error")
+            return
 
         callbacks = {
             "snapshot": on_snapshot,
@@ -233,11 +302,19 @@ class HubClient:
                             stream_url,
                             headers=headers,
                             stream=True,
-                            timeout=(5.0, 35.0),
+                            timeout=(5.0, 20.0),
+                            allow_redirects=False,
                         )
                         with self._lock:
                             if self._stream_stop is stop:
                                 self._stream_resp = resp
+                            elif resp is not None:
+                                _shutdown_response_socket(resp)
+                                return
+                        if 300 <= resp.status_code < 400:
+                            if on_state:
+                                on_state("error")
+                            return
                         if resp.status_code in (401, 403):
                             if on_state:
                                 on_state("auth_error")
@@ -282,7 +359,7 @@ class HubClient:
                             AttributeError, OSError, ValueError) as exc:
                         if stop.is_set():
                             return
-                        log.debug("[hub] SSE disconnected (%s); retrying", type(exc).__name__)
+                        log.warning("[hub] SSE disconnected (%s); retrying", type(exc).__name__)
                         if on_state:
                             on_state("reconnecting")
                     finally:
@@ -304,7 +381,11 @@ class HubClient:
                     pass
 
         t = threading.Thread(target=_run, daemon=True, name="hub-fc-sse")
-        self._stream_thread = t
+        with self._lock:
+            if self._stream_stop is stop:
+                self._stream_thread = t
+            else:
+                return
         t.start()
 
     @staticmethod
@@ -319,7 +400,7 @@ class HubClient:
         try:
             obj = json.loads(payload_str)
         except ValueError:
-            log.debug("[hub] bad SSE JSON for event %s", event_name)
+            log.warning("[hub] bad SSE JSON for event %s", event_name)
             return
         if isinstance(obj, dict):
             try:
@@ -328,6 +409,7 @@ class HubClient:
                 log.warning("[hub] SSE callback %s raised", event_name, exc_info=True)
 
     def stop_stream(self, timeout: float = 1.5) -> None:
+        """Stop the SSE stream without blocking the caller thread."""
         with self._lock:
             stop = self._stream_stop
             resp = self._stream_resp
@@ -338,13 +420,36 @@ class HubClient:
             self._stream_room_id = ""
         if stop is not None:
             stop.set()
-        if resp is not None:
+        if resp is None and (t is None or not t.is_alive()):
+            return
+
+        def _teardown() -> None:
+            _shutdown_response_socket(resp)
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=timeout)
+
+        threading.Thread(target=_teardown, daemon=True, name="hub-sse-stop").start()
+
+    def stop_stream_blocking(self, timeout: float = 2.0) -> None:
+        """Blocking variant of :meth:`stop_stream`, intended for tests only."""
+        with self._lock:
+            stop = self._stream_stop
+            resp = self._stream_resp
+            t = self._stream_thread
+            self._stream_stop = None
+            self._stream_resp = None
+            self._stream_thread = None
+            self._stream_room_id = ""
+        if stop is not None:
+            stop.set()
+        _shutdown_response_socket(resp, close_resp=False)
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+        if resp is not None and (t is None or not t.is_alive()):
             try:
                 resp.close()
             except Exception:
                 pass
-        if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=timeout)
 
     def close(self) -> None:
         self.stop_stream()
