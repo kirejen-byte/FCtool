@@ -1539,6 +1539,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         for _boot_line in group_boot.log_lines():
             log.info("%s", _boot_line)
         self.config = self._load_config()
+        self._hub_ensure_key_encrypted()
         # One-time migration of the config-driven intel filter + coalition seed
         # (synchronous part; the Triumvirate. id is resolved off-thread later,
         # once esi_auth is set up). Must run before _build_ui() because the

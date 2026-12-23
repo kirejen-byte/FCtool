@@ -31,6 +31,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from tkinter import filedialog, ttk
@@ -461,6 +462,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._monitor_gen = 0
         self._stopping_threads: list[threading.Thread] = []
         self._closed_motd_codes: set[str] = set()
+        self._refused_motd_codes: OrderedDict[str, None] = OrderedDict()
+        self._motd_from_startup_backfill: bool = False
+        self._last_linked_from_backfill: bool = False
+        self._last_scout_delivered_seq: int = 0
+        self._last_chars_signed_in: bool | None = None
 
         # Overview scan mixin init (reuses v7.9.0 local PP-OCRv6 pipeline)
         self._ovscan_init()
@@ -549,6 +555,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             now_utc = time.strftime("EVE %H:%M:%S", time.gmtime())
             self._lbl_clock.configure(text=now_utc)
             self._apply_beacon_status(self.beacon.status_snapshot())
+            if getattr(self, "_tab_chars", None) is not None:
+                auth = getattr(self, "_eve_identity_auth", None)
+                signed_in = bool(auth is not None and getattr(auth, "is_authenticated", False))
+                if signed_in != getattr(self, "_last_chars_signed_in", None):
+                    self._last_chars_signed_in = signed_in
+                    self._refresh_chars_status()
         except Exception:
             pass
         if self._running:
@@ -902,6 +914,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         auth.login(on_complete=lambda ok, msg: self._post_ui(self._on_eve_login_done, ok, msg))
 
     def _on_eve_login_done(self, ok: bool, msg: str) -> None:
+        if ok:
+            notify_fn = getattr(getattr(self, "beacon", None), "notify_eve_login", None)
+            if callable(notify_fn):
+                notify_fn()
         self._refresh_chars_status(extra_msg="" if ok else str(msg or "EVE login failed."))
 
     def _on_eve_logout_clicked(self) -> None:
@@ -919,6 +935,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return
         auth = self._eve_identity_auth
         signed_in = bool(auth is not None and getattr(auth, "is_authenticated", False))
+        self._last_chars_signed_in = signed_in
         name = str(getattr(auth, "character_name", "") or "").strip() if signed_in else ""
         tracked = str(self.config.get("tracked_character", "") or "").strip()
         mismatch = bool(signed_in and tracked and name.casefold() != tracked.casefold())
@@ -1184,7 +1201,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self.config["eve_logs_path"] = self._set_chat_var.get().strip()
         self.config["gamelogs_path"] = self._set_game_var.get().strip()
         hcfg = self.config.setdefault("hub", {})
-        hcfg["url"] = self._hub_url_var.get().strip()
+        old_url = str(hcfg.get("url") or "").strip().rstrip("/")
+        new_url = self._hub_url_var.get().strip()
+        hcfg["url"] = new_url
+        if new_url.rstrip("/") != old_url:
+            refused_set = getattr(self, "_refused_motd_codes", None)
+            if refused_set is not None:
+                refused_set.clear()
         hcfg["motd_prefix"] = (self._hub_prefix_var.get().strip().upper() or "MC")
         self.motd_linker.set_prefix(hcfg["motd_prefix"])
         self._lbl_pilot_hdr.configure(
@@ -1224,17 +1247,26 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             closed_set = getattr(self, "_closed_motd_codes", None)
             if closed_set is not None:
                 closed_set.discard(norm)
+            refused_set = getattr(self, "_refused_motd_codes", None)
+            if refused_set is not None:
+                if isinstance(refused_set, dict):
+                    refused_set.pop(norm, None)
+                else:
+                    refused_set.discard(norm)
         action, code = self.motd_linker.set_manual_code(norm)
         if code:
+            self._last_linked_from_backfill = False
             self.beacon.link_code(code, from_motd=False)
             self._lbl_beacon_status.configure(text=f"Connecting ({code})...", fg=FG_YELLOW)
         elif action == "unlinked":
+            self._last_linked_from_backfill = False
             self.beacon.unlink()
 
     def _on_manual_unlink(self) -> None:
         self._manual_code_var.set("")
         self.motd_linker.unlink_current()
         self._linked_fleet_file = ""
+        self._last_linked_from_backfill = False
         self.beacon.unlink()
 
     def _on_beacon_room_closed(self, closed_code: str) -> None:
@@ -1256,21 +1288,46 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if self.motd_linker.auto_code and (not closed or self.motd_linker.auto_code == closed):
             self.motd_linker.clear_auto()
         self._linked_fleet_file = ""
+        self._last_linked_from_backfill = False
         if cleared_manual:
             fallback = self.motd_linker.effective_code
             if fallback and fallback != closed:
                 self.beacon.link_code(fallback, from_motd=False)
 
     def _on_beacon_invalid_code(self, bad_code: str) -> None:
-        """Drop a rejected manual code and fall back to any valid MOTD code (R14)."""
+        """Remember refused code, drop manual code, and soften stale startup backfill (R14, T2)."""
         bad = hub_protocol.normalize_member_code(bad_code)
+        if bad:
+            refused_set = getattr(self, "_refused_motd_codes", None)
+            if refused_set is None:
+                refused_set = OrderedDict()
+                self._refused_motd_codes = refused_set
+            if isinstance(refused_set, OrderedDict):
+                if bad in refused_set:
+                    refused_set.move_to_end(bad)
+                else:
+                    while len(refused_set) >= 32:
+                        refused_set.popitem(last=False)
+                    refused_set[bad] = None
+            else:
+                if bad not in refused_set and len(refused_set) >= 32:
+                    refused_set.discard(next(iter(refused_set)))
+                refused_set.add(bad)
         if self.motd_linker.manual_code and (not bad or self.motd_linker.manual_code == bad):
             self._manual_code_var.set("")
             _action, fallback = self.motd_linker.drop_manual_code(bad)
             if fallback and fallback != bad:
+                self._last_linked_from_backfill = False
                 self.beacon.link_code(fallback, from_motd=False)
         elif self.motd_linker.auto_code and (not bad or self.motd_linker.auto_code == bad):
             self.motd_linker.clear_auto()
+        if getattr(self, "_last_linked_from_backfill", False):
+            badge = getattr(self, "_lbl_hub_badge", None)
+            status_lbl = getattr(self, "_lbl_beacon_status", None)
+            if badge is not None:
+                badge.configure(text="HUB: WAIT", fg=FG_YELLOW)
+            if status_lbl is not None:
+                status_lbl.configure(text="Waiting for Fleet MOTD", fg=FG_YELLOW)
 
     def _apply_beacon_status(self, st: dict[str, Any]) -> None:
         state = str(st.get("state") or "idle")
@@ -1318,10 +1375,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 text="Room closed - waiting for a new Fleet MOTD", fg=FG_ORANGE
             )
         elif state == "invalid_code":
-            self._lbl_hub_badge.configure(text="HUB: BAD CODE", fg=FG_RED)
-            self._lbl_beacon_status.configure(
-                text="Fleet code was not accepted - waiting for a valid MOTD", fg=FG_RED
-            )
+            if getattr(self, "_last_linked_from_backfill", False):
+                self._lbl_hub_badge.configure(text="HUB: WAIT", fg=FG_YELLOW)
+                self._lbl_beacon_status.configure(
+                    text="Waiting for Fleet MOTD", fg=FG_YELLOW
+                )
+            else:
+                self._lbl_hub_badge.configure(text="HUB: BAD CODE", fg=FG_RED)
+                self._lbl_beacon_status.configure(
+                    text="Fleet code was not accepted - waiting for a valid MOTD", fg=FG_RED
+                )
         elif state == "disabled":
             self._lbl_hub_badge.configure(text="HUB: OFF", fg=FG_DIM)
             self._lbl_beacon_status.configure(text="Beacon disabled", fg=FG_DIM)
@@ -1339,6 +1402,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                  f"Fail: {st.get('packets_failed', 0)} | "
                  f"Cadence: {st.get('adaptive_interval_ms', 1500)} ms"
         )
+        lbl_send = getattr(self, "_lbl_intel_send", None)
+        if lbl_send is not None and st.get("in_fleet") is True and not st.get("has_pending_scout", False):
+            delivered_seq = int(st.get("scout_delivered_seq", 0) or 0)
+            last_seq = int(getattr(self, "_last_scout_delivered_seq", 0) or 0)
+            if delivered_seq > last_seq:
+                self._last_scout_delivered_seq = delivered_seq
+                try:
+                    cur_text = str(lbl_send.cget("text") or "")
+                except Exception:
+                    cur_text = ""
+                if "Will send once" in cur_text:
+                    lbl_send.configure(text="Sent to FC.", fg=FG_GREEN)
 
     def _open_inspector(self) -> None:
         if self._inspector_win is not None:
@@ -1395,12 +1470,26 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         lbl = getattr(self, "_lbl_intel_send", None)
         if not self.collector.queue_scout_episode(payload):
             if lbl is not None:
-                lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+                is_full = getattr(self.collector, "is_scout_episode_full", None)
+                if callable(is_full) and is_full():
+                    ep_cap = (
+                        getattr(self.collector, "_max_scout_episodes", None)
+                        or getattr(getattr(self.collector, "_scout_episodes", None), "maxlen", None)
+                        or 10
+                    )
+                    lbl.configure(
+                        text=f"Scout queue is full ({ep_cap} waiting). Waiting for fleet list.",
+                        fg=FG_ORANGE,
+                    )
+                else:
+                    lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
             return
         self.beacon.trigger_flush()
         if lbl is not None:
             snap_fn = getattr(self.beacon, "status_snapshot", None)
-            if callable(snap_fn) and snap_fn().get("in_fleet") is not True:
+            snap = snap_fn() if callable(snap_fn) else {}
+            if snap.get("in_fleet") is not True:
+                self._last_scout_delivered_seq = int(snap.get("scout_delivered_seq", 0) or 0)
                 lbl.configure(text="Will send once you are on the fleet list.", fg=FG_ORANGE)
             else:
                 sent_n = len(ep_to_send.pilots)
@@ -1430,18 +1519,35 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         summary = self._scout_msg_var.get().strip()
         if not sys_name and not summary:
             return
+        lbl = getattr(self, "_lbl_intel_send", None)
         if not self.collector.queue_scout_intel(sys_name, summary, kind="chat"):
-            self._lbl_intel_send.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+            if lbl is not None:
+                is_full = getattr(self.collector, "is_scout_intel_full", None)
+                if callable(is_full) and is_full():
+                    cap = (
+                        getattr(self.collector, "_max_scout_intel", None)
+                        or getattr(getattr(self.collector, "_scout_intel", None), "maxlen", None)
+                        or 20
+                    )
+                    lbl.configure(
+                        text=f"Scout queue is full ({cap} waiting). Waiting for fleet list.",
+                        fg=FG_ORANGE,
+                    )
+                else:
+                    lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
             return
         self.beacon.trigger_flush()
         self._scout_msg_var.set("")
-        snap_fn = getattr(self.beacon, "status_snapshot", None)
-        if callable(snap_fn) and snap_fn().get("in_fleet") is not True:
-            self._lbl_intel_send.configure(
-                text="Will send once you are on the fleet list.", fg=FG_ORANGE
-            )
-        else:
-            self._lbl_intel_send.configure(text="Intel sent to FC queue.", fg=FG_GREEN)
+        if lbl is not None:
+            snap_fn = getattr(self.beacon, "status_snapshot", None)
+            snap = snap_fn() if callable(snap_fn) else {}
+            if snap.get("in_fleet") is not True:
+                self._last_scout_delivered_seq = int(snap.get("scout_delivered_seq", 0) or 0)
+                lbl.configure(
+                    text="Will send once you are on the fleet list.", fg=FG_ORANGE
+                )
+            else:
+                lbl.configure(text="Intel sent to FC queue.", fg=FG_GREEN)
 
     def _send_paste_intel(self) -> None:
         raw = self._txt_paste.get("1.0", tk.END).strip()
@@ -1450,19 +1556,36 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         sys_name = self._scout_sys_var.get().strip()
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         summary = f"Paste intel ({len(lines)} lines): " + "; ".join(lines[:4])
+        lbl = getattr(self, "_lbl_intel_send", None)
         if not self.collector.queue_scout_intel(sys_name, summary[:480], kind="paste"):
-            self._lbl_intel_send.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+            if lbl is not None:
+                is_full = getattr(self.collector, "is_scout_intel_full", None)
+                if callable(is_full) and is_full():
+                    cap = (
+                        getattr(self.collector, "_max_scout_intel", None)
+                        or getattr(getattr(self.collector, "_scout_intel", None), "maxlen", None)
+                        or 20
+                    )
+                    lbl.configure(
+                        text=f"Scout queue is full ({cap} waiting). Waiting for fleet list.",
+                        fg=FG_ORANGE,
+                    )
+                else:
+                    lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
             return
         self.beacon.trigger_flush()
-        snap_fn = getattr(self.beacon, "status_snapshot", None)
-        if callable(snap_fn) and snap_fn().get("in_fleet") is not True:
-            self._lbl_intel_send.configure(
-                text="Will send once you are on the fleet list.", fg=FG_ORANGE
-            )
-        else:
-            self._lbl_intel_send.configure(
-                text=f"Paste summary queued ({len(lines)} lines).", fg=FG_GREEN
-            )
+        if lbl is not None:
+            snap_fn = getattr(self.beacon, "status_snapshot", None)
+            snap = snap_fn() if callable(snap_fn) else {}
+            if snap.get("in_fleet") is not True:
+                self._last_scout_delivered_seq = int(snap.get("scout_delivered_seq", 0) or 0)
+                lbl.configure(
+                    text="Will send once you are on the fleet list.", fg=FG_ORANGE
+                )
+            else:
+                lbl.configure(
+                    text=f"Paste summary queued ({len(lines)} lines).", fg=FG_GREEN
+                )
 
     # -- monitors & event handlers ------------------------------------------
 
@@ -1538,7 +1661,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 self._linked_fleet_file = fp
                 motd = chat_monitor.read_latest_motd(fp)
                 if motd is not None:
-                    self._on_fleet_motd(motd, filepath=fp)
+                    self._motd_from_startup_backfill = True
+                    try:
+                        self._on_fleet_motd(motd, filepath=fp)
+                    finally:
+                        self._motd_from_startup_backfill = False
         except Exception:
             log.warning("[pilot] MOTD backfill failed", exc_info=True)
         try:
@@ -1636,19 +1763,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             except Exception:
                 pass
         closed_set = getattr(self, "_closed_motd_codes", None)
-        if closed_set:
+        refused_set = getattr(self, "_refused_motd_codes", None)
+        if closed_set or refused_set:
             extracted = hub_protocol.extract_member_code(
                 str(getattr(motd, "text", "") or ""),
                 prefix=self.motd_linker.prefix,
             )
-            if extracted and extracted in closed_set:
+            if extracted and closed_set and extracted in closed_set:
                 log.info("[pilot] ignoring closed Fleet MOTD code %s", extracted)
+                return
+            if extracted and refused_set and extracted in refused_set:
+                log.info("[pilot] ignoring refused Fleet MOTD code %s", extracted)
                 return
         action, code = self.motd_linker.observe_motd(motd)
         if action in ("linked", "changed"):
+            self._last_linked_from_backfill = bool(getattr(self, "_motd_from_startup_backfill", False))
             log.info("[pilot] MOTD auto-link %s -> %s", action, code)
             self.beacon.link_code(code, from_motd=True)
         elif action == "unlinked":
+            self._last_linked_from_backfill = False
             log.info("[pilot] MOTD auto-unlink")
             self.beacon.unlink()
 

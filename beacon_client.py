@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import secrets
@@ -50,6 +51,15 @@ def _is_valid_beacon_token(raw: Any) -> bool:
     )
 
 
+def _is_valid_claim_nonce(raw: Any) -> bool:
+    return (
+        isinstance(raw, str)
+        and 1 <= len(raw) <= 64
+        and raw.isascii()
+        and all(33 <= ord(ch) <= 126 for ch in raw)
+    )
+
+
 def _is_valid_eve_jwt(raw: Any) -> bool:
     return (
         isinstance(raw, str)
@@ -79,46 +89,127 @@ def _nonce_key(hub_url: str, room_code: str, pilot_name: str) -> tuple[str, str,
     return (hub_url, room_code, (pilot_name or "").strip().casefold())
 
 
+def _parse_age_s(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    return None
+
+
+def _payload_has_scout(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    return bool(payload.get("scout_intel") or isinstance(payload.get("scout_episode"), dict))
+
+
+def _extract_scout_only(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not _payload_has_scout(payload):
+        return None
+    assert payload is not None
+    out: dict[str, Any] = {}
+    if payload.get("scout_intel"):
+        out["scout_intel"] = list(payload["scout_intel"])
+    if isinstance(payload.get("scout_episode"), dict):
+        out["scout_episode"] = dict(payload["scout_episode"])
+    return out
+
+
+def _advance_item_age(
+    item: dict[str, Any],
+    elapsed: float,
+    max_age_s: float,
+    fallback_age: float = 0.0,
+) -> dict[str, Any] | None:
+    raw = _parse_age_s(item.get("age_s"))
+    base = raw if raw is not None else fallback_age
+    new_age = round(max(0.0, base + elapsed), 3)
+    if new_age > max_age_s:
+        return None
+    copy = dict(item)
+    copy["age_s"] = new_age
+    return copy
+
+
 def _prepare_retry_payload(payload: dict[str, Any], created_mono: float) -> dict[str, Any] | None:
     """Return a copy of a held retry packet with monotonic ages added.
 
-    Does not mutate ``payload`` so repeated retries never double-count elapsed
-    time. Drops combat older than ``MAX_COMBAT_AGE_S`` and events older than
-    ``MAX_EVENTS_AGE_S``. Returns ``None`` if nothing remains to send.
+    Does not mutate ``payload`` or nested item dicts so repeated retries never
+    double-count elapsed time. Advances per-item ``age_s`` on combat, events,
+    scout_intel, scout_episode, and payload-level ``ewar_age_s``, dropping only
+    expired items while keeping fresh ones. Returns ``None`` if nothing remains
+    to send.
     """
     elapsed = max(0.0, time.monotonic() - created_mono) if created_mono > 0.0 else 0.0
     trimmed = dict(payload)
 
-    has_combat = bool(trimmed.get("combat_out") or trimmed.get("combat_in"))
-    if has_combat:
-        raw_ca = trimmed.get("combat_age_s", 0.0)
-        base_ca = (
-            float(raw_ca)
-            if isinstance(raw_ca, (int, float)) and not isinstance(raw_ca, bool)
-            else 0.0
+    fallback_ca = _parse_age_s(trimmed.get("combat_age_s")) or 0.0
+    new_combat_out: list[dict[str, Any]] = []
+    for item in trimmed.get("combat_out") or ():
+        if isinstance(item, dict):
+            adv = _advance_item_age(item, elapsed, hp.MAX_COMBAT_AGE_S, fallback_ca)
+            if adv is not None:
+                new_combat_out.append(adv)
+    new_combat_in: list[dict[str, Any]] = []
+    for item in trimmed.get("combat_in") or ():
+        if isinstance(item, dict):
+            adv = _advance_item_age(item, elapsed, hp.MAX_COMBAT_AGE_S, fallback_ca)
+            if adv is not None:
+                new_combat_in.append(adv)
+    if "combat_out" in trimmed or new_combat_out:
+        trimmed["combat_out"] = new_combat_out
+    if "combat_in" in trimmed or new_combat_in:
+        trimmed["combat_in"] = new_combat_in
+    if new_combat_out or new_combat_in:
+        trimmed["combat_age_s"] = round(
+            max(it["age_s"] for it in new_combat_out + new_combat_in), 3
         )
-        new_ca = round(max(0.0, base_ca + elapsed), 3)
-        if new_ca > hp.MAX_COMBAT_AGE_S:
-            trimmed["combat_out"] = []
-            trimmed["combat_in"] = []
-            trimmed.pop("combat_age_s", None)
-        else:
-            trimmed["combat_age_s"] = new_ca
+    else:
+        trimmed.pop("combat_age_s", None)
 
-    has_events = bool(trimmed.get("events"))
-    if has_events:
-        raw_ea = trimmed.get("events_age_s", 0.0)
-        base_ea = (
-            float(raw_ea)
-            if isinstance(raw_ea, (int, float)) and not isinstance(raw_ea, bool)
-            else 0.0
-        )
-        new_ea = round(max(0.0, base_ea + elapsed), 3)
-        if new_ea > hp.MAX_EVENTS_AGE_S:
-            trimmed["events"] = []
-            trimmed.pop("events_age_s", None)
+    fallback_ew = _parse_age_s(trimmed.get("ewar_age_s")) or 0.0
+    new_ewar: list[dict[str, Any]] = []
+    for item in trimmed.get("ewar") or ():
+        if isinstance(item, dict):
+            adv = _advance_item_age(item, elapsed, hp.MAX_EWAR_AGE_S, fallback_ew)
+            if adv is not None:
+                new_ewar.append(adv)
+    if "ewar" in trimmed or new_ewar:
+        trimmed["ewar"] = new_ewar
+    if new_ewar:
+        trimmed["ewar_age_s"] = round(max(it["age_s"] for it in new_ewar), 3)
+    else:
+        trimmed.pop("ewar_age_s", None)
+
+    fallback_ea = _parse_age_s(trimmed.get("events_age_s")) or 0.0
+    new_events: list[dict[str, Any]] = []
+    for ev in trimmed.get("events") or ():
+        if isinstance(ev, dict):
+            adv = _advance_item_age(ev, elapsed, hp.MAX_EVENTS_AGE_S, fallback_ea)
+            if adv is not None:
+                new_events.append(adv)
+    if "events" in trimmed or new_events:
+        trimmed["events"] = new_events
+    if new_events:
+        trimmed["events_age_s"] = round(max(ev["age_s"] for ev in new_events), 3)
+    else:
+        trimmed.pop("events_age_s", None)
+
+    if "scout_intel" in trimmed:
+        new_intel: list[dict[str, Any]] = []
+        for it in trimmed.get("scout_intel") or ():
+            if isinstance(it, dict):
+                adv = _advance_item_age(it, elapsed, hp.MAX_SCOUT_AGE_S, 0.0)
+                if adv is not None:
+                    new_intel.append(adv)
+        trimmed["scout_intel"] = new_intel
+
+    if isinstance(trimmed.get("scout_episode"), dict):
+        adv_ep = _advance_item_age(trimmed["scout_episode"], elapsed, hp.MAX_SCOUT_AGE_S, 0.0)
+        if adv_ep is None:
+            trimmed.pop("scout_episode", None)
         else:
-            trimmed["events_age_s"] = new_ea
+            trimmed["scout_episode"] = adv_ep
 
     has_other = bool(
         trimmed.get("combat_out")
@@ -175,23 +266,24 @@ class BeaconClient:
         self._next_send_at: float = 0.0
         self._last_send_at: float = 0.0
         self._backoff_idx: int = 0
-        self._beacon_tokens: dict[str, str] = self._load_token_store()
-        self._claim_nonces: dict[tuple[str, str, str], str] = {}
+        self._beacon_tokens: dict[str, dict[str, str]] = self._load_token_store()
         self._retry_payload: dict[str, Any] | None = None
         self._retry_created_mono: float = 0.0
         self._conflict: bool = False
+        self._force_send_eve_jwt: bool = False
         self._in_fleet: bool | None = None
 
         self.adaptive_interval_ms: int = 1500
         self.packets_sent: int = 0
         self.packets_failed: int = 0
+        self.scout_delivered_seq: int = 0
         self.last_http_status: int | None = None
         self.last_error: str = ""
         self._inspector: deque[dict[str, Any]] = deque(maxlen=max(1, int(inspector_size)))
 
     # -- internal helpers ---------------------------------------------------
 
-    def _load_token_store(self) -> dict[str, str]:
+    def _load_token_store(self) -> dict[str, dict[str, str]]:
         if not self._token_store_path or not os.path.exists(self._token_store_path):
             return {}
         try:
@@ -199,10 +291,20 @@ class BeaconClient:
                 raw = json.load(fh)
             if not isinstance(raw, dict):
                 return {}
-            out: dict[str, str] = {}
+            out: dict[str, dict[str, str]] = {}
             for k, v in raw.items():
-                if isinstance(k, str) and k and _is_valid_beacon_token(v):
-                    out[k] = v
+                if not isinstance(k, str) or not k:
+                    continue
+                if _is_valid_beacon_token(v):
+                    # Legacy plain-string token format.
+                    out[k] = {"token": v, "nonce": ""}
+                elif isinstance(v, dict):
+                    raw_tok = v.get("token", "")
+                    raw_nonce = v.get("nonce", "")
+                    tok_val = raw_tok if _is_valid_beacon_token(raw_tok) else ""
+                    nonce_val = raw_nonce if _is_valid_claim_nonce(raw_nonce) else ""
+                    if tok_val or nonce_val:
+                        out[k] = {"token": tok_val, "nonce": nonce_val}
             return out
         except (OSError, ValueError):
             log.warning("[beacon] failed to load saved client state; starting fresh")
@@ -228,9 +330,15 @@ class BeaconClient:
             and not self._terminal_state
         )
 
-    def _sync_collector_active(self, ready: bool, *, clear_now: bool = False) -> None:
+    def _sync_collector_active(
+        self,
+        ready: bool,
+        *,
+        clear_now: bool = False,
+        keep_scout: bool = False,
+    ) -> None:
         if clear_now:
-            self.collector.clear()
+            self.collector.clear(keep_scout=keep_scout)
         self.collector.set_active(ready)
 
     def _clear_token_entry_locked(self, hub_url: str, room_code: str, pilot_name: str) -> None:
@@ -240,14 +348,12 @@ class BeaconClient:
             self._save_token_store_locked()
 
     def clear_room_token(self, code: str) -> None:
-        """Explicitly forget saved client state for a closed room code."""
+        """Explicitly forget saved client state (token and nonce) for a closed room code."""
         clean = hp.normalize_member_code(code)
         if not clean:
             return
         needle = f"|{clean}|"
         with self._lock:
-            for nk in [k for k in self._claim_nonces if k[1] == clean]:
-                self._claim_nonces.pop(nk, None)
             removed = [k for k in self._beacon_tokens if needle in k]
             if removed:
                 for k in removed:
@@ -258,6 +364,13 @@ class BeaconClient:
         """Register an optional callback returning an EVE SSO access JWT."""
         with self._lock:
             self._eve_jwt_provider = fn
+
+    def notify_eve_login(self) -> None:
+        """Force sending X-FCT-EVE-JWT once on the next packet (e.g., login while linked)."""
+        with self._lock:
+            self._force_send_eve_jwt = True
+            self._next_send_at = 0.0
+        self._wake.set()
 
     # -- configuration ------------------------------------------------------
 
@@ -352,10 +465,16 @@ class BeaconClient:
             jitter = random.uniform(*self._jitter_range)
 
         clear_collector = False
+        keep_scout = False
+        salvage_scout: dict[str, Any] | None = None
         with self._lock:
             old_code = self._room_code
             if old_code and old_code != clean:
                 clear_collector = True
+                keep_scout = bool(self._enabled)
+                if keep_scout and self._retry_payload is not None:
+                    prepared = _prepare_retry_payload(self._retry_payload, self._retry_created_mono)
+                    salvage_scout = _extract_scout_only(prepared)
                 self._retry_payload = None
                 self._retry_created_mono = 0.0
                 self._conflict = False
@@ -369,16 +488,14 @@ class BeaconClient:
             self._next_send_at = time.monotonic() + jitter
             ready = self._is_ready_locked()
 
-        self._sync_collector_active(ready, clear_now=clear_collector)
+        self._sync_collector_active(ready, clear_now=clear_collector, keep_scout=keep_scout)
+        if salvage_scout is not None:
+            self.collector.requeue_payload(salvage_scout)
         self._wake.set()
         self._emit_status()
 
     def unlink(self) -> None:
         with self._lock:
-            self._claim_nonces.pop(
-                _nonce_key(self._hub_url, self._room_code, self._pilot_name),
-                None,
-            )
             self._room_code = ""
             self._retry_payload = None
             self._retry_created_mono = 0.0
@@ -403,6 +520,12 @@ class BeaconClient:
         with self._lock:
             return list(self._inspector)
 
+    def has_pending_scout(self) -> bool:
+        """Return True if any scout intel or capture is queued or held for retry."""
+        with self._lock:
+            retry_has = _payload_has_scout(self._retry_payload)
+        return retry_has or self.collector.has_pending_intel_or_episodes()
+
     def status_snapshot(self) -> dict[str, Any]:
         with self._lock:
             if not self._enabled:
@@ -419,7 +542,8 @@ class BeaconClient:
                 state = "conflict"
             else:
                 state = "linked"
-            return {
+            retry_has_scout = _payload_has_scout(self._retry_payload)
+            snap = {
                 "state": state,
                 "hub_url": self._hub_url,
                 "room_code": self._room_code,
@@ -429,9 +553,12 @@ class BeaconClient:
                 "adaptive_interval_ms": self.adaptive_interval_ms,
                 "packets_sent": self.packets_sent,
                 "packets_failed": self.packets_failed,
+                "scout_delivered_seq": self.scout_delivered_seq,
                 "last_http_status": self.last_http_status,
                 "last_error": self.last_error,
             }
+        snap["has_pending_scout"] = retry_has_scout or self.collector.has_pending_intel_or_episodes()
+        return snap
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -492,18 +619,22 @@ class BeaconClient:
             terminal = self._terminal_state
             interval_ms = self.adaptive_interval_ms
             token_key = _token_key(hub_url, room_code, pilot)
-            nonce_key = _nonce_key(hub_url, room_code, pilot)
-            beacon_token = self._beacon_tokens.get(token_key, "")
-            claim_nonce = ""
-            if not beacon_token and hub_url and room_code and pilot:
-                claim_nonce = self._claim_nonces.get(nonce_key, "")
+            entry = self._beacon_tokens.get(token_key) or {}
+            beacon_token = entry.get("token", "")
+            claim_nonce = entry.get("nonce", "")
+            is_conflict_state = self._conflict
+            force_jwt = self._force_send_eve_jwt
+            if (not beacon_token or is_conflict_state) and hub_url and room_code and pilot:
                 if not claim_nonce:
                     claim_nonce = secrets.token_urlsafe(16)
-                    self._claim_nonces[nonce_key] = claim_nonce
+                    self._beacon_tokens[token_key] = {
+                        "token": beacon_token,
+                        "nonce": claim_nonce,
+                    }
+                    self._save_token_store_locked()
             jwt_provider = self._eve_jwt_provider
             held_payload = self._retry_payload
             held_created_mono = self._retry_created_mono
-            is_conflict_state = self._conflict
             in_fleet_state = self._in_fleet
         if not (enabled and hub_url and room_code and pilot) or terminal:
             return None
@@ -586,9 +717,9 @@ class BeaconClient:
         }
         if beacon_token:
             headers["X-FCT-Beacon-Token"] = beacon_token
-        elif claim_nonce:
+        if (not beacon_token or is_conflict_state) and claim_nonce:
             headers["X-FCT-Claim-Nonce"] = claim_nonce
-        if jwt_provider is not None and (not beacon_token or is_conflict_state):
+        if jwt_provider is not None and (not beacon_token or is_conflict_state or force_jwt):
             try:
                 jwt_val = jwt_provider()
                 if isinstance(jwt_val, str):
@@ -703,16 +834,35 @@ class BeaconClient:
             )
             if not same_target:
                 # Target changed while POST was in flight; never clobber the new room.
+                resp_in_fleet = in_fleet
+                requeue_off_target: dict[str, Any] | None = None
                 if status == 204 and new_token:
-                    self._beacon_tokens[token_key] = new_token
+                    prev_entry = self._beacon_tokens.get(token_key) or {}
+                    self._beacon_tokens[token_key] = {
+                        "token": new_token,
+                        "nonce": prev_entry.get("nonce", claim_nonce),
+                    }
                     self._save_token_store_locked()
-                    self._claim_nonces.pop(nonce_key, None)
-                elif status in (401, 410):
-                    self._claim_nonces.pop(nonce_key, None)
-                    if status == 410:
-                        self._clear_token_entry_locked(hub_url, room_code, pilot)
+                elif status == 410:
+                    self._clear_token_entry_locked(hub_url, room_code, pilot)
+                if (
+                    status == 204
+                    and resp_in_fleet is False
+                    and self._enabled
+                    and self._hub_url == hub_url
+                    and self._pilot_name == pilot
+                ):
+                    requeue_off_target = _extract_scout_only(send_payload)
+                # Release lock before calling into collector.
+                if requeue_off_target is not None:
+                    self._lock.release()
+                    try:
+                        self.collector.requeue_payload(requeue_off_target)
+                    finally:
+                        self._lock.acquire()
                 return status
 
+            requeue_scout: dict[str, Any] | None = None
             self.last_http_status = status
             self.last_error = err
             if status == 204:
@@ -725,8 +875,14 @@ class BeaconClient:
                 self._retry_payload = None
                 self._retry_created_mono = 0.0
                 self._conflict = False
+                if force_jwt:
+                    self._force_send_eve_jwt = False
                 prev_in_fleet = self._in_fleet
                 self._in_fleet = in_fleet
+                if in_fleet is True and _payload_has_scout(send_payload):
+                    self.scout_delivered_seq += 1
+                if in_fleet is False:
+                    requeue_scout = _extract_scout_only(send_payload)
                 if (
                     prev_in_fleet is not True
                     and in_fleet is True
@@ -734,9 +890,12 @@ class BeaconClient:
                 ):
                     self._next_send_at = now + 0.1
                 if new_token:
-                    self._beacon_tokens[token_key] = new_token
+                    prev_entry = self._beacon_tokens.get(token_key) or {}
+                    self._beacon_tokens[token_key] = {
+                        "token": new_token,
+                        "nonce": prev_entry.get("nonce", claim_nonce),
+                    }
                     self._save_token_store_locked()
-                    self._claim_nonces.pop(nonce_key, None)
             elif status == 410:
                 self.packets_failed += 1
                 self._terminal_state = "closed"
@@ -746,7 +905,6 @@ class BeaconClient:
                 self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
-                self._claim_nonces.pop(nonce_key, None)
                 self._clear_token_entry_locked(hub_url, room_code, pilot)
             elif status == 401:
                 self.packets_failed += 1
@@ -757,10 +915,15 @@ class BeaconClient:
                 self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
-                self._claim_nonces.pop(nonce_key, None)
             elif is_conflict:
                 self.packets_failed += 1
                 self._conflict = True
+                if not (self._beacon_tokens.get(token_key) or {}).get("nonce"):
+                    self._beacon_tokens[token_key] = {
+                        "token": (self._beacon_tokens.get(token_key) or {}).get("token", beacon_token),
+                        "nonce": claim_nonce or secrets.token_urlsafe(16),
+                    }
+                    self._save_token_store_locked()
                 self._retry_payload = base_payload
                 self._retry_created_mono = attempt_created_mono
                 self._next_send_at = now + _CONFLICT_BACKOFF_S
@@ -783,6 +946,9 @@ class BeaconClient:
                 delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
                 self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
                 self._next_send_at = now + delay
+
+        if requeue_scout is not None:
+            self.collector.requeue_payload(requeue_scout)
 
         if status == 410:
             self._sync_collector_active(False, clear_now=True)
@@ -813,6 +979,7 @@ class BeaconClient:
             interval_s = self.adaptive_interval_ms / 1000.0
             has_retry = self._retry_payload is not None
             in_fleet_state = self._in_fleet
+            force_jwt = self._force_send_eve_jwt
 
         if not ready:
             return 1.0
@@ -827,7 +994,7 @@ class BeaconClient:
             has_activity = has_retry
         else:
             has_activity = has_retry or self.collector.has_activity()
-        due_heartbeat = (last_at <= 0.0) or ((now - last_at) >= self.heartbeat_interval_s)
+        due_heartbeat = force_jwt or (last_at <= 0.0) or ((now - last_at) >= self.heartbeat_interval_s)
         if not has_activity and not due_heartbeat:
             return min(0.5, max(0.1, self.heartbeat_interval_s - (now - last_at)))
 

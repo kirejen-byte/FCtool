@@ -80,6 +80,7 @@ def _shutdown_response_socket(resp: requests.Response | None, *, close_resp: boo
 
 _GENERIC_AUTH_DETAILS = frozenset({
     "invalid credentials",
+    "invalid bearer token",
     "missing bearer token",
     "wrong organization",
 })
@@ -88,9 +89,10 @@ _GENERIC_AUTH_DETAILS = frozenset({
 class HubClientError(RuntimeError):
     """Raised when an FC REST call fails."""
 
-    def __init__(self, status: int, detail: str) -> None:
+    def __init__(self, status: int, detail: str, *, code: str = "") -> None:
         self.status = int(status)
         self.detail = str(detail)
+        self.code = str(code or "")
         super().__init__(self._format_message())
 
     def _format_message(self) -> str:
@@ -189,13 +191,19 @@ class HubClient:
             raise HubClientError(resp.status_code, "Hub redirect rejected")
         if resp.status_code >= 400:
             detail = ""
+            err_code = ""
             try:
                 data = resp.json()
                 if isinstance(data, dict):
                     detail = str(data.get("detail") or "")
+                    err_code = str(data.get("code") or data.get("error") or "")
             except ValueError:
                 detail = (resp.text or "")[:160]
-            raise HubClientError(resp.status_code, detail or f"HTTP {resp.status_code}")
+            raise HubClientError(
+                resp.status_code,
+                detail or f"HTTP {resp.status_code}",
+                code=err_code,
+            )
         try:
             data = resp.json()
         except ValueError as exc:
@@ -212,11 +220,13 @@ class HubClient:
         eve_fleet_id: int | None = None,
         fc_character: str = "",
         motd_prefix: str = "",
+        manual: bool = False,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "eve_fleet_id": int(eve_fleet_id) if eve_fleet_id else None,
             "fc_character": str(fc_character or "").strip(),
             "motd_prefix": _sanitize_motd_prefix(motd_prefix),
+            "manual": bool(manual),
         }
         return self._request_json("POST", "/fc/v1/rooms", body=body)
 
@@ -267,9 +277,18 @@ class HubClient:
             token_override=token_override,
         )
 
-    def close_room(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+    def close_room(
+        self,
+        room_id: str,
+        *,
+        disband: bool = False,
+        token_override: str = "",
+    ) -> dict[str, Any]:
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/close", token_override=token_override
+            "POST",
+            f"/fc/v1/rooms/{room_id}/close",
+            body={"disband": bool(disband)},
+            token_override=token_override,
         )
 
     def me(self) -> dict[str, Any]:

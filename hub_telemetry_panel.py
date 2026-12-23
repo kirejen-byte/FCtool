@@ -5,6 +5,7 @@ click-to-switch stays responsive while this window is open.
 """
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import ttk
@@ -34,6 +35,50 @@ _FONT_TITLE = ("Consolas", 11, "bold")
 _CLEAR_STATES = frozenset({
     "disconnected", "reconnecting", "auth_error", "not_found", "error", "closed", "idle",
 })
+
+
+def _fmt_age(age_s: Any) -> str:
+    """Format an age in seconds as a compact human label (e.g. ``10 s``, ``42 min``)."""
+    if age_s is None or isinstance(age_s, bool):
+        return ""
+    try:
+        secs = float(age_s)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(secs) or secs < 0:
+        return ""
+    secs_i = int(round(secs))
+    if secs_i < 60:
+        return f"{secs_i} s"
+    mins = secs_i // 60
+    if mins < 60:
+        return f"{mins} min"
+    hrs = mins // 60
+    rem_min = mins % 60
+    return f"{hrs} h {rem_min} min" if rem_min else f"{hrs} h"
+
+
+def _format_conflict_text(
+    pilot: str,
+    ev_wait: bool,
+    holder_age: str = "",
+    waiter_age: str = "",
+) -> str:
+    parts: list[str] = []
+    if holder_age:
+        parts.append(f"current: {holder_age}")
+    if waiter_age:
+        parts.append(f"new: {waiter_age}")
+    age_part = f" ({', '.join(parts)})" if parts else ""
+    if ev_wait:
+        return (
+            f"{pilot}: another EVE-verified client is trying to send"
+            f"{age_part}. Click to switch."
+        )
+    return (
+        f"{pilot}: another client is trying to send"
+        f"{age_part}. (Optional EVE login stops this.)"
+    )
 
 
 def _state_banner(state: str, is_cofc: bool = False) -> str:
@@ -81,8 +126,9 @@ class HubTelemetryPanel:
         self._latest_snap: dict[str, Any] | None = None
         self._conflict_pilots: list[str] = []
         self._conflict_rows: list[tuple[str, tk.Frame, tk.Label, ttk.Button]] = []
+        self._conflict_row_pool: list[tuple[tk.Frame, tk.Label, ttk.Button, list[str]]] = []
         self._conflict_overflow_lbl: tk.Label | None = None
-        self._conflict_rendered_key: tuple[tuple[str, bool], ...] = ()
+        self._conflict_rendered_key: tuple[tuple[str, bool, str, str], ...] = ()
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -475,77 +521,100 @@ class HubTelemetryPanel:
         self._btn_rotate_secret.configure(state=(tk.NORMAL if can_rotate else tk.DISABLED))
 
     def _update_conflict_bar(self, conflicts: Any) -> None:
-        entries: list[tuple[str, bool]] = []
+        entries: list[tuple[str, bool, str, str]] = []
         seen: set[str] = set()
         if isinstance(conflicts, (list, tuple)):
             for item in conflicts:
                 if isinstance(item, dict):
                     p = str(item.get("pilot") or "").strip()
                     ev_wait = bool(item.get("eve_verified_waiting"))
+                    h_age_raw = item.get("holder_age_s")
+                    w_age_raw = item.get("waiter_age_s")
                 elif isinstance(item, str):
                     p = item.strip()
                     ev_wait = False
+                    h_age_raw = None
+                    w_age_raw = None
                 else:
                     p = ""
                     ev_wait = False
+                    h_age_raw = None
+                    w_age_raw = None
                 if p and p.casefold() not in seen:
                     seen.add(p.casefold())
-                    entries.append((p, ev_wait))
+                    entries.append((p, ev_wait, _fmt_age(h_age_raw), _fmt_age(w_age_raw)))
         if not entries:
             self._conflict_pilots = []
             self._conflict_rendered_key = ()
             self._conflict_rows = []
-            self._conflict_overflow_lbl = None
             try:
-                for child in list(self._conflict_bar.winfo_children()):
-                    child.destroy()
+                for row, _lbl, _btn, ref in self._conflict_row_pool:
+                    ref[0] = ""
+                    if row.winfo_manager():
+                        row.pack_forget()
+                if self._conflict_overflow_lbl is not None and self._conflict_overflow_lbl.winfo_manager():
+                    self._conflict_overflow_lbl.pack_forget()
                 if self._conflict_bar.winfo_manager():
                     self._conflict_bar.pack_forget()
             except tk.TclError:
                 pass
             return
-        self._conflict_pilots = [p for p, _ in entries]
+        self._conflict_pilots = [p for p, _, _, _ in entries]
+        visible = entries[:_MAX_CONFLICT_ROWS]
+        extra = max(0, len(entries) - _MAX_CONFLICT_ROWS)
         key = tuple(entries)
         if key != self._conflict_rendered_key:
             self._conflict_rendered_key = key
-            self._conflict_rows = []
-            self._conflict_overflow_lbl = None
             try:
-                for child in list(self._conflict_bar.winfo_children()):
-                    child.destroy()
-                for pilot, ev_wait in entries[:_MAX_CONFLICT_ROWS]:
+                while len(self._conflict_row_pool) < len(visible):
                     row = tk.Frame(self._conflict_bar, bg=BG_PANEL)
-                    row.pack(fill=tk.X, padx=8, pady=2)
-                    if ev_wait:
-                        row_text = (
-                            f"{pilot}: another EVE-verified client is trying to send. "
-                            "Click to switch."
-                        )
-                    else:
-                        row_text = (
-                            f"{pilot}: another client is trying to send. "
-                            "(Optional EVE login stops this.)"
-                        )
                     lbl = tk.Label(
-                        row,
-                        text=row_text,
-                        font=_FONT_BOLD, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
+                        row, text="", font=_FONT_BOLD, fg=FG_ORANGE,
+                        bg=BG_PANEL, anchor="w",
                     )
                     lbl.pack(side=tk.LEFT, padx=(0, 12), fill=tk.X, expand=True)
+                    ref = [""]
                     btn = ttk.Button(
                         row, text="Use the other one", style="Dark.TButton",
-                        command=lambda p=pilot: self._on_release_single(p),
+                        command=lambda r=ref: self._on_release_single(r[0]),
                     )
                     btn.pack(side=tk.RIGHT)
-                    self._conflict_rows.append((pilot, row, lbl, btn))
-                if len(entries) > _MAX_CONFLICT_ROWS:
-                    extra = len(entries) - _MAX_CONFLICT_ROWS
-                    self._conflict_overflow_lbl = tk.Label(
-                        self._conflict_bar,
-                        text=f"+{extra} more",
-                        font=_FONT, fg=FG_DIM, bg=BG_PANEL, anchor="w",
-                    )
-                    self._conflict_overflow_lbl.pack(fill=tk.X, padx=8, pady=(0, 3))
+                    self._conflict_row_pool.append((row, lbl, btn, ref))
+
+                active_rows: list[tuple[str, tk.Frame, tk.Label, ttk.Button]] = []
+                for idx, (pilot, ev_wait, h_age, w_age) in enumerate(visible):
+                    row, lbl, btn, ref = self._conflict_row_pool[idx]
+                    ref[0] = pilot
+                    row_text = _format_conflict_text(pilot, ev_wait, h_age, w_age)
+                    lbl.configure(text=row_text)
+                    btn.configure(command=lambda r=ref: self._on_release_single(r[0]))
+                    if not row.winfo_manager():
+                        if self._conflict_overflow_lbl is not None and self._conflict_overflow_lbl.winfo_manager():
+                            row.pack(fill=tk.X, padx=8, pady=2, before=self._conflict_overflow_lbl)
+                        else:
+                            row.pack(fill=tk.X, padx=8, pady=2)
+                    active_rows.append((pilot, row, lbl, btn))
+
+                for idx in range(len(visible), len(self._conflict_row_pool)):
+                    row, _lbl, _btn, ref = self._conflict_row_pool[idx]
+                    ref[0] = ""
+                    if row.winfo_manager():
+                        row.pack_forget()
+
+                self._conflict_rows = active_rows
+                if extra > 0:
+                    if self._conflict_overflow_lbl is None:
+                        self._conflict_overflow_lbl = tk.Label(
+                            self._conflict_bar,
+                            text=f"+{extra} more",
+                            font=_FONT, fg=FG_DIM, bg=BG_PANEL, anchor="w",
+                        )
+                    else:
+                        self._conflict_overflow_lbl.configure(text=f"+{extra} more")
+                    if not self._conflict_overflow_lbl.winfo_manager():
+                        self._conflict_overflow_lbl.pack(fill=tk.X, padx=8, pady=(0, 3))
+                elif self._conflict_overflow_lbl is not None and self._conflict_overflow_lbl.winfo_manager():
+                    self._conflict_overflow_lbl.pack_forget()
             except tk.TclError:
                 pass
         try:
