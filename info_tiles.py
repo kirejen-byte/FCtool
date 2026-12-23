@@ -123,6 +123,7 @@ LOAD-BEARING RULES (each one is a scar, not a preference):
 from __future__ import annotations
 
 import logging
+import math
 import os
 import queue
 import textwrap
@@ -2842,13 +2843,34 @@ class EwarTileModel:
     dim: bool = False
 
 
+def _safe_finite_float(v, default: float = 0.0) -> float:
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def _safe_int(v, default: int = 0) -> int:
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        if isinstance(v, float) and not math.isfinite(v):
+            return default
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _fmt_ewar_codes(effects: dict) -> str:
     if not isinstance(effects, dict):
         return ""
     pairs = (("jam", "J"), ("scramble", "Sc"), ("disruption", "Pt"),
              ("neut", "N"), ("nos", "Ns"))
-    parts = [f"{lbl}{int(effects.get(k) or 0)}"
-             for k, lbl in pairs if int(effects.get(k) or 0) > 0]
+    parts = [f"{lbl}{_safe_int(effects.get(k), 0)}"
+             for k, lbl in pairs if _safe_int(effects.get(k), 0) > 0]
     return " ".join(parts)
 
 
@@ -2870,9 +2892,13 @@ def _hub_stale_info(snap: dict) -> tuple[str, bool]:
     age = snap.get("_age_s")
     age_f: float | None = None
     if age is not None:
+        if isinstance(age, bool):
+            return "HUB STALE", False
         try:
             age_f = float(age)
         except (TypeError, ValueError):
+            return "HUB STALE", False
+        if not math.isfinite(age_f) or age_f < 0.0:
             return "HUB STALE", False
 
     if state_s in _HUB_TRANSIENT_STATES:
@@ -2909,35 +2935,43 @@ def build_combat_tile_model(snap) -> CombatTileModel:
     stale, dim = _hub_stale_info(snap)
     if stale:
         return CombatTileModel(status=stale)
-    combat = snap.get("combat") or {}
-    track = combat.get("fleet_tracking") or {}
-    dps_out = float(combat.get("applied_dps_10s") or 0.0)
-    dps_in = float(combat.get("incoming_dps_10s") or 0.0)
-    focus = float(combat.get("primary_focus_pct") or 0.0)
-    miss = float(track.get("miss_pct") or 0.0)
-    graze = float(track.get("graze_glance_pct") or 0.0)
-    hit = float(track.get("hit_pen_pct") or 0.0)
-    wreck = float(track.get("smash_wreck_pct") or 0.0)
-    beacons = int(snap.get("active_beacons") or 0)
+    combat = snap.get("combat")
+    if not isinstance(combat, dict):
+        combat = {}
+    track = combat.get("fleet_tracking")
+    if not isinstance(track, dict):
+        track = {}
+    dps_out = _safe_finite_float(combat.get("applied_dps_10s"))
+    dps_in = _safe_finite_float(combat.get("incoming_dps_10s"))
+    focus = _safe_finite_float(combat.get("primary_focus_pct"))
+    miss = _safe_finite_float(track.get("miss_pct"))
+    graze = _safe_finite_float(track.get("graze_glance_pct"))
+    hit = _safe_finite_float(track.get("hit_pen_pct"))
+    wreck = _safe_finite_float(track.get("smash_wreck_pct"))
+    beacons = _safe_int(snap.get("active_beacons"))
 
     def _fmt_k(v: float) -> str:
         return f"{v / 1000.0:.1f}k" if v >= 1000.0 else f"{v:.0f}"
 
     targets = []
     for t in (combat.get("top_targets") or ())[:4]:
+        if not isinstance(t, dict):
+            continue
         name = _ellipsize(str(t.get("target") or "?"), 14)
         targets.append((
             name,
-            _fmt_k(float(t.get("dps_10s") or 0.0)),
-            f"{float(t.get('share_pct') or 0.0):.0f}%",
+            _fmt_k(_safe_finite_float(t.get("dps_10s"))),
+            f"{_safe_finite_float(t.get('share_pct')):.0f}%",
         ))
     incoming = []
     for v in (combat.get("top_incoming") or ())[:3]:
+        if not isinstance(v, dict):
+            continue
         name = _ellipsize(str(v.get("pilot") or "?"), 14)
         incoming.append((
             name,
-            _fmt_k(float(v.get("dps_10s") or 0.0)),
-            f"{int(v.get('attackers') or 0)}a",
+            _fmt_k(_safe_finite_float(v.get("dps_10s"))),
+            f"{_safe_int(v.get('attackers'))}a",
         ))
     return CombatTileModel(
         status="",
@@ -2957,14 +2991,20 @@ def build_ewar_tile_model(snap) -> EwarTileModel:
     stale, dim = _hub_stale_info(snap)
     if stale:
         return EwarTileModel(status=stale)
-    ewar = snap.get("ewar") or {}
+    ewar = snap.get("ewar")
+    if not isinstance(ewar, dict):
+        ewar = {}
     out_rows = []
     for r in (ewar.get("outgoing_by_target") or ())[:4]:
+        if not isinstance(r, dict):
+            continue
         codes = _fmt_ewar_codes(r.get("effects") or {})
         if codes:
             out_rows.append((_ellipsize(str(r.get("target") or "?"), 14), codes))
     in_rows = []
     for r in (ewar.get("incoming_by_friendly") or ())[:4]:
+        if not isinstance(r, dict):
+            continue
         codes = _fmt_ewar_codes(r.get("effects") or {})
         if codes:
             in_rows.append((_ellipsize(str(r.get("pilot") or "?"), 14), codes))

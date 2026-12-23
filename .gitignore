@@ -121,3 +121,5 @@ pilot_beacon_tokens.json
 pilot_eve_sso.json
 hub_episodes.json
 pilot.log*
+*.tmp
+.fctool_write_test.*

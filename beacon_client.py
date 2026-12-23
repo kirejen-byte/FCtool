@@ -37,6 +37,20 @@ log = logging.getLogger(__name__)
 _BACKOFF_STEPS_S = (2.0, 4.0, 8.0, 10.0)
 _CONFLICT_BACKOFF_S = 5.0
 _CONFLICT_MSG = "Another client is already sending for this pilot. Your FC can switch it."
+_MAX_ERROR_BODY_BYTES = 65_536
+_JARGON_WORDS = (
+    "token",
+    "bearer",
+    "jwt",
+    "nonce",
+    "hmac",
+    "api key",
+    "pydantic",
+    "traceback",
+    "invalid_grant",
+    "schema",
+    "sqlite",
+)
 
 
 def _utc_stamp() -> str:
@@ -71,7 +85,20 @@ def _is_valid_eve_jwt(raw: Any) -> bool:
 
 def _extract_error_detail(resp: Any) -> str:
     try:
-        body = resp.json()
+        iter_content = getattr(resp, "iter_content", None)
+        if callable(iter_content):
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in iter_content(chunk_size=4096):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > _MAX_ERROR_BODY_BYTES:
+                    return ""
+            body = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+        else:
+            body = resp.json()
         if isinstance(body, dict):
             detail = body.get("detail")
             if isinstance(detail, str):
@@ -294,6 +321,7 @@ class BeaconClient:
         self._next_send_at: float = 0.0
         self._last_send_at: float = 0.0
         self._backoff_idx: int = 0
+        self._deleted_token_keys: set[str] = set()
         self._beacon_tokens: dict[str, dict[str, str]] = self._load_token_store()
         self._retry_payload: dict[str, Any] | None = None
         self._retry_created_mono: float = 0.0
@@ -345,7 +373,21 @@ class BeaconClient:
             parent = os.path.dirname(self._token_store_path)
             if parent and not os.path.isdir(parent):
                 os.makedirs(parent, exist_ok=True)
-            app_io.atomic_write_json(self._token_store_path, self._beacon_tokens, indent=2)
+            merged: dict[str, Any] = {}
+            if os.path.exists(self._token_store_path):
+                try:
+                    with open(self._token_store_path, "r", encoding="utf-8") as fh:
+                        disk_raw = json.load(fh)
+                    if isinstance(disk_raw, dict):
+                        merged.update(disk_raw)
+                except (OSError, ValueError):
+                    pass
+            for k, v in self._beacon_tokens.items():
+                merged[k] = v
+            for dk in self._deleted_token_keys:
+                merged.pop(dk, None)
+            app_io.atomic_write_json(self._token_store_path, merged, indent=2)
+            self._deleted_token_keys.clear()
         except Exception:
             log.warning("[beacon] failed to persist client state", exc_info=True)
 
@@ -373,6 +415,7 @@ class BeaconClient:
         key = _token_key(hub_url, room_code, pilot_name)
         if key in self._beacon_tokens:
             self._beacon_tokens.pop(key, None)
+            self._deleted_token_keys.add(key)
             self._save_token_store_locked()
 
     def clear_room_token(self, code: str) -> None:
@@ -386,6 +429,7 @@ class BeaconClient:
             if removed:
                 for k in removed:
                     self._beacon_tokens.pop(k, None)
+                    self._deleted_token_keys.add(k)
                 self._save_token_store_locked()
 
     def set_eve_jwt_provider(self, fn: Callable[[], str] | None) -> None:
@@ -670,10 +714,11 @@ class BeaconClient:
         self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
-        try:
-            self._session.close()
-        except Exception:
-            pass
+        if t is None or not t.is_alive():
+            try:
+                self._session.close()
+            except Exception:
+                pass
 
     # -- worker -------------------------------------------------------------
 
@@ -724,6 +769,7 @@ class BeaconClient:
                         "token": beacon_token,
                         "nonce": claim_nonce,
                     }
+                    self._deleted_token_keys.discard(token_key)
                     self._save_token_store_locked()
             jwt_provider = self._eve_jwt_provider
             held_payload = self._retry_payload
@@ -767,7 +813,7 @@ class BeaconClient:
                         self._retry_created_mono = 0.0
 
         if send_payload is None:
-            if in_fleet_state is False:
+            if in_fleet_state is not True:
                 fresh = self.collector.pop_payload(
                     code=room_code,
                     pilot=pilot,
@@ -775,6 +821,7 @@ class BeaconClient:
                     window_ms=interval_ms,
                     force_heartbeat=force_heartbeat,
                     heartbeat_only=True,
+                    discard_ephemeral=(in_fleet_state is False),
                     allow_scout_intel=False,
                 )
             else:
@@ -785,7 +832,7 @@ class BeaconClient:
                     window_ms=interval_ms,
                     force_heartbeat=force_heartbeat,
                     heartbeat_only=False,
-                    allow_scout_intel=(in_fleet_state is True),
+                    allow_scout_intel=True,
                 )
             if fresh is None:
                 return None
@@ -825,6 +872,7 @@ class BeaconClient:
                         headers["X-FCT-EVE-JWT"] = jwt_clean
             except Exception:
                 log.warning("[beacon] optional EVE login check failed", exc_info=True)
+        sent_eve_jwt = "X-FCT-EVE-JWT" in headers
 
         inflight_i, inflight_e = _count_payload_scout(send_payload)
         has_scout_in_flight = bool(inflight_i or inflight_e)
@@ -844,6 +892,7 @@ class BeaconClient:
         in_fleet: bool | None = None
         should_emit = True
         try:
+            resp = None
             try:
                 resp = self._session.post(
                     url,
@@ -851,6 +900,7 @@ class BeaconClient:
                     headers=headers,
                     timeout=(4.0, 8.0),
                     allow_redirects=False,
+                    stream=True,
                 )
                 status = resp.status_code
                 if status == 204:
@@ -883,7 +933,7 @@ class BeaconClient:
                         is_conflict = True
                         err = _CONFLICT_MSG
                         log.warning("[beacon] HTTP 403 pilot conflict; holding packet for retry")
-                    elif detail and "token" not in detail_low:
+                    elif detail and not any(w in detail_low for w in _JARGON_WORDS):
                         err = f"Hub refused the update: {detail}"
                         log.warning("[beacon] HTTP 403 refused: %s", detail)
                     else:
@@ -914,7 +964,8 @@ class BeaconClient:
                     log.warning("[beacon] HTTP %d server error; will retry", status)
                 else:
                     detail = _extract_error_detail(resp)
-                    if detail and "token" not in detail.casefold():
+                    detail_low = detail.casefold()
+                    if detail and not any(w in detail_low for w in _JARGON_WORDS):
                         err = f"Hub could not accept this update: {detail}"
                     else:
                         err = "Hub could not accept this update. Check Settings or try again."
@@ -923,6 +974,14 @@ class BeaconClient:
                 transient = True
                 err = "Cannot reach the Hub right now. Retrying shortly."
                 log.warning("[beacon] request failed: %s", type(exc).__name__)
+            finally:
+                if resp is not None:
+                    close_fn = getattr(resp, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
             now = time.monotonic()
             closed_code = ""
@@ -953,6 +1012,7 @@ class BeaconClient:
                             "token": new_token,
                             "nonce": prev_entry.get("nonce", claim_nonce),
                         }
+                        self._deleted_token_keys.discard(token_key)
                         self._save_token_store_locked()
                     elif status == 410:
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
@@ -986,7 +1046,7 @@ class BeaconClient:
                         self._retry_payload = None
                         self._retry_created_mono = 0.0
                         self._conflict = False
-                        if force_jwt:
+                        if force_jwt and sent_eve_jwt:
                             self._force_send_eve_jwt = False
                         prev_in_fleet = self._in_fleet
                         self._in_fleet = in_fleet
@@ -997,7 +1057,7 @@ class BeaconClient:
                         if (
                             prev_in_fleet is not True
                             and in_fleet is True
-                            and self.collector.has_pending_intel_or_episodes()
+                            and self.collector.has_activity()
                         ):
                             self._next_send_at = now + 0.1
                         if new_token:
@@ -1006,6 +1066,7 @@ class BeaconClient:
                                 "token": new_token,
                                 "nonce": prev_entry.get("nonce", claim_nonce),
                             }
+                            self._deleted_token_keys.discard(token_key)
                             self._save_token_store_locked()
                     elif status == 410:
                         self.packets_failed += 1
@@ -1041,6 +1102,7 @@ class BeaconClient:
                                 "token": (self._beacon_tokens.get(token_key) or {}).get("token", beacon_token),
                                 "nonce": claim_nonce or secrets.token_urlsafe(16),
                             }
+                            self._deleted_token_keys.discard(token_key)
                             self._save_token_store_locked()
                         self._retry_payload = base_payload
                         self._retry_created_mono = attempt_created_mono
@@ -1059,9 +1121,25 @@ class BeaconClient:
                         self._retry_created_mono = attempt_created_mono
                         delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
                         self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
-                        self._next_send_at = now + delay
+                        jittered = min(10.0, delay * random.uniform(0.85, 1.25))
+                        self._next_send_at = now + jittered
                     else:
                         self.packets_failed += 1
+                        if status is not None and _payload_has_scout(send_payload):
+                            if 300 <= status < 400 or status == 404:
+                                requeue_scout = _extract_scout_only(send_payload)
+                            elif status in (400, 403, 422):
+                                has_non_scout = bool(
+                                    send_payload.get("combat_out")
+                                    or send_payload.get("combat_in")
+                                    or send_payload.get("ewar")
+                                    or send_payload.get("events")
+                                )
+                                if has_non_scout:
+                                    requeue_scout = _extract_scout_only(send_payload)
+                                else:
+                                    self._scout_dropped_seq += 1
+                                    self._scout_dropped_reason = "A scout report could not be accepted by the Hub."
                         self._retry_payload = None
                         self._retry_created_mono = 0.0
                         delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]

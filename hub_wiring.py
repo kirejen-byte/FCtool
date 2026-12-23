@@ -8,6 +8,7 @@ normalized per key here.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -22,6 +23,7 @@ from typing import Any
 import app_path
 import dpapi_helper
 import hub_client
+import hub_protocol
 import hub_toasts
 import intel_episodes as ie
 import intel_stream
@@ -86,16 +88,29 @@ def _fmt_intel_age(age_s: Any) -> str:
     return f" ({int(secs // 60)} min ago)"
 
 
+def _safe_nonneg_int(raw: Any, default: int = 0) -> int:
+    """Return non-negative int, rejecting booleans and non-finite floats."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return default
+        n = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return n if n >= 0 else default
+
+
 def _hub_episode_from_wire(ep_data: dict[str, Any]) -> ie.Episode:
     """Convert a wire ``scout_episode`` dict into an ``intel_episodes.Episode``."""
-    scout = str(ep_data.get("scout") or "Scout").strip()
-    orig_source = str(ep_data.get("source") or "").strip()
+    scout = hub_protocol.sanitize_text(ep_data.get("scout"), 80) or "Scout"
+    orig_source = hub_protocol.sanitize_text(ep_data.get("source"), 80)
+    system = hub_protocol.sanitize_text(ep_data.get("system"), 80)
     source_parts = [f"[HUB] {scout}"]
     if orig_source:
         source_parts.append(orig_source)
-    if ep_data.get("system"):
-        source_parts.append(str(ep_data["system"]))
-    ep_id = str(ep_data.get("id") or f"hub_{int(time.time() * 1000)}")[:64]
+    if system:
+        source_parts.append(system)
     now_ts = time.time()
     age_s = _parse_age_s(ep_data.get("age_s"))
     if age_s is not None:
@@ -108,30 +123,46 @@ def _hub_episode_from_wire(ep_data: dict[str, Any]) -> ie.Episode:
                 c_val = float(raw_created)
                 if math.isfinite(c_val):
                     created = min(c_val, now_ts)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 created = now_ts
+    raw_pilots = ep_data.get("pilots")
     pilots: list[ie.EpisodePilot] = []
-    for p in ep_data.get("pilots") or ():
-        if not isinstance(p, dict):
-            continue
-        pilots.append(ie.EpisodePilot(
-            name=str(p.get("name") or ""),
-            ship=str(p.get("ship") or ""),
-            ship_type_id=int(p.get("ship_type_id") or 0),
-            group=str(p.get("group") or ""),
-            char_id=int(p.get("char_id") or 0),
-            # R12: Never trust a scout-claimed standing from the wire.
-            standing="",
-            distance=str(p.get("distance") or ""),
-            uncertain=bool(p.get("uncertain", False)),
-        ))
-    unnamed = [str(u) for u in (ep_data.get("unnamed") or ()) if u]
-    note = str(ep_data.get("note") or "")
+    if isinstance(raw_pilots, (list, tuple)):
+        for p in raw_pilots:
+            if not isinstance(p, dict):
+                continue
+            pilots.append(ie.EpisodePilot(
+                name=hub_protocol.sanitize_text(p.get("name"), 80),
+                ship=hub_protocol.sanitize_text(p.get("ship"), 80),
+                ship_type_id=_safe_nonneg_int(p.get("ship_type_id")),
+                group=hub_protocol.sanitize_text(p.get("group"), 80),
+                char_id=_safe_nonneg_int(p.get("char_id")),
+                # R12: Never trust a scout-claimed standing from the wire.
+                standing="",
+                distance=hub_protocol.sanitize_text(p.get("distance"), 32),
+                uncertain=bool(p.get("uncertain", False)),
+            ))
+    raw_unnamed = ep_data.get("unnamed")
+    unnamed = [
+        clean for u in (raw_unnamed if isinstance(raw_unnamed, (list, tuple)) else ())
+        if (clean := hub_protocol.sanitize_text(u, 80))
+    ]
+    note = hub_protocol.sanitize_text(ep_data.get("note"), 500)
+    captures = min(500, _safe_nonneg_int(ep_data.get("captures")))
+    ep_id = hub_protocol.sanitize_text(ep_data.get("id"), 64)
+    if not ep_id:
+        hash_src = (
+            f"{scout}|{orig_source}|{system}|{captures}|"
+            f"{[(p.name, p.ship, p.ship_type_id, p.char_id) for p in pilots]}|"
+            f"{unnamed}|{note}"
+        )
+        digest = hashlib.sha256(hash_src.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        ep_id = f"hub_{digest}"
     return ie.Episode(
         id=ep_id,
         created=created,
         source=" - ".join(source_parts),
-        captures=int(ep_data.get("captures") or 0),
+        captures=captures,
         pilots=pilots,
         unnamed=unnamed,
         status="ready",
@@ -409,7 +440,9 @@ class HubWiringMixin:
         elif self._hub_auth_failed:
             self._hub_set_badge("HUB: KEY", FG_RED)
         elif self._hub_room:
-            if creds_changed:
+            if new_url.rstrip("/") != old_url.rstrip("/"):
+                self._hub_detach_room(mark_ended=False)
+            elif creds_changed:
                 rid = str(self._hub_room["room_id"])
                 is_cofc = bool(self._hub_room.get("is_cofc_secret"))
                 tok = self._hub_room_token_override if is_cofc else raw_key
@@ -555,7 +588,13 @@ class HubWiringMixin:
         self._hub_panel = HubTelemetryPanel(self.root, cbs)
         if self._hub_room:
             self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
-        if self._hub_latest_snapshot:
+        snap_at = getattr(self, "_hub_snapshot_at", None)
+        if (
+            self._hub_latest_snapshot
+            and self._hub_state == "connected"
+            and snap_at is not None
+            and (time.monotonic() - snap_at) <= 30.0
+        ):
             self._hub_panel.update_snapshot(self._hub_latest_snapshot)
         if getattr(self, "_hub_key_unreadable", False):
             self._hub_panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
@@ -756,6 +795,8 @@ class HubWiringMixin:
         else:
             meta["is_owner"] = False
 
+        prev_room = getattr(self, "_hub_room", None)
+        old_rid = str(prev_room.get("room_id") or "") if isinstance(prev_room, dict) else ""
         self._hub_auth_failed = False
         self._hub_closed_notice = ""
         self._hub_room = meta
@@ -768,6 +809,9 @@ class HubWiringMixin:
         if initial_snap is not None:
             self._hub_latest_snapshot = initial_snap
             self._hub_snapshot_at = time.monotonic()
+        elif rid != old_rid:
+            self._hub_latest_snapshot = None
+            self._hub_snapshot_at = None
 
         # S21: Hold back MOTD code for EVERY own room until roster is synced,
         # unless the hub snapshot already reports roster.synced == True.
@@ -910,7 +954,7 @@ class HubWiringMixin:
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.set_message(message, FG_RED)
 
-    def _hub_detach_room(self, mark_ended: bool = False) -> None:
+    def _hub_detach_room(self, mark_ended: bool = False, *, reason_state: str = "closed") -> None:
         """Stop local streaming and clear local room state without closing the room remotely."""
         room = self._hub_room
         tok_override = self._hub_room_token_override
@@ -930,11 +974,11 @@ class HubWiringMixin:
         self._hub_roster_retry_after = 0.0
         self._hub_pending_bind_fleet_id = None
         self._hub_bind_forbidden_room_id = ""
-        self._hub_clear_room_state()
+        self._hub_clear_room_state(reason_state=reason_state)
 
     def _hub_leave_room(self) -> None:
         """Non-owner leave: detach locally without closing the room for everyone."""
-        self._hub_detach_room(mark_ended=False)
+        self._hub_detach_room(mark_ended=False, reason_state="left")
 
     def _hub_close_room(self, *, from_disband: bool = False) -> None:
         room = self._hub_room
@@ -1079,7 +1123,9 @@ class HubWiringMixin:
 
         threading.Thread(target=_work, daemon=True, name="hub-release-conflicts").start()
 
-    def _hub_clear_room_state(self, expected_room_id: str | None = None) -> None:
+    def _hub_clear_room_state(
+        self, expected_room_id: str | None = None, *, reason_state: str = "closed"
+    ) -> None:
         if expected_room_id is not None:
             cur = self._hub_room
             if cur is not None and str(cur.get("room_id") or "") != str(expected_room_id):
@@ -1091,8 +1137,7 @@ class HubWiringMixin:
         self._hub_state = "idle"
         self._hub_set_badge("HUB: --", FG_DIM)
         if self._hub_panel and self._hub_panel.exists():
-            self._hub_panel.update_room_meta({}, "closed")
-            self._hub_panel.update_snapshot(None)
+            self._hub_panel.update_room_meta({}, reason_state)
         self._hub_refresh_motd_preview()
 
     def _hub_set_tidi(self, tidi: float) -> None:
@@ -1288,6 +1333,18 @@ class HubWiringMixin:
                         suppressed.add(fid_int)
                 except (TypeError, ValueError):
                     pass
+        elif reason == "disbanded":
+            room = self._hub_room or {}
+            fid = room.get("eve_fleet_id")
+            if fid is not None:
+                try:
+                    fid_int = int(fid)
+                    closed, disbanded, _suppressed = self._hub_fleet_id_sets()
+                    closed.add(fid_int)
+                    disbanded.add(fid_int)
+                    self._hub_disband_grace()[fid_int] = time.monotonic() + 30.0
+                except (TypeError, ValueError):
+                    pass
         aar = (payload.get("aar") or {}) if isinstance(payload, dict) else {}
         log.info("[hub] room closed (reason=%s packets=%s peak=%s)",
                  reason or "unknown", aar.get("total_packets", 0), aar.get("peak_beacons", 0))
@@ -1347,6 +1404,11 @@ class HubWiringMixin:
                 doctrine_name = ""
         self._hub_roster_inflight = True
 
+        def _clear_roster_backoff(_rid: str = rid) -> None:
+            if self._hub_matches_room(_rid):
+                self._hub_roster_retry_after = 0.0
+                self._hub_roster_forbidden_room_id = ""
+
         def _sync() -> None:
             ok = False
             got_403 = False
@@ -1355,9 +1417,7 @@ class HubWiringMixin:
                     rid, members_payload, doctrine_name=doctrine_name, eve_fleet_id=fid_param
                 )
                 ok = True
-                if self._hub_matches_room(rid):
-                    self._hub_roster_retry_after = 0.0
-                    self._hub_roster_forbidden_room_id = ""
+                self._post_ui(_clear_roster_backoff)
             except Exception as exc:
                 status = int(getattr(exc, "status", 0) or 0)
                 if status == 403:
@@ -1369,7 +1429,7 @@ class HubWiringMixin:
                 else:
                     log.warning("[hub] roster sync failed: %s", exc)
             finally:
-                self._hub_roster_inflight = False
+                self._post_ui(lambda: setattr(self, "_hub_roster_inflight", False))
                 if is_initial_motd_gate or (
                     not getattr(self, "_hub_roster_synced_once", False)
                     and getattr(self, "_hub_roster_sync_pending_motd", False)
@@ -1534,12 +1594,23 @@ class HubWiringMixin:
             self._hub_bind_forbidden_room_id = str(rid)
             return
         if int(status or 0) == 409 and self._hub_matches_room(rid):
+            room = self._hub_room or {}
+            was_auto = bool(room.get("_auto_created", True))
+            was_owner = bool(room.get("is_owner", False))
             log.info(
                 "[hub] bind_fleet conflict (409) for room %s fleet %s; switching to existing room",
                 rid, fleet_id,
             )
+            if was_owner:
+                threading.Thread(
+                    target=lambda _rid=rid: self._safe_rest(
+                        self._hub_client.close_room, _rid, disband=False
+                    ),
+                    daemon=True,
+                    name="hub-orphan-close",
+                ).start()
             self._hub_detach_room(mark_ended=False)
-            self._hub_start_or_join_room(eve_fleet_id=fleet_id, _auto_created=True)
+            self._hub_start_or_join_room(eve_fleet_id=fleet_id, _auto_created=was_auto)
 
     def _hub_on_fleet_ended(self) -> None:
         # T20 / U17: Keep unbound manual rooms and co-FC / non-owner rooms open.
@@ -1634,7 +1705,7 @@ class HubWiringMixin:
                 self._hub_known_ep_ids.discard(str(ep_id))
             if self._hub_seen_episode_ids is not None:
                 self._hub_seen_episode_ids.pop(str(ep_id), None)
-        store.save()
+            store.save()
         return True
 
     def _hub_rename_episode(self, ep_id: str, note: str) -> bool:
@@ -1644,7 +1715,7 @@ class HubWiringMixin:
             if ep is None:
                 return False
             ep.note = str(note or "")
-        store.save()
+            store.save()
         return True
 
     def _hub_ensure_enrich_worker(self) -> None:
@@ -1702,7 +1773,7 @@ class HubWiringMixin:
             return
         if not isinstance(ep_data, dict):
             return
-        ep_id = str(ep_data.get("id") or "")
+        ep_id = hub_protocol.sanitize_text(ep_data.get("id"), 64)
         if ep_id:
             with self._hub_get_ep_lock():
                 self._hub_ensure_episode_store_locked()
@@ -1738,6 +1809,11 @@ class HubWiringMixin:
         self, ep: ie.Episode, expected_room_id: str | None = None
     ) -> None:
         if not self._hub_matches_room(expected_room_id):
+            ep_id = str(getattr(ep, "id", "") or "")
+            if ep_id:
+                with self._hub_get_ep_lock():
+                    if self._hub_seen_episode_ids is not None:
+                        self._hub_seen_episode_ids.pop(ep_id, None)
             return
         with self._hub_get_ep_lock():
             store = self._hub_ensure_episode_store_locked()
@@ -1747,7 +1823,7 @@ class HubWiringMixin:
             store.add(ep)
             if ep.id:
                 self._hub_known_ep_ids.add(str(ep.id))
-        store.save()
+            store.save()
         render_fn = getattr(self, "_intelflow_render", None)
         if callable(render_fn):
             render_fn()
@@ -1768,9 +1844,9 @@ class HubWiringMixin:
             return
         if not isinstance(item, dict):
             return
-        scout = str(item.get("scout") or "Scout").strip()
-        system = str(item.get("system") or "").strip()
-        summary = str(item.get("summary") or "").strip()
+        scout = hub_protocol.sanitize_text(item.get("scout"), 80) or "Scout"
+        system = hub_protocol.sanitize_text(item.get("system"), 80)
+        summary = hub_protocol.sanitize_text(item.get("summary"), 500)
         text = f"{system} {summary}".strip()
         if not text:
             return

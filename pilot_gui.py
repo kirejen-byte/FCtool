@@ -883,15 +883,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     def _ensure_eve_identity_auth(self):
         with self._eve_auth_lock:
+            existing = self._eve_identity_auth
+        if existing is not None:
+            return existing
+        try:
+            built = _make_pilot_eve_identity_auth(
+                self.config.get("esi", {}),
+                self._eve_sso_path,
+            )
+        except Exception:
+            log.warning("[pilot] optional EVE login helper unavailable", exc_info=True)
+            return None
+        with self._eve_auth_lock:
             if self._eve_identity_auth is None:
-                try:
-                    self._eve_identity_auth = _make_pilot_eve_identity_auth(
-                        self.config.get("esi", {}),
-                        self._eve_sso_path,
-                    )
-                except Exception:
-                    log.warning("[pilot] optional EVE login helper unavailable", exc_info=True)
-                    self._eve_identity_auth = None
+                self._eve_identity_auth = built
             return self._eve_identity_auth
 
     def _get_eve_sso_jwt(self) -> str:
@@ -926,12 +931,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     def _on_eve_logout_clicked(self) -> None:
         auth = self._eve_identity_auth
-        if auth is not None:
+        if auth is None:
+            self._refresh_chars_status()
+            return
+
+        def _do_logout() -> None:
             try:
                 auth.logout()
             except Exception:
                 log.warning("[pilot] EVE sign-out failed", exc_info=True)
-        self._refresh_chars_status()
+            self._post_ui(self._refresh_chars_status)
+
+        threading.Thread(
+            target=_do_logout, daemon=True, name="pilot-eve-logout"
+        ).start()
 
     def _refresh_chars_status(self, extra_msg: str = "") -> None:
         lbl = getattr(self, "_lbl_chars_status", None)
@@ -1140,16 +1153,40 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         elif not want_map and self._tab_map is not None:
             old_map = self._map_tab_obj
             self._map_tab_obj = None
+            if old_map is not None:
+                for _method in (
+                    "save_state",
+                    "_hover_cancel",
+                    "_hide_sov_legend",
+                    "_cancel_loop_timers",
+                    "_cancel_overlay_redraw",
+                ):
+                    _fn = getattr(old_map, _method, None)
+                    if callable(_fn):
+                        try:
+                            _fn()
+                        except Exception:
+                            log.warning("[pilot] map tab %s failed", _method, exc_info=True)
+                try:
+                    old_map._visible = False
+                except Exception:
+                    log.warning("[pilot] map tab _visible clear failed", exc_info=True)
             self._nb.forget(self._tab_map)
             self._tab_map.destroy()
             self._tab_map = None
             if old_map is not None:
                 def _cleanup_map(tab=old_map) -> None:
-                    try:
-                        tab.on_hidden()
-                        tab.save_state()
-                    except Exception:
-                        log.warning("[pilot] map tab cleanup failed", exc_info=True)
+                    for _method in (
+                        "shutdown_worker",
+                        "shutdown_ambient_loop",
+                        "shutdown_chars_loop",
+                    ):
+                        _fn = getattr(tab, _method, None)
+                        if callable(_fn):
+                            try:
+                                _fn()
+                            except Exception:
+                                log.warning("[pilot] map tab %s failed", _method, exc_info=True)
                 threading.Thread(
                     target=_cleanup_map, daemon=True, name="pilot-map-cleanup"
                 ).start()
@@ -1214,14 +1251,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 refused_set.clear()
         hcfg["motd_prefix"] = (self._hub_prefix_var.get().strip().upper() or "MC")
         self.motd_linker.set_prefix(hcfg["motd_prefix"])
+        hcfg["motd_prefix"] = self.motd_linker.prefix
+        _set_prefix_var = getattr(self._hub_prefix_var, "set", None)
+        if callable(_set_prefix_var):
+            _set_prefix_var(self.motd_linker.prefix)
         self._lbl_pilot_hdr.configure(
             text=new_tracked or "(no character set)"
         )
         # R15: changing tracked pilot clears the old fleet link so the new pilot
         # never appears in the previous pilot's room.
         if new_tracked.casefold() != old_tracked.casefold():
-            self.motd_linker.clear_auto()
+            self.motd_linker.unlink_current()
+            _manual_var = getattr(self, "_manual_code_var", None)
+            if _manual_var is not None:
+                _manual_var.set("")
             self._linked_fleet_file = ""
+            self._current_fleet_channel_id = ""
             self.beacon.unlink()
             refresh_chars = getattr(self, "_refresh_chars_status", None)
             if callable(refresh_chars):
@@ -1706,9 +1751,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             cm.on_motd(self._on_fleet_motd)
             self.chat_monitor = cm
             # Startup backfill for links + latest MOTD code
+            gen = getattr(self, "_monitor_gen", 0)
             threading.Thread(
                 target=self._startup_chat_backfill,
-                args=(logs_path, channel, tracked),
+                args=(logs_path, channel, tracked, gen),
                 daemon=True, name="pilot-chat-backfill",
             ).start()
             chat_stop = threading.Event()
@@ -1719,7 +1765,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             )
             self._chat_thread.start()
 
-    def _startup_chat_backfill(self, logs_path: str, channel: str, tracked: str | None) -> None:
+    def _startup_chat_backfill(
+        self,
+        logs_path: str,
+        channel: str,
+        tracked: str | None,
+        gen: int | None = None,
+    ) -> None:
+        def _stale() -> bool:
+            return (
+                not getattr(self, "_running", True)
+                or (gen is not None and gen != getattr(self, "_monitor_gen", gen))
+            )
+
+        if _stale():
+            return
         try:
             fp = chat_monitor.find_current_session_file(
                 logs_path,
@@ -1727,26 +1787,38 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 tracked,
                 exact_channel="Fleet",
                 channel_id_prefix="fleet_",
+                require_listener=bool(tracked),
             )
+            if _stale():
+                return
             if fp:
                 self._linked_fleet_file = fp
                 motd = chat_monitor.read_latest_motd(fp)
+                if _stale():
+                    return
                 if motd is not None:
                     self._current_fleet_channel_id = str(getattr(motd, "channel_id", "") or "").strip()
                     try:
                         is_old = (time.time() - os.path.getmtime(fp)) > _OLD_LOG_AGE_S
                     except OSError:
                         is_old = False
+                    if _stale():
+                        return
                     self._on_fleet_motd(motd, filepath=fp, from_old_log=is_old)
         except Exception:
             log.warning("[pilot] MOTD backfill failed", exc_info=True)
+        if _stale():
+            return
         try:
             chat_monitor.backfill_current_session(
                 logs_path, channel, tracked,
-                lambda msg: self._charge_tracker.record(msg.sender, msg.message),
+                lambda msg: None if _stale() else self._charge_tracker.record(msg.sender, msg.message),
                 exact_channel="Fleet",
                 channel_id_prefix="fleet_",
+                require_listener=bool(tracked),
             )
+            if _stale():
+                return
             self._post_ui(self._refresh_links_ui)
         except Exception:
             log.warning("[pilot] links backfill failed", exc_info=True)
@@ -1760,6 +1832,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     ) -> None:
         prev_fp = str(self._linked_fleet_file or "")
         prev_size = -1
+        last_motd_probe_at = 0.0
         if prev_fp:
             try:
                 prev_size = os.path.getsize(prev_fp)
@@ -1783,6 +1856,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         self._linked_fleet_file = fp
                         prev_fp = fp
                         prev_size = cur_size
+                        last_motd_probe_at = 0.0
                         self._current_fleet_channel_id = str(ch_id or "").strip()
                         if ch_id and ch_id.startswith("fleet_"):
                             latest = chat_monitor.read_latest_motd(fp)
@@ -1796,9 +1870,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         if prev_fp != fp:
                             prev_fp = fp
                             prev_size = cur_size
+                            last_motd_probe_at = 0.0
                         elif prev_size >= 0 and cur_size > prev_size:
                             prev_size = cur_size
-                            if not self.motd_linker.effective_code:
+                            now_m = time.monotonic()
+                            if not self.motd_linker.effective_code and (now_m - last_motd_probe_at) >= 15.0:
+                                last_motd_probe_at = now_m
                                 latest = chat_monitor.read_latest_motd(fp)
                                 if latest is not None:
                                     self._on_fleet_motd(latest, filepath=fp)
@@ -1924,8 +2001,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         color = FG_GREEN if getattr(state, "ready", False) else FG_TEXT
         self._lbl_xup.configure(text=f"{cnt} / {thr}", fg=color)
 
+    def _preview_cfg(self) -> dict[str, Any]:
+        return self.config.setdefault("preview", {})
+
     def _reset_xup(self) -> None:
         self._xup_counter.reset()
+        self._refresh_xup_ui(self._xup_counter.state)
 
     def _clear_links(self) -> None:
         self._charge_tracker.clear()

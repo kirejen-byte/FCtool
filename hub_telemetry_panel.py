@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from tkinter import ttk
 from typing import Any, Callable
 
+import hub_protocol
 import ui_helpers
 from ui_theme import (
     BG_DARK,
@@ -33,7 +34,7 @@ _FONT_TITLE = ("Consolas", 11, "bold")
 
 
 _CLEAR_STATES = frozenset({
-    "disconnected", "reconnecting", "auth_error", "not_found", "error", "closed", "idle",
+    "disconnected", "reconnecting", "auth_error", "not_found", "error", "closed", "left", "idle",
 })
 
 
@@ -91,6 +92,7 @@ def _state_banner(state: str, is_cofc: bool = False) -> str:
         "disconnected": "Disconnected from Hub. Waiting for Hub data...",
         "error": "Hub connection error. Check Settings or network.",
         "closed": "Room closed.",
+        "left": "Left room.",
         "idle": "Waiting for Hub data...",
     }.get(state, "Waiting for Hub data...")
 
@@ -609,12 +611,12 @@ class HubTelemetryPanel:
         if isinstance(conflicts, (list, tuple)):
             for item in conflicts:
                 if isinstance(item, dict):
-                    p = str(item.get("pilot") or "").strip()
+                    p = hub_protocol.sanitize_text(item.get("pilot"), 80)
                     ev_wait = bool(item.get("eve_verified_waiting"))
                     h_age_raw = item.get("holder_age_s")
                     w_age_raw = item.get("waiter_age_s")
                 elif isinstance(item, str):
-                    p = item.strip()
+                    p = hub_protocol.sanitize_text(item, 80)
                     ev_wait = False
                     h_age_raw = None
                     w_age_raw = None
@@ -678,7 +680,7 @@ class HubTelemetryPanel:
                     row = tk.Frame(self._conflict_bar, bg=BG_PANEL)
                     lbl = tk.Label(
                         row, text="", font=_FONT_BOLD, fg=FG_ORANGE,
-                        bg=BG_PANEL, anchor="w",
+                        bg=BG_PANEL, anchor="w", justify="left", wraplength=460,
                     )
                     lbl.pack(side=tk.LEFT, padx=(0, 12), fill=tk.X, expand=True)
                     ref = [""]
@@ -743,6 +745,7 @@ class HubTelemetryPanel:
             pass
 
     def _clear_telemetry_rows(self, banner: str) -> None:
+        self._latest_snap = None
         for tree in (
             self._tree_targets,
             self._tree_incoming,
@@ -768,8 +771,10 @@ class HubTelemetryPanel:
     def update_room_meta(self, meta: dict[str, Any] | None, state: str = "") -> None:
         if not self.exists():
             return
+        old_rid = self._room_meta.get("room_id")
         self._room_meta = dict(meta or {})
-        rid = self._room_meta.get("room_id") or "--"
+        new_rid = self._room_meta.get("room_id")
+        rid = new_rid or "--"
         code = self._room_meta.get("member_code") or "--"
         self._lbl_room.configure(text=f"Room: {rid}")
         self._lbl_code.configure(text=f"Code: {code}")
@@ -783,6 +788,10 @@ class HubTelemetryPanel:
                 self._clear_telemetry_rows(
                     _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret")))
                 )
+            elif old_rid and new_rid != old_rid:
+                self._clear_telemetry_rows("Connecting to room...")
+        elif old_rid and new_rid != old_rid:
+            self._clear_telemetry_rows("Connecting to room...")
 
     def append_event_line(self, line: str) -> None:
         if not self.exists():

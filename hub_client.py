@@ -7,42 +7,74 @@ secret.
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
+import re
 import socket
 import threading
 from typing import Any, Callable
-from urllib.parse import urlsplit
 
 import requests
+
+import hub_protocol
 
 log = logging.getLogger(__name__)
 
 _RECONNECT_STEPS_S = (1.0, 2.0, 4.0, 8.0, 15.0)
 _BAD_URL_MSG = "Hub URL must use https:// (http:// allowed only for localhost)"
+_ROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_REST_JSON_BYTES = 2 * 1024 * 1024  # 2 MB
+_MAX_SSE_EVENT_BYTES = 1 * 1024 * 1024  # 1 MB
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _validate_room_id(room_id: str) -> str:
+    rid = str(room_id or "").strip()
+    if not _ROOM_ID_RE.match(rid):
+        raise HubClientError(
+            400, "That room ID does not look right. Check it and try again."
+        )
+    return rid
+
+
+def _reject_json_constant(val: str) -> None:
+    raise ValueError(f"Non-finite JSON constant rejected: {val}")
+
+
+def _has_bad_token_chars(tok: str) -> bool:
+    return any(not (33 <= ord(ch) <= 126) for ch in tok)
+
+
+def _strip_html_error(text: str, limit: int = 160) -> str:
+    plain = _HTML_TAG_RE.sub(" ", text or "")
+    plain = _WS_RE.sub(" ", plain).strip()
+    return plain[:limit]
+
+
+def _read_bounded_body(
+    resp: requests.Response, max_bytes: int, *, truncate: bool = False
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=8192):
+        if not chunk:
+            continue
+        remaining = max_bytes - total
+        if len(chunk) > remaining:
+            if truncate:
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                break
+            raise HubClientError(resp.status_code, "Hub response was too large")
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 def is_https_or_loopback(url: str) -> bool:
     """Return True iff *url* uses ``https://`` or ``http://`` to loopback."""
-    try:
-        parsed = urlsplit((url or "").strip())
-    except ValueError:
-        return False
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return False
-    if scheme == "https":
-        return True
-    if scheme != "http":
-        return False
-    if host in ("localhost", "127.0.0.1", "::1"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return bool(hub_protocol.is_valid_hub_url(url)[0])
 
 
 def _sanitize_motd_prefix(prefix: str) -> str:
@@ -83,7 +115,38 @@ _GENERIC_AUTH_DETAILS = frozenset({
     "invalid bearer token",
     "missing bearer token",
     "wrong organization",
+    "fc api key or room secret is required",
+    "org key required",
+    "org fc key required",
+    "missing authorization header",
+    "invalid authorization header",
+    "unauthorized",
+    "forbidden",
+    "your hub key was refused. check settings.",
 })
+
+_JARGON_MESSAGES = {
+    "fc api key or room secret is required": "Your hub key was refused. Check Settings.",
+    "org key required": "Your hub key was refused. Check Settings.",
+    "org fc key required": "Your hub key was refused. Check Settings.",
+    "rate limit exceeded": "Too many requests to the hub. Wait a moment and try again.",
+    "invalid request payload": "The hub could not read that request. Check your settings and try again.",
+}
+
+
+_JARGON_WORDS = (
+    "token",
+    "bearer",
+    "jwt",
+    "nonce",
+    "hmac",
+    "api key",
+    "pydantic",
+    "traceback",
+    "invalid_grant",
+    "schema",
+    "sqlite",
+)
 
 
 class HubClientError(RuntimeError):
@@ -95,23 +158,61 @@ class HubClientError(RuntimeError):
         self.code = str(code or "")
         super().__init__(self._format_message())
 
-    def _format_message(self) -> str:
-        detail_low = self.detail.strip().lower()
-        if self.status in (401, 403) and detail_low in _GENERIC_AUTH_DETAILS:
-            return "Your hub key was refused. Check Settings."
-        if self.detail and not self.detail.startswith("HTTP "):
-            if self.status in (401, 403):
-                return f"{self.detail} (code {self.status})"
-            if self.status == 404:
-                return f"{self.detail} (not found)"
-            return f"{self.detail} (HTTP {self.status})" if self.status else self.detail
+    def _generic_status_message(self) -> str:
         if self.status == 401:
             return "Your hub key was refused. Check Settings."
         if self.status == 403:
             return "You do not have permission for this action."
         if self.status == 404:
             return "The room could not be found on the hub."
-        return f"HTTP {self.status}: {self.detail}" if self.status else self.detail
+        if self.status == 429:
+            return "Too many requests to the hub. Wait a moment and try again."
+        if self.status == 422:
+            return "The hub could not read that request. Check your settings and try again."
+        if self.status >= 500:
+            return "The hub had a server problem. Try again in a moment."
+        return (
+            "The hub could not process that request. Check Settings and try again."
+            if self.status
+            else "Hub error"
+        )
+
+    def _format_message(self) -> str:
+        raw_detail = self.detail.strip()
+        detail_low = raw_detail.lower()
+        if detail_low in _JARGON_MESSAGES:
+            return _JARGON_MESSAGES[detail_low]
+        if self.status in (401, 403) and detail_low in _GENERIC_AUTH_DETAILS:
+            return "Your hub key was refused. Check Settings."
+        if any(w in detail_low for w in _JARGON_WORDS):
+            if self.status in (401, 403):
+                return "Your hub key was refused. Check Settings."
+            return self._generic_status_message()
+        if self.status == 429 and (
+            not raw_detail or raw_detail.startswith("HTTP ") or "rate limit" in detail_low
+        ):
+            return "Too many requests to the hub. Wait a moment and try again."
+        if self.status == 422 and (
+            not raw_detail or raw_detail.startswith("HTTP ") or "invalid request" in detail_low
+        ):
+            return "The hub could not read that request. Check your settings and try again."
+        if self.status >= 500 and (
+            not raw_detail or detail_low == f"http {self.status}"
+        ):
+            return "The hub had a server problem. Try again in a moment."
+        if not raw_detail or detail_low == f"http {self.status}":
+            if self.status in (401, 403, 404, 429, 422) or self.status >= 500:
+                return self._generic_status_message()
+            return f"Hub error (HTTP {self.status})" if self.status else "Hub error"
+        if not raw_detail.startswith("HTTP "):
+            if self.status in (401, 403):
+                return f"{raw_detail} (code {self.status})"
+            if self.status == 404:
+                return f"{raw_detail} (not found)"
+            if self.status >= 500:
+                return f"{raw_detail} (server error {self.status})"
+            return f"{raw_detail} (HTTP {self.status})" if self.status else raw_detail
+        return raw_detail
 
     def __str__(self) -> str:
         return self._format_message()
@@ -124,12 +225,22 @@ class HubClient:
         self._lock = threading.Lock()
         self._hub_url = (hub_url or "").strip().rstrip("/")
         self._token = (token or "").strip()
-        self._session = requests.Session()
+        self._session_local = threading.local()
+        self._sessions: list[requests.Session] = []
 
         self._stream_stop: threading.Event | None = None
         self._stream_thread: threading.Thread | None = None
         self._stream_resp: requests.Response | None = None
         self._stream_room_id: str = ""
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._session_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._session_local.session = sess
+            with self._lock:
+                self._sessions.append(sess)
+        return sess
 
     # -- configuration ------------------------------------------------------
 
@@ -163,6 +274,8 @@ class HubClient:
             raise HubClientError(0, _BAD_URL_MSG)
         headers = {"Accept": "application/json"}
         if tok:
+            if _has_bad_token_chars(tok):
+                raise HubClientError(401, "Your hub key was refused. Check Settings.")
             headers["Authorization"] = f"Bearer {tok}"
         return url, headers
 
@@ -181,34 +294,48 @@ class HubClient:
             raise HubClientError(401, "FC API key or room secret is required")
         full = f"{url}{path}"
         try:
-            resp = self._session.request(
+            resp = self._get_session().request(
                 method, full, json=body, headers=headers, timeout=timeout,
-                allow_redirects=False,
+                allow_redirects=False, stream=True,
             )
         except requests.RequestException as exc:
             raise HubClientError(0, f"Hub unreachable ({type(exc).__name__})") from exc
-        if 300 <= resp.status_code < 400:
-            raise HubClientError(resp.status_code, "Hub redirect rejected")
-        if resp.status_code >= 400:
-            detail = ""
-            err_code = ""
-            try:
-                data = resp.json()
-                if isinstance(data, dict):
-                    detail = str(data.get("detail") or "")
-                    err_code = str(data.get("code") or data.get("error") or "")
-            except ValueError:
-                detail = (resp.text or "")[:160]
-            raise HubClientError(
-                resp.status_code,
-                detail or f"HTTP {resp.status_code}",
-                code=err_code,
-            )
         try:
-            data = resp.json()
-        except ValueError as exc:
-            raise HubClientError(resp.status_code, "invalid JSON response") from exc
-        return data if isinstance(data, dict) else {"data": data}
+            if 300 <= resp.status_code < 400:
+                raise HubClientError(resp.status_code, "Hub redirect rejected")
+            if resp.status_code >= 400:
+                detail = ""
+                err_code = ""
+                raw_bytes = _read_bounded_body(
+                    resp, _MAX_REST_JSON_BYTES, truncate=True
+                )
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
+                try:
+                    data = json.loads(raw_text, parse_constant=_reject_json_constant)
+                    if isinstance(data, dict):
+                        detail = str(data.get("detail") or "")
+                        err_code = str(data.get("code") or data.get("error") or "")
+                except ValueError:
+                    detail = _strip_html_error(raw_text, 160)
+                raise HubClientError(
+                    resp.status_code,
+                    detail or f"HTTP {resp.status_code}",
+                    code=err_code,
+                )
+            raw_bytes = _read_bounded_body(
+                resp, _MAX_REST_JSON_BYTES, truncate=False
+            )
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw_text, parse_constant=_reject_json_constant)
+            except ValueError as exc:
+                raise HubClientError(resp.status_code, "Invalid response from hub") from exc
+            return data if isinstance(data, dict) else {"data": data}
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     # -- REST API -----------------------------------------------------------
 
@@ -236,8 +363,9 @@ class HubClient:
         return rooms if isinstance(rooms, list) else []
 
     def get_snapshot(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
-            "GET", f"/fc/v1/rooms/{room_id}/snapshot", token_override=token_override
+            "GET", f"/fc/v1/rooms/{rid}/snapshot", token_override=token_override
         )
 
     def sync_roster(
@@ -251,6 +379,7 @@ class HubClient:
         eve_fleet_id: int | None = None,
         token_override: str = "",
     ) -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         body: dict[str, Any] = {
             "members": list(members)[:500],
             "doctrine_name": str(doctrine_name or "").strip()[:80],
@@ -260,13 +389,14 @@ class HubClient:
         if eve_fleet_id is not None:
             body["eve_fleet_id"] = int(eve_fleet_id)
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/roster", body=body,
+            "POST", f"/fc/v1/rooms/{rid}/roster", body=body,
             token_override=token_override,
         )
 
     def set_tidi(self, room_id: str, tidi: float, *, token_override: str = "") -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/tidi",
+            "POST", f"/fc/v1/rooms/{rid}/tidi",
             body={"tidi": max(0.1, min(1.0, float(tidi)))},
             token_override=token_override,
         )
@@ -274,8 +404,9 @@ class HubClient:
     def set_muted(
         self, room_id: str, pilot: str, muted: bool = True, *, token_override: str = ""
     ) -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/mute",
+            "POST", f"/fc/v1/rooms/{rid}/mute",
             body={"pilot": str(pilot or "").strip(), "muted": bool(muted)},
             token_override=token_override,
         )
@@ -287,9 +418,10 @@ class HubClient:
         disband: bool = False,
         token_override: str = "",
     ) -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
             "POST",
-            f"/fc/v1/rooms/{room_id}/close",
+            f"/fc/v1/rooms/{rid}/close",
             body={"disband": bool(disband)},
             token_override=token_override,
         )
@@ -300,8 +432,9 @@ class HubClient:
     def release_pilot(
         self, room_id: str, pilot: str, *, token_override: str = ""
     ) -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/release-pilot",
+            "POST", f"/fc/v1/rooms/{rid}/release-pilot",
             body={"pilot": str(pilot or "").strip()},
             token_override=token_override,
         )
@@ -309,20 +442,23 @@ class HubClient:
     def bind_fleet(
         self, room_id: str, eve_fleet_id: int, *, token_override: str = ""
     ) -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/bind-fleet",
+            "POST", f"/fc/v1/rooms/{rid}/bind-fleet",
             body={"eve_fleet_id": int(eve_fleet_id)},
             token_override=token_override,
         )
 
     def mark_fleet_ended(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/fleet-ended", token_override=token_override
+            "POST", f"/fc/v1/rooms/{rid}/fleet-ended", token_override=token_override
         )
 
     def rotate_secret(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+        rid = _validate_room_id(room_id)
         return self._request_json(
-            "POST", f"/fc/v1/rooms/{room_id}/rotate-secret", token_override=token_override
+            "POST", f"/fc/v1/rooms/{rid}/rotate-secret", token_override=token_override
         )
 
     # -- SSE stream ---------------------------------------------------------
@@ -341,21 +477,34 @@ class HubClient:
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         self.stop_stream()
-        stop = threading.Event()
         with self._lock:
             url = self._hub_url
             tok = (token_override or self._token).strip()
-            self._stream_stop = stop
-            self._stream_room_id = room_id
         if not url or not tok or not room_id:
             if on_state:
                 on_state("unconfigured")
+            return
+        try:
+            room_id = _validate_room_id(room_id)
+        except HubClientError:
+            log.warning("[hub] rejected invalid room ID for SSE stream")
+            if on_state:
+                on_state("error")
+            return
+        if _has_bad_token_chars(tok):
+            log.warning("[hub] rejected hub key with invalid characters")
+            if on_state:
+                on_state("auth_error")
             return
         if not is_https_or_loopback(url):
             log.warning("[hub] rejected non-https non-loopback Hub URL")
             if on_state:
                 on_state("error")
             return
+        stop = threading.Event()
+        with self._lock:
+            self._stream_stop = stop
+            self._stream_room_id = room_id
 
         callbacks = {
             "snapshot": on_snapshot,
@@ -408,40 +557,96 @@ class HubClient:
                             return
                         if resp.status_code >= 400:
                             raise HubClientError(resp.status_code, "SSE rejected")
+                        ct = str((resp.headers or {}).get("Content-Type") or "").strip().lower()
+                        if not ct.startswith("text/event-stream"):
+                            raise HubClientError(resp.status_code, "Unexpected SSE content type")
 
                         backoff_idx = 0
                         if on_state:
                             on_state("connected")
+                        buf = bytearray()
+                        pending_cr = False
                         event_name = ""
                         data_lines: list[str] = []
-                        for raw_line in resp.iter_lines(decode_unicode=True):
-                            if stop.is_set():
-                                return
-                            if raw_line is None:
-                                continue
-                            line = raw_line
+                        data_bytes = 0
+
+                        def _handle_line(line_bytes: bytes) -> str | None:
+                            nonlocal event_name, data_lines, data_bytes
+                            line = line_bytes.decode("utf-8", errors="replace")
                             if not line:
                                 if data_lines:
                                     payload_str = "\n".join(data_lines)
                                     ev = event_name or "message"
                                     event_name = ""
                                     data_lines = []
+                                    data_bytes = 0
                                     self._dispatch_sse(ev, payload_str, callbacks)
                                     if ev == "room_closed":
-                                        if on_state:
-                                            on_state("closed")
-                                        return
+                                        return "closed"
                                     if ev == "revoked":
-                                        if on_state:
-                                            on_state("auth_error")
-                                        return
-                                continue
+                                        return "auth_error"
+                                return None
                             if line.startswith(":"):
-                                continue
+                                return None
                             if line.startswith("event:"):
                                 event_name = line[6:].strip()
                             elif line.startswith("data:"):
-                                data_lines.append(line[5:].lstrip(" "))
+                                val = line[5:].lstrip(" ")
+                                data_bytes += len(val.encode("utf-8")) + 1
+                                if data_bytes > _MAX_SSE_EVENT_BYTES:
+                                    raise HubClientError(0, "SSE event exceeded size limit")
+                                data_lines.append(val)
+                            return None
+
+                        for chunk in resp.iter_content(chunk_size=8192):
+                            if stop.is_set():
+                                return
+                            if not chunk:
+                                continue
+                            if isinstance(chunk, str):
+                                chunk = chunk.encode("utf-8", errors="replace")
+                            pos = 0
+                            n = len(chunk)
+                            if pending_cr:
+                                pending_cr = False
+                                if n > 0 and chunk[0] == 10:
+                                    pos = 1
+                            while pos < n:
+                                cr = chunk.find(b"\r", pos)
+                                lf = chunk.find(b"\n", pos)
+                                if cr == -1 and lf == -1:
+                                    buf.extend(chunk[pos:])
+                                    if len(buf) > _MAX_SSE_EVENT_BYTES:
+                                        raise HubClientError(0, "SSE line exceeded size limit")
+                                    break
+                                if cr != -1 and (lf == -1 or cr < lf):
+                                    buf.extend(chunk[pos:cr])
+                                    if len(buf) > _MAX_SSE_EVENT_BYTES:
+                                        raise HubClientError(0, "SSE line exceeded size limit")
+                                    line_bytes = bytes(buf)
+                                    buf.clear()
+                                    term = _handle_line(line_bytes)
+                                    if term is not None:
+                                        if on_state:
+                                            on_state(term)
+                                        return
+                                    if cr + 1 < n:
+                                        pos = cr + 2 if chunk[cr + 1] == 10 else cr + 1
+                                    else:
+                                        pending_cr = True
+                                        pos = n
+                                else:
+                                    buf.extend(chunk[pos:lf])
+                                    if len(buf) > _MAX_SSE_EVENT_BYTES:
+                                        raise HubClientError(0, "SSE line exceeded size limit")
+                                    line_bytes = bytes(buf)
+                                    buf.clear()
+                                    term = _handle_line(line_bytes)
+                                    if term is not None:
+                                        if on_state:
+                                            on_state(term)
+                                        return
+                                    pos = lf + 1
                     except (requests.RequestException, HubClientError,
                             AttributeError, OSError, ValueError) as exc:
                         if stop.is_set():
@@ -485,7 +690,7 @@ class HubClient:
         if cb is None:
             return
         try:
-            obj = json.loads(payload_str)
+            obj = json.loads(payload_str, parse_constant=_reject_json_constant)
         except ValueError:
             log.warning("[hub] bad SSE JSON for event %s", event_name)
             return
@@ -540,7 +745,11 @@ class HubClient:
 
     def close(self) -> None:
         self.stop_stream()
-        try:
-            self._session.close()
-        except Exception:
-            pass
+        with self._lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass

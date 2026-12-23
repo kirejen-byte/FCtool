@@ -554,25 +554,13 @@ def parse_damage_out_line(line: str, character_name: str = "") -> CombatOutEvent
 def parse_miss_line(line: str, character_name: str = "",
                     known_players=()) -> CombatMissEvent | None:
     """Return a :class:`CombatMissEvent` for an out/in miss line, else None."""
-    if not line or "(combat)" not in line or "misses" not in line:
+    if not line or "(combat)" not in line or "misses" not in line or "completely" not in line.lower():
         return None
     plain = _TAG_RE.sub("", line)
     if "(combat)" in plain:
         plain = plain.split("(combat)", 1)[1].strip()
-    m = _MISS_OUT_RE.search(plain)
-    if m:
-        weapon = re.sub(r"^group\s+of\s+", "", m.group("weapon").strip(), flags=re.IGNORECASE)
-        target_raw = m.group("target").strip()
-        name, _corp, ship = parse_peer_fields(target_raw)
-        return CombatMissEvent(
-            timestamp=_ts_of(line),
-            character_name=str(character_name or ""),
-            direction="out",
-            peer=name or target_raw,
-            ship=ship,
-            weapon=weapon,
-            source="unknown",
-        )
+    if len(plain) > 1024:
+        return None
     m = _MISS_IN_RE.search(plain)
     if m:
         att_raw = m.group("attacker").strip()
@@ -586,6 +574,20 @@ def parse_miss_line(line: str, character_name: str = "",
             ship=ship,
             weapon="",
             source=source,
+        )
+    m = _MISS_OUT_RE.search(plain)
+    if m:
+        weapon = re.sub(r"^group\s+of\s+", "", m.group("weapon").strip(), flags=re.IGNORECASE)
+        target_raw = m.group("target").strip()
+        name, _corp, ship = parse_peer_fields(target_raw)
+        return CombatMissEvent(
+            timestamp=_ts_of(line),
+            character_name=str(character_name or ""),
+            direction="out",
+            peer=name or target_raw,
+            ship=ship,
+            weapon=weapon,
+            source="unknown",
         )
     return None
 

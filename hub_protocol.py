@@ -33,6 +33,7 @@ COMBAT_BUCKET_S = 5.0
 MAX_INTEL_ROW_KEYS = 12
 MAX_INTEL_KEY_LEN = 32
 MAX_INTEL_VAL_STR_LEN = 120
+MAX_INT64 = 9_223_372_036_854_775_807
 
 # Crockford-style Base32 omitting visually ambiguous 0, 1, I, L, O.
 CROCKFORD_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -66,8 +67,8 @@ QUALITY_WORD_MAP: dict[str, str] = {
 }
 
 _TAG_RE = re.compile(r"<[^>]*>")
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_BIDI_RE = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 def sanitize_text(text: Any, max_len: int = MAX_TEXT_LEN, *, allow_newline: bool = False) -> str:
@@ -116,7 +117,8 @@ def sanitize_intel_rows(rows: Any) -> list[dict[str, Any]]:
             if raw_v is None or isinstance(raw_v, bool):
                 clean_row[k] = raw_v
             elif isinstance(raw_v, int):
-                clean_row[k] = raw_v
+                if abs(raw_v) <= MAX_INT64:
+                    clean_row[k] = raw_v
             elif isinstance(raw_v, float):
                 if math.isfinite(raw_v):
                     clean_row[k] = raw_v
@@ -146,6 +148,10 @@ def is_valid_hub_url(url: str) -> tuple[bool, str]:
     scheme = (parts.scheme or "").lower()
     if scheme not in ("https", "http"):
         return False, "Hub URL must use https:// (or http://localhost)"
+    if parts.username is not None or parts.password is not None:
+        return False, "Hub URL must not contain embedded credentials"
+    if parts.query or parts.fragment:
+        return False, "Hub URL must not contain a query string or fragment"
     host = (parts.hostname or "").lower()
     if not host:
         return False, "Hub URL is missing a hostname"
@@ -153,14 +159,19 @@ def is_valid_hub_url(url: str) -> tuple[bool, str]:
         is_loopback = host in ("localhost", "127.0.0.1", "::1")
         if not is_loopback:
             try:
-                is_loopback = ipaddress.ip_address(host).is_loopback
+                addr = ipaddress.ip_address(host)
+                is_loopback = bool(
+                    addr.is_loopback and getattr(addr, "ipv4_mapped", None) is None
+                )
             except ValueError:
                 is_loopback = False
         if not is_loopback:
             return False, "Plain http:// is only allowed for localhost/loopback; use https://"
     try:
-        _ = parts.port
+        port = parts.port
     except ValueError:
+        return False, "Hub URL has an invalid port"
+    if port == 0:
         return False, "Hub URL has an invalid port"
     return True, ""
 
@@ -316,7 +327,7 @@ def serialize_episode(ep: Any, system: str = "") -> dict[str, Any]:
 
     try:
         created = float(get("created", 0.0) or 0.0)
-        if created < 0.0:
+        if not math.isfinite(created) or created < 0.0:
             created = 0.0
     except (TypeError, ValueError, OverflowError):
         created = 0.0

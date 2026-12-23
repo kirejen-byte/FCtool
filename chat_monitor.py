@@ -307,6 +307,10 @@ class ChatLogFile:
             self._partial = ""
             self._header_parsed = False
             self._tail_fingerprint = b""
+            self._motd_active = False
+            self._motd_lines = []
+            self._motd_ts = None
+            self._motd_dirty = False
         return rotated
 
     def read_new_lines(self) -> list[ChatMessage]:
@@ -620,7 +624,8 @@ def find_current_session_file(logs_path: str, channel_prefix: str,
                               listener: str | None = None,
                               *,
                               exact_channel: str | None = None,
-                              channel_id_prefix: str | None = None) -> str | None:
+                              channel_id_prefix: str | None = None,
+                              require_listener: bool = False) -> str | None:
     """Newest session log for a channel, or None when nothing matches.
 
     Channel matching is a case-insensitive basename prefix (the
@@ -671,6 +676,8 @@ def find_current_session_file(logs_path: str, channel_prefix: str,
         if want_ch and found_ch.lower() != want_ch:
             continue
         if want_cid_prefix and not found_cid.lower().startswith(want_cid_prefix):
+            continue
+        if wanted and require_listener and not found_listener:
             continue
         if wanted and found_listener and found_listener.lower() != wanted:
             continue
@@ -738,7 +745,8 @@ def backfill_current_session(logs_path: str, channel_prefix: str,
                              sink: Callable[[ChatMessage], None],
                              *,
                              exact_channel: str | None = None,
-                             channel_id_prefix: str | None = None) -> int | None:
+                             channel_id_prefix: str | None = None,
+                             require_listener: bool = False) -> int | None:
     """Feed every message of the current session's log to ``sink``; return count.
 
     Only the NEWEST session file is read, so a prior session's log is never a
@@ -760,6 +768,7 @@ def backfill_current_session(logs_path: str, channel_prefix: str,
             listener,
             exact_channel=exact_channel,
             channel_id_prefix=channel_id_prefix,
+            require_listener=require_listener,
         )
         if not filepath:
             return 0

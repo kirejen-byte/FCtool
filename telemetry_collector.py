@@ -731,6 +731,15 @@ class TelemetryCollector:
                     eff = str(item.get("effect", "") or "").lower()
                     if d not in ("in", "out") or eff not in hp.EWAR_EFFECTS:
                         continue
+                    raw_count = item.get("count", 0)
+                    if isinstance(raw_count, bool):
+                        continue
+                    try:
+                        count_val = int(raw_count)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if count_val < 1:
+                        continue
                     peer = _clip(item.get("peer", ""), hp.MAX_NAME_LEN)
                     ship = _clip(item.get("ship", ""), hp.MAX_NAME_LEN)
                     module = _clip(item.get("module", ""), hp.MAX_NAME_LEN)
@@ -756,7 +765,7 @@ class TelemetryCollector:
                     elif item_mono < float(row.get("_mono", item_mono)):
                         row["_mono"] = item_mono
                     row["amount"] = min(_MAX_EWAR_AMOUNT, row["amount"] + _clamp_int(item.get("amount", 0), _MAX_EWAR_AMOUNT))
-                    row["count"] = min(_MAX_EWAR_COUNT, row["count"] + _clamp_int(item.get("count", 0), _MAX_EWAR_COUNT))
+                    row["count"] = min(_MAX_EWAR_COUNT, row["count"] + _clamp_int(count_val, _MAX_EWAR_COUNT, lo=1))
 
             if requeue_non_scout and self.send_events:
                 fresh_events: list[dict[str, Any]] = []
@@ -843,6 +852,7 @@ class TelemetryCollector:
         *,
         force_heartbeat: bool = False,
         heartbeat_only: bool = False,
+        discard_ephemeral: bool = True,
         allow_scout_intel: bool = True,
     ) -> dict[str, Any] | None:
         """Atomically drain queued telemetry into a bounded ``IngestPayload`` dict.
@@ -856,12 +866,13 @@ class TelemetryCollector:
             return None
         with self._lock:
             if heartbeat_only:
-                # Off-roster (S34/S16): discard ephemeral combat/EWAR/events while
-                # keeping scout intel and episodes safely queued in memory.
-                self._combat_out.clear()
-                self._combat_in.clear()
-                self._ewar.clear()
-                self._events.clear()
+                if discard_ephemeral:
+                    # Off-roster (S34/S16): discard ephemeral combat/EWAR/events while
+                    # keeping scout intel and episodes safely queued in memory.
+                    self._combat_out.clear()
+                    self._combat_in.clear()
+                    self._ewar.clear()
+                    self._events.clear()
                 if not force_heartbeat:
                     return None
                 self._seq += 1
