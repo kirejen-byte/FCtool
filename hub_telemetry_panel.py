@@ -36,7 +36,9 @@ _CLEAR_STATES = frozenset({
 })
 
 
-def _state_banner(state: str) -> str:
+def _state_banner(state: str, is_cofc: bool = False) -> str:
+    if state == "auth_error" and is_cofc:
+        return "Ask your FC for the new code."
     return {
         "auth_error": "Your hub key was refused. Check Settings.",
         "not_found": "Room not found on the hub. Reconnecting...",
@@ -60,8 +62,12 @@ class HubPanelCallbacks:
     on_close: Callable[[], None]
     get_toast_rule_count: Callable[[], int]
     release_conflicts: Callable[[list[str]], None] | None = None
+    release_single_pilot: Callable[[str], None] | None = None
     rotate_secret: Callable[[], None] | None = None
     leave_room: Callable[[], None] | None = None
+
+
+_MAX_CONFLICT_ROWS = 8
 
 
 class HubTelemetryPanel:
@@ -74,6 +80,9 @@ class HubTelemetryPanel:
         self._room_meta: dict[str, Any] = {}
         self._latest_snap: dict[str, Any] | None = None
         self._conflict_pilots: list[str] = []
+        self._conflict_rows: list[tuple[str, tk.Frame, tk.Label, ttk.Button]] = []
+        self._conflict_overflow_lbl: tk.Label | None = None
+        self._conflict_rendered_key: tuple[tuple[str, bool], ...] = ()
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -204,7 +213,7 @@ class HubTelemetryPanel:
             ).pack(side=tk.LEFT, padx=(0, 12))
 
         row4 = tk.Frame(box, bg=BG_PANEL)
-        row4.pack(fill=tk.X, padx=8, pady=(3, 6))
+        row4.pack(fill=tk.X, padx=8, pady=(3, 2))
         ttk.Button(row4, text="Save", style="Dark.TButton",
                    command=self._save_settings).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(row4, text="Start / Join Room", style="Dark.TButton",
@@ -223,8 +232,14 @@ class HubTelemetryPanel:
             command=self._on_rotate_secret,
         )
         self._btn_rotate_secret.pack(side=tk.LEFT, padx=(0, 6))
-        self._msg_lbl = tk.Label(row4, text="", font=_FONT, fg=FG_DIM, bg=BG_PANEL, anchor="w")
-        self._msg_lbl.pack(side=tk.LEFT, padx=(8, 0), fill=tk.X, expand=True)
+
+        row5 = tk.Frame(box, bg=BG_PANEL)
+        row5.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._msg_lbl = tk.Label(
+            row5, text="", font=_FONT, fg=FG_DIM, bg=BG_PANEL,
+            anchor="w", justify="left", wraplength=860,
+        )
+        self._msg_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def _build_status_strip(self) -> None:
         strip = tk.Frame(self.win, bg=BG_DARK)
@@ -243,19 +258,10 @@ class HubTelemetryPanel:
         self._lbl_state.pack(side=tk.RIGHT)
 
     def _build_conflict_bar(self) -> None:
-        bar = tk.Frame(
+        self._conflict_bar = tk.Frame(
             self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=FG_ORANGE, highlightthickness=1,
         )
-        self._conflict_bar = bar
-        self._conflict_lbl = tk.Label(
-            bar, text="", font=_FONT_BOLD, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
-        )
-        self._conflict_lbl.pack(side=tk.LEFT, padx=(8, 12), pady=4, fill=tk.X, expand=True)
-        ttk.Button(
-            bar, text="Use the other one", style="Dark.TButton",
-            command=self._on_release_conflicts,
-        ).pack(side=tk.RIGHT, padx=(0, 8), pady=4)
 
     def _build_tabs(self) -> None:
         nb = ttk.Notebook(self.win)
@@ -384,6 +390,7 @@ class HubTelemetryPanel:
 
     def _save_settings(self) -> None:
         raw_prefix = "".join(ch for ch in self._prefix_var.get().strip().upper() if ch.isalnum())[:8]
+        self.set_message("", FG_DIM)
         self._cb.save_cfg({
             "url": self._url_var.get().strip(),
             "fc_api_key": self._token_var.get().strip(),
@@ -392,7 +399,8 @@ class HubTelemetryPanel:
             "auto_embed_motd": bool(self._auto_motd_var.get()),
             "toasts_enabled": bool(self._toasts_var.get()),
         })
-        self.set_message("Saved.", FG_GREEN)
+        if not self._msg_lbl.cget("text"):
+            self.set_message("Saved.", FG_GREEN)
 
     def _on_start_join(self) -> None:
         self._save_settings()
@@ -445,43 +453,101 @@ class HubTelemetryPanel:
         if self._cb.rotate_secret is not None:
             self._cb.rotate_secret()
 
-    def _on_release_conflicts(self) -> None:
-        if self._conflict_pilots and self._cb.release_conflicts is not None:
-            self._cb.release_conflicts(list(self._conflict_pilots))
+    def _on_release_single(self, pilot: str) -> None:
+        name = str(pilot or "").strip()
+        if not name:
+            return
+        if self._cb.release_single_pilot is not None:
+            self._cb.release_single_pilot(name)
+        elif self._cb.release_conflicts is not None:
+            self._cb.release_conflicts([name])
 
     def _apply_room_action_buttons(self, meta: dict[str, Any]) -> None:
         if bool(meta.get("is_owner")):
             self._btn_close_leave.configure(text="Close for everyone")
         else:
             self._btn_close_leave.configure(text="Leave")
-        can_rotate = bool(meta.get("room_id")) and not bool(meta.get("is_cofc_secret"))
+        can_rotate = (
+            bool(meta.get("room_id"))
+            and bool(meta.get("is_owner"))
+            and not bool(meta.get("is_cofc_secret"))
+        )
         self._btn_rotate_secret.configure(state=(tk.NORMAL if can_rotate else tk.DISABLED))
 
     def _update_conflict_bar(self, conflicts: Any) -> None:
-        names: list[str] = []
+        entries: list[tuple[str, bool]] = []
+        seen: set[str] = set()
         if isinstance(conflicts, (list, tuple)):
             for item in conflicts:
                 if isinstance(item, dict):
                     p = str(item.get("pilot") or "").strip()
-                    if p:
-                        names.append(p)
-        if not names:
+                    ev_wait = bool(item.get("eve_verified_waiting"))
+                elif isinstance(item, str):
+                    p = item.strip()
+                    ev_wait = False
+                else:
+                    p = ""
+                    ev_wait = False
+                if p and p.casefold() not in seen:
+                    seen.add(p.casefold())
+                    entries.append((p, ev_wait))
+        if not entries:
             self._conflict_pilots = []
+            self._conflict_rendered_key = ()
+            self._conflict_rows = []
+            self._conflict_overflow_lbl = None
             try:
+                for child in list(self._conflict_bar.winfo_children()):
+                    child.destroy()
                 if self._conflict_bar.winfo_manager():
                     self._conflict_bar.pack_forget()
             except tk.TclError:
                 pass
             return
-        self._conflict_pilots = names
-        preview = ", ".join(names[:3])
-        if len(names) > 3:
-            preview += ", ..."
-        if len(names) == 1:
-            txt = f"1 pilot has another client trying to send ({preview})."
-        else:
-            txt = f"{len(names)} pilots have another client trying to send ({preview})."
-        self._conflict_lbl.configure(text=txt)
+        self._conflict_pilots = [p for p, _ in entries]
+        key = tuple(entries)
+        if key != self._conflict_rendered_key:
+            self._conflict_rendered_key = key
+            self._conflict_rows = []
+            self._conflict_overflow_lbl = None
+            try:
+                for child in list(self._conflict_bar.winfo_children()):
+                    child.destroy()
+                for pilot, ev_wait in entries[:_MAX_CONFLICT_ROWS]:
+                    row = tk.Frame(self._conflict_bar, bg=BG_PANEL)
+                    row.pack(fill=tk.X, padx=8, pady=2)
+                    if ev_wait:
+                        row_text = (
+                            f"{pilot}: another EVE-verified client is trying to send. "
+                            "Click to switch."
+                        )
+                    else:
+                        row_text = (
+                            f"{pilot}: another client is trying to send. "
+                            "(Optional EVE login stops this.)"
+                        )
+                    lbl = tk.Label(
+                        row,
+                        text=row_text,
+                        font=_FONT_BOLD, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
+                    )
+                    lbl.pack(side=tk.LEFT, padx=(0, 12), fill=tk.X, expand=True)
+                    btn = ttk.Button(
+                        row, text="Use the other one", style="Dark.TButton",
+                        command=lambda p=pilot: self._on_release_single(p),
+                    )
+                    btn.pack(side=tk.RIGHT)
+                    self._conflict_rows.append((pilot, row, lbl, btn))
+                if len(entries) > _MAX_CONFLICT_ROWS:
+                    extra = len(entries) - _MAX_CONFLICT_ROWS
+                    self._conflict_overflow_lbl = tk.Label(
+                        self._conflict_bar,
+                        text=f"+{extra} more",
+                        font=_FONT, fg=FG_DIM, bg=BG_PANEL, anchor="w",
+                    )
+                    self._conflict_overflow_lbl.pack(fill=tk.X, padx=8, pady=(0, 3))
+            except tk.TclError:
+                pass
         try:
             if not self._conflict_bar.winfo_manager():
                 self._conflict_bar.pack(
@@ -528,7 +594,9 @@ class HubTelemetryPanel:
             )
             self._lbl_state.configure(text=state, fg=color)
             if state in _CLEAR_STATES:
-                self._clear_telemetry_rows(_state_banner(state))
+                self._clear_telemetry_rows(
+                    _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret")))
+                )
 
     def append_event_line(self, line: str) -> None:
         if not self.exists():

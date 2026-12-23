@@ -41,6 +41,22 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+def _count_conflicts(conflicts: Any) -> int:
+    if not isinstance(conflicts, (list, tuple)):
+        return 0
+    seen: set[str] = set()
+    for item in conflicts:
+        if isinstance(item, dict):
+            p = str(item.get("pilot") or "").strip()
+        elif isinstance(item, str):
+            p = item.strip()
+        else:
+            p = ""
+        if p:
+            seen.add(p.casefold())
+    return len(seen)
+
+
 def _hub_episode_from_wire(ep_data: dict[str, Any]) -> ie.Episode:
     """Convert a wire ``scout_episode`` dict into an ``intel_episodes.Episode``."""
     scout = str(ep_data.get("scout") or "Scout").strip()
@@ -97,8 +113,13 @@ class HubWiringMixin:
         self._hub_auto_inflight: bool = False
         self._hub_roster_inflight = False
         self._hub_seen_episode_ids: OrderedDict[str, None] = OrderedDict()
+        self._hub_ep_lock = threading.Lock()
+        self._hub_known_ep_ids: set[str] = set()
         self._hub_my_fc_id: str = ""
         self._hub_closed_fleet_ids: set[int] = set()
+        self._hub_disbanded_fleet_ids: set[int] = set()
+        self._hub_suppressed_fleet_ids: set[int] = set()
+        self._hub_roster_forbidden_room_id: str = ""
         self._hub_last_roster_fleet_id: int | None = None
         self._hub_last_enriched_members: list[dict[str, Any]] = []
         self._hub_enrich_q: queue.Queue = queue.Queue(maxsize=32)
@@ -106,11 +127,48 @@ class HubWiringMixin:
         self._hub_enrich_lock = threading.Lock()
         self._hub_recreate_after: float = 0.0
         self._hub_auth_failed: bool = False
+        self._hub_key_unreadable: bool = False
         self._hub_episode_store: ie.EpisodeStore | None = None
         self._hub_saved_fc_codes: dict[str, str] = {}
         self._hub_roster_synced_once: bool = False
         self._hub_roster_sync_pending_motd: bool = False
         self._hub_pending_bind_fleet_id: int | None = None
+        if isinstance(getattr(self, "config", None), dict):
+            self._hub_ensure_key_encrypted()
+
+    def _hub_notify_key_unreadable(self) -> None:
+        self._hub_set_badge("HUB: KEY", FG_ORANGE)
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists():
+            panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
+
+    def _hub_ensure_key_encrypted(self) -> None:
+        raw_cfg = getattr(self, "config", None)
+        if not isinstance(raw_cfg, dict):
+            return
+        hub_cfg = raw_cfg.get(CONFIG_KEY)
+        if not isinstance(hub_cfg, dict):
+            return
+        stored = str(hub_cfg.get("fc_api_key") or "").strip()
+        if not stored:
+            self._hub_key_unreadable = False
+            return
+        if stored.startswith("dpapi:"):
+            _plain, ok = dpapi_helper.unprotect_secret_checked(stored)
+            if not ok:
+                self._hub_key_unreadable = True
+                log.warning("[hub] stored hub key could not be decrypted on this PC")
+            else:
+                self._hub_key_unreadable = False
+            return
+        protected = dpapi_helper.protect_secret(stored)
+        if protected.startswith("dpapi:"):
+            hub_cfg["fc_api_key"] = protected
+            self._hub_key_unreadable = False
+            try:
+                self._save_config()
+            except Exception:
+                log.warning("[hub] failed to persist encrypted hub key", exc_info=True)
 
     def _hub_cfg(self, create: bool = False) -> dict[str, Any]:
         if not create and CONFIG_KEY not in self.config:
@@ -124,34 +182,99 @@ class HubWiringMixin:
             out = dict(DEFAULTS)
             out.update(cfg)
             out.pop("fc_codes", None)
-            out["fc_api_key"] = dpapi_helper.unprotect_secret(
-                str(out.get("fc_api_key") or "")
-            )
+            stored = str(out.get("fc_api_key") or "").strip()
+            if stored and not stored.startswith("dpapi:"):
+                protected = dpapi_helper.protect_secret(stored)
+                if protected.startswith("dpapi:"):
+                    cfg["fc_api_key"] = protected
+                    self._hub_key_unreadable = False
+                    try:
+                        self._save_config()
+                    except Exception:
+                        log.warning("[hub] failed to persist encrypted hub key", exc_info=True)
+                out["fc_api_key"] = stored
+            else:
+                plain, ok = dpapi_helper.unprotect_secret_checked(stored)
+                out["fc_api_key"] = plain
+                if not ok:
+                    if not getattr(self, "_hub_key_unreadable", False):
+                        self._hub_key_unreadable = True
+                        log.warning("[hub] stored hub key could not be decrypted on this PC")
+                        self._hub_notify_key_unreadable()
+                else:
+                    self._hub_key_unreadable = False
             return out
         for k, v in DEFAULTS.items():
             cfg.setdefault(k, v)
         return cfg
 
+    def _hub_restore_normal_badge(self) -> None:
+        if getattr(self, "_hub_key_unreadable", False):
+            self._hub_set_badge("HUB: KEY", FG_ORANGE)
+        elif getattr(self, "_hub_auth_failed", False):
+            self._hub_set_badge("HUB: KEY", FG_RED)
+        elif not getattr(self, "_hub_room", None):
+            self._hub_set_badge("HUB: --", FG_DIM)
+        else:
+            snap = getattr(self, "_hub_latest_snapshot", None)
+            conflict_count = _count_conflicts(
+                snap.get("conflicts") if isinstance(snap, dict) else None
+            )
+            if conflict_count > 0:
+                label = (
+                    "HUB: ! 1 conflict"
+                    if conflict_count == 1
+                    else f"HUB: ! {conflict_count} conflicts"
+                )
+                self._hub_set_badge(label, FG_ORANGE)
+            elif getattr(self, "_hub_roster_sync_pending_motd", False):
+                self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
+            else:
+                code = str(self._hub_room.get("member_code") or "")
+                self._hub_set_badge(f"HUB: {code}" if code else "HUB: ON", FG_GREEN)
+
     def _hub_save_cfg(self, values: dict[str, Any]) -> None:
         cfg = self._hub_cfg(create=True)
         old_url = str(cfg.get("url") or "").strip()
-        old_key = dpapi_helper.unprotect_secret(str(cfg.get("fc_api_key") or "")).strip()
+        old_stored = str(cfg.get("fc_api_key") or "").strip()
+        old_key, old_ok = dpapi_helper.unprotect_secret_checked(old_stored)
+        old_key = old_key.strip()
         for k in DEFAULTS:
             if k == "fc_api_key":
                 continue
             if k in values:
                 cfg[k] = values[k]
+        entered_new_key = False
+        preserve_unreadable = False
         if "fc_api_key" in values:
-            raw_key = str(values["fc_api_key"] or "").strip()
+            typed = str(values["fc_api_key"] or "").strip()
+            if typed:
+                raw_key = typed
+                entered_new_key = True
+            elif not old_ok and old_stored.startswith("dpapi:"):
+                raw_key = ""
+                preserve_unreadable = True
+            else:
+                raw_key = ""
+        elif not old_ok and old_stored.startswith("dpapi:"):
+            raw_key = ""
+            preserve_unreadable = True
         else:
             raw_key = old_key
         new_url = str(cfg.get("url") or "").strip()
-        cfg["fc_api_key"] = dpapi_helper.protect_secret(raw_key)
+        if preserve_unreadable:
+            cfg["fc_api_key"] = old_stored
+            self._hub_key_unreadable = True
+        else:
+            cfg["fc_api_key"] = dpapi_helper.protect_secret(raw_key)
+            if entered_new_key or not raw_key:
+                self._hub_key_unreadable = False
         prefix = "".join(
             ch for ch in str(cfg.get("motd_prefix") or "MC").strip().upper() if ch.isalnum()
         )[:8]
         cfg["motd_prefix"] = prefix or "MC"
-        if new_url != old_url or raw_key != old_key:
+        creds_changed = (new_url != old_url) or (raw_key != old_key)
+        if creds_changed and not preserve_unreadable:
             self._hub_auth_failed = False
         self._hub_toasts.set_enabled(bool(cfg.get("toasts_enabled", False)))
         self._hub_client.configure(new_url, raw_key)
@@ -159,12 +282,23 @@ class HubWiringMixin:
             self._save_config()
         except Exception:
             log.warning("[hub] config save failed", exc_info=True)
-        if self._hub_auth_failed:
+        if preserve_unreadable:
+            self._hub_notify_key_unreadable()
+        elif self._hub_auth_failed:
             self._hub_set_badge("HUB: KEY", FG_RED)
         elif self._hub_room:
-            code = str(self._hub_room.get("member_code") or "")
-            self._hub_set_badge(f"HUB: {code}" if code else "HUB: ON", FG_GREEN)
+            if creds_changed:
+                rid = str(self._hub_room["room_id"])
+                is_cofc = bool(self._hub_room.get("is_cofc_secret"))
+                tok = self._hub_room_token_override if is_cofc else raw_key
+                self._hub_state = "connecting"
+                self._hub_set_badge("HUB: ...", FG_YELLOW)
+                self._hub_start_room_stream(rid, tok)
+            else:
+                self._hub_restore_normal_badge()
         else:
+            if creds_changed and self._hub_last_roster_fleet_id is not None:
+                self._hub_auto_retry_after = 0.0
             self._hub_set_badge("HUB: --", FG_DIM)
         self._hub_refresh_motd_preview()
 
@@ -212,7 +346,7 @@ class HubWiringMixin:
         """Discreet member code to append to MOTD, or ``""``."""
         if getattr(self, "_hub_auth_failed", False):
             return ""
-        if getattr(self, "_hub_state", "") == "not_found":
+        if getattr(self, "_hub_state", "") in ("not_found", "auth_error"):
             return ""
         if getattr(self, "_hub_roster_sync_pending_motd", False):
             return ""
@@ -292,6 +426,7 @@ class HubWiringMixin:
             on_close=lambda: setattr(self, "_hub_panel", None),
             get_toast_rule_count=lambda: len(self._hub_toasts.list_rules()),
             release_conflicts=self._hub_release_conflicts,
+            release_single_pilot=self._hub_release_single_pilot,
             rotate_secret=self._hub_rotate_secret,
             leave_room=self._hub_leave_room,
         )
@@ -300,6 +435,12 @@ class HubWiringMixin:
             self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
         if self._hub_latest_snapshot:
             self._hub_panel.update_snapshot(self._hub_latest_snapshot)
+        if getattr(self, "_hub_key_unreadable", False):
+            self._hub_panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
+        elif getattr(self, "_hub_roster_sync_pending_motd", False):
+            self._hub_panel.set_message(
+                "Waiting for fleet list before posting code...", FG_ORANGE
+            )
 
     # -- room lifecycle -----------------------------------------------------
 
@@ -312,7 +453,10 @@ class HubWiringMixin:
     ) -> None:
         if not _auto_created and eve_fleet_id is not None:
             try:
-                self._hub_closed_fleet_ids.discard(int(eve_fleet_id))
+                fid_int = int(eve_fleet_id)
+                self._hub_closed_fleet_ids.discard(fid_int)
+                self._hub_disbanded_fleet_ids.discard(fid_int)
+                self._hub_suppressed_fleet_ids.discard(fid_int)
             except (TypeError, ValueError):
                 pass
         cfg = self._hub_cfg()
@@ -322,12 +466,18 @@ class HubWiringMixin:
         tok = str(token_override).strip() if using_room_secret else saved_tok
         if not url or not tok:
             self._hub_auto_inflight = False
-            self._hub_set_badge("HUB: NO CFG", FG_ORANGE)
-            if self._hub_panel and self._hub_panel.exists():
-                self._hub_panel.set_message("Set Hub URL and Org FC Key first.", FG_ORANGE)
+            if not using_room_secret and getattr(self, "_hub_key_unreadable", False):
+                self._hub_notify_key_unreadable()
+            else:
+                self._hub_set_badge("HUB: NO CFG", FG_ORANGE)
+                if self._hub_panel and self._hub_panel.exists():
+                    self._hub_panel.set_message("Set Hub URL and Org FC Key first.", FG_ORANGE)
             return
         if not hub_client.is_https_or_loopback(url):
-            self._hub_room_error("Hub URL must use https:// (http:// allowed only for localhost)")
+            self._hub_room_error(
+                "Hub URL must use https:// (http:// allowed only for localhost)",
+                is_cofc_join=using_room_secret,
+            )
             return
         self._hub_client.configure(url, saved_tok)
         self._hub_toasts.set_enabled(bool(cfg.get("toasts_enabled", False)))
@@ -338,7 +488,8 @@ class HubWiringMixin:
         prefix = "".join(
             ch for ch in str(cfg.get("motd_prefix") or "MC").strip().upper() if ch.isalnum()
         )[:8] or "MC"
-        self._hub_set_badge("HUB: ...", FG_YELLOW)
+        if not using_room_secret or not self._hub_room:
+            self._hub_set_badge("HUB: ...", FG_YELLOW)
 
         def _work() -> None:
             try:
@@ -375,9 +526,27 @@ class HubWiringMixin:
                     }
                     self._post_ui(self._hub_room_ready, meta, None, tok)
             except Exception as exc:
-                self._post_ui(self._hub_room_error, str(exc), getattr(exc, "status", 0))
+                self._post_ui(
+                    self._hub_room_error,
+                    str(exc),
+                    getattr(exc, "status", 0),
+                    using_room_secret,
+                )
 
         threading.Thread(target=_work, daemon=True, name="hub-room-open").start()
+
+    def _hub_start_room_stream(self, rid: str, token: str) -> None:
+        self._hub_client.start_stream(
+            rid,
+            token_override=token,
+            on_snapshot=lambda s, _rid=rid: self._post_ui(self._hub_apply_snapshot, s, _rid),
+            on_scout_intel=lambda i, _rid=rid: self._post_ui(self._hub_on_scout_intel, i, _rid),
+            on_scout_episode=lambda e, _rid=rid: self._hub_on_scout_episode(e, _rid),
+            on_discrete_event=lambda ev, _rid=rid: self._post_ui(self._hub_on_discrete_event, ev, _rid),
+            on_room_closed=lambda c, _rid=rid: self._post_ui(self._hub_on_room_closed, c, _rid),
+            on_secret_rotated=lambda d, _rid=rid: self._post_ui(self._hub_on_secret_rotated, d, _rid),
+            on_state=lambda st, _rid=rid: self._post_ui(self._hub_on_stream_state, st, _rid),
+        )
 
     def _hub_room_ready(
         self, meta: dict[str, Any], initial_snap: dict[str, Any] | None, token: str
@@ -441,17 +610,52 @@ class HubWiringMixin:
         self._hub_room_token_override = token if is_cofc else ""
         self._hub_auto_fleet_id = meta.get("eve_fleet_id")
         self._hub_pending_bind_fleet_id = None
+        self._hub_roster_forbidden_room_id = ""
         if initial_snap is not None:
             self._hub_latest_snapshot = initial_snap
             self._hub_snapshot_at = time.monotonic()
 
+        # S21: Hold back MOTD code for EVERY own room until roster is synced,
+        # unless the hub snapshot already reports roster.synced == True.
+        already_synced = bool(
+            isinstance(initial_snap, dict)
+            and (initial_snap.get("roster") or {}).get("synced") is True
+        )
+        room_fid = meta.get("eve_fleet_id")
+        roster_fid = self._hub_last_roster_fleet_id
+        has_matching_roster = False
+        if not is_cofc and room_fid is not None and roster_fid is not None and self._hub_last_enriched_members:
+            try:
+                has_matching_roster = int(room_fid) == int(roster_fid)
+            except (TypeError, ValueError):
+                has_matching_roster = False
+        if not is_cofc and not already_synced:
+            self._hub_roster_synced_once = False
+            self._hub_roster_sync_pending_motd = True
+            if has_matching_roster:
+                self._hub_push_roster_async(
+                    rid, list(self._hub_last_enriched_members), is_initial_motd_gate=True
+                )
+        else:
+            self._hub_roster_synced_once = already_synced
+            self._hub_roster_sync_pending_motd = False
+
         code = meta.get("member_code") or ""
-        self._hub_set_badge(f"HUB: {code}" if code else "HUB: ON", FG_GREEN)
+        if self._hub_roster_sync_pending_motd:
+            self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
+        else:
+            self._hub_set_badge(f"HUB: {code}" if code else "HUB: ON", FG_GREEN)
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.update_room_meta(meta, "connecting")
-            self._hub_panel.set_message(f"Room ready ({code}).", FG_GREEN)
+            if self._hub_roster_sync_pending_motd:
+                self._hub_panel.set_message(
+                    "Waiting for fleet list before posting code...", FG_ORANGE
+                )
+            else:
+                self._hub_panel.set_message(f"Room ready ({code}).", FG_GREEN)
             if initial_snap is not None:
                 self._hub_panel.update_snapshot(initial_snap)
+        self._hub_refresh_motd_preview()
 
         # R26: Resolve our fc_id via /fc/v1/me when joining an existing room.
         if not is_cofc and not self._hub_my_fc_id:
@@ -466,37 +670,7 @@ class HubWiringMixin:
 
             threading.Thread(target=_fetch_me, daemon=True, name="hub-me").start()
 
-        # H3: If we already have the fleet roster for this room, push it BEFORE
-        # embedding the member code in the fleet MOTD.
-        room_fid = meta.get("eve_fleet_id")
-        roster_fid = self._hub_last_roster_fleet_id
-        has_matching_roster = False
-        if not is_cofc and room_fid is not None and roster_fid is not None and self._hub_last_enriched_members:
-            try:
-                has_matching_roster = int(room_fid) == int(roster_fid)
-            except (TypeError, ValueError):
-                has_matching_roster = False
-        if has_matching_roster:
-            self._hub_roster_synced_once = False
-            self._hub_roster_sync_pending_motd = True
-            self._hub_push_roster_async(
-                rid, list(self._hub_last_enriched_members), is_initial_motd_gate=True
-            )
-        else:
-            self._hub_roster_sync_pending_motd = False
-            self._hub_refresh_motd_preview()
-
-        self._hub_client.start_stream(
-            rid,
-            token_override=token,
-            on_snapshot=lambda s, _rid=rid: self._post_ui(self._hub_apply_snapshot, s, _rid),
-            on_scout_intel=lambda i, _rid=rid: self._post_ui(self._hub_on_scout_intel, i, _rid),
-            on_scout_episode=lambda e, _rid=rid: self._hub_on_scout_episode(e, _rid),
-            on_discrete_event=lambda ev, _rid=rid: self._post_ui(self._hub_on_discrete_event, ev, _rid),
-            on_room_closed=lambda c, _rid=rid: self._post_ui(self._hub_on_room_closed, c, _rid),
-            on_secret_rotated=lambda d, _rid=rid: self._post_ui(self._hub_on_secret_rotated, d, _rid),
-            on_state=lambda st, _rid=rid: self._post_ui(self._hub_on_stream_state, st, _rid),
-        )
+        self._hub_start_room_stream(rid, token)
 
     def _hub_apply_me(self, expected_room_id: str, info: dict[str, Any]) -> None:
         fc_id = str(info.get("fc_id") or "").strip()
@@ -514,11 +688,32 @@ class HubWiringMixin:
             if self._hub_panel and self._hub_panel.exists():
                 self._hub_panel.update_room_meta(room, self._hub_state)
 
-    def _hub_room_error(self, message: str, status: int = 0) -> None:
+    def _hub_room_error(
+        self, message: str, status: int = 0, is_cofc_join: bool = False
+    ) -> None:
         self._hub_auto_inflight = False
-        self._hub_auto_retry_after = time.monotonic() + 30.0
         low = str(message or "").lower()
         is_auth = int(status or 0) in (401, 403) or "refused" in low or "401" in low or "403" in low
+        if is_cofc_join:
+            # S6: Failed co-FC join must only display an error without breaking own room.
+            log.warning("[hub] co-FC join failed (%s): %s", status, message)
+            if self._hub_panel and self._hub_panel.exists():
+                if is_auth:
+                    self._hub_panel.set_message(
+                        "Co-FC code was refused. Ask your FC for the code.", FG_RED
+                    )
+                else:
+                    self._hub_panel.set_message(message, FG_RED)
+            if self._hub_room:
+                self._hub_restore_normal_badge()
+            elif getattr(self, "_hub_key_unreadable", False):
+                self._hub_set_badge("HUB: KEY", FG_ORANGE)
+            elif getattr(self, "_hub_auth_failed", False):
+                self._hub_set_badge("HUB: KEY", FG_RED)
+            else:
+                self._hub_set_badge("HUB: --", FG_DIM)
+            return
+        self._hub_auto_retry_after = time.monotonic() + 30.0
         if is_auth:
             self._hub_set_badge("HUB: KEY", FG_RED)
             if self._hub_panel and self._hub_panel.exists():
@@ -548,6 +743,7 @@ class HubWiringMixin:
         self._hub_auto_fleet_id = None
         self._hub_roster_synced_once = False
         self._hub_roster_sync_pending_motd = False
+        self._hub_roster_forbidden_room_id = ""
         self._hub_pending_bind_fleet_id = None
         self._hub_clear_room_state()
 
@@ -555,7 +751,7 @@ class HubWiringMixin:
         """Non-owner leave: detach locally without closing the room for everyone."""
         self._hub_detach_room(mark_ended=False)
 
-    def _hub_close_room(self) -> None:
+    def _hub_close_room(self, *, from_disband: bool = False) -> None:
         room = self._hub_room
         tok_override = self._hub_room_token_override
         if not room:
@@ -570,7 +766,7 @@ class HubWiringMixin:
                 self._hub_client.close_room(rid, token_override=tok_override)
             except hub_client.HubClientError as exc:
                 if exc.status == 404:
-                    self._post_ui(self._hub_close_succeeded, rid, fleet_id)
+                    self._post_ui(self._hub_close_succeeded, rid, fleet_id, from_disband)
                 elif exc.status == 403:
                     log.warning("[hub] close_room refused (403) for %s", rid)
                     self._post_ui(
@@ -586,14 +782,21 @@ class HubWiringMixin:
                 log.warning("[hub] close_room failed: %s", exc)
                 self._post_ui(self._hub_close_failed, rid, f"Could not close room: {exc}")
                 return
-            self._post_ui(self._hub_close_succeeded, rid, fleet_id)
+            self._post_ui(self._hub_close_succeeded, rid, fleet_id, from_disband)
 
         threading.Thread(target=_work, daemon=True, name="hub-room-close").start()
 
-    def _hub_close_succeeded(self, rid: str, fleet_id: Any) -> None:
+    def _hub_close_succeeded(
+        self, rid: str, fleet_id: Any, from_disband: bool = False
+    ) -> None:
         if fleet_id is not None:
             try:
-                self._hub_closed_fleet_ids.add(int(fleet_id))
+                fid_int = int(fleet_id)
+                self._hub_closed_fleet_ids.add(fid_int)
+                if from_disband:
+                    self._hub_disbanded_fleet_ids.add(fid_int)
+                else:
+                    self._hub_suppressed_fleet_ids.add(fid_int)
             except (TypeError, ValueError):
                 pass
         self._hub_client.stop_stream()
@@ -644,6 +847,12 @@ class HubWiringMixin:
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
             self._hub_panel.set_message("New co-FC code ready.", FG_GREEN)
+
+    def _hub_release_single_pilot(self, pilot: str) -> None:
+        name = str(pilot or "").strip()
+        if not name:
+            return
+        self._hub_release_conflicts([name])
 
     def _hub_release_conflicts(self, pilots: list[str]) -> None:
         room = self._hub_room
@@ -747,27 +956,52 @@ class HubWiringMixin:
         code = room.get("member_code") or ""
         if state == "connected":
             self._hub_auth_failed = False
-            self._hub_set_badge(f"HUB: {code}" if code else "HUB: ON", FG_GREEN)
+            self._hub_restore_normal_badge()
         elif state == "auth_error":
-            self._hub_auth_failed = True
-            self._hub_refresh_motd_preview()
-            self._hub_set_badge("HUB: KEY", FG_RED)
-            if self._hub_panel and self._hub_panel.exists():
-                self._hub_panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
+            if bool(room.get("is_cofc_secret")):
+                self._hub_set_badge("HUB: KEY", FG_RED)
+                if self._hub_panel and self._hub_panel.exists():
+                    self._hub_panel.set_message("Ask your FC for the new code.", FG_RED)
+            else:
+                self._hub_auth_failed = True
+                self._hub_refresh_motd_preview()
+                self._hub_set_badge("HUB: KEY", FG_RED)
+                if self._hub_panel and self._hub_panel.exists():
+                    self._hub_panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
         elif state == "not_found":
-            self._hub_set_badge("HUB: ...", FG_YELLOW)
-            if time.monotonic() >= self._hub_recreate_after:
+            fid = room.get("eve_fleet_id")
+            if fid is None:
+                fid = self._hub_last_roster_fleet_id
+            is_cofc = bool(room.get("is_cofc_secret"))
+            self._hub_detach_room(mark_ended=False)
+            cfg = self._hub_cfg()
+            try:
+                fleet_closed = fid is not None and int(fid) in self._hub_closed_fleet_ids
+            except (TypeError, ValueError):
+                fleet_closed = False
+            if (
+                not is_cofc
+                and cfg.get("auto_create_room", True)
+                and not fleet_closed
+                and time.monotonic() >= self._hub_recreate_after
+            ):
                 self._hub_recreate_after = time.monotonic() + 30.0
-                fid = room.get("eve_fleet_id")
-                if fid is None:
-                    fid = self._hub_last_roster_fleet_id
-                is_cofc = bool(room.get("is_cofc_secret"))
-                self._hub_detach_room(mark_ended=False)
-                if not is_cofc and (fid is None or int(fid) not in self._hub_closed_fleet_ids):
-                    self._hub_auto_inflight = True
-                    self._hub_start_or_join_room(eve_fleet_id=fid, _auto_created=True)
-                return
-            self._hub_set_badge("HUB: ERR", FG_RED)
+                self._hub_auto_retry_after = max(
+                    self._hub_auto_retry_after, self._hub_recreate_after
+                )
+                self._hub_set_badge("HUB: ...", FG_YELLOW)
+                self._hub_auto_inflight = True
+                self._hub_start_or_join_room(eve_fleet_id=fid, _auto_created=True)
+            else:
+                self._hub_auto_retry_after = max(
+                    self._hub_auto_retry_after, self._hub_recreate_after
+                )
+                self._hub_set_badge("HUB: --", FG_DIM)
+            return
+        elif state == "unconfigured":
+            self._hub_set_badge("HUB: NO CFG", FG_ORANGE)
+            if self._hub_panel and self._hub_panel.exists():
+                self._hub_panel.set_message("Set Hub URL and Org FC Key first.", FG_ORANGE)
         elif state == "error":
             self._hub_set_badge("HUB: ERR", FG_RED)
             if self._hub_panel and self._hub_panel.exists():
@@ -801,6 +1035,26 @@ class HubWiringMixin:
             return
         self._hub_latest_snapshot = snap
         self._hub_snapshot_at = time.monotonic()
+        if (
+            getattr(self, "_hub_roster_sync_pending_motd", False)
+            and isinstance(snap, dict)
+            and (snap.get("roster") or {}).get("synced") is True
+        ):
+            self._hub_roster_sync_pending_motd = False
+            self._hub_roster_synced_once = True
+            self._hub_refresh_motd_preview()
+        conflict_count = _count_conflicts(
+            snap.get("conflicts") if isinstance(snap, dict) else None
+        )
+        if conflict_count > 0:
+            label = (
+                "HUB: ! 1 conflict"
+                if conflict_count == 1
+                else f"HUB: ! {conflict_count} conflicts"
+            )
+            self._hub_set_badge(label, FG_ORANGE)
+        else:
+            self._hub_restore_normal_badge()
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.update_snapshot(snap)
         # Toast plumbing ONLY (empty rule registry by default).
@@ -827,13 +1081,29 @@ class HubWiringMixin:
         target_rid = expected_room_id or (str(closed_rid) if closed_rid else None)
         if not self._hub_matches_room(target_rid):
             return
-        aar = payload.get("aar") or {}
-        log.info("[hub] room closed (packets=%s peak=%s)",
-                 aar.get("total_packets", 0), aar.get("peak_beacons", 0))
+        reason = str((payload or {}).get("reason") or "").strip() if isinstance(payload, dict) else ""
+        if reason in ("owner_closed", "timeout", "admin_closed"):
+            room = self._hub_room or {}
+            fid = room.get("eve_fleet_id")
+            if fid is not None:
+                try:
+                    fid_int = int(fid)
+                    self._hub_closed_fleet_ids.add(fid_int)
+                    self._hub_suppressed_fleet_ids.add(fid_int)
+                except (TypeError, ValueError):
+                    pass
+        aar = (payload.get("aar") or {}) if isinstance(payload, dict) else {}
+        log.info("[hub] room closed (reason=%s packets=%s peak=%s)",
+                 reason or "unknown", aar.get("total_packets", 0), aar.get("peak_beacons", 0))
         self._hub_auto_fleet_id = None
         self._hub_clear_room_state(target_rid)
 
     # -- fleet lifecycle hooks ----------------------------------------------
+
+    def _hub_mark_roster_forbidden(self, expected_room_id: str) -> None:
+        if not self._hub_matches_room(expected_room_id):
+            return
+        self._hub_roster_forbidden_room_id = str(expected_room_id)
 
     def _hub_push_roster_async(
         self,
@@ -842,6 +1112,8 @@ class HubWiringMixin:
         *,
         is_initial_motd_gate: bool = False,
     ) -> None:
+        if getattr(self, "_hub_roster_forbidden_room_id", "") == str(rid):
+            return
         members_payload = [
             {
                 "character_id": int(m.get("character_id") or 0),
@@ -871,7 +1143,14 @@ class HubWiringMixin:
                 )
                 ok = True
             except Exception as exc:
-                log.warning("[hub] roster sync failed: %s", exc)
+                status = int(getattr(exc, "status", 0) or 0)
+                if status == 403:
+                    log.warning(
+                        "[hub] roster sync forbidden (403) for room %s; stopping retries", rid
+                    )
+                    self._post_ui(self._hub_mark_roster_forbidden, rid)
+                else:
+                    log.warning("[hub] roster sync failed: %s", exc)
             finally:
                 self._hub_roster_inflight = False
                 if is_initial_motd_gate or (
@@ -884,18 +1163,37 @@ class HubWiringMixin:
 
     def _hub_finish_initial_roster_sync(self, expected_room_id: str, ok: bool = True) -> None:
         if not self._hub_matches_room(expected_room_id):
-            self._hub_roster_sync_pending_motd = False
+            # S25: Stale sync result from an old room must not release new room's code.
             return
         if ok:
             self._hub_roster_synced_once = True
             self._hub_roster_sync_pending_motd = False
+            self._hub_restore_normal_badge()
             self._hub_refresh_motd_preview()
         else:
+            self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
+            if self._hub_panel and self._hub_panel.exists():
+                self._hub_panel.set_message(
+                    "Waiting for fleet list before posting code...", FG_ORANGE
+                )
             log.warning("[hub] initial roster sync failed; keeping MOTD code withheld until retry succeeds")
 
     def _hub_on_fleet_roster(self, fleet_id: int | None, enriched_members: list[dict[str, Any]]) -> None:
         self._hub_last_roster_fleet_id = fleet_id
         self._hub_last_enriched_members = list(enriched_members or ())
+
+        # S11: After disband, the FC stays in the same fleet ID. Once other pilots
+        # join again (>= 2 members), forget the disbanded ID so auto-create resumes.
+        # S10: Suppressed IDs (owner_closed, timeout, admin_closed, owner manual close)
+        # are NEVER cleared here; only an explicit manual Start/Join clears them.
+        if fleet_id is not None and len(enriched_members or ()) >= 2:
+            try:
+                fid_int = int(fleet_id)
+                self._hub_disbanded_fleet_ids.discard(fid_int)
+                if fid_int not in self._hub_suppressed_fleet_ids:
+                    self._hub_closed_fleet_ids.discard(fid_int)
+            except (TypeError, ValueError):
+                pass
 
         # R6: If the polled fleet ID differs from the attached room's fleet ID,
         # detach immediately and auto-create/join a room for the new fleet.
@@ -914,14 +1212,21 @@ class HubWiringMixin:
 
         cfg = self._hub_cfg()
         try:
-            fleet_closed = fleet_id is not None and int(fleet_id) in self._hub_closed_fleet_ids
+            fid_check = int(fleet_id) if fleet_id is not None else None
+            fleet_closed = fid_check is not None and (
+                fid_check in self._hub_closed_fleet_ids
+                or fid_check in self._hub_disbanded_fleet_ids
+                or fid_check in self._hub_suppressed_fleet_ids
+            )
         except (TypeError, ValueError):
             fleet_closed = False
 
+        now = time.monotonic()
         if (
             not self._hub_room
             and not self._hub_auto_inflight
-            and time.monotonic() >= self._hub_auto_retry_after
+            and now >= self._hub_auto_retry_after
+            and now >= self._hub_recreate_after
             and cfg.get("auto_create_room", True)
             and str(cfg.get("url") or "").strip()
             and str(cfg.get("fc_api_key") or "").strip()
@@ -951,8 +1256,9 @@ class HubWiringMixin:
                     try:
                         self._hub_client.bind_fleet(rid, fid_int)
                     except Exception as exc:
-                        log.warning("[hub] bind_fleet failed: %s", exc)
-                        self._post_ui(self._hub_bind_failed, rid, fid_int)
+                        status = int(getattr(exc, "status", 0) or 0)
+                        log.warning("[hub] bind_fleet failed (%s): %s", status, exc)
+                        self._post_ui(self._hub_bind_failed, rid, fid_int, status)
                         return
                     self._post_ui(self._hub_bind_succeeded, rid, fid_int)
 
@@ -980,9 +1286,16 @@ class HubWiringMixin:
         if self._hub_last_enriched_members and not self._hub_roster_inflight:
             self._hub_push_roster_async(rid, list(self._hub_last_enriched_members))
 
-    def _hub_bind_failed(self, rid: str, fleet_id: int) -> None:
+    def _hub_bind_failed(self, rid: str, fleet_id: int, status: int = 0) -> None:
         if self._hub_pending_bind_fleet_id == fleet_id:
             self._hub_pending_bind_fleet_id = None
+        if int(status or 0) == 409 and self._hub_matches_room(rid):
+            log.info(
+                "[hub] bind_fleet conflict (409) for room %s fleet %s; switching to existing room",
+                rid, fleet_id,
+            )
+            self._hub_detach_room(mark_ended=False)
+            self._hub_start_or_join_room(eve_fleet_id=fleet_id)
 
     def _hub_on_fleet_ended(self) -> None:
         self._hub_detach_room(mark_ended=True)
@@ -1006,47 +1319,68 @@ class HubWiringMixin:
             fid = self._hub_room.get("eve_fleet_id")
             if fid is not None:
                 try:
-                    self._hub_closed_fleet_ids.add(int(fid))
+                    fid_int = int(fid)
+                    self._hub_closed_fleet_ids.add(fid_int)
+                    self._hub_disbanded_fleet_ids.add(fid_int)
                 except (TypeError, ValueError):
                     pass
             self._hub_auto_fleet_id = None
-            self._hub_close_room()
+            self._hub_close_room(from_disband=True)
         else:
             log.info("[hub] disband incomplete; keeping room open")
 
     # -- scout intel / episode ingest ---------------------------------------
 
-    def _hub_get_episode_store(self) -> ie.EpisodeStore:
+    def _hub_ensure_episode_store_locked(self) -> ie.EpisodeStore:
+        """Return (and lazily load) the Hub episode store. Caller holds ``_hub_ep_lock``."""
+        intel_store = getattr(self, "_intelflow_store", None)
+        intel_path = str(getattr(intel_store, "path", "") or "") if intel_store is not None else ""
+        base_dir = os.path.dirname(intel_path) if intel_path else app_path.app_dir()
+        if not base_dir:
+            base_dir = app_path.app_dir()
+        target_path = os.path.join(base_dir, HUB_EPISODES_FILE)
         store = getattr(self, "_hub_episode_store", None)
-        if store is None:
+        if store is None or os.path.normpath(str(getattr(store, "path", "") or "")) != os.path.normpath(target_path):
             store = ie.EpisodeStore(
-                os.path.join(app_path.app_dir(), HUB_EPISODES_FILE),
+                target_path,
                 limit=MAX_HUB_EPISODES,
             )
             self._hub_episode_store = store
+            self._hub_known_ep_ids = {
+                str(e.id) for e in store.episodes if getattr(e, "id", "")
+            }
         return store
 
+    def _hub_get_episode_store(self) -> ie.EpisodeStore:
+        with self._hub_ep_lock:
+            return self._hub_ensure_episode_store_locked()
+
     def _hub_extra_episodes(self) -> list[ie.Episode]:
-        store = self._hub_get_episode_store()
-        return list(store.episodes)
+        with self._hub_ep_lock:
+            return list(self._hub_ensure_episode_store_locked().episodes)
 
     def _hub_get_episode(self, ep_id: str) -> ie.Episode | None:
-        return self._hub_get_episode_store().get(ep_id)
+        with self._hub_ep_lock:
+            return self._hub_ensure_episode_store_locked().get(ep_id)
 
     def _hub_delete_episode(self, ep_id: str) -> bool:
-        store = self._hub_get_episode_store()
-        if store.get(ep_id) is None:
-            return False
-        store.remove(ep_id)
+        with self._hub_ep_lock:
+            store = self._hub_ensure_episode_store_locked()
+            if store.get(ep_id) is None:
+                return False
+            store.remove(ep_id)
+            self._hub_known_ep_ids.discard(str(ep_id))
+            self._hub_seen_episode_ids.pop(str(ep_id), None)
         store.save()
         return True
 
     def _hub_rename_episode(self, ep_id: str, note: str) -> bool:
-        store = self._hub_get_episode_store()
-        ep = store.get(ep_id)
-        if ep is None:
-            return False
-        ep.note = str(note or "")
+        with self._hub_ep_lock:
+            store = self._hub_ensure_episode_store_locked()
+            ep = store.get(ep_id)
+            if ep is None:
+                return False
+            ep.note = str(note or "")
         store.save()
         return True
 
@@ -1107,11 +1441,14 @@ class HubWiringMixin:
             return
         ep_id = str(ep_data.get("id") or "")
         if ep_id:
-            if ep_id in self._hub_seen_episode_ids:
-                return
-            self._hub_seen_episode_ids[ep_id] = None
-            while len(self._hub_seen_episode_ids) > 200:
-                self._hub_seen_episode_ids.popitem(last=False)
+            with self._hub_ep_lock:
+                self._hub_ensure_episode_store_locked()
+                if ep_id in self._hub_seen_episode_ids or ep_id in self._hub_known_ep_ids:
+                    self._hub_seen_episode_ids[ep_id] = None
+                    return
+                self._hub_seen_episode_ids[ep_id] = None
+                while len(self._hub_seen_episode_ids) > 200:
+                    self._hub_seen_episode_ids.popitem(last=False)
 
         ep = _hub_episode_from_wire(ep_data)
         # R12: Always clear scout-supplied standing before FC-side enrichment.
@@ -1137,8 +1474,13 @@ class HubWiringMixin:
     ) -> None:
         if not self._hub_matches_room(expected_room_id):
             return
-        store = self._hub_get_episode_store()
-        store.add(ep)
+        with self._hub_ep_lock:
+            store = self._hub_ensure_episode_store_locked()
+            if ep.id and str(ep.id) in self._hub_known_ep_ids:
+                return
+            store.add(ep)
+            if ep.id:
+                self._hub_known_ep_ids.add(str(ep.id))
         store.save()
         render_fn = getattr(self, "_intelflow_render", None)
         if callable(render_fn):

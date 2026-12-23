@@ -17,16 +17,22 @@ Preserves:
 """
 from __future__ import annotations
 
+import os
+import sys
+
+# S28: set Pilot instance scope and log filename BEFORE importing app_log/app_path/single_instance.
+if __name__ == "__main__":
+    os.environ.setdefault("FCTOOL_INSTANCE_SCOPE", "pilot")
+    os.environ.setdefault("FCTOOL_LOG_FILE", "pilot.log")
+
 import json
 import logging
-import os
 import queue
-import sys
 import threading
 import time
 import tkinter as tk
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from tkinter import filedialog, ttk
 from typing import Any
 
@@ -107,14 +113,135 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
     from http.server import HTTPServer
     from urllib.parse import urlencode
 
+    import dpapi_helper
     import esi_auth
 
     class _PilotEveIdentityAuth(esi_auth.ESIAuth):
         """PKCE EVE SSO login with EMPTY scope (identity verification only)."""
 
+        @property
+        def is_authenticated(self) -> bool:
+            if self._refresh_token:
+                return True
+            if self._access_token and self._expires_at is not None:
+                return datetime.now(timezone.utc) < self._expires_at
+            return False
+
         def _migrate_to_per_character_path(self):
             # Keep strictly in pilot_eve_sso.json; never touch FCTool's esi_tokens_*.json.
             return
+
+        def _exchange_code(self, code: str) -> bool:
+            """Exchange PKCE auth code; accept missing refresh_token for empty scope (S18)."""
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+            data = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": self.client_id,
+                "code_verifier": self._code_verifier or "",
+            }
+            try:
+                resp = self._session.post(
+                    esi_auth.SSO_TOKEN_URL,
+                    headers=headers,
+                    data=data,
+                    timeout=15,
+                )
+                if not resp.ok:
+                    log.warning("[pilot] EVE login exchange failed: HTTP %d", resp.status_code)
+                    return False
+                body = resp.json()
+                access_tok = body.get("access_token")
+                if not access_tok or not isinstance(access_tok, str):
+                    log.warning("[pilot] EVE login response missing access credential")
+                    return False
+                self._access_token = access_tok
+                rt = body.get("refresh_token")
+                self._refresh_token = rt if isinstance(rt, str) and rt else None
+                self._expires_at = datetime.now(timezone.utc) + timedelta(
+                    seconds=int(body.get("expires_in", 1199) or 1199)
+                )
+                self._clear_refresh_backoff()
+                self._code_verifier = None
+                self._decode_character_info()
+                return True
+            except Exception as exc:
+                log.warning("[pilot] EVE login exchange error: %s", type(exc).__name__)
+                return False
+
+        def _save_tokens(self):
+            """Encrypt EVE login credentials at rest via DPAPI (S29)."""
+            data = {
+                "refresh_token": dpapi_helper.protect_secret(self._refresh_token) if self._refresh_token else None,
+                "access_token": dpapi_helper.protect_secret(self._access_token) if self._access_token else None,
+                "expires_at": self._expires_at.isoformat() if self._expires_at is not None else None,
+                "character_id": self._character_id,
+                "character_name": self._character_name,
+            }
+            parent = os.path.dirname(self.token_file)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            app_io.atomic_write_json(self.token_file, data, indent=2)
+
+        def _load_tokens(self):
+            """Load DPAPI-encrypted EVE credentials (migrating legacy plaintext) (S29)."""
+            if not os.path.exists(self.token_file):
+                return
+            try:
+                with open(self.token_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    return
+                raw_rt = data.get("refresh_token")
+                raw_at = data.get("access_token")
+                needs_resave = False
+                decrypt_failed = False
+                if isinstance(raw_rt, str) and raw_rt:
+                    if not raw_rt.startswith("dpapi:"):
+                        needs_resave = True
+                    dec_rt, ok_rt = dpapi_helper.unprotect_secret_checked(raw_rt)
+                    if not ok_rt:
+                        decrypt_failed = True
+                        log.warning("[pilot] could not decrypt saved EVE login credential; leaving file unchanged")
+                    self._refresh_token = dec_rt or None
+                else:
+                    self._refresh_token = None
+                if isinstance(raw_at, str) and raw_at:
+                    if not raw_at.startswith("dpapi:"):
+                        needs_resave = True
+                    dec_at, ok_at = dpapi_helper.unprotect_secret_checked(raw_at)
+                    if not ok_at:
+                        decrypt_failed = True
+                        log.warning("[pilot] could not decrypt saved EVE login credential; leaving file unchanged")
+                    self._access_token = dec_at or None
+                else:
+                    self._access_token = None
+                raw_exp = data.get("expires_at")
+                if isinstance(raw_exp, str) and raw_exp:
+                    try:
+                        dt = datetime.fromisoformat(raw_exp)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        self._expires_at = dt
+                    except ValueError:
+                        self._expires_at = None
+                else:
+                    self._expires_at = None
+                self._character_id = data.get("character_id")
+                self._character_name = data.get("character_name")
+
+                if needs_resave and not decrypt_failed and (self._refresh_token or self._access_token):
+                    self._save_tokens()
+
+                if self._refresh_token:
+                    if self._do_refresh():
+                        self._decode_character_info()
+                        log.info("[pilot] restored EVE login session")
+                elif self._access_token and self._expires_at and datetime.now(timezone.utc) < self._expires_at:
+                    if not self._character_name:
+                        self._decode_character_info()
+            except Exception as exc:
+                log.warning("[pilot] failed to load saved EVE login: %s", type(exc).__name__)
 
         def _login_flow_inner(self, on_complete=None):
             state = secrets.token_urlsafe(32)
@@ -332,6 +459,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._role_seen_keys: dict[tuple[str, str], str] = {}
         self._monitors_started = False
         self._monitor_gen = 0
+        self._stopping_threads: list[threading.Thread] = []
+        self._closed_motd_codes: set[str] = set()
 
         # Overview scan mixin init (reuses v7.9.0 local PP-OCRv6 pipeline)
         self._ovscan_init()
@@ -753,6 +882,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         auth = self._eve_identity_auth
         if auth is None or not getattr(auth, "is_authenticated", False):
             return ""
+        tracked = str(self.config.get("tracked_character", "") or "").strip()
+        char_name = str(getattr(auth, "character_name", "") or "").strip()
+        if not tracked or not char_name or char_name.casefold() != tracked.casefold():
+            return ""
         tok = getattr(auth, "access_token", None)
         return tok if isinstance(tok, str) else ""
 
@@ -786,9 +919,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return
         auth = self._eve_identity_auth
         signed_in = bool(auth is not None and getattr(auth, "is_authenticated", False))
-        name = str(getattr(auth, "character_name", "") or "") if signed_in else ""
+        name = str(getattr(auth, "character_name", "") or "").strip() if signed_in else ""
+        tracked = str(self.config.get("tracked_character", "") or "").strip()
+        mismatch = bool(signed_in and tracked and name.casefold() != tracked.casefold())
         if extra_msg:
             lbl.configure(text=extra_msg, fg=FG_ORANGE)
+        elif signed_in and mismatch:
+            lbl.configure(
+                text=f"Signed in as {name or 'EVE Character'}. Log in with the character you track ({tracked}).",
+                fg=FG_ORANGE,
+            )
         elif signed_in:
             lbl.configure(text=f"Signed in as: {name or 'EVE Character'}", fg=FG_GREEN)
         else:
@@ -1056,6 +1196,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self.motd_linker.clear_auto()
             self._linked_fleet_file = ""
             self.beacon.unlink()
+            refresh_chars = getattr(self, "_refresh_chars_status", None)
+            if callable(refresh_chars):
+                refresh_chars()
         self._on_privacy_toggle()
         self._save_config()
         gen = getattr(self, "_monitor_gen", 0) + 1
@@ -1077,6 +1220,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 fg=FG_ORANGE,
             )
             return
+        if norm:
+            closed_set = getattr(self, "_closed_motd_codes", None)
+            if closed_set is not None:
+                closed_set.discard(norm)
         action, code = self.motd_linker.set_manual_code(norm)
         if code:
             self.beacon.link_code(code, from_motd=False)
@@ -1091,8 +1238,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self.beacon.unlink()
 
     def _on_beacon_room_closed(self, closed_code: str) -> None:
-        """Clear manual/auto code for a room closed with HTTP 410 (P15)."""
+        """Clear manual/auto code for a room closed with HTTP 410 (P15, S17)."""
         closed = hub_protocol.normalize_member_code(closed_code)
+        if closed:
+            closed_set = getattr(self, "_closed_motd_codes", None)
+            if closed_set is None:
+                closed_set = set()
+                self._closed_motd_codes = closed_set
+            if len(closed_set) >= 32:
+                closed_set.clear()
+            closed_set.add(closed)
         cleared_manual = False
         if self.motd_linker.manual_code and (not closed or self.motd_linker.manual_code == closed):
             self._manual_code_var.set("")
@@ -1244,8 +1399,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return
         self.beacon.trigger_flush()
         if lbl is not None:
-            sent_n = len(ep_to_send.pilots)
-            lbl.configure(text=f"Queued capture ({sent_n} pilot(s)).", fg=FG_GREEN)
+            snap_fn = getattr(self.beacon, "status_snapshot", None)
+            if callable(snap_fn) and snap_fn().get("in_fleet") is not True:
+                lbl.configure(text="Will send once you are on the fleet list.", fg=FG_ORANGE)
+            else:
+                sent_n = len(ep_to_send.pilots)
+                lbl.configure(text=f"Queued capture ({sent_n} pilot(s)).", fg=FG_GREEN)
 
     def _send_selected_episode(self) -> None:
         tree = getattr(self, "_intelflow_tree", None)
@@ -1276,7 +1435,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return
         self.beacon.trigger_flush()
         self._scout_msg_var.set("")
-        self._lbl_intel_send.configure(text="Intel sent to FC queue.", fg=FG_GREEN)
+        snap_fn = getattr(self.beacon, "status_snapshot", None)
+        if callable(snap_fn) and snap_fn().get("in_fleet") is not True:
+            self._lbl_intel_send.configure(
+                text="Will send once you are on the fleet list.", fg=FG_ORANGE
+            )
+        else:
+            self._lbl_intel_send.configure(text="Intel sent to FC queue.", fg=FG_GREEN)
 
     def _send_paste_intel(self) -> None:
         raw = self._txt_paste.get("1.0", tk.END).strip()
@@ -1289,7 +1454,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._lbl_intel_send.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
             return
         self.beacon.trigger_flush()
-        self._lbl_intel_send.configure(text=f"Paste summary queued ({len(lines)} lines).", fg=FG_GREEN)
+        snap_fn = getattr(self.beacon, "status_snapshot", None)
+        if callable(snap_fn) and snap_fn().get("in_fleet") is not True:
+            self._lbl_intel_send.configure(
+                text="Will send once you are on the fleet list.", fg=FG_ORANGE
+            )
+        else:
+            self._lbl_intel_send.configure(
+                text=f"Paste summary queued ({len(lines)} lines).", fg=FG_GREEN
+            )
 
     # -- monitors & event handlers ------------------------------------------
 
@@ -1386,25 +1559,52 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         channel: str = "Fleet",
         tracked: str | None = None,
     ) -> None:
+        prev_fp = str(self._linked_fleet_file or "")
+        prev_size = -1
+        if prev_fp:
+            try:
+                prev_size = os.path.getsize(prev_fp)
+            except OSError:
+                prev_size = -1
         while not stop.is_set():
             try:
                 cm.poll()
-                # P5: detect rollover to a newer Fleet session file.
+                # P5/S17: detect rollover or resumed chat growth on a quiet Fleet session file.
                 pinned = cm.pinned_session_file(channel, tracked)
                 if pinned is not None:
                     fp, ch_id = pinned
+                    cur_size = -1
+                    if fp:
+                        try:
+                            cur_size = os.path.getsize(fp)
+                        except OSError:
+                            cur_size = -1
                     if fp and fp != self._linked_fleet_file:
-                        prev_fp = self._linked_fleet_file
+                        old_fp = self._linked_fleet_file
                         self._linked_fleet_file = fp
-                        if prev_fp and self.motd_linker.source == "motd":
+                        prev_fp = fp
+                        prev_size = cur_size
+                        if old_fp and self.motd_linker.source == "motd":
                             if ch_id and ch_id.startswith("fleet_"):
                                 latest = chat_monitor.read_latest_motd(fp)
-                                if latest is None or not _fleet_log_is_active(fp):
-                                    log.info("[pilot] new Fleet session without active code; auto-unlinking")
+                                if latest is None:
+                                    log.info("[pilot] new Fleet session without code; auto-unlinking")
                                     self.motd_linker.clear_auto()
                                     self.beacon.unlink()
                                 else:
                                     self._on_fleet_motd(latest, filepath=fp)
+                    elif fp and ch_id and ch_id.startswith("fleet_"):
+                        if prev_fp != fp:
+                            prev_fp = fp
+                            prev_size = cur_size
+                        elif prev_size >= 0 and cur_size > prev_size:
+                            prev_size = cur_size
+                            if not self.motd_linker.effective_code:
+                                latest = chat_monitor.read_latest_motd(fp)
+                                if latest is not None:
+                                    self._on_fleet_motd(latest, filepath=fp)
+                        elif prev_size < 0 and cur_size >= 0:
+                            prev_size = cur_size
             except Exception:
                 log.warning("[pilot] chat poll failed", exc_info=True)
             stop.wait(1.0)
@@ -1415,7 +1615,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             log.warning("[pilot] ignoring non-Fleet MOTD channel=%r id=%r",
                         getattr(motd, "channel", ""), getattr(motd, "channel_id", ""))
             return
-        # R8: decide by whether the fleet log file is still being written, not MOTD age.
+        # S17: do NOT reject quiet fleet logs by mtime; let Hub 410 / X-FCT-In-Fleet decide.
+        # Still fail closed if an event without filepath conflicts with the pinned fleet channel.
         fp = filepath or str(getattr(motd, "filepath", "") or "")
         motd_ch_id = str(getattr(motd, "channel_id", "") or "").strip()
         if not fp and self.chat_monitor is not None:
@@ -1425,10 +1626,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 tr = (cfg.get("tracked_character", "") or "").strip() or None
                 pinned = self.chat_monitor.pinned_session_file(ch, tr)
                 if pinned:
-                    pin_fp, pin_ch_id = pinned
-                    if not motd_ch_id or str(pin_ch_id or "").strip() == motd_ch_id:
-                        fp = pin_fp
-                    else:
+                    _pin_fp, pin_ch_id = pinned
+                    if motd_ch_id and str(pin_ch_id or "").strip() != motd_ch_id:
                         log.info(
                             "[pilot] ignoring Fleet MOTD without filepath (channel_id=%r != pinned %r)",
                             motd_ch_id, pin_ch_id,
@@ -1436,11 +1635,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         return
             except Exception:
                 pass
-        if not fp and not motd_ch_id:
-            fp = str(getattr(self, "_linked_fleet_file", "") or "")
-        if not _fleet_log_is_active(fp):
-            log.info("[pilot] ignoring Fleet MOTD from inactive log %s", fp or "(unknown)")
-            return
+        closed_set = getattr(self, "_closed_motd_codes", None)
+        if closed_set:
+            extracted = hub_protocol.extract_member_code(
+                str(getattr(motd, "text", "") or ""),
+                prefix=self.motd_linker.prefix,
+            )
+            if extracted and extracted in closed_set:
+                log.info("[pilot] ignoring closed Fleet MOTD code %s", extracted)
+                return
         action, code = self.motd_linker.observe_motd(motd)
         if action in ("linked", "changed"):
             log.info("[pilot] MOTD auto-link %s -> %s", action, code)
@@ -1459,7 +1662,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     def _match_role_callout(self, msg: chat_monitor.ChatMessage) -> None:
         text = str(msg.message or "").strip()
-        if not text:
+        if not text or "?" in text:
             return
         low = text.casefold()
         tokens = low.split()
@@ -1521,7 +1724,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         parts = []
         for d in command_bursts.DISCIPLINES:
             lbl = command_bursts.DISCIPLINE_LABEL.get(d, d.title())
-            parts.append(f"{lbl}: {len(cov.get(d, ()))}")
+            st = cov.get(d)
+            count = len(st.present) if st is not None else 0
+            parts.append(f"{lbl}: {count}")
         self._lbl_links.configure(text="  ".join(parts))
 
     @staticmethod
@@ -1542,7 +1747,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 pass
 
     def _detach_and_stop_monitors_async(self, on_done=None) -> None:
-        """Detach current monitors on Tk thread and stop them in background (R24)."""
+        """Detach current monitors on Tk thread and stop them in background (R24, S27)."""
         stop_ev = self._chat_stop
         thread = self._chat_thread
         chat_mon = self.chat_monitor
@@ -1551,21 +1756,34 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._chat_thread = None
         self.chat_monitor = None
         self.gamelog_monitor = None
-        if not any(x is not None for x in (stop_ev, thread, chat_mon, game_mon)):
+
+        stopping = getattr(self, "_stopping_threads", None)
+        if stopping is None:
+            stopping = []
+            self._stopping_threads = stopping
+        stopping[:] = [t for t in stopping if t.is_alive()]
+        prev_stops = list(stopping)
+
+        if not prev_stops and not any(x is not None for x in (stop_ev, thread, chat_mon, game_mon)):
             if on_done is not None:
                 on_done()
             return
 
         def _stop_and_notify() -> None:
+            for prev in prev_stops:
+                if prev.is_alive():
+                    prev.join(timeout=5.0)
             self._stop_monitor_bundle(stop_ev, thread, chat_mon, game_mon)
             if on_done is not None:
                 self._post_ui(on_done)
 
-        threading.Thread(
+        t = threading.Thread(
             target=_stop_and_notify,
             daemon=True,
             name="pilot-monitors-stop",
-        ).start()
+        )
+        stopping.append(t)
+        t.start()
 
     def _stop_monitors(self) -> None:
         stop_ev = self._chat_stop
@@ -1612,6 +1830,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 def main() -> int:
     # P14: isolate FCToolPilot single-instance lock from FCTool so both run side-by-side.
     os.environ.setdefault(single_instance.SCOPE_ENV, "pilot")
+    os.environ.setdefault("FCTOOL_LOG_FILE", "pilot.log")
     global log
     log = app_log.get_logger("pilot", filename="pilot.log")
     app_log.install_exception_hooks()

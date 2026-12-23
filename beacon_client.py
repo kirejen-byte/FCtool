@@ -29,7 +29,7 @@ import requests
 
 import app_io
 import hub_protocol as hp
-from telemetry_collector import MAX_COMBAT_AGE_S, TelemetryCollector
+from telemetry_collector import TelemetryCollector
 
 log = logging.getLogger(__name__)
 
@@ -79,19 +79,51 @@ def _nonce_key(hub_url: str, room_code: str, pilot_name: str) -> tuple[str, str,
     return (hub_url, room_code, (pilot_name or "").strip().casefold())
 
 
-def _prune_stale_retry_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """Drop stale combat (> 30 s) from a held retry packet while keeping intel/events."""
-    raw_ts = payload.get("combat_captured_ts")
-    if not (isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)):
-        return payload
-    if (time.time() - float(raw_ts)) <= MAX_COMBAT_AGE_S:
-        return payload
+def _prepare_retry_payload(payload: dict[str, Any], created_mono: float) -> dict[str, Any] | None:
+    """Return a copy of a held retry packet with monotonic ages added.
+
+    Does not mutate ``payload`` so repeated retries never double-count elapsed
+    time. Drops combat older than ``MAX_COMBAT_AGE_S`` and events older than
+    ``MAX_EVENTS_AGE_S``. Returns ``None`` if nothing remains to send.
+    """
+    elapsed = max(0.0, time.monotonic() - created_mono) if created_mono > 0.0 else 0.0
     trimmed = dict(payload)
-    trimmed["combat_out"] = []
-    trimmed["combat_in"] = []
-    trimmed.pop("combat_captured_ts", None)
+
+    has_combat = bool(trimmed.get("combat_out") or trimmed.get("combat_in"))
+    if has_combat:
+        raw_ca = trimmed.get("combat_age_s", 0.0)
+        base_ca = (
+            float(raw_ca)
+            if isinstance(raw_ca, (int, float)) and not isinstance(raw_ca, bool)
+            else 0.0
+        )
+        new_ca = round(max(0.0, base_ca + elapsed), 3)
+        if new_ca > hp.MAX_COMBAT_AGE_S:
+            trimmed["combat_out"] = []
+            trimmed["combat_in"] = []
+            trimmed.pop("combat_age_s", None)
+        else:
+            trimmed["combat_age_s"] = new_ca
+
+    has_events = bool(trimmed.get("events"))
+    if has_events:
+        raw_ea = trimmed.get("events_age_s", 0.0)
+        base_ea = (
+            float(raw_ea)
+            if isinstance(raw_ea, (int, float)) and not isinstance(raw_ea, bool)
+            else 0.0
+        )
+        new_ea = round(max(0.0, base_ea + elapsed), 3)
+        if new_ea > hp.MAX_EVENTS_AGE_S:
+            trimmed["events"] = []
+            trimmed.pop("events_age_s", None)
+        else:
+            trimmed["events_age_s"] = new_ea
+
     has_other = bool(
-        trimmed.get("ewar")
+        trimmed.get("combat_out")
+        or trimmed.get("combat_in")
+        or trimmed.get("ewar")
         or trimmed.get("events")
         or trimmed.get("scout_intel")
         or trimmed.get("scout_episode")
@@ -146,6 +178,7 @@ class BeaconClient:
         self._beacon_tokens: dict[str, str] = self._load_token_store()
         self._claim_nonces: dict[tuple[str, str, str], str] = {}
         self._retry_payload: dict[str, Any] | None = None
+        self._retry_created_mono: float = 0.0
         self._conflict: bool = False
         self._in_fleet: bool | None = None
 
@@ -254,6 +287,7 @@ class BeaconClient:
             if changed_identity or (old_enabled and not bool(enabled)):
                 clear_collector = True
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
                 if changed_identity:
                     self._in_fleet = None
@@ -272,6 +306,7 @@ class BeaconClient:
                 self.last_error = url_err
                 clear_collector = True
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
                 log.warning("[beacon] rejected hub url: %s", url_err)
             elif changed:
@@ -298,6 +333,7 @@ class BeaconClient:
                 self._terminal_state = "invalid_code"
                 self.last_error = "This fleet code format is not valid. Waiting for a valid Fleet MOTD."
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
             self._sync_collector_active(False, clear_now=True)
@@ -321,6 +357,7 @@ class BeaconClient:
             if old_code and old_code != clean:
                 clear_collector = True
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
             self._room_code = clean
@@ -344,6 +381,7 @@ class BeaconClient:
             )
             self._room_code = ""
             self._retry_payload = None
+            self._retry_created_mono = 0.0
             self._conflict = False
             self._in_fleet = None
             if self._terminal_state in ("closed", "invalid_code"):
@@ -464,6 +502,9 @@ class BeaconClient:
                     self._claim_nonces[nonce_key] = claim_nonce
             jwt_provider = self._eve_jwt_provider
             held_payload = self._retry_payload
+            held_created_mono = self._retry_created_mono
+            is_conflict_state = self._conflict
+            in_fleet_state = self._in_fleet
         if not (enabled and hub_url and room_code and pilot) or terminal:
             return None
 
@@ -474,39 +515,63 @@ class BeaconClient:
                 self._terminal_state = "invalid_code"
                 self.last_error = "This fleet code format is not valid. Waiting for a valid Fleet MOTD."
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
             self._sync_collector_active(False, clear_now=True)
             self._emit_status()
             return 401
 
-        payload: dict[str, Any] | None = None
+        base_payload: dict[str, Any] | None = None
+        send_payload: dict[str, Any] | None = None
+        attempt_created_mono = 0.0
         if held_payload is not None:
-            pruned = _prune_stale_retry_payload(held_payload)
-            if pruned is not None and pruned.get("code") == room_code:
-                payload = pruned
-            else:
+            if held_payload.get("code") == room_code:
+                prepared = _prepare_retry_payload(held_payload, held_created_mono)
+                if prepared is not None:
+                    base_payload = held_payload
+                    send_payload = prepared
+                    attempt_created_mono = held_created_mono
+            if send_payload is None:
                 with self._lock:
                     if self._retry_payload is held_payload:
                         self._retry_payload = None
+                        self._retry_created_mono = 0.0
 
-        if payload is None:
-            payload = self.collector.pop_payload(
-                code=room_code,
-                pilot=pilot,
-                client_ver=self.client_ver,
-                window_ms=interval_ms,
-                force_heartbeat=force_heartbeat,
-            )
-        if payload is None:
-            return None
+        if send_payload is None:
+            if in_fleet_state is False:
+                fresh = self.collector.pop_payload(
+                    code=room_code,
+                    pilot=pilot,
+                    client_ver=self.client_ver,
+                    window_ms=interval_ms,
+                    force_heartbeat=force_heartbeat,
+                    heartbeat_only=True,
+                    allow_scout_intel=False,
+                )
+            else:
+                fresh = self.collector.pop_payload(
+                    code=room_code,
+                    pilot=pilot,
+                    client_ver=self.client_ver,
+                    window_ms=interval_ms,
+                    force_heartbeat=force_heartbeat,
+                    heartbeat_only=False,
+                    allow_scout_intel=(in_fleet_state is True),
+                )
+            if fresh is None:
+                return None
+            base_payload = fresh
+            send_payload = fresh
+            attempt_created_mono = time.monotonic()
 
-        body = hp.encode_ingest_gzip(payload)
+        body = hp.encode_ingest_gzip(send_payload)
         if len(body) > hp.MAX_INGEST_BYTES:
             log.warning("[beacon] gzipped payload exceeded %d bytes (%d); dropping",
                         hp.MAX_INGEST_BYTES, len(body))
             with self._lock:
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self.packets_failed += 1
                 self.last_error = "Update packet was too large and was skipped."
                 self.last_http_status = 413
@@ -523,7 +588,7 @@ class BeaconClient:
             headers["X-FCT-Beacon-Token"] = beacon_token
         elif claim_nonce:
             headers["X-FCT-Claim-Nonce"] = claim_nonce
-        if jwt_provider is not None:
+        if jwt_provider is not None and (not beacon_token or is_conflict_state):
             try:
                 jwt_val = jwt_provider()
                 if isinstance(jwt_val, str):
@@ -629,7 +694,7 @@ class BeaconClient:
                 "utc": _utc_stamp(),
                 "status": status if status is not None else 0,
                 "bytes_gz": len(body),
-                "payload": payload,
+                "payload": send_payload,
             })
             same_target = (
                 self._hub_url == hub_url
@@ -658,8 +723,16 @@ class BeaconClient:
                 self._last_send_at = now
                 self._next_send_at = now + (self.adaptive_interval_ms / 1000.0)
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
+                prev_in_fleet = self._in_fleet
                 self._in_fleet = in_fleet
+                if (
+                    prev_in_fleet is not True
+                    and in_fleet is True
+                    and self.collector.has_pending_intel_or_episodes()
+                ):
+                    self._next_send_at = now + 0.1
                 if new_token:
                     self._beacon_tokens[token_key] = new_token
                     self._save_token_store_locked()
@@ -670,6 +743,7 @@ class BeaconClient:
                 closed_code = self._room_code
                 self._room_code = ""
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
                 self._claim_nonces.pop(nonce_key, None)
@@ -680,27 +754,32 @@ class BeaconClient:
                 invalid_code = self._room_code
                 self._room_code = ""
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
                 self._claim_nonces.pop(nonce_key, None)
             elif is_conflict:
                 self.packets_failed += 1
                 self._conflict = True
-                self._retry_payload = payload
+                self._retry_payload = base_payload
+                self._retry_created_mono = attempt_created_mono
                 self._next_send_at = now + _CONFLICT_BACKOFF_S
             elif status == 429:
                 self.packets_failed += 1
-                self._retry_payload = payload
+                self._retry_payload = base_payload
+                self._retry_created_mono = attempt_created_mono
                 self._next_send_at = now + retry_after_s
             elif transient:
                 self.packets_failed += 1
-                self._retry_payload = payload
+                self._retry_payload = base_payload
+                self._retry_created_mono = attempt_created_mono
                 delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
                 self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
                 self._next_send_at = now + delay
             else:
                 self.packets_failed += 1
                 self._retry_payload = None
+                self._retry_created_mono = 0.0
                 delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
                 self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
                 self._next_send_at = now + delay
@@ -733,6 +812,7 @@ class BeaconClient:
             last_at = self._last_send_at
             interval_s = self.adaptive_interval_ms / 1000.0
             has_retry = self._retry_payload is not None
+            in_fleet_state = self._in_fleet
 
         if not ready:
             return 1.0
@@ -740,14 +820,24 @@ class BeaconClient:
         if now < next_at:
             return min(next_at - now, 1.0)
 
-        has_activity = has_retry or self.collector.has_activity()
+        # S34/S16: until confirmed on roster, do NOT treat held scout intel as
+        # sendable activity (allow_scout_intel=False); only send periodic
+        # heartbeats so X-FCT-In-Fleet: 1 can confirm and unlock fast-drain.
+        if in_fleet_state is not True:
+            has_activity = has_retry
+        else:
+            has_activity = has_retry or self.collector.has_activity()
         due_heartbeat = (last_at <= 0.0) or ((now - last_at) >= self.heartbeat_interval_s)
         if not has_activity and not due_heartbeat:
             return min(0.5, max(0.1, self.heartbeat_interval_s - (now - last_at)))
 
         status = self.send_once(force_heartbeat=not has_activity and due_heartbeat)
-        # P6: fast-drain episodes ONLY when the immediately preceding send returned 204.
-        if status == 204 and self.collector.has_pending_episodes():
+        # P6/S16: fast-drain queued intel/episodes once confirmed on roster.
+        if (
+            status == 204
+            and self._in_fleet is True
+            and self.collector.has_pending_intel_or_episodes()
+        ):
             with self._lock:
                 self._next_send_at = time.monotonic() + 0.1
             return 0.1

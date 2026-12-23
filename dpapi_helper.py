@@ -98,19 +98,25 @@ def protect_secret(plaintext: str) -> str:
         return text
 
 
-def unprotect_secret(stored: str) -> str:
-    """Decrypt a ``dpapi:`` string or return legacy plaintext as-is."""
+def unprotect_secret_checked(stored: str) -> tuple[str, bool]:
+    """Decrypt a ``dpapi:`` string and report whether decryption succeeded.
+
+    Returns ``(plaintext, True)`` for empty strings, legacy plaintext, and
+    successfully decrypted DPAPI blobs. Returns ``("", False)`` ONLY when
+    *stored* starts with ``dpapi:`` and could not be decrypted (for example,
+    after moving the config to another PC or Windows account).
+    """
     global _warned_unprotect
     text = str(stored or "")
     if not text:
-        return ""
+        return "", True
     if not text.startswith(_DPAPI_PREFIX):
-        return text
+        return text, True
     if os.name != "nt":
         if not _warned_unprotect:
             _warned_unprotect = True
             log.warning("[dpapi] cannot decrypt DPAPI secret on non-Windows platform")
-        return ""
+        return "", False
     try:
         b64 = text[len(_DPAPI_PREFIX):]
         raw = base64.b64decode(b64.encode("ascii"), validate=True)
@@ -133,9 +139,15 @@ def unprotect_secret(stored: str) -> str:
         finally:
             if out_blob.pbData:
                 _kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
-        return decrypted.decode("utf-8")
+        return decrypted.decode("utf-8"), True
     except Exception as exc:
         if not _warned_unprotect:
             _warned_unprotect = True
             log.warning("[dpapi] unprotect_secret failed (%s)", type(exc).__name__)
-        return ""
+        return "", False
+
+
+def unprotect_secret(stored: str) -> str:
+    """Decrypt a ``dpapi:`` string or return legacy plaintext as-is."""
+    plain, _ok = unprotect_secret_checked(stored)
+    return plain

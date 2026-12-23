@@ -45,6 +45,7 @@ What it needs from its host (beyond ``overview_scan_wiring``'s list)
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import threading
@@ -841,8 +842,18 @@ class IntelFlowMixin:
                 log.warning("[intel] capture list render failed: %s", _where(exc))
             return
         blues = self._intelflow_include_blues()
-        all_eps = list(self._intelflow_store.episodes) + list(
-            getattr(self, "_hub_extra_episodes", lambda: ())()
+        def _ep_sort_key(ep) -> float:
+            try:
+                val = float(getattr(ep, "created", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+            return -val if math.isfinite(val) else 0.0
+
+        all_eps = sorted(
+            list(self._intelflow_store.episodes) + list(
+                getattr(self, "_hub_extra_episodes", lambda: ())()
+            ),
+            key=_ep_sort_key,
         )
         for ep in all_eps:
             # One bad episode (a timestamp localtime() rejects, a malformed

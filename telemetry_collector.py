@@ -19,7 +19,8 @@ from ewar_parse import parse_peer_fields
 _MAX_UNCOMPRESSED_BYTES = hp.MAX_INGEST_BYTES - 1024
 _MAX_EWAR_AMOUNT = 10_000_000
 _MAX_EWAR_COUNT = 1_000
-MAX_COMBAT_AGE_S = 30.0
+MAX_COMBAT_AGE_S = hp.MAX_COMBAT_AGE_S
+MAX_EVENTS_AGE_S = hp.MAX_EVENTS_AGE_S
 
 
 def _utc_iso() -> str:
@@ -72,7 +73,8 @@ class TelemetryCollector:
         self.send_events = bool(send_events)
         self.session_id: str = hp.generate_session_id()
         self._seq = 0
-        self._combat_first_ts: float | None = None
+        self._combat_first_mono: float | None = None
+        self._event_first_mono: float | None = None
         self._combat_out: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._combat_in: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._ewar: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
@@ -114,25 +116,43 @@ class TelemetryCollector:
     def _clear_locked(self) -> None:
         self._combat_out.clear()
         self._combat_in.clear()
-        self._combat_first_ts = None
+        self._combat_first_mono = None
         self._ewar.clear()
         self._events.clear()
+        self._event_first_mono = None
         self._scout_intel.clear()
         self._scout_episodes.clear()
 
-    def _note_combat_ts_locked(self, ts: float | None = None) -> None:
-        cand = time.time() if ts is None else float(ts)
-        if self._combat_first_ts is None or cand < self._combat_first_ts:
-            self._combat_first_ts = cand
+    def _note_combat_mono_locked(self, age_s: float | None = None) -> None:
+        now_mono = time.monotonic()
+        cand = now_mono if age_s is None else (now_mono - max(0.0, float(age_s)))
+        if self._combat_first_mono is None or cand < self._combat_first_mono:
+            self._combat_first_mono = cand
 
-    def _drop_stale_combat_locked(self, now: float | None = None) -> bool:
-        if self._combat_first_ts is None:
+    def _note_event_mono_locked(self, age_s: float | None = None) -> None:
+        now_mono = time.monotonic()
+        cand = now_mono if age_s is None else (now_mono - max(0.0, float(age_s)))
+        if self._event_first_mono is None or cand < self._event_first_mono:
+            self._event_first_mono = cand
+
+    def _drop_stale_combat_locked(self, now_mono: float | None = None) -> bool:
+        if self._combat_first_mono is None:
             return False
-        cur = time.time() if now is None else float(now)
-        if (cur - self._combat_first_ts) > MAX_COMBAT_AGE_S:
+        cur = time.monotonic() if now_mono is None else float(now_mono)
+        if (cur - self._combat_first_mono) > MAX_COMBAT_AGE_S:
             self._combat_out.clear()
             self._combat_in.clear()
-            self._combat_first_ts = None
+            self._combat_first_mono = None
+            return True
+        return False
+
+    def _drop_stale_events_locked(self, now_mono: float | None = None) -> bool:
+        if self._event_first_mono is None:
+            return False
+        cur = time.monotonic() if now_mono is None else float(now_mono)
+        if (cur - self._event_first_mono) > MAX_EVENTS_AGE_S:
+            self._events.clear()
+            self._event_first_mono = None
             return True
         return False
 
@@ -213,7 +233,7 @@ class TelemetryCollector:
                 if not self.send_combat:
                     self._combat_out.clear()
                     self._combat_in.clear()
-                    self._combat_first_ts = None
+                    self._combat_first_mono = None
             if send_ewar is not None:
                 self.send_ewar = bool(send_ewar)
                 if not self.send_ewar:
@@ -222,6 +242,7 @@ class TelemetryCollector:
                 self.send_events = bool(send_events)
                 if not self.send_events:
                     self._events.clear()
+                    self._event_first_mono = None
 
     # -- combat observers ---------------------------------------------------
 
@@ -245,7 +266,7 @@ class TelemetryCollector:
             row = self._get_or_create_combat_out_locked(target, ship, corp, weapon, ammo)
             if row is None:
                 return
-            self._note_combat_ts_locked()
+            self._note_combat_mono_locked()
             row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + amount)
             row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
             if quality in row["q"]:
@@ -283,7 +304,7 @@ class TelemetryCollector:
                     "misses": 0,
                 }
                 self._combat_in[key] = row
-            self._note_combat_ts_locked()
+            self._note_combat_mono_locked()
             row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + amount)
             row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
 
@@ -305,7 +326,7 @@ class TelemetryCollector:
                 row = self._get_or_create_combat_out_locked(peer, ship, "", weapon, "")
                 if row is None:
                     return
-                self._note_combat_ts_locked()
+                self._note_combat_mono_locked()
                 row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
                 row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + 1)
             elif direction == "in":
@@ -328,7 +349,7 @@ class TelemetryCollector:
                         "misses": 0,
                     }
                     self._combat_in[key] = row
-                self._note_combat_ts_locked()
+                self._note_combat_mono_locked()
                 row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
                 row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + 1)
 
@@ -416,6 +437,7 @@ class TelemetryCollector:
         with self._lock:
             if not self._active or not self.send_events or not self._pilot_allowed_locked(ev):
                 return
+            self._note_event_mono_locked()
             self._events.append({
                 "kind": "cyno_active",
                 "generator": gen,
@@ -431,6 +453,7 @@ class TelemetryCollector:
         with self._lock:
             if not self._active or not self.send_events or not self._pilot_allowed_locked(ev):
                 return
+            self._note_event_mono_locked()
             self._events.append({
                 "kind": "decloak",
                 "generator": "",
@@ -488,12 +511,17 @@ class TelemetryCollector:
         with self._lock:
             if not self._active:
                 return
-            now = time.time()
-            raw_combat_ts = payload.get("combat_captured_ts")
-            combat_ts: float | None = None
-            if isinstance(raw_combat_ts, (int, float)) and not isinstance(raw_combat_ts, bool):
-                combat_ts = float(raw_combat_ts)
-            combat_stale = combat_ts is not None and (now - combat_ts) > MAX_COMBAT_AGE_S
+            raw_combat_age = payload.get("combat_age_s")
+            combat_age: float | None = None
+            if isinstance(raw_combat_age, (int, float)) and not isinstance(raw_combat_age, bool):
+                combat_age = max(0.0, float(raw_combat_age))
+            combat_stale = combat_age is not None and combat_age > MAX_COMBAT_AGE_S
+
+            raw_events_age = payload.get("events_age_s")
+            events_age: float | None = None
+            if isinstance(raw_events_age, (int, float)) and not isinstance(raw_events_age, bool):
+                events_age = max(0.0, float(raw_events_age))
+            events_stale = events_age is not None and events_age > MAX_EVENTS_AGE_S
 
             if self.send_combat and not combat_stale:
                 requeued_combat = False
@@ -551,7 +579,7 @@ class TelemetryCollector:
                     row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + _clamp_int(item.get("shots", 0), hp.MAX_COMBAT_SHOTS))
                     row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + _clamp_int(item.get("misses", 0), hp.MAX_COMBAT_MISSES))
                 if requeued_combat:
-                    self._note_combat_ts_locked(combat_ts)
+                    self._note_combat_mono_locked(combat_age)
 
             if self.send_ewar:
                 for item in payload.get("ewar") or ():
@@ -582,12 +610,14 @@ class TelemetryCollector:
                     row["amount"] = min(_MAX_EWAR_AMOUNT, row["amount"] + _clamp_int(item.get("amount", 0), _MAX_EWAR_AMOUNT))
                     row["count"] = min(_MAX_EWAR_COUNT, row["count"] + _clamp_int(item.get("count", 0), _MAX_EWAR_COUNT))
 
-            if self.send_events:
+            if self.send_events and not events_stale:
                 old_events = [e for e in (payload.get("events") or ()) if isinstance(e, dict)]
                 if old_events:
                     room = max(0, (self._events.maxlen or hp.MAX_LIST_ITEMS) - len(self._events))
                     for ev in reversed(old_events[-room:] if room else ()):
                         self._events.appendleft(dict(ev))
+                    if room:
+                        self._note_event_mono_locked(events_age)
 
             old_intel = [i for i in (payload.get("scout_intel") or ()) if isinstance(i, dict)]
             if old_intel:
@@ -619,6 +649,10 @@ class TelemetryCollector:
         with self._lock:
             return bool(self._scout_episodes)
 
+    def has_pending_intel_or_episodes(self) -> bool:
+        with self._lock:
+            return bool(self._scout_intel or self._scout_episodes)
+
     def pop_payload(
         self,
         code: str,
@@ -627,6 +661,8 @@ class TelemetryCollector:
         window_ms: int = 1500,
         *,
         force_heartbeat: bool = False,
+        heartbeat_only: bool = False,
+        allow_scout_intel: bool = True,
     ) -> dict[str, Any] | None:
         """Atomically drain queued telemetry into a bounded ``IngestPayload`` dict.
 
@@ -638,19 +674,45 @@ class TelemetryCollector:
         if not clean_pilot:
             return None
         with self._lock:
-            self._drop_stale_combat_locked()
+            if heartbeat_only:
+                # Off-roster (S34/S16): discard ephemeral combat/EWAR/events while
+                # keeping scout intel and episodes safely queued in memory.
+                self._combat_out.clear()
+                self._combat_in.clear()
+                self._combat_first_mono = None
+                self._ewar.clear()
+                self._events.clear()
+                self._event_first_mono = None
+                if not force_heartbeat:
+                    return None
+                self._seq += 1
+                return {
+                    "v": hp.PROTO_VERSION,
+                    "code": hp.normalize_member_code(code),
+                    "session_id": self.session_id,
+                    "seq": self._seq,
+                    "sent_utc": _utc_iso(),
+                    "pilot": clean_pilot,
+                    "client_ver": _clip(client_ver, 32),
+                    "window_ms": max(100, min(60_000, int(window_ms))),
+                    "heartbeat": True,
+                }
+
+            now_mono = time.monotonic()
+            self._drop_stale_combat_locked(now_mono)
+            self._drop_stale_events_locked(now_mono)
             has_data = bool(
                 self._combat_out
                 or self._combat_in
                 or self._ewar
                 or self._events
-                or self._scout_intel
-                or self._scout_episodes
+                or (allow_scout_intel and (self._scout_intel or self._scout_episodes))
             )
             if not has_data and not force_heartbeat:
                 return None
 
-            captured_combat_ts = self._combat_first_ts
+            captured_combat_mono = self._combat_first_mono
+            captured_event_mono = self._event_first_mono
             self._seq += 1
             base: dict[str, Any] = {
                 "v": hp.PROTO_VERSION,
@@ -685,7 +747,7 @@ class TelemetryCollector:
 
             # Scout episodes are popped at most one per packet; if alone it exceeds
             # the budget, trim pilots/unnamed lists safely so it still fits.
-            if self._scout_episodes:
+            if allow_scout_intel and self._scout_episodes:
                 ep = dict(self._scout_episodes[0])
                 base["scout_episode"] = ep
                 if _json_len(base) > _MAX_UNCOMPRESSED_BYTES:
@@ -726,11 +788,12 @@ class TelemetryCollector:
                 added_any = True
 
             if base["combat_out"] or base["combat_in"]:
-                base["combat_captured_ts"] = (
-                    captured_combat_ts if captured_combat_ts is not None else time.time()
+                base["combat_age_s"] = round(
+                    max(0.0, now_mono - (captured_combat_mono if captured_combat_mono is not None else now_mono)),
+                    3,
                 )
             if not self._combat_out and not self._combat_in:
-                self._combat_first_ts = None
+                self._combat_first_mono = None
 
             # Drain ewar
             for key in list(self._ewar.keys()):
@@ -750,8 +813,16 @@ class TelemetryCollector:
                 self._events.popleft()
                 added_any = True
 
+            if base["events"]:
+                base["events_age_s"] = round(
+                    max(0.0, now_mono - (captured_event_mono if captured_event_mono is not None else now_mono)),
+                    3,
+                )
+            if not self._events:
+                self._event_first_mono = None
+
             # Drain scout_intel
-            while self._scout_intel and len(base["scout_intel"]) < 20:
+            while allow_scout_intel and self._scout_intel and len(base["scout_intel"]) < 20:
                 item = self._scout_intel[0]
                 if not _try_append("scout_intel", item):
                     break
