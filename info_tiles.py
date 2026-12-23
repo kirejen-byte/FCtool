@@ -2830,6 +2830,7 @@ class CombatTileModel:
     track_line: str = ""
     targets: tuple = ()    # tuple[(label, dps_txt, share_txt), ...]
     incoming: tuple = ()   # tuple[(label, dps_txt, att_txt), ...]
+    dim: bool = False
 
 
 @dataclass(frozen=True)
@@ -2838,6 +2839,7 @@ class EwarTileModel:
     status: str = ""
     outgoing: tuple = ()   # tuple[(label, codes_txt), ...]
     incoming: tuple = ()   # tuple[(label, codes_txt), ...]
+    dim: bool = False
 
 
 def _fmt_ewar_codes(effects: dict) -> str:
@@ -2850,27 +2852,61 @@ def _fmt_ewar_codes(effects: dict) -> str:
     return " ".join(parts)
 
 
-def _hub_stale_status(snap: dict) -> str:
-    """Return a status banner when a Hub snapshot is stale or disconnected."""
+_HUB_DIM_AFTER_S = 10.0
+_HUB_CLEAR_AFTER_S = 30.0
+_HUB_TRANSIENT_STATES = frozenset({"connecting", "reconnecting"})
+
+
+def _hub_stale_info(snap: dict) -> tuple[str, bool]:
+    """Return ``(status_banner, dim)`` for a Hub snapshot (R27).
+
+    - Connected and age <= 10s: normal (``("", False)``).
+    - Age in (10s, 30s], or transient connecting/reconnecting with age <= 30s:
+      keep numbers visible and dim them (``("", True)``).
+    - Age > 30s or terminal/disconnected state: clear numbers with a banner.
+    """
     state = snap.get("_stream_state")
-    if state is not None and str(state) != "connected":
-        return f"HUB {str(state).upper()}"
+    state_s = str(state) if state is not None else "connected"
     age = snap.get("_age_s")
+    age_f: float | None = None
     if age is not None:
         try:
             age_f = float(age)
         except (TypeError, ValueError):
-            return "HUB STALE"
-        if age_f > 5.0:
-            return f"HUB STALE ({int(age_f)}s)"
-    return ""
+            return "HUB STALE", False
+
+    if state_s in _HUB_TRANSIENT_STATES:
+        if age_f is not None and age_f <= _HUB_CLEAR_AFTER_S:
+            return "", True
+        return f"HUB {state_s.upper()}", False
+
+    if state_s != "connected":
+        banner = {
+            "auth_error": "HUB KEY REFUSED",
+            "not_found": "HUB ROOM LOST",
+            "closed": "HUB CLOSED",
+            "error": "HUB ERROR",
+        }.get(state_s, f"HUB {state_s.upper()}")
+        return banner, False
+
+    if age_f is not None:
+        if age_f > _HUB_CLEAR_AFTER_S:
+            return f"HUB STALE ({int(age_f)}s)", False
+        if age_f > _HUB_DIM_AFTER_S:
+            return "", True
+    return "", False
+
+
+def _hub_stale_status(snap: dict) -> str:
+    """Return a status banner when a Hub snapshot is stale or disconnected."""
+    return _hub_stale_info(snap)[0]
 
 
 def build_combat_tile_model(snap) -> CombatTileModel:
     """Pure adapter turning a Hub snapshot dict into ``CombatTileModel``."""
     if not isinstance(snap, dict) or snap.get("status") != "open":
         return CombatTileModel(status="No Hub room")
-    stale = _hub_stale_status(snap)
+    stale, dim = _hub_stale_info(snap)
     if stale:
         return CombatTileModel(status=stale)
     combat = snap.get("combat") or {}
@@ -2910,6 +2946,7 @@ def build_combat_tile_model(snap) -> CombatTileModel:
         track_line=f"G {graze:.0f}%  H {hit:.0f}%  W {wreck:.0f}%",
         targets=tuple(targets),
         incoming=tuple(incoming),
+        dim=dim,
     )
 
 
@@ -2917,7 +2954,7 @@ def build_ewar_tile_model(snap) -> EwarTileModel:
     """Pure adapter turning a Hub snapshot dict into ``EwarTileModel``."""
     if not isinstance(snap, dict) or snap.get("status") != "open":
         return EwarTileModel(status="No Hub room")
-    stale = _hub_stale_status(snap)
+    stale, dim = _hub_stale_info(snap)
     if stale:
         return EwarTileModel(status=stale)
     ewar = snap.get("ewar") or {}
@@ -2932,7 +2969,9 @@ def build_ewar_tile_model(snap) -> EwarTileModel:
         if codes:
             in_rows.append((_ellipsize(str(r.get("pilot") or "?"), 14), codes))
     status = "No active EWAR" if (not out_rows and not in_rows) else ""
-    return EwarTileModel(status=status, outgoing=tuple(out_rows), incoming=tuple(in_rows))
+    return EwarTileModel(
+        status=status, outgoing=tuple(out_rows), incoming=tuple(in_rows), dim=dim
+    )
 
 
 class CombatRenderer(_TileRenderer):
@@ -2947,6 +2986,7 @@ class CombatRenderer(_TileRenderer):
         dim = self._palette.get("FG_DIM", ui_theme.FG_DIM)
         acc = self._palette.get("FG_ACCENT", ui_theme.FG_ACCENT)
         red = self._palette.get("FG_RED", ui_theme.FG_RED)
+        self._fg, self._dim, self._acc, self._red = fg, dim, acc, red
         self._font = ("Consolas", self._FONT_PX)
         self._font_b = ("Consolas", self._FONT_PX, "bold")
         self._grid = tk.Frame(self.frame, bg=bg)
@@ -3000,22 +3040,28 @@ class CombatRenderer(_TileRenderer):
         return (model, self._frame_size())
 
     def _draw(self, model: CombatTileModel):
+        d = model.dim
+        c_acc = self._dim if d else self._acc
+        c_fg = self._dim if d else self._fg
+        c_red = self._dim if d else self._red
         if model.status:
-            self._lbl_dps.configure(text=model.status)
-            self._lbl_focus.configure(text="")
-            self._lbl_track.configure(text="")
+            self._lbl_dps.configure(text=model.status, fg=self._acc)
+            self._lbl_focus.configure(text="", fg=self._fg)
+            self._lbl_track.configure(text="", fg=self._dim)
         else:
-            self._lbl_dps.configure(text=model.dps_line)
-            self._lbl_focus.configure(text=model.focus_line)
-            self._lbl_track.configure(text=model.track_line)
+            self._lbl_dps.configure(text=model.dps_line, fg=c_acc)
+            self._lbl_focus.configure(text=model.focus_line, fg=c_fg)
+            self._lbl_track.configure(text=model.track_line, fg=self._dim)
         for idx, lbls in enumerate(self._t_rows):
             vals = model.targets[idx] if idx < len(model.targets) else ("", "", "")
-            for w, txt in zip(lbls, vals):
-                w.configure(text=txt)
+            cols = (c_fg, c_acc, self._dim)
+            for w, txt, col in zip(lbls, vals, cols):
+                w.configure(text=txt, fg=col)
         for idx, lbls in enumerate(self._i_rows):
             vals = model.incoming[idx] if idx < len(model.incoming) else ("", "", "")
-            for w, txt in zip(lbls, vals):
-                w.configure(text=txt)
+            cols = (c_red, c_red, self._dim)
+            for w, txt, col in zip(lbls, vals, cols):
+                w.configure(text=txt, fg=col)
 
 
 class EwarRenderer(_TileRenderer):
@@ -3030,6 +3076,7 @@ class EwarRenderer(_TileRenderer):
         dim = self._palette.get("FG_DIM", ui_theme.FG_DIM)
         acc = self._palette.get("FG_ACCENT", ui_theme.FG_ACCENT)
         red = self._palette.get("FG_RED", ui_theme.FG_RED)
+        self._fg, self._dim, self._acc, self._red = fg, dim, acc, red
         self._font = ("Consolas", self._FONT_PX)
         self._font_b = ("Consolas", self._FONT_PX, "bold")
         self._grid = tk.Frame(self.frame, bg=bg)
@@ -3070,20 +3117,24 @@ class EwarRenderer(_TileRenderer):
         return (model, self._frame_size())
 
     def _draw(self, model: EwarTileModel):
+        d = model.dim
+        c_acc = self._dim if d else self._acc
+        c_fg = self._dim if d else self._fg
+        c_red = self._dim if d else self._red
         if model.status:
-            self._lbl_head.configure(text=model.status)
-            self._lbl_in.configure(text="")
+            self._lbl_head.configure(text=model.status, fg=self._acc)
+            self._lbl_in.configure(text="", fg=self._red)
         else:
-            self._lbl_head.configure(text="OUTGOING EWAR")
-            self._lbl_in.configure(text="INCOMING EWAR")
+            self._lbl_head.configure(text="OUTGOING EWAR", fg=c_acc)
+            self._lbl_in.configure(text="INCOMING EWAR", fg=c_red)
         for idx, (a, b) in enumerate(self._out_rows):
             vals = model.outgoing[idx] if idx < len(model.outgoing) else ("", "")
-            a.configure(text=vals[0])
-            b.configure(text=vals[1])
+            a.configure(text=vals[0], fg=c_fg)
+            b.configure(text=vals[1], fg=c_acc)
         for idx, (a, b) in enumerate(self._in_rows):
             vals = model.incoming[idx] if idx < len(model.incoming) else ("", "")
-            a.configure(text=vals[0])
-            b.configure(text=vals[1])
+            a.configure(text=vals[0], fg=c_red)
+            b.configure(text=vals[1], fg=self._dim)
 
 
 TILE_SPECS = {

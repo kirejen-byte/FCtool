@@ -44,6 +44,7 @@ class MotdEvent:
     text: str
     raw_lines: list[str]
     channel_id: str = ""
+    filepath: str = ""
 
 
 MOTD_START_PREFIX = "Channel MOTD:"
@@ -250,6 +251,7 @@ class ChatLogFile:
                 text="\n".join(lines),
                 raw_lines=lines,
                 channel_id=self.channel_id,
+                filepath=self.filepath,
             ))
             self._motd_dirty = False
         if close:
@@ -584,15 +586,18 @@ def _header_meta(filepath: str) -> tuple[str, str, str] | None:
     channel_name = ""
     channel_id = ""
     for line in header.split("\n"):
-        m = HEADER_LISTENER_PATTERN.search(line)
-        if m:
-            listener = m.group(1).strip()
-        m = HEADER_CHANNEL_PATTERN.search(line)
-        if m:
-            channel_name = m.group(1).strip()
-        m = HEADER_CHANNEL_ID_PATTERN.search(line)
-        if m:
-            channel_id = m.group(1).strip()
+        if not listener:
+            m = HEADER_LISTENER_PATTERN.search(line)
+            if m:
+                listener = m.group(1).strip()
+        if not channel_name:
+            m = HEADER_CHANNEL_PATTERN.search(line)
+            if m:
+                channel_name = m.group(1).strip()
+        if not channel_id:
+            m = HEADER_CHANNEL_ID_PATTERN.search(line)
+            if m:
+                channel_id = m.group(1).strip()
     return (listener, channel_name, channel_id)
 
 
@@ -730,7 +735,10 @@ def read_current_session_motd(logs_path: str, channel_prefix: str = "Fleet",
 
 def backfill_current_session(logs_path: str, channel_prefix: str,
                              listener: str | None,
-                             sink: Callable[[ChatMessage], None]) -> int | None:
+                             sink: Callable[[ChatMessage], None],
+                             *,
+                             exact_channel: str | None = None,
+                             channel_id_prefix: str | None = None) -> int | None:
     """Feed every message of the current session's log to ``sink``; return count.
 
     Only the NEWEST session file is read, so a prior session's log is never a
@@ -746,7 +754,13 @@ def backfill_current_session(logs_path: str, channel_prefix: str,
     and swallowing it would disguise a broken consumer as "nothing to backfill".
     """
     try:
-        filepath = find_current_session_file(logs_path, channel_prefix, listener)
+        filepath = find_current_session_file(
+            logs_path,
+            channel_prefix,
+            listener,
+            exact_channel=exact_channel,
+            channel_id_prefix=channel_id_prefix,
+        )
         if not filepath:
             return 0
         messages = read_full_session(filepath)

@@ -117,3 +117,7 @@ pilot_gamelog_state.json
 pilot_chat_state.json
 pilot_intel_episodes.json*
 pilot_chat_state_cmd.json
+pilot_beacon_tokens.json
+pilot_eve_sso.json
+hub_episodes.json
+pilot.log*

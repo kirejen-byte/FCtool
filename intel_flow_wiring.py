@@ -841,7 +841,10 @@ class IntelFlowMixin:
                 log.warning("[intel] capture list render failed: %s", _where(exc))
             return
         blues = self._intelflow_include_blues()
-        for ep in self._intelflow_store.episodes:
+        all_eps = list(self._intelflow_store.episodes) + list(
+            getattr(self, "_hub_extra_episodes", lambda: ())()
+        )
+        for ep in all_eps:
             # One bad episode (a timestamp localtime() rejects, a malformed
             # pilot) must not take the list -- or the Intel tab build, and with
             # it FCTool's start -- down with it: skip its row, log it once.
@@ -905,6 +908,8 @@ class IntelFlowMixin:
     def _intelflow_selected(self):
         ep_id = self._intelflow_selected_episode_id()
         ep = self._intelflow_store.get(ep_id) if ep_id else None
+        if ep is None and ep_id:
+            ep = getattr(self, "_hub_get_episode", lambda _i: None)(ep_id)
         if ep is None and self._intelflow_store.episodes:
             ep = self._intelflow_store.episodes[0]     # nothing picked: the newest
         return ep
@@ -961,8 +966,13 @@ class IntelFlowMixin:
         ep_id = self._intelflow_selected_episode_id()
         if not ep_id:
             return
-        self._intelflow_store.remove(ep_id)
-        self._intelflow_save()
+        if self._intelflow_store.get(ep_id) is not None:
+            self._intelflow_store.remove(ep_id)
+            self._intelflow_save()
+        else:
+            hub_del = getattr(self, "_hub_delete_episode", None)
+            if callable(hub_del):
+                hub_del(ep_id)
         self._intelflow_render()
 
     def _intelflow_on_menu(self, event):
@@ -998,6 +1008,11 @@ class IntelFlowMixin:
         from tkinter import simpledialog
         _, ep_id, idx, old = iid.split(":", 3)
         ep = self._intelflow_store.get(ep_id)
+        in_hub = False
+        if ep is None:
+            hub_get = getattr(self, "_hub_get_episode", None)
+            ep = hub_get(ep_id) if callable(hub_get) else None
+            in_hub = ep is not None
         if ep is None:
             return
         pilot = self._intelflow_row_pilot(ep, idx, old)
@@ -1021,7 +1036,12 @@ class IntelFlowMixin:
         if not confirm:
             pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = (
                 name, 0, "", True)
-            self._intelflow_save()
+            if in_hub:
+                hub_ren = getattr(self, "_hub_rename_episode", None)
+                if callable(hub_ren):
+                    hub_ren(ep_id, ep.note)
+            else:
+                self._intelflow_save()
             self._intelflow_render(select=ep_id)
         if auth is None:
             return
@@ -1059,6 +1079,11 @@ class IntelFlowMixin:
         # are not needed here)
         buckets, canonical, ids = res[:3]
         ep = self._intelflow_store.get(ep_id)
+        in_hub = False
+        if ep is None:
+            hub_get = getattr(self, "_hub_get_episode", None)
+            ep = hub_get(ep_id) if callable(hub_get) else None
+            in_hub = ep is not None
         if ep is None:
             return
         if pilot is None or not any(p is pilot for p in ep.pilots):
@@ -1074,7 +1099,12 @@ class IntelFlowMixin:
             pilot.standing = ("friendly" if bucket in ovs.FRIENDLY_BUCKETS
                               else "hostile")
             pilot.uncertain = False
-        self._intelflow_save()
+        if in_hub:
+            hub_ren = getattr(self, "_hub_rename_episode", None)
+            if callable(hub_ren):
+                hub_ren(ep_id, ep.note)
+        else:
+            self._intelflow_save()
         self._intelflow_render(select=ep_id)
 
     # -- 3. utilization: the Assign window ----------------------------------------

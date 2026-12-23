@@ -20,7 +20,9 @@ MAX_INGEST_BYTES = 32_768
 MAX_LIST_ITEMS = 100
 MAX_TEXT_LEN = 500
 MAX_NAME_LEN = 80
+MAX_EVE_JWT_LEN = 4096
 MAX_COMBAT_DMG = 500_000
+MAX_TOTAL_COMBAT_DMG = 2_000_000
 MAX_COMBAT_SHOTS = 500
 MAX_COMBAT_MISSES = 500
 MAX_INTEL_ROW_KEYS = 12
@@ -324,6 +326,54 @@ def serialize_episode(ep: Any, system: str = "") -> dict[str, Any]:
         "unnamed": unnamed,
         "note": _clip(get("note", ""), MAX_TEXT_LEN),
     }
+
+
+def generate_session_id() -> str:
+    """Generate a random per-run client session ID for packet deduplication."""
+    return secrets.token_hex(8)
+
+
+def clamp_combat_damage(
+    items: list[dict[str, Any]],
+    max_item_dmg: int = MAX_COMBAT_DMG,
+    max_total_dmg: int = MAX_TOTAL_COMBAT_DMG,
+) -> list[dict[str, Any]]:
+    """Return a copy of combat rows with damage clamped per-item and proportionally total."""
+    out: list[dict[str, Any]] = []
+    dmgs: list[int] = []
+    for raw in items or ():
+        row = dict(raw)
+        try:
+            d = int(row.get("dmg", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            d = 0
+        if d < 0:
+            d = 0
+        elif d > max_item_dmg:
+            d = max_item_dmg
+        row["dmg"] = d
+        out.append(row)
+        dmgs.append(d)
+
+    total = sum(dmgs)
+    if total <= max_total_dmg or total <= 0:
+        return out
+
+    scale = max_total_dmg / float(total)
+    raw_scaled = [d * scale for d in dmgs]
+    floors = [int(v) for v in raw_scaled]
+    remainder = max_total_dmg - sum(floors)
+    if remainder > 0:
+        order = sorted(
+            (idx for idx, d in enumerate(dmgs) if d > 0),
+            key=lambda idx: raw_scaled[idx] - floors[idx],
+            reverse=True,
+        )
+        for idx in order[:remainder]:
+            floors[idx] += 1
+    for row, clamped_d in zip(out, floors):
+        row["dmg"] = clamped_d
+    return out
 
 
 def encode_ingest_gzip(payload: dict[str, Any]) -> bytes:

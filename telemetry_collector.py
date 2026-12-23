@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
@@ -18,6 +19,7 @@ from ewar_parse import parse_peer_fields
 _MAX_UNCOMPRESSED_BYTES = hp.MAX_INGEST_BYTES - 1024
 _MAX_EWAR_AMOUNT = 10_000_000
 _MAX_EWAR_COUNT = 1_000
+MAX_COMBAT_AGE_S = 30.0
 
 
 def _utc_iso() -> str:
@@ -68,7 +70,9 @@ class TelemetryCollector:
         self.send_combat = bool(send_combat)
         self.send_ewar = bool(send_ewar)
         self.send_events = bool(send_events)
+        self.session_id: str = hp.generate_session_id()
         self._seq = 0
+        self._combat_first_ts: float | None = None
         self._combat_out: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._combat_in: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._ewar: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
@@ -110,10 +114,83 @@ class TelemetryCollector:
     def _clear_locked(self) -> None:
         self._combat_out.clear()
         self._combat_in.clear()
+        self._combat_first_ts = None
         self._ewar.clear()
         self._events.clear()
         self._scout_intel.clear()
         self._scout_episodes.clear()
+
+    def _note_combat_ts_locked(self, ts: float | None = None) -> None:
+        cand = time.time() if ts is None else float(ts)
+        if self._combat_first_ts is None or cand < self._combat_first_ts:
+            self._combat_first_ts = cand
+
+    def _drop_stale_combat_locked(self, now: float | None = None) -> bool:
+        if self._combat_first_ts is None:
+            return False
+        cur = time.time() if now is None else float(now)
+        if (cur - self._combat_first_ts) > MAX_COMBAT_AGE_S:
+            self._combat_out.clear()
+            self._combat_in.clear()
+            self._combat_first_ts = None
+            return True
+        return False
+
+    def _get_or_create_combat_out_locked(
+        self,
+        target: str,
+        ship: str,
+        corp: str,
+        weapon: str,
+        ammo: str,
+    ) -> dict[str, Any] | None:
+        """Return matching outgoing combat row, merging hit & miss rows (P13).
+
+        A miss (empty ``corp`` and ``ammo``) merges into an existing hit row
+        for the same ``(target, ship, weapon)``. Conversely, a hit arriving
+        after a miss-only row upgrades that row in place with ``corp``/``ammo``
+        and re-keys it under the hit key so both produce a single row.
+        """
+        t_cf = target.casefold()
+        s_cf = ship.casefold()
+        c_cf = corp.casefold()
+        w_cf = weapon.casefold()
+        a_cf = ammo.casefold()
+        exact_key = (t_cf, s_cf, c_cf, w_cf, a_cf)
+        row = self._combat_out.get(exact_key)
+        if row is not None:
+            return row
+
+        if not c_cf and not a_cf:
+            for k, existing in self._combat_out.items():
+                if k[0] == t_cf and k[1] == s_cf and k[3] == w_cf:
+                    return existing
+        else:
+            miss_key = (t_cf, s_cf, "", w_cf, "")
+            miss_row = self._combat_out.pop(miss_key, None)
+            if miss_row is not None:
+                if not miss_row["corp"]:
+                    miss_row["corp"] = corp
+                if not miss_row["ammo"]:
+                    miss_row["ammo"] = ammo
+                self._combat_out[exact_key] = miss_row
+                return miss_row
+
+        if len(self._combat_out) >= hp.MAX_LIST_ITEMS:
+            return None
+        row = {
+            "target": target,
+            "ship": ship,
+            "corp": corp,
+            "weapon": weapon,
+            "ammo": ammo,
+            "dmg": 0,
+            "shots": 0,
+            "misses": 0,
+            "q": {k: 0 for k in hp.QUALITY_KEYS},
+        }
+        self._combat_out[exact_key] = row
+        return row
 
     def _pilot_allowed_locked(self, ev: Any) -> bool:
         if not self._pilot_filter:
@@ -136,6 +213,7 @@ class TelemetryCollector:
                 if not self.send_combat:
                     self._combat_out.clear()
                     self._combat_in.clear()
+                    self._combat_first_ts = None
             if send_ewar is not None:
                 self.send_ewar = bool(send_ewar)
                 if not self.send_ewar:
@@ -164,24 +242,10 @@ class TelemetryCollector:
             amount = _clamp_int(getattr(ev, "amount", 0), hp.MAX_COMBAT_DMG)
             quality = str(getattr(ev, "quality", "") or "").strip().lower()
 
-            key = (target.casefold(), ship.casefold(), corp.casefold(),
-                   weapon.casefold(), ammo.casefold())
-            row = self._combat_out.get(key)
+            row = self._get_or_create_combat_out_locked(target, ship, corp, weapon, ammo)
             if row is None:
-                if len(self._combat_out) >= hp.MAX_LIST_ITEMS:
-                    return
-                row = {
-                    "target": target,
-                    "ship": ship,
-                    "corp": corp,
-                    "weapon": weapon,
-                    "ammo": ammo,
-                    "dmg": 0,
-                    "shots": 0,
-                    "misses": 0,
-                    "q": {k: 0 for k in hp.QUALITY_KEYS},
-                }
-                self._combat_out[key] = row
+                return
+            self._note_combat_ts_locked()
             row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + amount)
             row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
             if quality in row["q"]:
@@ -219,6 +283,7 @@ class TelemetryCollector:
                     "misses": 0,
                 }
                 self._combat_in[key] = row
+            self._note_combat_ts_locked()
             row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + amount)
             row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
 
@@ -237,23 +302,10 @@ class TelemetryCollector:
             if direction == "out":
                 if not peer:
                     return
-                key = (peer.casefold(), ship.casefold(), "", weapon.casefold(), "")
-                row = self._combat_out.get(key)
+                row = self._get_or_create_combat_out_locked(peer, ship, "", weapon, "")
                 if row is None:
-                    if len(self._combat_out) >= hp.MAX_LIST_ITEMS:
-                        return
-                    row = {
-                        "target": peer,
-                        "ship": ship,
-                        "corp": "",
-                        "weapon": weapon,
-                        "ammo": "",
-                        "dmg": 0,
-                        "shots": 0,
-                        "misses": 0,
-                        "q": {k: 0 for k in hp.QUALITY_KEYS},
-                    }
-                    self._combat_out[key] = row
+                    return
+                self._note_combat_ts_locked()
                 row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
                 row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + 1)
             elif direction == "in":
@@ -276,6 +328,7 @@ class TelemetryCollector:
                         "misses": 0,
                     }
                     self._combat_in[key] = row
+                self._note_combat_ts_locked()
                 row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
                 row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + 1)
 
@@ -435,7 +488,15 @@ class TelemetryCollector:
         with self._lock:
             if not self._active:
                 return
-            if self.send_combat:
+            now = time.time()
+            raw_combat_ts = payload.get("combat_captured_ts")
+            combat_ts: float | None = None
+            if isinstance(raw_combat_ts, (int, float)) and not isinstance(raw_combat_ts, bool):
+                combat_ts = float(raw_combat_ts)
+            combat_stale = combat_ts is not None and (now - combat_ts) > MAX_COMBAT_AGE_S
+
+            if self.send_combat and not combat_stale:
+                requeued_combat = False
                 for item in payload.get("combat_out") or ():
                     if not isinstance(item, dict):
                         continue
@@ -446,24 +507,10 @@ class TelemetryCollector:
                     corp = _clip(item.get("corp", ""), 32)
                     weapon = _clip(item.get("weapon", ""), hp.MAX_NAME_LEN)
                     ammo = _clip(item.get("ammo", ""), hp.MAX_NAME_LEN)
-                    key = (target.casefold(), ship.casefold(), corp.casefold(),
-                           weapon.casefold(), ammo.casefold())
-                    row = self._combat_out.get(key)
+                    row = self._get_or_create_combat_out_locked(target, ship, corp, weapon, ammo)
                     if row is None:
-                        if len(self._combat_out) >= hp.MAX_LIST_ITEMS:
-                            continue
-                        row = {
-                            "target": target,
-                            "ship": ship,
-                            "corp": corp,
-                            "weapon": weapon,
-                            "ammo": ammo,
-                            "dmg": 0,
-                            "shots": 0,
-                            "misses": 0,
-                            "q": {k: 0 for k in hp.QUALITY_KEYS},
-                        }
-                        self._combat_out[key] = row
+                        continue
+                    requeued_combat = True
                     row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + _clamp_int(item.get("dmg", 0), hp.MAX_COMBAT_DMG))
                     row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + _clamp_int(item.get("shots", 0), hp.MAX_COMBAT_SHOTS))
                     row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + _clamp_int(item.get("misses", 0), hp.MAX_COMBAT_MISSES))
@@ -499,9 +546,12 @@ class TelemetryCollector:
                             "misses": 0,
                         }
                         self._combat_in[key] = row
+                    requeued_combat = True
                     row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + _clamp_int(item.get("dmg", 0), hp.MAX_COMBAT_DMG))
                     row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + _clamp_int(item.get("shots", 0), hp.MAX_COMBAT_SHOTS))
                     row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + _clamp_int(item.get("misses", 0), hp.MAX_COMBAT_MISSES))
+                if requeued_combat:
+                    self._note_combat_ts_locked(combat_ts)
 
             if self.send_ewar:
                 for item in payload.get("ewar") or ():
@@ -588,6 +638,7 @@ class TelemetryCollector:
         if not clean_pilot:
             return None
         with self._lock:
+            self._drop_stale_combat_locked()
             has_data = bool(
                 self._combat_out
                 or self._combat_in
@@ -599,10 +650,12 @@ class TelemetryCollector:
             if not has_data and not force_heartbeat:
                 return None
 
+            captured_combat_ts = self._combat_first_ts
             self._seq += 1
             base: dict[str, Any] = {
                 "v": hp.PROTO_VERSION,
                 "code": hp.normalize_member_code(code),
+                "session_id": self.session_id,
                 "seq": self._seq,
                 "sent_utc": _utc_iso(),
                 "pilot": clean_pilot,
@@ -671,6 +724,13 @@ class TelemetryCollector:
                     break
                 del self._combat_in[key]
                 added_any = True
+
+            if base["combat_out"] or base["combat_in"]:
+                base["combat_captured_ts"] = (
+                    captured_combat_ts if captured_combat_ts is not None else time.time()
+                )
+            if not self._combat_out and not self._combat_in:
+                self._combat_first_ts = None
 
             # Drain ewar
             for key in list(self._ewar.keys()):

@@ -95,6 +95,9 @@ _SCOPE_JOIN = ".scope."                 # never equal to ".Owner": a scoped mute
 TITLE = "FCTool"
 ALREADY_RUNNING_TEXT = ("FCTool is already running. If you can't see it, end FCTool.exe in "
                         "Task Manager.")
+PILOT_TITLE = "FCToolPilot"
+PILOT_ALREADY_RUNNING_TEXT = ("FCToolPilot is already running. If you can't see it, end "
+                              "FCToolPilot.exe in Task Manager.")
 
 TK_ROOT_CLASS = "TkTopLevel"
 
@@ -513,7 +516,10 @@ def _focus(api, hwnd) -> bool:
 def _tell(api) -> None:
     close_log_files()                   # the box may stay up for hours
     try:
-        api.message_box(ALREADY_RUNNING_TEXT, TITLE)
+        if _scope_suffix() == "pilot":
+            api.message_box(PILOT_ALREADY_RUNNING_TEXT, PILOT_TITLE)
+        else:
+            api.message_box(ALREADY_RUNNING_TEXT, TITLE)
     except Exception as exc:
         log.debug("[single-instance] message box failed (%s: %s)", type(exc).__name__, exc)
 

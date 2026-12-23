@@ -26,6 +26,7 @@ _sleep = time.sleep
 #: Files that make a folder OURS. A folder holding either of these is a data
 #: folder we (or a previous run) already wrote, whatever a probe says today.
 _CONFIG_NAME = "config.json"
+_PILOT_CONFIG_NAME = "pilot_config.json"
 _TOKENS_PREFIX = "esi_tokens_"
 _TOKENS_SUFFIX = ".json"
 #: The pre-multi-character token file (``esi_auth.TOKEN_FILE``). Still the only
@@ -41,10 +42,14 @@ _PROBE_PREFIX = ".fctool_write_test"
 
 def _has_user_data(path: str) -> bool:
     """True if ``path`` already holds this app's user data — ``config.json``,
-    the legacy ``esi_tokens.json`` or any ``esi_tokens_*.json``. Never raises:
-    an unreadable or missing directory is simply 'no data here'."""
+    the legacy ``esi_tokens.json`` or any ``esi_tokens_*.json`` (and
+    ``pilot_config.json`` when ``FCTOOL_INSTANCE_SCOPE == "pilot"``). Never
+    raises: an unreadable or missing directory is simply 'no data here'."""
     try:
         if os.path.isfile(os.path.join(path, _CONFIG_NAME)):
+            return True
+        if (os.environ.get("FCTOOL_INSTANCE_SCOPE") == "pilot"
+                and os.path.isfile(os.path.join(path, _PILOT_CONFIG_NAME))):
             return True
         with os.scandir(path) as entries:
             for entry in entries:

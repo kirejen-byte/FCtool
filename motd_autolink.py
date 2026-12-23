@@ -64,16 +64,29 @@ class MotdAutoLinker:
         after = self.effective_code
         return self._transition(before, after), after
 
-    def unlink_current(self) -> tuple[str, str]:
-        """Unlink both manual and current auto-detected code.
+    def drop_manual_code(self, bad_code: str = "") -> tuple[str, str]:
+        """Clear a rejected manual code without suppressing auto-linked MOTD code."""
+        before = self.effective_code
+        bad = hp.normalize_member_code(bad_code)
+        if self.manual_code and (not bad or self.manual_code == bad):
+            self.manual_code = ""
+        after = self.effective_code
+        return self._transition(before, after), after
 
-        Suppresses the current auto-detected code so subsequent re-reads of
-        the same MOTD do not immediately re-link until a different code
-        appears, 'Fleet is over' is seen, or the user manually links.
+    def unlink_current(self) -> tuple[str, str]:
+        """Unlink the currently linked code.
+
+        Suppresses ONLY the effective code when linked from MOTD so re-reads
+        of that same MOTD do not immediately re-link. When unlinking a manual
+        code, any different MOTD code is never suppressed so it can auto-link
+        cleanly on the next read.
         """
         before = self.effective_code
-        if self.auto_code:
-            self._suppressed_auto_code = self.auto_code
+        src = self.source
+        if src == "motd" and before:
+            self._suppressed_auto_code = before
+        elif src == "manual":
+            self._suppressed_auto_code = ""
         self.manual_code = ""
         self.auto_code = ""
         after = self.effective_code

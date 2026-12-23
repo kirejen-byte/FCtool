@@ -2,18 +2,23 @@
 
 Posts gzipped pre-aggregated ``IngestPayload`` dicts to ``POST /v1/ingest``
 on FCToolHub. Silent while idle (periodic heartbeat only), honors
-``X-FCT-Interval-Ms`` adaptive cadence, stores/sends ``X-FCT-Beacon-Token``
-per ``(hub_url, room_code, pilot_name)``, enforces HTTPS (loopback HTTP only),
+``X-FCT-Interval-Ms`` adaptive cadence, persists ``X-FCT-Beacon-Token``
+per ``(hub_url, room_code, pilot_name)`` across unlink/toggle/MOTD/restart,
+sends optional ``X-FCT-EVE-JWT``, enforces HTTPS (loopback HTTP only),
 refuses redirects, applies random 0-5 s connect jitter on MOTD auto-link,
-requeues transient failures, hard-stops on 401/410, and records a bounded
+resends the identical failed packet with its original ``(session_id, seq)``,
+holds data on conflict 403, hard-stops on 401/410, and records a bounded
 Outbound Data Inspector ring buffer so pilots can verify every packet sent.
 
 Zero Tk; communicates status via optional ``on_status(dict)`` callback.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import random
+import secrets
 import threading
 import time
 from collections import deque
@@ -22,16 +27,77 @@ from typing import Any, Callable
 
 import requests
 
+import app_io
 import hub_protocol as hp
-from telemetry_collector import TelemetryCollector
+from telemetry_collector import MAX_COMBAT_AGE_S, TelemetryCollector
 
 log = logging.getLogger(__name__)
 
 _BACKOFF_STEPS_S = (2.0, 4.0, 8.0, 15.0, 30.0)
+_CONFLICT_BACKOFF_S = 5.0
+_CONFLICT_MSG = "Another client is already sending for this pilot. Your FC can switch it."
 
 
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+
+
+def _is_valid_beacon_token(raw: Any) -> bool:
+    return (
+        isinstance(raw, str)
+        and 1 <= len(raw) <= 64
+        and all(33 <= ord(ch) <= 126 for ch in raw)
+    )
+
+
+def _is_valid_eve_jwt(raw: Any) -> bool:
+    return (
+        isinstance(raw, str)
+        and 1 <= len(raw) <= hp.MAX_EVE_JWT_LEN
+        and raw.isascii()
+        and all(33 <= ord(ch) <= 126 for ch in raw)
+    )
+
+
+def _extract_error_detail(resp: Any) -> str:
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            detail = body.get("detail")
+            if isinstance(detail, str):
+                return hp.sanitize_text(detail, 180, allow_newline=False)
+    except Exception:
+        pass
+    return ""
+
+
+def _token_key(hub_url: str, room_code: str, pilot_name: str) -> str:
+    return f"{hub_url}|{room_code}|{(pilot_name or '').strip().casefold()}"
+
+
+def _nonce_key(hub_url: str, room_code: str, pilot_name: str) -> tuple[str, str, str]:
+    return (hub_url, room_code, (pilot_name or "").strip().casefold())
+
+
+def _prune_stale_retry_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Drop stale combat (> 30 s) from a held retry packet while keeping intel/events."""
+    raw_ts = payload.get("combat_captured_ts")
+    if not (isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)):
+        return payload
+    if (time.time() - float(raw_ts)) <= MAX_COMBAT_AGE_S:
+        return payload
+    trimmed = dict(payload)
+    trimmed["combat_out"] = []
+    trimmed["combat_in"] = []
+    trimmed.pop("combat_captured_ts", None)
+    has_other = bool(
+        trimmed.get("ewar")
+        or trimmed.get("events")
+        or trimmed.get("scout_intel")
+        or trimmed.get("scout_episode")
+        or trimmed.get("heartbeat")
+    )
+    return trimmed if has_other else None
 
 
 class BeaconClient:
@@ -44,6 +110,9 @@ class BeaconClient:
         *,
         on_status: Callable[[dict[str, Any]], None] | None = None,
         on_room_closed: Callable[[str], None] | None = None,
+        on_invalid_code: Callable[[str], None] | None = None,
+        token_store_path: str | None = None,
+        eve_jwt_provider: Callable[[], str] | None = None,
         heartbeat_interval_s: float = 15.0,
         jitter_range: tuple[float, float] = (0.0, 5.0),
         inspector_size: int = 30,
@@ -53,6 +122,9 @@ class BeaconClient:
         self.client_ver = str(client_ver or "pilot-0.1.0")
         self._on_status = on_status
         self._on_room_closed = on_room_closed
+        self._on_invalid_code = on_invalid_code
+        self._token_store_path = str(token_store_path) if token_store_path else None
+        self._eve_jwt_provider = eve_jwt_provider
         self.heartbeat_interval_s = max(5.0, float(heartbeat_interval_s))
         self._jitter_range = (max(0.0, float(jitter_range[0])),
                               max(0.0, float(jitter_range[1])))
@@ -71,7 +143,11 @@ class BeaconClient:
         self._next_send_at: float = 0.0
         self._last_send_at: float = 0.0
         self._backoff_idx: int = 0
-        self._beacon_tokens: dict[tuple[str, str, str], str] = {}
+        self._beacon_tokens: dict[str, str] = self._load_token_store()
+        self._claim_nonces: dict[tuple[str, str, str], str] = {}
+        self._retry_payload: dict[str, Any] | None = None
+        self._conflict: bool = False
+        self._in_fleet: bool | None = None
 
         self.adaptive_interval_ms: int = 1500
         self.packets_sent: int = 0
@@ -81,6 +157,34 @@ class BeaconClient:
         self._inspector: deque[dict[str, Any]] = deque(maxlen=max(1, int(inspector_size)))
 
     # -- internal helpers ---------------------------------------------------
+
+    def _load_token_store(self) -> dict[str, str]:
+        if not self._token_store_path or not os.path.exists(self._token_store_path):
+            return {}
+        try:
+            with open(self._token_store_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if not isinstance(raw, dict):
+                return {}
+            out: dict[str, str] = {}
+            for k, v in raw.items():
+                if isinstance(k, str) and k and _is_valid_beacon_token(v):
+                    out[k] = v
+            return out
+        except (OSError, ValueError):
+            log.warning("[beacon] failed to load saved client state; starting fresh")
+            return {}
+
+    def _save_token_store_locked(self) -> None:
+        if not self._token_store_path:
+            return
+        try:
+            parent = os.path.dirname(self._token_store_path)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            app_io.atomic_write_json(self._token_store_path, self._beacon_tokens, indent=2)
+        except Exception:
+            log.warning("[beacon] failed to persist client state", exc_info=True)
 
     def _is_ready_locked(self) -> bool:
         return bool(
@@ -96,9 +200,31 @@ class BeaconClient:
             self.collector.clear()
         self.collector.set_active(ready)
 
-    def _clear_token_locked(self, hub_url: str, room_code: str, pilot_name: str) -> None:
-        if hub_url or room_code or pilot_name:
-            self._beacon_tokens.pop((hub_url, room_code, pilot_name), None)
+    def _clear_token_entry_locked(self, hub_url: str, room_code: str, pilot_name: str) -> None:
+        key = _token_key(hub_url, room_code, pilot_name)
+        if key in self._beacon_tokens:
+            self._beacon_tokens.pop(key, None)
+            self._save_token_store_locked()
+
+    def clear_room_token(self, code: str) -> None:
+        """Explicitly forget saved client state for a closed room code."""
+        clean = hp.normalize_member_code(code)
+        if not clean:
+            return
+        needle = f"|{clean}|"
+        with self._lock:
+            for nk in [k for k in self._claim_nonces if k[1] == clean]:
+                self._claim_nonces.pop(nk, None)
+            removed = [k for k in self._beacon_tokens if needle in k]
+            if removed:
+                for k in removed:
+                    self._beacon_tokens.pop(k, None)
+                self._save_token_store_locked()
+
+    def set_eve_jwt_provider(self, fn: Callable[[], str] | None) -> None:
+        """Register an optional callback returning an EVE SSO access JWT."""
+        with self._lock:
+            self._eve_jwt_provider = fn
 
     # -- configuration ------------------------------------------------------
 
@@ -119,7 +245,6 @@ class BeaconClient:
         with self._lock:
             old_url = self._hub_url
             old_pilot = self._pilot_name
-            old_code = self._room_code
             old_enabled = self._enabled
 
             changed_identity = (
@@ -128,8 +253,10 @@ class BeaconClient:
             )
             if changed_identity or (old_enabled and not bool(enabled)):
                 clear_collector = True
-                self._clear_token_locked(old_url, old_code, old_pilot)
-                self._beacon_tokens.clear()
+                self._retry_payload = None
+                self._conflict = False
+                if changed_identity:
+                    self._in_fleet = None
 
             changed = (
                 clean_url != old_url
@@ -144,6 +271,8 @@ class BeaconClient:
                 self._terminal_state = "insecure_url"
                 self.last_error = url_err
                 clear_collector = True
+                self._retry_payload = None
+                self._conflict = False
                 log.warning("[beacon] rejected hub url: %s", url_err)
             elif changed:
                 self._backoff_idx = 0
@@ -167,9 +296,17 @@ class BeaconClient:
             with self._lock:
                 self._room_code = ""
                 self._terminal_state = "invalid_code"
-                self.last_error = "invalid room code format"
-                self._beacon_tokens.clear()
+                self.last_error = "This fleet code format is not valid. Waiting for a valid Fleet MOTD."
+                self._retry_payload = None
+                self._conflict = False
+                self._in_fleet = None
             self._sync_collector_active(False, clear_now=True)
+            cb_invalid = self._on_invalid_code
+            if cb_invalid is not None:
+                try:
+                    cb_invalid(clean)
+                except Exception:
+                    log.warning("[beacon] on_invalid_code callback raised", exc_info=True)
             self._wake.set()
             self._emit_status()
             return
@@ -183,8 +320,9 @@ class BeaconClient:
             old_code = self._room_code
             if old_code and old_code != clean:
                 clear_collector = True
-                self._clear_token_locked(self._hub_url, old_code, self._pilot_name)
-                self._beacon_tokens.clear()
+                self._retry_payload = None
+                self._conflict = False
+                self._in_fleet = None
             self._room_code = clean
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
@@ -200,9 +338,14 @@ class BeaconClient:
 
     def unlink(self) -> None:
         with self._lock:
-            self._clear_token_locked(self._hub_url, self._room_code, self._pilot_name)
-            self._beacon_tokens.clear()
+            self._claim_nonces.pop(
+                _nonce_key(self._hub_url, self._room_code, self._pilot_name),
+                None,
+            )
             self._room_code = ""
+            self._retry_payload = None
+            self._conflict = False
+            self._in_fleet = None
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
             self._backoff_idx = 0
@@ -234,6 +377,8 @@ class BeaconClient:
                 state = "no_pilot"
             elif not self._room_code:
                 state = "waiting"
+            elif self._conflict:
+                state = "conflict"
             else:
                 state = "linked"
             return {
@@ -241,6 +386,8 @@ class BeaconClient:
                 "hub_url": self._hub_url,
                 "room_code": self._room_code,
                 "pilot_name": self._pilot_name,
+                "in_fleet": self._in_fleet,
+                "conflict": self._conflict,
                 "adaptive_interval_ms": self.adaptive_interval_ms,
                 "packets_sent": self.packets_sent,
                 "packets_failed": self.packets_failed,
@@ -306,8 +453,17 @@ class BeaconClient:
             pilot = self._pilot_name
             terminal = self._terminal_state
             interval_ms = self.adaptive_interval_ms
-            token_key = (hub_url, room_code, pilot)
+            token_key = _token_key(hub_url, room_code, pilot)
+            nonce_key = _nonce_key(hub_url, room_code, pilot)
             beacon_token = self._beacon_tokens.get(token_key, "")
+            claim_nonce = ""
+            if not beacon_token and hub_url and room_code and pilot:
+                claim_nonce = self._claim_nonces.get(nonce_key, "")
+                if not claim_nonce:
+                    claim_nonce = secrets.token_urlsafe(16)
+                    self._claim_nonces[nonce_key] = claim_nonce
+            jwt_provider = self._eve_jwt_provider
+            held_payload = self._retry_payload
         if not (enabled and hub_url and room_code and pilot) or terminal:
             return None
 
@@ -316,19 +472,32 @@ class BeaconClient:
             with self._lock:
                 self._room_code = ""
                 self._terminal_state = "invalid_code"
-                self.last_error = "invalid room code format"
-                self._beacon_tokens.clear()
+                self.last_error = "This fleet code format is not valid. Waiting for a valid Fleet MOTD."
+                self._retry_payload = None
+                self._conflict = False
+                self._in_fleet = None
             self._sync_collector_active(False, clear_now=True)
             self._emit_status()
             return 401
 
-        payload = self.collector.pop_payload(
-            code=room_code,
-            pilot=pilot,
-            client_ver=self.client_ver,
-            window_ms=interval_ms,
-            force_heartbeat=force_heartbeat,
-        )
+        payload: dict[str, Any] | None = None
+        if held_payload is not None:
+            pruned = _prune_stale_retry_payload(held_payload)
+            if pruned is not None and pruned.get("code") == room_code:
+                payload = pruned
+            else:
+                with self._lock:
+                    if self._retry_payload is held_payload:
+                        self._retry_payload = None
+
+        if payload is None:
+            payload = self.collector.pop_payload(
+                code=room_code,
+                pilot=pilot,
+                client_ver=self.client_ver,
+                window_ms=interval_ms,
+                force_heartbeat=force_heartbeat,
+            )
         if payload is None:
             return None
 
@@ -337,8 +506,9 @@ class BeaconClient:
             log.warning("[beacon] gzipped payload exceeded %d bytes (%d); dropping",
                         hp.MAX_INGEST_BYTES, len(body))
             with self._lock:
+                self._retry_payload = None
                 self.packets_failed += 1
-                self.last_error = "payload too large"
+                self.last_error = "Update packet was too large and was skipped."
                 self.last_http_status = 413
             self._emit_status()
             return 413
@@ -351,12 +521,26 @@ class BeaconClient:
         }
         if beacon_token:
             headers["X-FCT-Beacon-Token"] = beacon_token
+        elif claim_nonce:
+            headers["X-FCT-Claim-Nonce"] = claim_nonce
+        if jwt_provider is not None:
+            try:
+                jwt_val = jwt_provider()
+                if isinstance(jwt_val, str):
+                    jwt_clean = jwt_val.strip()
+                    if _is_valid_eve_jwt(jwt_clean):
+                        headers["X-FCT-EVE-JWT"] = jwt_clean
+            except Exception:
+                log.warning("[beacon] optional EVE login check failed", exc_info=True)
 
         status: int | None = None
         err = ""
         retry_after_s = 0.0
         new_token = ""
+        parsed_interval_ms: int | None = None
         transient = False
+        is_conflict = False
+        in_fleet: bool | None = None
         try:
             resp = self._session.post(
                 url,
@@ -370,21 +554,38 @@ class BeaconClient:
                 raw_interval = resp.headers.get("X-FCT-Interval-Ms")
                 if raw_interval:
                     try:
-                        parsed = int(raw_interval)
-                        with self._lock:
-                            self.adaptive_interval_ms = max(1000, min(10_000, parsed))
+                        parsed_interval_ms = max(1000, min(10_000, int(raw_interval)))
                     except ValueError:
                         pass
+                raw_in_fleet = resp.headers.get("X-FCT-In-Fleet")
+                if isinstance(raw_in_fleet, str) and raw_in_fleet.strip() == "0":
+                    in_fleet = False
+                else:
+                    in_fleet = True
                 raw_tok = resp.headers.get("X-FCT-Beacon-Token")
                 if raw_tok and isinstance(raw_tok, str):
                     cand = raw_tok.strip()
-                    if 1 <= len(cand) <= 64 and all(33 <= ord(ch) <= 126 for ch in cand):
+                    if _is_valid_beacon_token(cand):
                         new_token = cand
                     else:
-                        log.warning("[beacon] ignored malformed X-FCT-Beacon-Token header")
+                        log.warning("[beacon] ignored malformed client header from hub")
             elif 300 <= status < 400:
-                err = f"redirect refused (HTTP {status})"
+                err = "Hub sent an unexpected redirect. Check the Hub URL in Settings."
                 log.warning("[beacon] hub returned redirect HTTP %d; refusing to follow", status)
+            elif status == 403:
+                raw_conflict = str(resp.headers.get("X-FCT-Conflict", "") or "").strip().casefold()
+                detail = _extract_error_detail(resp)
+                detail_low = detail.casefold()
+                if raw_conflict in ("1", "true", "yes") or "conflict" in detail_low or "already sending" in detail_low or "already active" in detail_low:
+                    is_conflict = True
+                    err = _CONFLICT_MSG
+                    log.warning("[beacon] HTTP 403 pilot conflict; holding packet for retry")
+                elif detail and "token" not in detail_low:
+                    err = f"Hub refused the update: {detail}"
+                    log.warning("[beacon] HTTP 403 refused: %s", detail)
+                else:
+                    err = "Hub refused the update for this pilot. Check Settings or ask your FC."
+                    log.warning("[beacon] HTTP 403 refused")
             elif status == 429:
                 transient = True
                 ra = resp.headers.get("Retry-After")
@@ -395,62 +596,111 @@ class BeaconClient:
                         retry_after_s = 5.0
                 else:
                     retry_after_s = 5.0
-                err = "rate limited"
+                retry_after_s += random.uniform(0.0, min(5.0, retry_after_s))
+                err = "Hub is busy right now. Retrying shortly."
                 log.warning("[beacon] HTTP 429 rate limited; retry after %.1fs", retry_after_s)
             elif status == 410:
-                err = "room closed"
+                err = "This fleet room has closed. Waiting for a new Fleet MOTD."
                 log.warning("[beacon] HTTP 410 room closed")
             elif status == 401:
-                err = "invalid code"
+                err = "This fleet code was not accepted. Waiting for a valid Fleet MOTD."
                 log.warning("[beacon] HTTP 401 invalid code")
             elif status >= 500:
                 transient = True
-                err = f"HTTP {status}"
+                err = "Hub had a temporary problem. Retrying shortly."
                 log.warning("[beacon] HTTP %d server error; will retry", status)
             else:
-                err = f"HTTP {status}"
+                detail = _extract_error_detail(resp)
+                if detail and "token" not in detail.casefold():
+                    err = f"Hub could not accept this update: {detail}"
+                else:
+                    err = "Hub could not accept this update. Check Settings or try again."
                 log.warning("[beacon] HTTP %d ingest error", status)
         except requests.RequestException as exc:
             transient = True
-            err = type(exc).__name__
-            log.warning("[beacon] request failed: %s", err)
+            err = "Cannot reach the Hub right now. Retrying shortly."
+            log.warning("[beacon] request failed: %s", type(exc).__name__)
 
         now = time.monotonic()
         closed_code = ""
+        invalid_code = ""
         with self._lock:
-            self.last_http_status = status
-            self.last_error = err
             self._inspector.append({
                 "utc": _utc_stamp(),
                 "status": status if status is not None else 0,
                 "bytes_gz": len(body),
                 "payload": payload,
             })
+            same_target = (
+                self._hub_url == hub_url
+                and self._room_code == room_code
+                and self._pilot_name == pilot
+            )
+            if not same_target:
+                # Target changed while POST was in flight; never clobber the new room.
+                if status == 204 and new_token:
+                    self._beacon_tokens[token_key] = new_token
+                    self._save_token_store_locked()
+                    self._claim_nonces.pop(nonce_key, None)
+                elif status in (401, 410):
+                    self._claim_nonces.pop(nonce_key, None)
+                    if status == 410:
+                        self._clear_token_entry_locked(hub_url, room_code, pilot)
+                return status
+
+            self.last_http_status = status
+            self.last_error = err
             if status == 204:
                 self.packets_sent += 1
+                if parsed_interval_ms is not None:
+                    self.adaptive_interval_ms = parsed_interval_ms
                 self._backoff_idx = 0
                 self._last_send_at = now
                 self._next_send_at = now + (self.adaptive_interval_ms / 1000.0)
-                if new_token and self._hub_url == hub_url and self._room_code == room_code and self._pilot_name == pilot:
+                self._retry_payload = None
+                self._conflict = False
+                self._in_fleet = in_fleet
+                if new_token:
                     self._beacon_tokens[token_key] = new_token
+                    self._save_token_store_locked()
+                    self._claim_nonces.pop(nonce_key, None)
             elif status == 410:
                 self.packets_failed += 1
                 self._terminal_state = "closed"
                 closed_code = self._room_code
                 self._room_code = ""
-                self._clear_token_locked(hub_url, room_code, pilot)
-                self._beacon_tokens.clear()
+                self._retry_payload = None
+                self._conflict = False
+                self._in_fleet = None
+                self._claim_nonces.pop(nonce_key, None)
+                self._clear_token_entry_locked(hub_url, room_code, pilot)
             elif status == 401:
                 self.packets_failed += 1
                 self._terminal_state = "invalid_code"
+                invalid_code = self._room_code
                 self._room_code = ""
-                self._clear_token_locked(hub_url, room_code, pilot)
-                self._beacon_tokens.clear()
+                self._retry_payload = None
+                self._conflict = False
+                self._in_fleet = None
+                self._claim_nonces.pop(nonce_key, None)
+            elif is_conflict:
+                self.packets_failed += 1
+                self._conflict = True
+                self._retry_payload = payload
+                self._next_send_at = now + _CONFLICT_BACKOFF_S
             elif status == 429:
                 self.packets_failed += 1
+                self._retry_payload = payload
                 self._next_send_at = now + retry_after_s
+            elif transient:
+                self.packets_failed += 1
+                self._retry_payload = payload
+                delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
+                self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
+                self._next_send_at = now + delay
             else:
                 self.packets_failed += 1
+                self._retry_payload = None
                 delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
                 self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
                 self._next_send_at = now + delay
@@ -465,9 +715,12 @@ class BeaconClient:
                     log.warning("[beacon] on_room_closed callback raised", exc_info=True)
         elif status == 401:
             self._sync_collector_active(False, clear_now=True)
-        elif transient:
-            # Preserve all telemetry across transient failures (429 / 5xx / network).
-            self.collector.requeue_payload(payload)
+            cb_invalid = self._on_invalid_code
+            if cb_invalid is not None:
+                try:
+                    cb_invalid(invalid_code or room_code)
+                except Exception:
+                    log.warning("[beacon] on_invalid_code callback raised", exc_info=True)
 
         self._emit_status()
         return status
@@ -479,6 +732,7 @@ class BeaconClient:
             next_at = self._next_send_at
             last_at = self._last_send_at
             interval_s = self.adaptive_interval_ms / 1000.0
+            has_retry = self._retry_payload is not None
 
         if not ready:
             return 1.0
@@ -486,7 +740,7 @@ class BeaconClient:
         if now < next_at:
             return min(next_at - now, 1.0)
 
-        has_activity = self.collector.has_activity()
+        has_activity = has_retry or self.collector.has_activity()
         due_heartbeat = (last_at <= 0.0) or ((now - last_at) >= self.heartbeat_interval_s)
         if not has_activity and not due_heartbeat:
             return min(0.5, max(0.1, self.heartbeat_interval_s - (now - last_at)))

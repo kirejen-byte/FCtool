@@ -27,7 +27,7 @@ from app_path import app_dir
 _configured = False
 
 
-def get_logger(name: str = "fctool") -> logging.Logger:
+def get_logger(name: str = "fctool", filename: str = "fctool.log") -> logging.Logger:
     """Return a logger, configuring the root logger once on first call.
 
     The first invocation sets the root level to ``INFO`` and attaches a
@@ -37,6 +37,8 @@ def get_logger(name: str = "fctool") -> logging.Logger:
 
     Args:
         name: Logger name (typically ``__name__``). Defaults to "fctool".
+        filename: Log basename written inside ``app_dir()``. Defaults to
+            "fctool.log".
 
     Returns:
         The :class:`logging.Logger` for ``name``.
@@ -49,9 +51,10 @@ def get_logger(name: str = "fctool") -> logging.Logger:
             "%(asctime)s %(levelname)s %(name)s: %(message)s"
         )
 
+        log_name = os.path.basename(str(filename or "fctool.log")) or "fctool.log"
         try:
             file_handler = logging.handlers.RotatingFileHandler(
-                os.path.join(app_dir(), "fctool.log"),
+                os.path.join(app_dir(), log_name),
                 maxBytes=1_000_000,
                 backupCount=3,
                 encoding="utf-8",

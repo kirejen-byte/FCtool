@@ -31,6 +31,23 @@ _FONT_BOLD = ("Consolas", 9, "bold")
 _FONT_TITLE = ("Consolas", 11, "bold")
 
 
+_CLEAR_STATES = frozenset({
+    "disconnected", "reconnecting", "auth_error", "not_found", "error", "closed", "idle",
+})
+
+
+def _state_banner(state: str) -> str:
+    return {
+        "auth_error": "Your hub key was refused. Check Settings.",
+        "not_found": "Room not found on the hub. Reconnecting...",
+        "reconnecting": "Reconnecting to Hub...",
+        "disconnected": "Disconnected from Hub. Waiting for Hub data...",
+        "error": "Hub connection error. Check Settings or network.",
+        "closed": "Room closed.",
+        "idle": "Waiting for Hub data...",
+    }.get(state, "Waiting for Hub data...")
+
+
 @dataclass
 class HubPanelCallbacks:
     get_cfg: Callable[[], dict[str, Any]]
@@ -42,6 +59,9 @@ class HubPanelCallbacks:
     copy_text: Callable[[str], None]
     on_close: Callable[[], None]
     get_toast_rule_count: Callable[[], int]
+    release_conflicts: Callable[[list[str]], None] | None = None
+    rotate_secret: Callable[[], None] | None = None
+    leave_room: Callable[[], None] | None = None
 
 
 class HubTelemetryPanel:
@@ -53,6 +73,7 @@ class HubTelemetryPanel:
         self._show_cofc_secret = False
         self._room_meta: dict[str, Any] = {}
         self._latest_snap: dict[str, Any] | None = None
+        self._conflict_pilots: list[str] = []
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -66,8 +87,10 @@ class HubTelemetryPanel:
         cfg = callbacks.get_cfg()
         self._build_header(cfg)
         self._build_status_strip()
+        self._build_conflict_bar()
         self._build_tabs()
         self._apply_cfg_vars(cfg)
+        self._apply_room_action_buttons(self._room_meta)
         ui_helpers.center_over(self.win, parent)
 
     def exists(self) -> bool:
@@ -182,16 +205,24 @@ class HubTelemetryPanel:
 
         row4 = tk.Frame(box, bg=BG_PANEL)
         row4.pack(fill=tk.X, padx=8, pady=(3, 6))
-        for txt, cmd in (
-            ("Save", self._save_settings),
-            ("Start / Join Room", self._on_start_join),
-            ("Close Room", lambda: self._cb.close_room()),
-            ("Copy Member Code", self._on_copy_member),
-            ("Copy FC Secret", self._on_copy_fc_code),
-        ):
-            ttk.Button(row4, text=txt, style="Dark.TButton", command=cmd).pack(
-                side=tk.LEFT, padx=(0, 6)
-            )
+        ttk.Button(row4, text="Save", style="Dark.TButton",
+                   command=self._save_settings).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row4, text="Start / Join Room", style="Dark.TButton",
+                   command=self._on_start_join).pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_close_leave = ttk.Button(
+            row4, text="Leave", style="Dark.TButton",
+            command=self._on_close_or_leave,
+        )
+        self._btn_close_leave.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row4, text="Copy Member Code", style="Dark.TButton",
+                   command=self._on_copy_member).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row4, text="Copy FC Secret", style="Dark.TButton",
+                   command=self._on_copy_fc_code).pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_rotate_secret = ttk.Button(
+            row4, text="New co-FC code", style="Dark.TButton",
+            command=self._on_rotate_secret,
+        )
+        self._btn_rotate_secret.pack(side=tk.LEFT, padx=(0, 6))
         self._msg_lbl = tk.Label(row4, text="", font=_FONT, fg=FG_DIM, bg=BG_PANEL, anchor="w")
         self._msg_lbl.pack(side=tk.LEFT, padx=(8, 0), fill=tk.X, expand=True)
 
@@ -211,8 +242,24 @@ class HubTelemetryPanel:
         self._lbl_state = tk.Label(strip, text="Idle", font=_FONT_BOLD, fg=FG_DIM, bg=BG_DARK)
         self._lbl_state.pack(side=tk.RIGHT)
 
+    def _build_conflict_bar(self) -> None:
+        bar = tk.Frame(
+            self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=FG_ORANGE, highlightthickness=1,
+        )
+        self._conflict_bar = bar
+        self._conflict_lbl = tk.Label(
+            bar, text="", font=_FONT_BOLD, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
+        )
+        self._conflict_lbl.pack(side=tk.LEFT, padx=(8, 12), pady=4, fill=tk.X, expand=True)
+        ttk.Button(
+            bar, text="Use the other one", style="Dark.TButton",
+            command=self._on_release_conflicts,
+        ).pack(side=tk.RIGHT, padx=(0, 8), pady=4)
+
     def _build_tabs(self) -> None:
         nb = ttk.Notebook(self.win)
+        self._notebook = nb
         nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
 
         # 1. Combat & Tracking
@@ -386,6 +433,79 @@ class HubTelemetryPanel:
         is_muted = "muted" in str(vals[4]).lower()
         self._cb.toggle_mute(pilot, not is_muted)
 
+    def _on_close_or_leave(self) -> None:
+        if bool(self._room_meta.get("is_owner")):
+            self._cb.close_room()
+        elif self._cb.leave_room is not None:
+            self._cb.leave_room()
+        else:
+            self._cb.close_room()
+
+    def _on_rotate_secret(self) -> None:
+        if self._cb.rotate_secret is not None:
+            self._cb.rotate_secret()
+
+    def _on_release_conflicts(self) -> None:
+        if self._conflict_pilots and self._cb.release_conflicts is not None:
+            self._cb.release_conflicts(list(self._conflict_pilots))
+
+    def _apply_room_action_buttons(self, meta: dict[str, Any]) -> None:
+        if bool(meta.get("is_owner")):
+            self._btn_close_leave.configure(text="Close for everyone")
+        else:
+            self._btn_close_leave.configure(text="Leave")
+        can_rotate = bool(meta.get("room_id")) and not bool(meta.get("is_cofc_secret"))
+        self._btn_rotate_secret.configure(state=(tk.NORMAL if can_rotate else tk.DISABLED))
+
+    def _update_conflict_bar(self, conflicts: Any) -> None:
+        names: list[str] = []
+        if isinstance(conflicts, (list, tuple)):
+            for item in conflicts:
+                if isinstance(item, dict):
+                    p = str(item.get("pilot") or "").strip()
+                    if p:
+                        names.append(p)
+        if not names:
+            self._conflict_pilots = []
+            try:
+                if self._conflict_bar.winfo_manager():
+                    self._conflict_bar.pack_forget()
+            except tk.TclError:
+                pass
+            return
+        self._conflict_pilots = names
+        preview = ", ".join(names[:3])
+        if len(names) > 3:
+            preview += ", ..."
+        if len(names) == 1:
+            txt = f"1 pilot has another client trying to send ({preview})."
+        else:
+            txt = f"{len(names)} pilots have another client trying to send ({preview})."
+        self._conflict_lbl.configure(text=txt)
+        try:
+            if not self._conflict_bar.winfo_manager():
+                self._conflict_bar.pack(
+                    fill=tk.X, padx=10, pady=(0, 6), before=self._notebook
+                )
+        except tk.TclError:
+            pass
+
+    def _clear_telemetry_rows(self, banner: str) -> None:
+        for tree in (
+            self._tree_targets,
+            self._tree_incoming,
+            self._tree_ewar_out,
+            self._tree_ewar_in,
+            self._tree_conf,
+            self._tree_beacons,
+        ):
+            tree.delete(*tree.get_children())
+        self._lbl_combat_head.configure(text=banner)
+        self._lbl_beacons.configure(text="Beacons: 0/0")
+        self._lbl_fcs.configure(text="FCs: 0")
+        self._lbl_interval.configure(text="Cadence: --")
+        self._update_conflict_bar([])
+
     # -- updates ------------------------------------------------------------
 
     def set_message(self, text: str, color: str = FG_DIM) -> None:
@@ -401,11 +521,14 @@ class HubTelemetryPanel:
         code = self._room_meta.get("member_code") or "--"
         self._lbl_room.configure(text=f"Room: {rid}")
         self._lbl_code.configure(text=f"Code: {code}")
+        self._apply_room_action_buttons(self._room_meta)
         if state:
             color = FG_GREEN if state == "connected" else (
                 FG_RED if state in ("auth_error", "error") else FG_YELLOW
             )
             self._lbl_state.configure(text=state, fg=color)
+            if state in _CLEAR_STATES:
+                self._clear_telemetry_rows(_state_banner(state))
 
     def append_event_line(self, line: str) -> None:
         if not self.exists():
@@ -447,8 +570,13 @@ class HubTelemetryPanel:
             return
         self._latest_snap = snap
         if not isinstance(snap, dict):
-            self._lbl_combat_head.configure(text="No active room snapshot.")
+            self._clear_telemetry_rows("Waiting for Hub data...")
             return
+
+        if "is_owner" in snap and isinstance(snap["is_owner"], bool):
+            self._room_meta["is_owner"] = snap["is_owner"]
+        self._apply_room_action_buttons(self._room_meta)
+        self._update_conflict_bar(snap.get("conflicts"))
 
         self._lbl_room.configure(text=f"Room: {snap.get('room_id', '--')}")
         self._lbl_code.configure(text=f"Code: {snap.get('member_code', '--')}")

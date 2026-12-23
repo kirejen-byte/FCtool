@@ -78,13 +78,41 @@ def _shutdown_response_socket(resp: requests.Response | None, *, close_resp: boo
             pass
 
 
+_GENERIC_AUTH_DETAILS = frozenset({
+    "invalid credentials",
+    "missing bearer token",
+    "wrong organization",
+})
+
+
 class HubClientError(RuntimeError):
     """Raised when an FC REST call fails."""
 
     def __init__(self, status: int, detail: str) -> None:
-        super().__init__(f"HTTP {status}: {detail}" if status else detail)
         self.status = int(status)
         self.detail = str(detail)
+        super().__init__(self._format_message())
+
+    def _format_message(self) -> str:
+        detail_low = self.detail.strip().lower()
+        if self.status in (401, 403) and detail_low in _GENERIC_AUTH_DETAILS:
+            return "Your hub key was refused. Check Settings."
+        if self.detail and not self.detail.startswith("HTTP "):
+            if self.status in (401, 403):
+                return f"{self.detail} (code {self.status})"
+            if self.status == 404:
+                return f"{self.detail} (not found)"
+            return f"{self.detail} (HTTP {self.status})" if self.status else self.detail
+        if self.status == 401:
+            return "Your hub key was refused. Check Settings."
+        if self.status == 403:
+            return "You do not have permission for this action."
+        if self.status == 404:
+            return "The room could not be found on the hub."
+        return f"HTTP {self.status}: {self.detail}" if self.status else self.detail
+
+    def __str__(self) -> str:
+        return self._format_message()
 
 
 class HubClient:
@@ -244,6 +272,37 @@ class HubClient:
             "POST", f"/fc/v1/rooms/{room_id}/close", token_override=token_override
         )
 
+    def me(self) -> dict[str, Any]:
+        return self._request_json("GET", "/fc/v1/me")
+
+    def release_pilot(
+        self, room_id: str, pilot: str, *, token_override: str = ""
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/fc/v1/rooms/{room_id}/release-pilot",
+            body={"pilot": str(pilot or "").strip()},
+            token_override=token_override,
+        )
+
+    def bind_fleet(
+        self, room_id: str, eve_fleet_id: int, *, token_override: str = ""
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/fc/v1/rooms/{room_id}/bind-fleet",
+            body={"eve_fleet_id": int(eve_fleet_id)},
+            token_override=token_override,
+        )
+
+    def mark_fleet_ended(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/fc/v1/rooms/{room_id}/fleet-ended", token_override=token_override
+        )
+
+    def rotate_secret(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/fc/v1/rooms/{room_id}/rotate-secret", token_override=token_override
+        )
+
     # -- SSE stream ---------------------------------------------------------
 
     def start_stream(
@@ -256,6 +315,7 @@ class HubClient:
         on_scout_episode: Callable[[dict[str, Any]], None] | None = None,
         on_discrete_event: Callable[[dict[str, Any]], None] | None = None,
         on_room_closed: Callable[[dict[str, Any]], None] | None = None,
+        on_secret_rotated: Callable[[dict[str, Any]], None] | None = None,
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         self.stop_stream()
@@ -281,6 +341,7 @@ class HubClient:
             "scout_episode": on_scout_episode,
             "discrete_event": on_discrete_event,
             "room_closed": on_room_closed,
+            "secret_rotated": on_secret_rotated,
         }
 
         def _run() -> None:
@@ -347,6 +408,10 @@ class HubClient:
                                     if ev == "room_closed":
                                         if on_state:
                                             on_state("closed")
+                                        return
+                                    if ev == "revoked":
+                                        if on_state:
+                                            on_state("auth_error")
                                         return
                                 continue
                             if line.startswith(":"):
