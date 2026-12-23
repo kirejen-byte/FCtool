@@ -36,6 +36,25 @@ class ChatMessage:
     raw_line: str
 
 
+@dataclass
+class MotdEvent:
+    timestamp: datetime
+    channel: str
+    listener: str
+    text: str
+    raw_lines: list[str]
+
+
+MOTD_START_PREFIX = "Channel MOTD:"
+
+
+def _is_motd_start(sender: str, message: str) -> bool:
+    return (
+        sender.strip().lower() == "eve system"
+        and message.startswith(MOTD_START_PREFIX)
+    )
+
+
 # Header format:
 #   Channel ID:      fleet_1213112261803
 #   Channel Name:    Fleet
@@ -210,6 +229,36 @@ class ChatLogFile:
         # we last consumed (the N bytes ending at _last_pos). If a rewrite
         # happens, those bytes won't match on next poll even if size/inode do.
         self._tail_fingerprint: bytes = b""
+        # Multi-line MOTD accumulator (emitted exclusively via on_motd, never
+        # polluting ChatMessage callbacks with continuation lines).
+        self._motd_active: bool = False
+        self._motd_ts: datetime | None = None
+        self._motd_lines: list[str] = []
+        self._motd_dirty: bool = False
+        self._completed_motds: list[MotdEvent] = []
+
+    def _flush_motd_event(self, *, close: bool) -> None:
+        if self._motd_active and self._motd_lines and self._motd_dirty:
+            lines = list(self._motd_lines)
+            self._completed_motds.append(MotdEvent(
+                timestamp=self._motd_ts or datetime.now(),
+                channel=self.channel_name,
+                listener=self.listener,
+                text="\n".join(lines),
+                raw_lines=lines,
+            ))
+            self._motd_dirty = False
+        if close:
+            self._motd_active = False
+            self._motd_ts = None
+            self._motd_lines = []
+            self._motd_dirty = False
+
+    def drain_motd_events(self) -> list[MotdEvent]:
+        """Return and clear MOTD blocks accumulated since the last drain."""
+        out = self._completed_motds
+        self._completed_motds = []
+        return out
 
     # -- header parsing -------------------------------------------------
 
@@ -362,18 +411,40 @@ class ChatLogFile:
                     continue
                 m = MESSAGE_PATTERN.match(line)
                 if not m:
+                    if self._motd_active and self._header_parsed:
+                        stripped_sep = line.strip("-=_ ")
+                        if stripped_sep == "":
+                            self._flush_motd_event(close=True)
+                        else:
+                            self._motd_lines.append(line)
+                            self._motd_dirty = True
                     continue
                 try:
                     ts = datetime.strptime(m.group(1), "%Y.%m.%d %H:%M:%S")
                 except ValueError:
                     ts = datetime.now()
+                sender = m.group(2).strip()
+                body = m.group(3).strip()
+                if self._motd_active:
+                    self._flush_motd_event(close=True)
+                if _is_motd_start(sender, body):
+                    self._motd_active = True
+                    self._motd_ts = ts
+                    first_line = body[len(MOTD_START_PREFIX):].strip()
+                    self._motd_lines = [first_line] if first_line else []
+                    self._motd_dirty = bool(self._motd_lines)
                 messages.append(ChatMessage(
                     timestamp=ts,
-                    sender=m.group(2).strip(),
-                    message=m.group(3).strip(),
+                    sender=sender,
+                    message=body,
                     channel=self.channel_name,
                     raw_line=line,
                 ))
+            # EVE flushes the entire MOTD block in one write; emit at batch end
+            # while keeping _motd_active True in case a continuation line lands
+            # on the very next poll before any timestamped message.
+            if self._motd_active and self._motd_dirty:
+                self._flush_motd_event(close=False)
         except (OSError, IOError):
             # File may be transiently locked by EVE (retry next poll), but a
             # permanently unreadable chat file would otherwise be invisible.
@@ -591,6 +662,29 @@ def read_full_session(filepath: str) -> list[ChatMessage]:
     return messages
 
 
+def read_latest_motd(filepath: str) -> MotdEvent | None:
+    """Parse ``filepath`` from byte 0 and return the last MOTD block, if any."""
+    log_file = ChatLogFile(filepath)
+    log_file._last_pos = 0
+    log_file.read_new_lines()
+    events = log_file.drain_motd_events()
+    return events[-1] if events else None
+
+
+def read_current_session_motd(logs_path: str, channel_prefix: str = "Fleet",
+                              listener: str | None = None) -> MotdEvent | None:
+    """Return the latest MOTD from the current session's log file, or None."""
+    try:
+        filepath = find_current_session_file(logs_path, channel_prefix, listener)
+        if not filepath:
+            return None
+        return read_latest_motd(filepath)
+    except OSError:
+        log.warning("read_current_session_motd failed for %s", logs_path,
+                    exc_info=True)
+        return None
+
+
 def backfill_current_session(logs_path: str, channel_prefix: str,
                              listener: str | None,
                              sink: Callable[[ChatMessage], None]) -> int | None:
@@ -697,6 +791,9 @@ class ChatMonitor:
         # otherwise make us wait out the 300 s backstop for it.
         self._header_retry: dict[str, int] = {}
         self._callbacks: list[Callable[[ChatMessage], None]] = []
+        self._motd_callbacks: list[Callable[[MotdEvent], None]] = []
+        self._pending_motds: list[MotdEvent] = []
+        self._seen_motds: dict[tuple, float] = {}
         self._running = False
 
         # Persistence
@@ -715,9 +812,15 @@ class ChatMonitor:
         """Register a callback for new chat messages."""
         self._callbacks.append(callback)
 
+    def on_motd(self, callback: Callable[[MotdEvent], None]):
+        """Register a callback for multi-line Channel MOTD blocks."""
+        self._motd_callbacks.append(callback)
+
     def poll(self) -> list[ChatMessage]:
         """Public single-poll method for use by the main loop."""
         messages = self._poll_once()
+        motds = self._pending_motds
+        self._pending_motds = []
         for msg in messages:
             for cb in self._callbacks:
                 # Read positions are already advanced, so a raising hook must
@@ -727,6 +830,14 @@ class ChatMonitor:
                 except Exception:
                     log.exception(
                         "chat monitor callback %s raised; continuing",
+                        getattr(cb, "__qualname__", cb))
+        for motd in motds:
+            for cb in self._motd_callbacks:
+                try:
+                    cb(motd)
+                except Exception:
+                    log.exception(
+                        "chat monitor motd callback %s raised; continuing",
                         getattr(cb, "__qualname__", cb))
         return messages
 
@@ -1341,6 +1452,11 @@ class ChatMonitor:
                     continue
                 all_messages.append(msg)
 
+            for motd in log_file.drain_motd_events():
+                if self._is_duplicate_motd(motd):
+                    continue
+                self._pending_motds.append(motd)
+
         # Flush state on an INTERVAL, never per active pass: the sidecar was
         # rewritten (atomically, so fsync'd) on every pass that saw a chat line,
         # which during a busy fleet meant a 37 KB fsync every second. Positions
@@ -1373,14 +1489,27 @@ class ChatMonitor:
         self._seen[key] = now
         return False
 
+    def _is_duplicate_motd(self, motd: MotdEvent) -> bool:
+        ts_str = motd.timestamp.strftime("%Y.%m.%d %H:%M:%S") if isinstance(motd.timestamp, datetime) else str(motd.timestamp)
+        body_hash = hashlib.sha1(motd.text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        key = (motd.channel, ts_str, body_hash)
+        now = time.time()
+        if key in self._seen_motds:
+            self._seen_motds[key] = now
+            return True
+        self._seen_motds[key] = now
+        return False
+
     def _evict_dedupe(self) -> None:
-        if not self._seen:
-            return
         cutoff = time.time() - self._dedupe_ttl
-        # Build list of stale keys to avoid mutating during iteration.
-        stale = [k for k, t in self._seen.items() if t < cutoff]
-        for k in stale:
-            self._seen.pop(k, None)
+        if self._seen:
+            stale = [k for k, t in self._seen.items() if t < cutoff]
+            for k in stale:
+                self._seen.pop(k, None)
+        if self._seen_motds:
+            stale_m = [k for k, t in self._seen_motds.items() if t < cutoff]
+            for k in stale_m:
+                self._seen_motds.pop(k, None)
 
     # -- state persistence --------------------------------------------
 

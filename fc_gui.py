@@ -154,6 +154,7 @@ import pill_canvas
 # Discord ping ("Copy ping", MOTD builder): PingWiringMixin, a base of FCToolGUI.
 import ping_wiring
 import overview_scan_wiring
+import hub_wiring
 import system_coords
 import gate_access
 from markup_editor import MarkupEditor
@@ -1442,7 +1443,8 @@ _MOTD_NO_INFO = object()   # "fleet could not be re-resolved" marker (set-MOTD p
 class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                fit_edit_wiring.FitEditWiringMixin,
                temp_fit_wiring.TempFitWiringMixin,
-               overview_scan_wiring.OverviewScanMixin):
+               overview_scan_wiring.OverviewScanMixin,
+               hub_wiring.HubWiringMixin):
     def __init__(self):
         _apply_dpi_awareness(_read_overlay_dpi_pref())
         self.root = tk.Tk()
@@ -1478,6 +1480,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Overview scan (overview_scan_wiring.py): session + window + hotkey
         # state. Pure attribute setup; the hotkey arms in _ovscan_start below.
         self._ovscan_init()
+        # FCToolHub FC-side telemetry integration (hub_wiring.py).
+        self._hub_init()
         # Which stored Ansiblex gates the own alliance can use (gate_access.py).
         # Built HERE -- after the queue it posts to, before any worker can start
         # -- because the routing chokes read it off-thread. The lambdas read at
@@ -3152,7 +3156,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 route_fn=jump_range.get_stargate_route,
                 # The app's catalog, so the fleet tile's hull names cost no
                 # second parse of the bundled table.
-                type_catalog=self.type_catalog)
+                type_catalog=self.type_catalog,
+                # Optional FCToolHub telemetry snapshot for live combat/EWAR tiles.
+                hub_snapshot=self._hub_snapshot)
             self._info_tiles = info_tiles.InfoTileController(
                 self.root, self._hud_host,
                 # A PULL, not a push: the beat reads whatever the aggregator
@@ -3688,6 +3694,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._zkill_status = tk.Label(self._status_frame, text="ZKILL: --",
                                        font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
         self._zkill_status.pack(side=tk.LEFT, padx=8)
+        self._hub_status = tk.Label(self._status_frame, text="HUB: --",
+                                    font=("Consolas", 9, "bold"), fg=FG_DIM,
+                                    bg=BG_DARK, cursor="hand2")
+        self._hub_status.pack(side=tk.LEFT, padx=8)
+        self._hub_status.bind("<Button-1>", lambda e: self._hub_open_panel())
 
         # Update-available link. Built here but NOT packed: it stays invisible
         # until _apply_update_info has a newer GitHub release to advertise, and
@@ -7970,6 +7981,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._last_specialized_args = None
         self._last_polled_fleet_id = None
         self._last_polled_fleet_is_boss = False
+        try:
+            self._hub_on_fleet_ended()
+        except Exception:
+            pass
         # The HUD's fleet DPS/volley aggregate, all four fields together: the
         # stored VM (else the tile keeps printing a dead fleet's DPS), the key
         # (else the next real fleet with the same shape would be suppressed as
@@ -15361,6 +15376,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             refit_active=refit_active,
             follows_temp=follows_temp,
             refit_name=refit_name,
+            hub_member_code=self._hub_motd_code(),
         )
 
     def _motd_resolve_token_label(self, run):
@@ -36927,6 +36943,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # Push the same enriched roster to the star-map overlay
                     # (marshaled to the main thread — update_fleet touches Tk).
                     self._post_ui(self._push_fleet_to_map, enriched)
+                    # Sync fleet roster + auto-create/rejoin Hub room.
+                    self._post_ui(self._hub_on_fleet_roster, fleet_id, enriched)
                     # An in-fleet verdict is the gate for the one-shot chat-log
                     # backfill: it is what proves the newest session log belongs
                     # to THIS fleet. Runs here, on the worker thread, on purpose.
@@ -37758,7 +37776,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                               or getattr(self, "_motd_quiet_inflight", False)
                               or getattr(self, "_motd_refit_inflight", False)),
             on_motd_set=self._motd_record_manual_push,   # the new baseline
-            on_done=lambda res: temp_fit_wiring.notify(self, "disband", res),
+            on_done=lambda res: (
+                temp_fit_wiring.notify(self, "disband", res),
+                self._hub_on_fleet_ended() if res else None,
+            ),
             status=lambda text: self._screenshot_link.config(text=text,
                                                              fg=FG_DIM))
 
@@ -42290,6 +42311,10 @@ $bmp.Dispose()
             self._ovscan_shutdown()             # unregister the capture hotkey
         except Exception:
             log.debug("[ovscan] shutdown failed", exc_info=True)
+        try:
+            self._hub_shutdown()
+        except Exception:
+            log.debug("[hub] shutdown failed", exc_info=True)
         self._stop_monitoring()
         # Stop the region-map prewarm's ESI fan-out. Unlike every thread we
         # start ourselves, ThreadPoolExecutor workers are NON-daemon, and

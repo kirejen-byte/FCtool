@@ -129,6 +129,9 @@ class ResolveContext:
     # The emitted link is unchanged (``refit_active`` already carries it): a
     # temp substitute's name is BLANK, so the pill keeps its own label.
     follows_temp: Callable[[str], bool] = lambda dna: False
+    # Discreet FCToolHub member code (e.g. ``MC7K4Q9P``) appended plain at the
+    # end of a non-empty MOTD with no "FCTool"/"Hub" label. Empty = omitted.
+    hub_member_code: str = ""
 
 
 @dataclass
@@ -527,6 +530,9 @@ def resolve(doc: Doc, ctx: ResolveContext, compact: bool = False) -> ResolvedMot
     body = "".join(parts)
     if not body:
         return ResolvedMotd(markup="", warnings=warnings, unresolved=unresolved)
+    code = str(getattr(ctx, "hub_member_code", "") or "").strip().upper()
+    if code and code not in body.upper():
+        body = f"{body}{LINE_BREAK}{_escape(code)}"
     return ResolvedMotd(markup=f"{_ENVELOPE_HEAD}{body}{_ENVELOPE_TAIL}",
                         warnings=warnings, unresolved=unresolved)
 

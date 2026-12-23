@@ -1,0 +1,1067 @@
+"""FCToolPilot - Lightweight Fleet Member Client for FCToolHub.
+
+Preserves:
+- FCPreview (native DWM/X11 thumbnails, hotkeys, damage flash, EWAR icons)
+- Role Tracking & Command-Burst Links Coverage (plus X-up counter)
+- Optional Intelligence tab (default OFF; reuses local PP-OCRv6 overview_scan,
+  intel_episodes, intel_paste, cyno_check + 1-click & auto Send to FC)
+- Optional Navigation/Map tab (default OFF; strictly lazy-loaded so pygame is
+  never imported when OFF)
+- Optional Characters tab (default OFF; strictly opt-in ESI — zero ESI needed
+  for previews, telemetry, or local OCR scout captures)
+- Pilot Fleet Command Line (xup, range, help, fcmap, intel — excludes FC-only
+  refit and form)
+- Unidirectional Hub Beacon (POST /v1/ingest, silent while idle, adaptive
+  cadence, automatic multi-line MOTD MC... code detection, manual code fallback,
+  and live Outbound Data Inspector)
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from copy import deepcopy
+from tkinter import filedialog, ttk
+from typing import Any
+
+# Match FCTool's GIL switch interval before heavy imports.
+sys.setswitchinterval(0.0005)
+
+import app_io
+import app_log
+import app_path
+import beacon_client
+import charge_tracker
+import chat_monitor
+import command_bursts
+import eve_paths
+import fcmap_command
+import gamelog_monitor
+import help_command
+import hub_protocol
+import intel_episodes as ie
+import motd_autolink
+import overview_scan_wiring
+import range_check
+import role_presets
+import settings_fleet_cmdline
+import single_instance
+import telemetry_collector
+import xup_counter
+from ui_helpers import attach_tooltip
+from ui_theme import (
+    BG_DARK,
+    BG_ENTRY,
+    BG_PANEL,
+    BORDER_COLOR,
+    FG_ACCENT,
+    FG_DIM,
+    FG_GREEN,
+    FG_ORANGE,
+    FG_RED,
+    FG_TEXT,
+    FG_WHITE,
+    FG_YELLOW,
+)
+
+PILOT_VERSION = "0.1.0"
+PILOT_CONFIG_NAME = "pilot_config.json"
+
+log = logging.getLogger(__name__)
+
+# Pilot-only Fleet Command Line categories (explicitly excludes FC-only refit & form).
+PILOT_CMD_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("xup", "X-up"),
+    ("range", "Range check"),
+    ("help", "Help"),
+    ("fcmap", "Map"),
+    ("intel", "Intel"),
+)
+
+
+def pilot_optional_modules_default() -> dict[str, bool]:
+    """Default optional tab states (all OFF by default for fast light boot)."""
+    return {
+        "intel": False,
+        "map": False,
+        "characters": False,
+    }
+
+
+def default_pilot_config() -> dict[str, Any]:
+    """Fresh default config for FCToolPilot (zero ESI required)."""
+    return {
+        "eve_logs_path": "",
+        "gamelogs_path": "",
+        "tracked_character": "",
+        "poll_interval_seconds": 1.0,
+        "xup": {
+            "trigger_word": "x",
+            "fire_word": "FIRE",
+            "threshold": 30,
+            "channel_name": "Fleet",
+            "case_sensitive": False,
+        },
+        "range_check": dict(range_check.DEFAULTS),
+        "help_command": dict(help_command.DEFAULTS),
+        "fcmap_command": dict(fcmap_command.DEFAULTS),
+        "optional_modules": pilot_optional_modules_default(),
+        "hub": {
+            "enabled": True,
+            "url": "",
+            "motd_prefix": hub_protocol.DEFAULT_MOTD_PREFIX,
+            "auto_link_motd": True,
+            "auto_send_episodes": False,
+            "send_combat": True,
+            "send_ewar": True,
+            "send_events": True,
+        },
+        "preview": {
+            "enabled": False,
+            "tile_w": 320,
+            "tile_body_h": 180,
+            "opacity": 0.92,
+            "damage_flash": True,
+            "ewar_icons": True,
+        },
+        "overview_scan": {
+            "region": None,
+            "hotkey": "",
+            "hide_friendly": True,
+            "resolve_esi": False,  # Zero ESI by default on pilot client
+            "intel_command": True,
+            "intel_keyword": "intel",
+            "episodes_include_friendly": False,
+            "save_captures": False,
+        },
+        "esi": {
+            "client_id": "5373b3f588614a7eae20f409c5adbdc4",
+            "client_secret": "",
+            "callback_url": "http://localhost:8834/callback",
+        },
+    }
+
+
+def _merge_defaults(base: dict[str, Any], loaded: dict[str, Any]) -> dict[str, Any]:
+    out = deepcopy(base)
+    for k, v in (loaded or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge_defaults(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
+    """Lightweight standalone Tk client for fleet members and scouts."""
+
+    def __init__(self, *, start_monitors: bool = True, config_path: str | None = None) -> None:
+        self._config_path = config_path or os.path.join(app_path.app_dir(), PILOT_CONFIG_NAME)
+        self.config: dict[str, Any] = self._load_config()
+        self._config_lock = threading.Lock()
+        self._ui_q: queue.Queue = queue.Queue()
+        self._running = True
+
+        # Optional ESI state (empty unless user opts in on Characters tab)
+        self.esi_auth = None
+        self.esi_accounts: list = []
+        self._standings_cache = None
+        self.type_catalog = None
+
+        # Role / links / xup trackers
+        self._xup_counter = xup_counter.XUpCounter(
+            trigger_word=self.config["xup"].get("trigger_word", "x"),
+            fire_word=self.config["xup"].get("fire_word", "FIRE"),
+            threshold=int(self.config["xup"].get("threshold", 30) or 30),
+            case_sensitive=bool(self.config["xup"].get("case_sensitive", False)),
+            on_update=lambda st: self._post_ui(self._refresh_xup_ui, st),
+        )
+        self._charge_tracker = charge_tracker.ChargeTracker()
+        self._role_slots: list[dict[str, Any]] = []
+
+        # Telemetry & MOTD auto-link
+        hub_cfg = self.config.get("hub", {})
+        self.collector = telemetry_collector.TelemetryCollector(
+            send_combat=bool(hub_cfg.get("send_combat", True)),
+            send_ewar=bool(hub_cfg.get("send_ewar", True)),
+            send_events=bool(hub_cfg.get("send_events", True)),
+        )
+        self.motd_linker = motd_autolink.MotdAutoLinker(
+            prefix=str(hub_cfg.get("motd_prefix") or "MC"),
+            auto_enabled=bool(hub_cfg.get("auto_link_motd", True)),
+        )
+        self.beacon = beacon_client.BeaconClient(
+            self.collector,
+            client_ver=f"pilot-{PILOT_VERSION}",
+            on_status=lambda st: self._post_ui(self._apply_beacon_status, st),
+        )
+        self.beacon.configure(
+            hub_url=str(hub_cfg.get("url") or ""),
+            pilot_name=str(self.config.get("tracked_character") or ""),
+            enabled=bool(hub_cfg.get("enabled", True)),
+        )
+
+        # Monitors
+        self.chat_monitor: chat_monitor.ChatMonitor | None = None
+        self.gamelog_monitor: gamelog_monitor.GamelogMonitor | None = None
+        self._chat_stop = threading.Event()
+        self._chat_thread: threading.Thread | None = None
+        self._preview_ctrl = None
+        self._inspector_win = None
+        self._map_tab_obj = None
+        self._current_system_name = ""
+
+        # Overview scan mixin init (reuses v7.9.0 local PP-OCRv6 pipeline)
+        self._ovscan_init()
+
+        # Root window
+        self.root = tk.Tk()
+        self.root.title(f"FCToolPilot v{PILOT_VERSION}")
+        self.root.geometry("980x700")
+        self.root.minsize(780, 560)
+        self.root.configure(bg=BG_DARK)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._configure_ttk_style()
+
+        self._build_header()
+        self._build_notebook()
+        self._sync_optional_tabs()
+
+        self._drain_after = self.root.after(50, self._drain_ui_q)
+        self._clock_after = self.root.after(1000, self._tick_ui)
+
+        if start_monitors:
+            self.beacon.start()
+            self._start_monitors()
+            self._ovscan_start()
+
+    # -- config & UI dispatch -----------------------------------------------
+
+    def _load_config(self) -> dict[str, Any]:
+        base = default_pilot_config()
+        try:
+            with open(self._config_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                return _merge_defaults(base, loaded)
+        except (OSError, ValueError):
+            pass
+        # Auto-detect EVE Chatlogs path on first run (no ESI needed).
+        try:
+            detected = eve_paths.resolve_eve_logs_path("")
+            if detected:
+                base["eve_logs_path"] = detected
+        except Exception:
+            pass
+        return base
+
+    def _save_config(self) -> None:
+        with self._config_lock:
+            try:
+                app_io.atomic_write_json(self._config_path, self.config, indent=2)
+            except Exception:
+                log.warning("[pilot] failed to save config", exc_info=True)
+
+    def _post_ui(self, fn, *args, **kwargs) -> None:
+        self._ui_q.put((fn, args, kwargs))
+
+    def _drain_ui_q(self) -> None:
+        if not self._running:
+            return
+        for _ in range(100):
+            try:
+                fn, args, kwargs = self._ui_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                log.debug("[pilot] ui callback failed", exc_info=True)
+        if self._running:
+            self._drain_after = self.root.after(50, self._drain_ui_q)
+
+    def _tick_ui(self) -> None:
+        if not self._running:
+            return
+        try:
+            now_utc = time.strftime("EVE %H:%M:%S", time.gmtime())
+            self._lbl_clock.configure(text=now_utc)
+            self._apply_beacon_status(self.beacon.status_snapshot())
+        except Exception:
+            pass
+        if self._running:
+            self._clock_after = self.root.after(1000, self._tick_ui)
+
+    def _configure_ttk_style(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TNotebook", background=BG_DARK, borderwidth=0)
+        style.configure("TNotebook.Tab", background=BG_PANEL, foreground=FG_TEXT, padding=(10, 4))
+        style.map("TNotebook.Tab", background=[("selected", BG_ENTRY)],
+                  foreground=[("selected", FG_ACCENT)])
+        style.configure("Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT, padding=(8, 3))
+        style.configure("Dark.Treeview", background=BG_ENTRY, foreground=FG_TEXT,
+                        fieldbackground=BG_ENTRY, rowheight=22)
+        style.configure("Dark.Treeview.Heading", background=BG_PANEL, foreground=FG_ACCENT)
+
+    # -- OverviewScanMixin host hooks ---------------------------------------
+
+    def _active_auth_for_intel(self):
+        return self.esi_auth
+
+    def _own_character_ids(self) -> set[int]:
+        ids: set[int] = set()
+        if self.esi_auth is not None and getattr(self.esi_auth, "character_id", None):
+            ids.add(int(self.esi_auth.character_id))
+        for acct in self.esi_accounts:
+            cid = getattr(acct, "character_id", None)
+            if cid:
+                ids.add(int(cid))
+        return ids
+
+    def _ensure_type_catalog(self):
+        if self.type_catalog is None:
+            from type_catalog import TypeCatalog
+            self.type_catalog = TypeCatalog()
+        return self.type_catalog
+
+    def _ovscan_ship_index(self):
+        if self._ovscan_ships is None:
+            self._ovscan_ships = overview_scan_wiring.ship_index_from_catalog(
+                self._ensure_type_catalog()
+            )
+        return self._ovscan_ships
+
+    def _intelflow_finished(self, ep_id, pilots, unnamed, note, seconds):
+        super()._intelflow_finished(ep_id, pilots, unnamed, note, seconds)
+        if not self.config.get("hub", {}).get("auto_send_episodes", False):
+            return
+        ep = self._intelflow_store.get(ep_id) if getattr(self, "_intelflow_store", None) else None
+        if ep is not None and ep.status == "ready" and pilots is not None:
+            self._send_episode_to_fc(ep)
+
+    # -- layout -------------------------------------------------------------
+
+    def _build_header(self) -> None:
+        bar = tk.Frame(self.root, bg=BG_DARK, pady=6)
+        bar.pack(fill=tk.X, padx=12)
+        tk.Label(bar, text="FCToolPilot", font=("Consolas", 15, "bold"),
+                 fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
+        self._lbl_pilot_hdr = tk.Label(
+            bar, text=self.config.get("tracked_character") or "(no character set)",
+            font=("Consolas", 10), fg=FG_DIM, bg=BG_DARK,
+        )
+        self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(12, 0))
+        self._lbl_clock = tk.Label(bar, text="EVE --:--:--", font=("Consolas", 11, "bold"),
+                                   fg=FG_ACCENT, bg=BG_DARK)
+        self._lbl_clock.pack(side=tk.RIGHT)
+        self._lbl_hub_badge = tk.Label(bar, text="HUB: WAIT", font=("Consolas", 9, "bold"),
+                                       fg=FG_DIM, bg=BG_DARK)
+        self._lbl_hub_badge.pack(side=tk.RIGHT, padx=(0, 14))
+
+    def _build_notebook(self) -> None:
+        self._nb = ttk.Notebook(self.root)
+        self._nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        self._tab_fleet = tk.Frame(self._nb, bg=BG_DARK)
+        self._nb.add(self._tab_fleet, text="Fleet")
+        self._build_fleet_tab(self._tab_fleet)
+
+        self._tab_intel: tk.Frame | None = None
+        self._tab_map: tk.Frame | None = None
+        self._tab_chars: tk.Frame | None = None
+
+        self._tab_settings = tk.Frame(self._nb, bg=BG_DARK)
+        self._nb.add(self._tab_settings, text="Settings")
+        self._build_settings_tab(self._tab_settings)
+
+    def _build_fleet_tab(self, parent: tk.Frame) -> None:
+        # 1. Hub Beacon Strip
+        hub_box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+                           highlightbackground=BORDER_COLOR, highlightthickness=1)
+        hub_box.pack(fill=tk.X, padx=10, pady=(10, 6))
+
+        r1 = tk.Frame(hub_box, bg=BG_PANEL)
+        r1.pack(fill=tk.X, padx=8, pady=(6, 3))
+        tk.Label(r1, text="Hub Telemetry", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._lbl_beacon_status = tk.Label(
+            r1, text="Waiting for Fleet MOTD", font=("Consolas", 9, "bold"),
+            fg=FG_YELLOW, bg=BG_PANEL,
+        )
+        self._lbl_beacon_status.pack(side=tk.LEFT, padx=(12, 0))
+        self._lbl_beacon_stats = tk.Label(
+            r1, text="Sent: 0 | Cadence: 1500 ms", font=("Consolas", 9),
+            fg=FG_DIM, bg=BG_PANEL,
+        )
+        self._lbl_beacon_stats.pack(side=tk.RIGHT)
+
+        r2 = tk.Frame(hub_box, bg=BG_PANEL)
+        r2.pack(fill=tk.X, padx=8, pady=(2, 6))
+        tk.Label(r2, text="Manual code:", font=("Consolas", 9),
+                 fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._manual_code_var = tk.StringVar()
+        tk.Entry(r2, textvariable=self._manual_code_var, font=("Consolas", 9),
+                 bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE, width=14,
+                 relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 6))
+        ttk.Button(r2, text="Link", style="Dark.TButton",
+                   command=self._on_manual_link).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(r2, text="Unlink", style="Dark.TButton",
+                   command=self._on_manual_unlink).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(r2, text="Inspect Outbound Data...", style="Dark.TButton",
+                   command=self._open_inspector).pack(side=tk.RIGHT)
+
+        # 2. X-up + Links Coverage
+        mid = tk.Frame(parent, bg=BG_DARK)
+        mid.pack(fill=tk.X, padx=10, pady=4)
+
+        xup_box = tk.Frame(mid, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        xup_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
+        tk.Label(xup_box, text="X-up Counter", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
+        self._lbl_xup = tk.Label(xup_box, text="0 / 30", font=("Consolas", 18, "bold"),
+                                 fg=FG_TEXT, bg=BG_PANEL)
+        self._lbl_xup.pack(pady=4)
+        ttk.Button(xup_box, text="Reset X-ups", style="Dark.TButton",
+                   command=self._reset_xup).pack(pady=(0, 6))
+
+        links_box = tk.Frame(mid, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        links_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5, 0))
+        lk_head = tk.Frame(links_box, bg=BG_PANEL)
+        lk_head.pack(fill=tk.X, padx=8, pady=(6, 2))
+        tk.Label(lk_head, text="Command-Burst Links", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
+        ttk.Button(lk_head, text="Clear", style="Dark.TButton",
+                   command=self._clear_links).pack(side=tk.RIGHT)
+        self._lbl_links = tk.Label(
+            links_box,
+            text="Shield: 0  Armor: 0  Skirmish: 0  Info: 0",
+            font=("Consolas", 10), fg=FG_TEXT, bg=BG_PANEL, justify="left",
+        )
+        self._lbl_links.pack(anchor="w", padx=8, pady=8)
+
+        # 3. Role Tracking summary
+        role_box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        role_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 10))
+        rh = tk.Frame(role_box, bg=BG_PANEL)
+        rh.pack(fill=tk.X, padx=8, pady=(6, 2))
+        tk.Label(rh, text="Role Tracker", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._role_tree = ttk.Treeview(
+            role_box, columns=("role", "pilot", "note"), show="headings",
+            height=8, style="Dark.Treeview",
+        )
+        for cid, label, width in (("role", "Role", 140), ("pilot", "Pilot", 220),
+                                  ("note", "Message", 400)):
+            self._role_tree.heading(cid, text=label)
+            self._role_tree.column(cid, width=width, anchor="w")
+        self._role_tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+    def _build_intel_tab(self, parent: tk.Frame) -> None:
+        # Overview Scan (reuses v7.9.0 IntelFlowMixin panel!)
+        self._intelflow_build_panel(parent)
+
+        send_bar = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        send_bar.pack(fill=tk.X, padx=10, pady=(0, 6))
+        ttk.Button(send_bar, text="Send Selected Capture to FC", style="Dark.TButton",
+                   command=self._send_selected_episode).pack(side=tk.LEFT, padx=8, pady=6)
+        self._auto_send_ep_var = tk.BooleanVar(
+            value=bool(self.config.get("hub", {}).get("auto_send_episodes", False))
+        )
+        tk.Checkbutton(
+            send_bar, text="Auto-send finished captures to FC",
+            variable=self._auto_send_ep_var,
+            command=self._on_privacy_toggle,
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_TEXT,
+        ).pack(side=tk.LEFT, padx=8)
+        self._lbl_intel_send = tk.Label(send_bar, text="", font=("Consolas", 9),
+                                        fg=FG_DIM, bg=BG_PANEL)
+        self._lbl_intel_send.pack(side=tk.RIGHT, padx=8)
+
+        # Quick scout intel reporter
+        qbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        qbox.pack(fill=tk.X, padx=10, pady=(0, 6))
+        tk.Label(qbox, text="Quick Scout Report to FC", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
+        qr = tk.Frame(qbox, bg=BG_PANEL)
+        qr.pack(fill=tk.X, padx=8, pady=(0, 6))
+        tk.Label(qr, text="System:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._scout_sys_var = tk.StringVar()
+        tk.Entry(qr, textvariable=self._scout_sys_var, font=("Consolas", 9),
+                 bg=BG_ENTRY, fg=FG_WHITE, width=16, relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 10))
+        tk.Label(qr, text="Intel:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._scout_msg_var = tk.StringVar()
+        tk.Entry(qr, textvariable=self._scout_msg_var, font=("Consolas", 9),
+                 bg=BG_ENTRY, fg=FG_WHITE, width=42, relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
+        ttk.Button(qr, text="Send Intel to FC", style="Dark.TButton",
+                   command=self._send_quick_intel).pack(side=tk.RIGHT)
+
+        # Local Paste Intel summary (uses intel_paste)
+        pbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        pbox.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        tk.Label(pbox, text="Local Paste / D-Scan Note", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
+        self._txt_paste = tk.Text(pbox, height=6, bg=BG_ENTRY, fg=FG_TEXT,
+                                  font=("Consolas", 9), relief=tk.RIDGE, bd=1)
+        self._txt_paste.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
+        pb = tk.Frame(pbox, bg=BG_PANEL)
+        pb.pack(fill=tk.X, padx=8, pady=(0, 6))
+        ttk.Button(pb, text="Send Paste Summary to FC", style="Dark.TButton",
+                   command=self._send_paste_intel).pack(side=tk.LEFT)
+
+    def _build_map_tab(self, parent: tk.Frame) -> None:
+        """Strictly lazy-loaded: ``pygame`` and ``map_tab`` import ONLY here."""
+        try:
+            import map_tab as _map_tab_mod
+            self._map_tab_obj = _map_tab_mod.MapTab(
+                parent,
+                config=self.config,
+                save_config=self._save_config,
+            )
+        except Exception as exc:
+            tk.Label(
+                parent,
+                text=f"Star Map unavailable: {type(exc).__name__}: {exc}",
+                font=("Consolas", 10), fg=FG_ORANGE, bg=BG_DARK,
+            ).pack(padx=20, pady=20)
+
+    def _build_chars_tab(self, parent: tk.Frame) -> None:
+        box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        tk.Label(box, text="Characters (Strictly Optional ESI)", font=("Consolas", 11, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=10, pady=(10, 4))
+        tk.Label(
+            box,
+            text="No ESI login is required for previews, telemetry, or local OCR captures.\n"
+                 "Sign in only if you want optional ESI standings or character locations.",
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, justify="left",
+        ).pack(anchor="w", padx=10, pady=(0, 8))
+        self._lbl_chars_status = tk.Label(
+            box, text="Signed in: 0 character(s)", font=("Consolas", 10),
+            fg=FG_TEXT, bg=BG_PANEL,
+        )
+        self._lbl_chars_status.pack(anchor="w", padx=10, pady=4)
+        ttk.Button(box, text="Add Character (EVE SSO)", style="Dark.TButton",
+                   command=self._opt_in_esi_hint).pack(anchor="w", padx=10, pady=6)
+
+    def _opt_in_esi_hint(self) -> None:
+        self._lbl_chars_status.configure(
+            text="Use FCTool SSO flow via esi_auth.ESIAuth to link an optional character.",
+            fg=FG_ACCENT,
+        )
+
+    def _build_settings_tab(self, parent: tk.Frame) -> None:
+        # 1. Paths & Character
+        pbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        pbox.pack(fill=tk.X, padx=10, pady=(10, 6))
+        tk.Label(pbox, text="EVE Logs & Character", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=(6, 4))
+
+        self._set_char_var = tk.StringVar(value=self.config.get("tracked_character", ""))
+        self._set_chat_var = tk.StringVar(value=self.config.get("eve_logs_path", ""))
+        self._set_game_var = tk.StringVar(value=self.config.get("gamelogs_path", ""))
+        for r, (label, var, browse) in enumerate((
+            ("Tracked pilot:", self._set_char_var, None),
+            ("Chatlogs folder:", self._set_chat_var, lambda: self._browse_dir(self._set_chat_var)),
+            ("Gamelogs folder:", self._set_game_var, lambda: self._browse_dir(self._set_game_var)),
+        ), start=1):
+            tk.Label(pbox, text=label, font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL,
+                     width=18, anchor="w").grid(row=r, column=0, sticky="w", padx=8, pady=2)
+            tk.Entry(pbox, textvariable=var, font=("Consolas", 9), bg=BG_ENTRY,
+                     fg=FG_WHITE, width=48, relief=tk.RIDGE, bd=1).grid(row=r, column=1, sticky="ew", padx=4, pady=2)
+            if browse:
+                ttk.Button(pbox, text="Browse", style="Dark.TButton", command=browse).grid(row=r, column=2, padx=6, pady=2)
+        pbox.columnconfigure(1, weight=1)
+
+        # 2. Optional Modules
+        mbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        mbox.pack(fill=tk.X, padx=10, pady=6)
+        tk.Label(mbox, text="Optional Tabs", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
+        opt = self.config.get("optional_modules", {})
+        self._opt_intel_var = tk.BooleanVar(value=bool(opt.get("intel", False)))
+        self._opt_map_var = tk.BooleanVar(value=bool(opt.get("map", False)))
+        self._opt_chars_var = tk.BooleanVar(value=bool(opt.get("characters", False)))
+        row_opt = tk.Frame(mbox, bg=BG_PANEL)
+        row_opt.pack(fill=tk.X, padx=8, pady=(0, 6))
+        for txt, var in (
+            ("Intelligence tab (OCR + Scout)", self._opt_intel_var),
+            ("Navigation & Star Map (lazy pygame)", self._opt_map_var),
+            ("Characters tab (Optional ESI)", self._opt_chars_var),
+        ):
+            tk.Checkbutton(
+                row_opt, text=txt, variable=var, command=self._on_optional_toggle,
+                font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                activebackground=BG_PANEL, activeforeground=FG_TEXT,
+            ).pack(side=tk.LEFT, padx=(0, 14))
+
+        # 3. Hub Connection & Privacy
+        hbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        hbox.pack(fill=tk.X, padx=10, pady=6)
+        tk.Label(hbox, text="Hub Connection & Privacy", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
+        hcfg = self.config.get("hub", {})
+        hr1 = tk.Frame(hbox, bg=BG_PANEL)
+        hr1.pack(fill=tk.X, padx=8, pady=2)
+        tk.Label(hr1, text="Hub URL:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._hub_url_var = tk.StringVar(value=str(hcfg.get("url", "")))
+        tk.Entry(hr1, textvariable=self._hub_url_var, font=("Consolas", 9),
+                 bg=BG_ENTRY, fg=FG_WHITE, width=42, relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(6, 12))
+        tk.Label(hr1, text="Prefix:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._hub_prefix_var = tk.StringVar(value=str(hcfg.get("motd_prefix", "MC")))
+        tk.Entry(hr1, textvariable=self._hub_prefix_var, font=("Consolas", 9),
+                 bg=BG_ENTRY, fg=FG_WHITE, width=6, relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=4)
+
+        hr2 = tk.Frame(hbox, bg=BG_PANEL)
+        hr2.pack(fill=tk.X, padx=8, pady=(2, 6))
+        self._hub_enabled_var = tk.BooleanVar(value=bool(hcfg.get("enabled", True)))
+        self._hub_autolink_var = tk.BooleanVar(value=bool(hcfg.get("auto_link_motd", True)))
+        self._priv_combat_var = tk.BooleanVar(value=bool(hcfg.get("send_combat", True)))
+        self._priv_ewar_var = tk.BooleanVar(value=bool(hcfg.get("send_ewar", True)))
+        self._priv_events_var = tk.BooleanVar(value=bool(hcfg.get("send_events", True)))
+        for txt, var in (
+            ("Beacon ON", self._hub_enabled_var),
+            ("Auto-link Fleet MOTD", self._hub_autolink_var),
+            ("Combat/Tracking", self._priv_combat_var),
+            ("EWAR", self._priv_ewar_var),
+            ("Cyno/Decloak", self._priv_events_var),
+        ):
+            tk.Checkbutton(
+                hr2, text=txt, variable=var, command=self._on_privacy_toggle,
+                font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                activebackground=BG_PANEL, activeforeground=FG_TEXT,
+            ).pack(side=tk.LEFT, padx=(0, 10))
+
+        # 4. Pilot Fleet Command Line (excludes FC-only refit & form)
+        cbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        cbox.pack(fill=tk.X, padx=10, pady=6)
+        tk.Label(cbox, text="Fleet Command Line (Pilot Commands)", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
+        self._pilot_cmd_pills = settings_fleet_cmdline.CategoryPills(
+            cbox, PILOT_CMD_CATEGORIES, padx=8
+        )
+        for key, desc in (
+            ("xup", "Type your trigger word (default 'x') in fleet chat to increment x-ups."),
+            ("range", "Type 'range check' in fleet chat to check jump ranges."),
+            ("help", "Type 'help FCT' in fleet chat to list active pilot commands."),
+            ("fcmap", "Type 'fcmap' in fleet chat (requires Navigation & Map tab)."),
+            ("intel", "Type 'intel' in any chat channel to open OCR capture popup."),
+        ):
+            tk.Label(
+                self._pilot_cmd_pills.panels[key], text=desc,
+                font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
+            ).pack(fill=tk.X, padx=8, pady=6)
+
+        ttk.Button(parent, text="Save & Apply Settings", style="Dark.TButton",
+                   command=self._save_and_apply_settings).pack(anchor="w", padx=12, pady=8)
+
+    def _browse_dir(self, var: tk.StringVar) -> None:
+        chosen = filedialog.askdirectory(parent=self.root)
+        if chosen:
+            var.set(chosen)
+
+    # -- optional tabs sync -------------------------------------------------
+
+    def _sync_optional_tabs(self) -> None:
+        opt = self.config.get("optional_modules", {})
+        want_intel = bool(opt.get("intel", False))
+        want_map = bool(opt.get("map", False))
+        want_chars = bool(opt.get("characters", False))
+        idx_settings = self._nb.index(self._tab_settings)
+
+        if want_intel and self._tab_intel is None:
+            self._tab_intel = tk.Frame(self._nb, bg=BG_DARK)
+            self._build_intel_tab(self._tab_intel)
+            self._nb.insert(idx_settings, self._tab_intel, text="Intelligence")
+            idx_settings = self._nb.index(self._tab_settings)
+        elif not want_intel and self._tab_intel is not None:
+            self._nb.forget(self._tab_intel)
+            self._tab_intel.destroy()
+            self._tab_intel = None
+
+        if want_map and self._tab_map is None:
+            self._tab_map = tk.Frame(self._nb, bg=BG_DARK)
+            self._build_map_tab(self._tab_map)
+            self._nb.insert(idx_settings, self._tab_map, text="Navigation & Map")
+            idx_settings = self._nb.index(self._tab_settings)
+        elif not want_map and self._tab_map is not None:
+            self._nb.forget(self._tab_map)
+            self._tab_map.destroy()
+            self._tab_map = None
+            self._map_tab_obj = None
+
+        if want_chars and self._tab_chars is None:
+            self._tab_chars = tk.Frame(self._nb, bg=BG_DARK)
+            self._build_chars_tab(self._tab_chars)
+            self._nb.insert(idx_settings, self._tab_chars, text="Characters")
+        elif not want_chars and self._tab_chars is not None:
+            self._nb.forget(self._tab_chars)
+            self._tab_chars.destroy()
+            self._tab_chars = None
+
+    def _on_optional_toggle(self) -> None:
+        self.config["optional_modules"] = {
+            "intel": bool(self._opt_intel_var.get()),
+            "map": bool(self._opt_map_var.get()),
+            "characters": bool(self._opt_chars_var.get()),
+        }
+        self._sync_optional_tabs()
+        self._save_config()
+
+    def _on_privacy_toggle(self) -> None:
+        hcfg = self.config.setdefault("hub", {})
+        hcfg["enabled"] = bool(self._hub_enabled_var.get())
+        hcfg["auto_link_motd"] = bool(self._hub_autolink_var.get())
+        hcfg["send_combat"] = bool(self._priv_combat_var.get())
+        hcfg["send_ewar"] = bool(self._priv_ewar_var.get())
+        hcfg["send_events"] = bool(self._priv_events_var.get())
+        if hasattr(self, "_auto_send_ep_var"):
+            hcfg["auto_send_episodes"] = bool(self._auto_send_ep_var.get())
+        self.collector.set_privacy(
+            send_combat=hcfg["send_combat"],
+            send_ewar=hcfg["send_ewar"],
+            send_events=hcfg["send_events"],
+        )
+        action, code = self.motd_linker.set_auto_enabled(hcfg["auto_link_motd"])
+        if action in ("linked", "changed"):
+            self.beacon.link_code(code, from_motd=False)
+        elif action == "unlinked":
+            self.beacon.unlink()
+        self.beacon.configure(
+            hub_url=str(hcfg.get("url") or ""),
+            pilot_name=str(self.config.get("tracked_character") or ""),
+            enabled=hcfg["enabled"],
+        )
+        self._save_config()
+
+    def _save_and_apply_settings(self) -> None:
+        self.config["tracked_character"] = self._set_char_var.get().strip()
+        self.config["eve_logs_path"] = self._set_chat_var.get().strip()
+        self.config["gamelogs_path"] = self._set_game_var.get().strip()
+        hcfg = self.config.setdefault("hub", {})
+        hcfg["url"] = self._hub_url_var.get().strip()
+        hcfg["motd_prefix"] = (self._hub_prefix_var.get().strip().upper() or "MC")
+        self.motd_linker.set_prefix(hcfg["motd_prefix"])
+        self._lbl_pilot_hdr.configure(
+            text=self.config["tracked_character"] or "(no character set)"
+        )
+        self._on_privacy_toggle()
+        self._save_config()
+        self._stop_monitors()
+        self._start_monitors()
+
+    # -- Hub manual controls & inspector ------------------------------------
+
+    def _on_manual_link(self) -> None:
+        raw = self._manual_code_var.get().strip()
+        action, code = self.motd_linker.set_manual_code(raw)
+        if code:
+            self.beacon.link_code(code, from_motd=False)
+            self._lbl_beacon_status.configure(text=f"Linked (manual): {code}", fg=FG_GREEN)
+        elif action == "unlinked":
+            self.beacon.unlink()
+
+    def _on_manual_unlink(self) -> None:
+        self._manual_code_var.set("")
+        _act, code = self.motd_linker.set_manual_code("")
+        if code:
+            self.beacon.link_code(code, from_motd=False)
+        else:
+            self.beacon.unlink()
+
+    def _apply_beacon_status(self, st: dict[str, Any]) -> None:
+        state = str(st.get("state") or "idle")
+        code = str(st.get("room_code") or "")
+        src = self.motd_linker.source
+        if state == "linked" and code:
+            self._lbl_hub_badge.configure(text=f"HUB: {code}", fg=FG_GREEN)
+            self._lbl_beacon_status.configure(text=f"Linked ({src}): {code}", fg=FG_GREEN)
+        elif state == "closed":
+            self._lbl_hub_badge.configure(text="HUB: CLOSED", fg=FG_ORANGE)
+            self._lbl_beacon_status.configure(text="Room closed (410) - waiting", fg=FG_ORANGE)
+        elif state == "invalid_code":
+            self._lbl_hub_badge.configure(text="HUB: BAD CODE", fg=FG_RED)
+            self._lbl_beacon_status.configure(text="Invalid member code (401)", fg=FG_RED)
+        elif state == "disabled":
+            self._lbl_hub_badge.configure(text="HUB: OFF", fg=FG_DIM)
+            self._lbl_beacon_status.configure(text="Beacon disabled", fg=FG_DIM)
+        elif state == "no_url":
+            self._lbl_hub_badge.configure(text="HUB: NO URL", fg=FG_ORANGE)
+            self._lbl_beacon_status.configure(text="Set Hub URL in Settings", fg=FG_ORANGE)
+        elif state == "no_pilot":
+            self._lbl_hub_badge.configure(text="HUB: NO PILOT", fg=FG_ORANGE)
+            self._lbl_beacon_status.configure(text="Set tracked pilot in Settings", fg=FG_ORANGE)
+        else:
+            self._lbl_hub_badge.configure(text="HUB: WAIT", fg=FG_YELLOW)
+            self._lbl_beacon_status.configure(text="Waiting for Fleet MOTD", fg=FG_YELLOW)
+        self._lbl_beacon_stats.configure(
+            text=f"Sent: {st.get('packets_sent', 0)} | "
+                 f"Fail: {st.get('packets_failed', 0)} | "
+                 f"Cadence: {st.get('adaptive_interval_ms', 1500)} ms"
+        )
+
+    def _open_inspector(self) -> None:
+        if self._inspector_win is not None:
+            try:
+                if self._inspector_win.winfo_exists():
+                    self._inspector_win.deiconify()
+                    self._inspector_win.lift()
+                    return
+            except tk.TclError:
+                pass
+        win = tk.Toplevel(self.root)
+        win.title("Outbound Data Inspector (Read-Only)")
+        win.geometry("760x500")
+        win.configure(bg=BG_DARK)
+        self._inspector_win = win
+        txt = tk.Text(win, bg=BG_ENTRY, fg=FG_TEXT, font=("Consolas", 9), relief=tk.RIDGE, bd=1)
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
+
+        def _refresh():
+            items = list(reversed(self.beacon.inspect_recent()))
+            txt.configure(state=tk.NORMAL)
+            txt.delete("1.0", tk.END)
+            if not items:
+                txt.insert("1.0", "No packets sent yet (beacon is silent while idle).\n")
+            for item in items:
+                header = f"=== {item['utc']} | HTTP {item['status']} | {item['bytes_gz']} bytes gz ===\n"
+                txt.insert(tk.END, header + json.dumps(item["payload"], indent=2) + "\n\n")
+            txt.configure(state=tk.DISABLED)
+
+        ttk.Button(win, text="Refresh", style="Dark.TButton", command=_refresh).pack(pady=(0, 8))
+        win.bind("<Escape>", lambda e: win.destroy())
+        _refresh()
+
+    # -- scout send actions -------------------------------------------------
+
+    def _send_episode_to_fc(self, ep: ie.Episode) -> None:
+        payload = hub_protocol.serialize_episode(ep, system=self._current_system_name)
+        self.collector.queue_scout_episode(payload)
+        self.beacon.trigger_flush()
+        lbl = getattr(self, "_lbl_intel_send", None)
+        if lbl is not None:
+            lbl.configure(text=f"Queued capture ({len(ep.hostiles())} hostile(s)).", fg=FG_GREEN)
+
+    def _send_selected_episode(self) -> None:
+        tree = getattr(self, "_intelflow_tree", None)
+        store = getattr(self, "_intelflow_store", None)
+        if tree is None or store is None:
+            return
+        sel = tree.selection()
+        if not sel:
+            return
+        item_id = sel[0]
+        ep = store.get(item_id)
+        if ep is None:
+            parent_id = tree.parent(item_id)
+            ep = store.get(parent_id) if parent_id else None
+        if ep is not None:
+            self._send_episode_to_fc(ep)
+
+    def _send_quick_intel(self) -> None:
+        sys_name = self._scout_sys_var.get().strip()
+        summary = self._scout_msg_var.get().strip()
+        if not sys_name and not summary:
+            return
+        self.collector.queue_scout_intel(sys_name, summary, kind="chat")
+        self.beacon.trigger_flush()
+        self._scout_msg_var.set("")
+        self._lbl_intel_send.configure(text="Intel sent to FC queue.", fg=FG_GREEN)
+
+    def _send_paste_intel(self) -> None:
+        raw = self._txt_paste.get("1.0", tk.END).strip()
+        if not raw:
+            return
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        summary = f"Paste intel ({len(lines)} lines): " + "; ".join(lines[:4])
+        self.collector.queue_scout_intel(self._scout_sys_var.get().strip(), summary[:480], kind="paste")
+        self.beacon.trigger_flush()
+        self._lbl_intel_send.configure(text=f"Paste summary queued ({len(lines)} lines).", fg=FG_GREEN)
+
+    # -- monitors & event handlers ------------------------------------------
+
+    def _start_monitors(self) -> None:
+        logs_path = self.config.get("eve_logs_path", "") or ""
+        gamelogs_path = self.config.get("gamelogs_path", "") or ""
+        if not gamelogs_path and logs_path:
+            try:
+                gamelogs_path = eve_paths.gamelogs_dir_for(logs_path) or ""
+            except Exception:
+                gamelogs_path = ""
+        tracked = (self.config.get("tracked_character", "") or "").strip() or None
+        channel = str(self.config.get("xup", {}).get("channel_name", "Fleet") or "Fleet")
+
+        # 1. Shared GamelogMonitor feeding TelemetryCollector (and FCPreview if enabled)
+        if gamelogs_path and os.path.isdir(gamelogs_path):
+            mon = gamelog_monitor.GamelogMonitor(
+                on_event=self.collector.observe_damage_in,
+                logs_dir=gamelogs_path,
+                state_path=os.path.join(app_path.app_dir(), "pilot_gamelog_state.json"),
+                on_decloak=lambda ev: self.collector.observe_decloak(ev, self._current_system_name),
+                on_cyno_active=lambda ev: self.collector.observe_cyno_active(ev, self._current_system_name),
+                on_ewar=self.collector.observe_ewar_in,
+                on_damage_out=self.collector.observe_damage_out,
+                on_miss=self.collector.observe_miss,
+                on_ewar_out=self.collector.observe_ewar_out,
+            )
+            if tracked:
+                mon.set_tracked_characters([tracked])
+            mon.start()
+            self.gamelog_monitor = mon
+
+        # 2. Shared Fleet ChatMonitor (xup, links, roles, MOTD auto-link)
+        if logs_path and os.path.isdir(logs_path):
+            cm = chat_monitor.ChatMonitor(
+                logs_path=logs_path,
+                poll_interval=float(self.config.get("poll_interval_seconds", 1.0) or 1.0),
+                channel_filter=channel,
+                listener_filter=tracked,
+                state_path=os.path.join(app_path.app_dir(), "pilot_chat_state.json"),
+            )
+            cm.on_message(self._on_fleet_chat)
+            cm.on_motd(self._on_fleet_motd)
+            self.chat_monitor = cm
+            # Startup backfill for links + latest MOTD code
+            threading.Thread(
+                target=self._startup_chat_backfill,
+                args=(logs_path, channel, tracked),
+                daemon=True, name="pilot-chat-backfill",
+            ).start()
+            self._chat_stop.clear()
+            self._chat_thread = threading.Thread(
+                target=self._chat_loop, args=(self._chat_stop, cm),
+                daemon=True, name="pilot-chat-poll",
+            )
+            self._chat_thread.start()
+
+    def _startup_chat_backfill(self, logs_path: str, channel: str, tracked: str | None) -> None:
+        try:
+            motd = chat_monitor.read_current_session_motd(logs_path, channel, tracked)
+            if motd is not None:
+                self._on_fleet_motd(motd)
+        except Exception:
+            log.debug("[pilot] MOTD backfill failed", exc_info=True)
+        try:
+            chat_monitor.backfill_current_session(
+                logs_path, channel, tracked,
+                lambda msg: self._charge_tracker.record(msg.sender, msg.message)
+            )
+            self._post_ui(self._refresh_links_ui)
+        except Exception:
+            log.debug("[pilot] links backfill failed", exc_info=True)
+
+    def _chat_loop(self, stop: threading.Event, cm: chat_monitor.ChatMonitor) -> None:
+        while not stop.is_set():
+            try:
+                cm.poll()
+            except Exception:
+                log.debug("[pilot] chat poll failed", exc_info=True)
+            stop.wait(1.0)
+
+    def _on_fleet_motd(self, motd: chat_monitor.MotdEvent) -> None:
+        action, code = self.motd_linker.observe_motd(motd)
+        if action in ("linked", "changed"):
+            log.info("[pilot] MOTD auto-link %s -> %s", action, code)
+            self.beacon.link_code(code, from_motd=True)
+        elif action == "unlinked":
+            log.info("[pilot] MOTD auto-unlink")
+            self.beacon.unlink()
+
+    def _on_fleet_chat(self, msg: chat_monitor.ChatMessage) -> None:
+        if msg.sender.strip().lower() == "eve system":
+            return
+        self._xup_counter.process_message(msg)
+        if self._charge_tracker.record(msg.sender, msg.message):
+            self._post_ui(self._refresh_links_ui)
+
+    def _refresh_xup_ui(self, state) -> None:
+        cnt = getattr(state, "count", 0)
+        thr = self._xup_counter.threshold
+        color = FG_GREEN if getattr(state, "ready", False) else FG_TEXT
+        self._lbl_xup.configure(text=f"{cnt} / {thr}", fg=color)
+
+    def _reset_xup(self) -> None:
+        self._xup_counter.reset()
+
+    def _clear_links(self) -> None:
+        self._charge_tracker.clear()
+        self._refresh_links_ui()
+
+    def _refresh_links_ui(self) -> None:
+        cov = self._charge_tracker.coverage()
+        parts = []
+        for d in command_bursts.DISCIPLINES:
+            lbl = command_bursts.DISCIPLINE_LABEL.get(d, d.title())
+            parts.append(f"{lbl}: {len(cov.get(d, ()))}")
+        self._lbl_links.configure(text="  ".join(parts))
+
+    def _stop_monitors(self) -> None:
+        self._chat_stop.set()
+        if self.chat_monitor is not None:
+            try:
+                self.chat_monitor.stop()
+            except Exception:
+                pass
+            self.chat_monitor = None
+        if self.gamelog_monitor is not None:
+            try:
+                self.gamelog_monitor.stop()
+            except Exception:
+                pass
+            self.gamelog_monitor = None
+
+    # -- shutdown -----------------------------------------------------------
+
+    def shutdown(self) -> None:
+        self._running = False
+        try:
+            self._ovscan_shutdown()
+        except Exception:
+            pass
+        self._stop_monitors()
+        try:
+            self.beacon.stop()
+        except Exception:
+            pass
+        if self._map_tab_obj is not None:
+            try:
+                self._map_tab_obj.save_state()
+            except Exception:
+                pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    @single_instance.guard_close
+    def _on_close(self) -> None:
+        self.shutdown()
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def main() -> int:
+    app_log.setup()
+    guard = single_instance.acquire()
+    if guard is None:
+        return 0
+    try:
+        app = FCToolPilotGUI()
+        app.run()
+        return 0
+    finally:
+        guard.release()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -232,6 +232,100 @@ def _gj_of(line: str):
     return (m.group("colour").lower(), amount)
 
 
+@dataclass(frozen=True)
+class EwarOutgoingHit:
+    """One outgoing EWAR line, parsed (no timestamp; tailer supplies it)."""
+    effect: str        # one of ICON_ORDER
+    target: str
+    ship: str = ""
+    module: str = ""
+    amount: int = 0
+
+
+_OUT_TACKLE_RE = re.compile(
+    r"Warp\s+(?P<kind>scramble|disruption)\s+attempt\s+from\s+you\s+to\s+"
+    r"(?P<target>.+?)!",
+    re.IGNORECASE,
+)
+_OUT_JAM_RE = re.compile(r"(?P<target>.+?)\s+-\s+jammed\b", re.IGNORECASE)
+_BRACKET_SHIP_RE = re.compile(
+    r"^\s*(?P<name>[^\[\]]*?)\s*\[(?P<corp>[^\[\]]*)\]\s*\((?P<ship>.*)\)\s*$"
+)
+_SHIP_BRACKET_PILOT_RE = re.compile(
+    r"^\s*(?P<ship>[^\[\]]+?)\s*\[(?P<corp>[^\[\]]*)\]"
+    r"(?:\s*\[[^\[\]]*\])*\s*\[(?P<name>[^\[\]]+)\]\s*$"
+)
+
+
+def parse_peer_fields(raw: str) -> tuple[str, str, str]:
+    """Extract ``(name, corp, ship)`` from EVE combat/EWAR peer strings.
+
+    Handles ``Name[CORP](Ship)``, ``Ship [CORP] [ALLY] [Pilot]``, and bare NPC
+    names. Never raises.
+    """
+    text = str(raw or "").strip() if isinstance(raw, str) else ""
+    if not text:
+        return ("", "", "")
+    m = _BRACKET_SHIP_RE.match(text)
+    if m:
+        return (m.group("name").strip(), m.group("corp").strip(), m.group("ship").strip())
+    m = _SHIP_BRACKET_PILOT_RE.match(text)
+    if m:
+        return (m.group("name").strip(), m.group("corp").strip(), m.group("ship").strip())
+    return (text, "", "")
+
+
+def parse_ewar_outgoing_line(line: str) -> EwarOutgoingHit | None:
+    """Return an :class:`EwarOutgoingHit` for an OUTGOING EWAR line, else ``None``.
+
+    Leaves :func:`parse_ewar_line` untouched so incoming tile icons keep their
+    exact contract. Never raises.
+    """
+    if not isinstance(line, str) or not _ewar_gate(line):
+        return None
+    if "(combat)" not in line:
+        return None
+
+    plain = _TAG_RE.sub("", line)
+    if "(combat)" in plain:
+        plain = plain.split("(combat)", 1)[1].strip()
+
+    m = _OUT_TACKLE_RE.search(plain)
+    if m:
+        name, _corp, ship = parse_peer_fields(m.group("target"))
+        return EwarOutgoingHit(m.group("kind").lower(), name, ship, "", 0)
+
+    if "You're jammed by" not in plain:
+        m = _OUT_JAM_RE.search(plain)
+        if m:
+            raw_target = m.group("target").strip()
+            name, _corp, ship = parse_peer_fields(raw_target)
+            if name:
+                return EwarOutgoingHit("jam", name, ship, "", 0)
+
+    m = _NEUT_RE.search(plain)
+    if m:
+        colour, amount = _gj_of(line)
+        if colour != _COLOUR_OUT:
+            return None            # incoming or unreadable: fail CLOSED
+        target_raw, module = _fields_of(m.group("rest"))
+        name, _corp, ship = parse_peer_fields(target_raw)
+        return EwarOutgoingHit("neut", name, ship, module, amount)
+
+    m = _NOS_RE.search(plain)
+    if m:
+        if m.group("dir") != "from":
+            return None            # "drained to" = incoming
+        colour, amount = _gj_of(line)
+        if colour == _COLOUR_IN:
+            return None            # colour contradicts text: fail CLOSED
+        target_raw, module = _fields_of(m.group("rest"))
+        name, _corp, ship = parse_peer_fields(target_raw)
+        return EwarOutgoingHit("nos", name, ship, module, amount)
+
+    return None
+
+
 def parse_ewar_line(line: str):
     """Return an :class:`EwarHit` for an INCOMING EWAR line, else ``None``.
 

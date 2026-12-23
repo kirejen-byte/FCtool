@@ -104,7 +104,7 @@ from chat_monitor import HEADER_LISTENER_PATTERN
 # re-export -- this module is where consumers and tests reach the event types.
 # `from __future__ import annotations` turns that annotation into a string, so
 # an unused-import sweep will read the name as dead. It is not. Keep it.
-from ewar_parse import EwarHit, parse_ewar_line
+from ewar_parse import EwarHit, EwarOutgoingHit, parse_ewar_line, parse_ewar_outgoing_line, parse_peer_fields
 
 log = get_logger(__name__)
 
@@ -133,6 +133,30 @@ DAMAGE_IN_FALLBACK_RE = re.compile(
     r"\(combat\)\s*<.*?><b>(?P<dmg>\d+).*?>\s*from\b",
     re.IGNORECASE,
 )
+
+# Outgoing damage ("... to ...") and misses ("misses ... completely").
+DAMAGE_OUT_RE = re.compile(
+    _GAMELOG_TS
+    + r"\s*\(combat\)\s*<[^>]*><b>(?P<dmg>\d+)</b>.*?>\s*to\b.*?"
+      r"<b>(?:<[^>]*>)*(?P<target>[^<]+)</b>",
+    re.IGNORECASE,
+)
+_MISS_OUT_RE = re.compile(
+    r"Your\s+(?P<weapon>.+?)\s+misses\s+(?P<target>.+?)\s+completely",
+    re.IGNORECASE,
+)
+_MISS_IN_RE = re.compile(
+    r"(?P<attacker>.+?)\s+misses\s+you\s+completely",
+    re.IGNORECASE,
+)
+_QUALITY_KEY_MAP = {
+    "wrecks": "wreck",
+    "smashes": "smash",
+    "penetrates": "pen",
+    "hits": "hit",
+    "glances off": "glance",
+    "grazes": "graze",
+}
 
 # ── Damage source classification (see the module docstring) ─────────────────
 # The last " - " segment of an incoming-damage line is the hit quality. This is
@@ -280,6 +304,40 @@ class EwarEvent:
     timestamp: str          # "YYYY.MM.DD HH:MM:SS" as written in the log
     character_name: str     # from the file's "Listener:" header
     hit: EwarHit            # effect / player-vs-npc / module / amount
+
+
+@dataclass(frozen=True)
+class CombatOutEvent:
+    """One outgoing damage line for a tailed character (live-only)."""
+    timestamp: str
+    character_name: str
+    amount: int
+    target: str
+    ship: str = ""
+    corp: str = ""
+    weapon: str = ""
+    ammo: str = ""
+    quality: str = ""       # wreck | smash | pen | hit | glance | graze | ""
+
+
+@dataclass(frozen=True)
+class CombatMissEvent:
+    """One outgoing or incoming miss line for a tailed character (live-only)."""
+    timestamp: str
+    character_name: str
+    direction: str          # "out" | "in"
+    peer: str
+    ship: str = ""
+    weapon: str = ""
+    source: str = "unknown"  # "player" | "npc" | "unknown" (for direction=="in")
+
+
+@dataclass(frozen=True)
+class EwarOutgoingEvent:
+    """One outgoing EWAR line for a tailed character (live-only)."""
+    timestamp: str
+    character_name: str
+    hit: EwarOutgoingHit
 
 
 def _weapon_of(tail: str) -> str:
@@ -452,6 +510,86 @@ def _ts_of(line: str) -> str:
     return m.group("ts") if m else ""
 
 
+def parse_damage_out_line(line: str, character_name: str = "") -> CombatOutEvent | None:
+    """Return a :class:`CombatOutEvent` for an OUTGOING combat line, else None."""
+    if not line or "(combat)" not in line:
+        return None
+    if " to " not in line and ">to" not in line and " to<" not in line:
+        return None
+    m = DAMAGE_OUT_RE.search(line)
+    if not m:
+        return None
+    try:
+        dmg = int(m.group("dmg"))
+    except (TypeError, ValueError):
+        return None
+    raw_target = m.group("target").strip()
+    target_name, corp, ship = parse_peer_fields(raw_target)
+    tail = line[m.end():]
+    segments = [s.strip() for s in _TAG_RE.sub("", tail).split(" - ")]
+    segments = [s for s in segments if s]
+    quality = ""
+    if segments and segments[-1].casefold() in _QUALITY_KEY_MAP:
+        quality = _QUALITY_KEY_MAP[segments.pop().casefold()]
+    weapon = ""
+    ammo = ""
+    if len(segments) >= 2:
+        weapon = segments[0]
+        ammo = " - ".join(segments[1:])
+    elif len(segments) == 1:
+        weapon = segments[0]
+    return CombatOutEvent(
+        timestamp=m.group("ts"),
+        character_name=str(character_name or ""),
+        amount=dmg,
+        target=target_name or raw_target,
+        ship=ship,
+        corp=corp,
+        weapon=weapon,
+        ammo=ammo,
+        quality=quality,
+    )
+
+
+def parse_miss_line(line: str, character_name: str = "",
+                    known_players=()) -> CombatMissEvent | None:
+    """Return a :class:`CombatMissEvent` for an out/in miss line, else None."""
+    if not line or "(combat)" not in line or "misses" not in line:
+        return None
+    plain = _TAG_RE.sub("", line)
+    if "(combat)" in plain:
+        plain = plain.split("(combat)", 1)[1].strip()
+    m = _MISS_OUT_RE.search(plain)
+    if m:
+        weapon = m.group("weapon").strip()
+        target_raw = m.group("target").strip()
+        name, _corp, ship = parse_peer_fields(target_raw)
+        return CombatMissEvent(
+            timestamp=_ts_of(line),
+            character_name=str(character_name or ""),
+            direction="out",
+            peer=name or target_raw,
+            ship=ship,
+            weapon=weapon,
+            source="unknown",
+        )
+    m = _MISS_IN_RE.search(plain)
+    if m:
+        att_raw = m.group("attacker").strip()
+        name, _corp, ship = parse_peer_fields(att_raw)
+        source = classify_damage_source(att_raw, "", known_players)
+        return CombatMissEvent(
+            timestamp=_ts_of(line),
+            character_name=str(character_name or ""),
+            direction="in",
+            peer=name or att_raw,
+            ship=ship,
+            weapon="",
+            source=source,
+        )
+    return None
+
+
 # ── source diagnostics ───────────────────────────────────────────────────────
 # The damage-flash AND decloak features both read the Gamelogs folder, so a
 # missing/empty/mis-detected folder kills BOTH silently (the friend-box bug:
@@ -563,7 +701,8 @@ class GamelogMonitor:
 
     def __init__(self, on_event, logs_dir=None, state_path=STATE_FILE_PATH,
                  poll_interval=1.0, on_decloak=None, on_cyno_active=None,
-                 on_ewar=None):
+                 on_ewar=None, on_damage_out=None, on_miss=None,
+                 on_ewar_out=None):
         self._on_event = on_event
         self._on_decloak = on_decloak        # optional DecloakEvent sink (parallel of on_event)
         # optional CynoActiveEvent sink ("Watch my ozone"); same shape again.
@@ -576,6 +715,11 @@ class GamelogMonitor:
         # LAST keyword on purpose: every existing positional construction of
         # this monitor keeps working unchanged.
         self._on_ewar = on_ewar
+        # Optional live-only telemetry sinks (FCToolPilot Hub beacon). Same
+        # _caught_up cutoff as on_ewar so history never replays into the Hub.
+        self._on_damage_out = on_damage_out
+        self._on_miss = on_miss
+        self._on_ewar_out = on_ewar_out
         self._logs_dir = logs_dir            # resolved lazily (see B6 wiring)
         self._state_path = state_path
         self._poll_interval = poll_interval
@@ -1213,8 +1357,11 @@ class GamelogMonitor:
         # event named "" would smear ONE headerless file's EWAR across
         # every other headerless character's tile. A nameless event is one
         # the consumer cannot use, so it is dropped here instead.
-        ewar_sink = (self._on_ewar
-                     if listener and path in self._caught_up else None)
+        live_ok = bool(listener and path in self._caught_up)
+        ewar_sink = self._on_ewar if live_ok else None
+        dmg_out_sink = self._on_damage_out if live_ok else None
+        miss_sink = self._on_miss if live_ok else None
+        ewar_out_sink = self._on_ewar_out if live_ok else None
         for ln in lines:
             hit = parse_damage_detail(ln)
             if hit is not None:
@@ -1261,6 +1408,20 @@ class GamelogMonitor:
                     ewar_sink(EwarEvent(timestamp=_ts_of(ln),
                                         character_name=listener,
                                         hit=ewar_hit))
+            if dmg_out_sink is not None:
+                out_ev = parse_damage_out_line(ln, listener)
+                if out_ev is not None:
+                    dmg_out_sink(out_ev)
+            if miss_sink is not None:
+                miss_ev = parse_miss_line(ln, listener, self._known_players)
+                if miss_ev is not None:
+                    miss_sink(miss_ev)
+            if ewar_out_sink is not None:
+                out_ewar = parse_ewar_outgoing_line(ln)
+                if out_ewar is not None:
+                    ewar_out_sink(EwarOutgoingEvent(timestamp=_ts_of(ln),
+                                                    character_name=listener,
+                                                    hit=out_ewar))
 
         new_pos = read_start + len(raw)              # raw byte length; no *2
         self._set_position(path, new_pos)

@@ -426,6 +426,8 @@ def default_info_tiles_config() -> dict:
             "intel": {"enabled": False, "max_jumps": DEFAULT_MAX_JUMPS,
                       "reference_system": ""},
             "xup": {"enabled": False},
+            "combat": {"enabled": False},
+            "ewar": {"enabled": False},
         },
         "layouts": {},
     }
@@ -2819,6 +2821,249 @@ class XUpRenderer(_TileRenderer):
 #:                        per-controller, so a real function could not live
 #:                        here. ``InfoTileController._spawn`` resolves the name
 #:                        ONCE, at spawn, and hands the chrome real closures.
+@dataclass(frozen=True)
+class CombatTileModel:
+    """View model for the Hub-fed Live Combat HUD tile."""
+    status: str = ""
+    dps_line: str = ""
+    focus_line: str = ""
+    track_line: str = ""
+    targets: tuple = ()    # tuple[(label, dps_txt, share_txt), ...]
+    incoming: tuple = ()   # tuple[(label, dps_txt, att_txt), ...]
+
+
+@dataclass(frozen=True)
+class EwarTileModel:
+    """View model for the Hub-fed Live EWAR HUD tile."""
+    status: str = ""
+    outgoing: tuple = ()   # tuple[(label, codes_txt), ...]
+    incoming: tuple = ()   # tuple[(label, codes_txt), ...]
+
+
+def _fmt_ewar_codes(effects: dict) -> str:
+    if not isinstance(effects, dict):
+        return ""
+    pairs = (("jam", "J"), ("scramble", "Sc"), ("disruption", "Pt"),
+             ("neut", "N"), ("nos", "Ns"))
+    parts = [f"{lbl}{int(effects.get(k) or 0)}"
+             for k, lbl in pairs if int(effects.get(k) or 0) > 0]
+    return " ".join(parts)
+
+
+def build_combat_tile_model(snap) -> CombatTileModel:
+    """Pure adapter turning a Hub snapshot dict into ``CombatTileModel``."""
+    if not isinstance(snap, dict) or snap.get("status") != "open":
+        return CombatTileModel(status="No Hub room")
+    combat = snap.get("combat") or {}
+    track = combat.get("fleet_tracking") or {}
+    dps_out = float(combat.get("applied_dps_10s") or 0.0)
+    dps_in = float(combat.get("incoming_dps_10s") or 0.0)
+    focus = float(combat.get("primary_focus_pct") or 0.0)
+    miss = float(track.get("miss_pct") or 0.0)
+    graze = float(track.get("graze_glance_pct") or 0.0)
+    hit = float(track.get("hit_pen_pct") or 0.0)
+    wreck = float(track.get("smash_wreck_pct") or 0.0)
+    beacons = int(snap.get("active_beacons") or 0)
+
+    def _fmt_k(v: float) -> str:
+        return f"{v / 1000.0:.1f}k" if v >= 1000.0 else f"{v:.0f}"
+
+    targets = []
+    for t in (combat.get("top_targets") or ())[:4]:
+        name = _ellipsize(str(t.get("target") or "?"), 14)
+        targets.append((
+            name,
+            _fmt_k(float(t.get("dps_10s") or 0.0)),
+            f"{float(t.get('share_pct') or 0.0):.0f}%",
+        ))
+    incoming = []
+    for v in (combat.get("top_incoming") or ())[:3]:
+        name = _ellipsize(str(v.get("pilot") or "?"), 14)
+        incoming.append((
+            name,
+            _fmt_k(float(v.get("dps_10s") or 0.0)),
+            f"{int(v.get('attackers') or 0)}a",
+        ))
+    return CombatTileModel(
+        status="",
+        dps_line=f"OUT {_fmt_k(dps_out)}  IN {_fmt_k(dps_in)}  ({beacons}b)",
+        focus_line=f"Focus {focus:.0f}%  Miss {miss:.0f}%",
+        track_line=f"G {graze:.0f}%  H {hit:.0f}%  W {wreck:.0f}%",
+        targets=tuple(targets),
+        incoming=tuple(incoming),
+    )
+
+
+def build_ewar_tile_model(snap) -> EwarTileModel:
+    """Pure adapter turning a Hub snapshot dict into ``EwarTileModel``."""
+    if not isinstance(snap, dict) or snap.get("status") != "open":
+        return EwarTileModel(status="No Hub room")
+    ewar = snap.get("ewar") or {}
+    out_rows = []
+    for r in (ewar.get("outgoing_by_target") or ())[:4]:
+        codes = _fmt_ewar_codes(r.get("effects") or {})
+        if codes:
+            out_rows.append((_ellipsize(str(r.get("target") or "?"), 14), codes))
+    in_rows = []
+    for r in (ewar.get("incoming_by_friendly") or ())[:4]:
+        codes = _fmt_ewar_codes(r.get("effects") or {})
+        if codes:
+            in_rows.append((_ellipsize(str(r.get("pilot") or "?"), 14), codes))
+    status = "No active EWAR" if (not out_rows and not in_rows) else ""
+    return EwarTileModel(status=status, outgoing=tuple(out_rows), incoming=tuple(in_rows))
+
+
+class CombatRenderer(_TileRenderer):
+    """Uniform-grid Live Combat HUD tile (negative-px Consolas, clipping box)."""
+
+    _FONT_PX = -11
+
+    def __init__(self, parent, palette: dict):
+        super().__init__(parent, palette)
+        bg = self._palette.get("BG_DARK", ui_theme.BG_DARK)
+        fg = self._palette.get("FG_TEXT", ui_theme.FG_TEXT)
+        dim = self._palette.get("FG_DIM", ui_theme.FG_DIM)
+        acc = self._palette.get("FG_ACCENT", ui_theme.FG_ACCENT)
+        red = self._palette.get("FG_RED", ui_theme.FG_RED)
+        self._font = ("Consolas", self._FONT_PX)
+        self._font_b = ("Consolas", self._FONT_PX, "bold")
+        self._grid = tk.Frame(self.frame, bg=bg)
+        self._grid.pack(fill="both", expand=True, padx=3, pady=2)
+        self._grid.columnconfigure(0, weight=2, uniform="cb")
+        self._grid.columnconfigure(1, weight=1, uniform="cb")
+        self._grid.columnconfigure(2, weight=1, uniform="cb")
+
+        self._lbl_dps = tk.Label(self._grid, text="", bg=bg, fg=acc,
+                                 font=self._font_b, anchor="w", **_FLEET_TIGHT)
+        self._lbl_dps.grid(row=0, column=0, columnspan=3, sticky="ew")
+        self._lbl_focus = tk.Label(self._grid, text="", bg=bg, fg=fg,
+                                   font=self._font, anchor="w", **_FLEET_TIGHT)
+        self._lbl_focus.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self._lbl_track = tk.Label(self._grid, text="", bg=bg, fg=dim,
+                                   font=self._font, anchor="w", **_FLEET_TIGHT)
+        self._lbl_track.grid(row=2, column=0, columnspan=3, sticky="ew")
+        attach_tooltip(self._lbl_dps,
+                       "Live applied/incoming DPS from FCToolHub beacons",
+                       topmost=True)
+
+        self._t_rows = []
+        for idx in range(4):
+            lbls = (
+                tk.Label(self._grid, text="", bg=bg, fg=fg, font=self._font,
+                         anchor="w", **_FLEET_TIGHT),
+                tk.Label(self._grid, text="", bg=bg, fg=acc, font=self._font,
+                         anchor="e", **_FLEET_TIGHT),
+                tk.Label(self._grid, text="", bg=bg, fg=dim, font=self._font,
+                         anchor="e", **_FLEET_TIGHT),
+            )
+            for col, w in enumerate(lbls):
+                w.grid(row=3 + idx, column=col, sticky="ew")
+            self._t_rows.append(lbls)
+
+        self._i_rows = []
+        for idx in range(3):
+            lbls = (
+                tk.Label(self._grid, text="", bg=bg, fg=red, font=self._font,
+                         anchor="w", **_FLEET_TIGHT),
+                tk.Label(self._grid, text="", bg=bg, fg=red, font=self._font,
+                         anchor="e", **_FLEET_TIGHT),
+                tk.Label(self._grid, text="", bg=bg, fg=dim, font=self._font,
+                         anchor="e", **_FLEET_TIGHT),
+            )
+            for col, w in enumerate(lbls):
+                w.grid(row=7 + idx, column=col, sticky="ew")
+            self._i_rows.append(lbls)
+
+    def _key(self, model):
+        return (model, self._frame_size())
+
+    def _draw(self, model: CombatTileModel):
+        if model.status:
+            self._lbl_dps.configure(text=model.status)
+            self._lbl_focus.configure(text="")
+            self._lbl_track.configure(text="")
+        else:
+            self._lbl_dps.configure(text=model.dps_line)
+            self._lbl_focus.configure(text=model.focus_line)
+            self._lbl_track.configure(text=model.track_line)
+        for idx, lbls in enumerate(self._t_rows):
+            vals = model.targets[idx] if idx < len(model.targets) else ("", "", "")
+            for w, txt in zip(lbls, vals):
+                w.configure(text=txt)
+        for idx, lbls in enumerate(self._i_rows):
+            vals = model.incoming[idx] if idx < len(model.incoming) else ("", "", "")
+            for w, txt in zip(lbls, vals):
+                w.configure(text=txt)
+
+
+class EwarRenderer(_TileRenderer):
+    """Uniform-grid Live EWAR HUD tile (negative-px Consolas, clipping box)."""
+
+    _FONT_PX = -11
+
+    def __init__(self, parent, palette: dict):
+        super().__init__(parent, palette)
+        bg = self._palette.get("BG_DARK", ui_theme.BG_DARK)
+        fg = self._palette.get("FG_TEXT", ui_theme.FG_TEXT)
+        dim = self._palette.get("FG_DIM", ui_theme.FG_DIM)
+        acc = self._palette.get("FG_ACCENT", ui_theme.FG_ACCENT)
+        red = self._palette.get("FG_RED", ui_theme.FG_RED)
+        self._font = ("Consolas", self._FONT_PX)
+        self._font_b = ("Consolas", self._FONT_PX, "bold")
+        self._grid = tk.Frame(self.frame, bg=bg)
+        self._grid.pack(fill="both", expand=True, padx=3, pady=2)
+        self._grid.columnconfigure(0, weight=1, uniform="ew")
+        self._grid.columnconfigure(1, weight=1, uniform="ew")
+
+        self._lbl_head = tk.Label(self._grid, text="OUT", bg=bg, fg=acc,
+                                  font=self._font_b, anchor="w", **_FLEET_TIGHT)
+        self._lbl_head.grid(row=0, column=0, columnspan=2, sticky="ew")
+        attach_tooltip(self._lbl_head,
+                       "J=jam Sc=scram Pt=point N=neut Ns=nos",
+                       topmost=True)
+        self._out_rows = []
+        for idx in range(4):
+            a = tk.Label(self._grid, text="", bg=bg, fg=fg, font=self._font,
+                         anchor="w", **_FLEET_TIGHT)
+            b = tk.Label(self._grid, text="", bg=bg, fg=acc, font=self._font,
+                         anchor="e", **_FLEET_TIGHT)
+            a.grid(row=1 + idx, column=0, sticky="ew")
+            b.grid(row=1 + idx, column=1, sticky="ew")
+            self._out_rows.append((a, b))
+
+        self._lbl_in = tk.Label(self._grid, text="IN", bg=bg, fg=red,
+                                font=self._font_b, anchor="w", **_FLEET_TIGHT)
+        self._lbl_in.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        self._in_rows = []
+        for idx in range(4):
+            a = tk.Label(self._grid, text="", bg=bg, fg=red, font=self._font,
+                         anchor="w", **_FLEET_TIGHT)
+            b = tk.Label(self._grid, text="", bg=bg, fg=dim, font=self._font,
+                         anchor="e", **_FLEET_TIGHT)
+            a.grid(row=6 + idx, column=0, sticky="ew")
+            b.grid(row=6 + idx, column=1, sticky="ew")
+            self._in_rows.append((a, b))
+
+    def _key(self, model):
+        return (model, self._frame_size())
+
+    def _draw(self, model: EwarTileModel):
+        if model.status:
+            self._lbl_head.configure(text=model.status)
+            self._lbl_in.configure(text="")
+        else:
+            self._lbl_head.configure(text="OUTGOING EWAR")
+            self._lbl_in.configure(text="INCOMING EWAR")
+        for idx, (a, b) in enumerate(self._out_rows):
+            vals = model.outgoing[idx] if idx < len(model.outgoing) else ("", "")
+            a.configure(text=vals[0])
+            b.configure(text=vals[1])
+        for idx, (a, b) in enumerate(self._in_rows):
+            vals = model.incoming[idx] if idx < len(model.incoming) else ("", "")
+            a.configure(text=vals[0])
+            b.configure(text=vals[1])
+
+
 TILE_SPECS = {
     "battle": {"title": "Battle", "default_size": (260, 150),
                "render": BattleRenderer},
@@ -2868,6 +3113,10 @@ TILE_SPECS = {
             "min_size": (120, 50), "match_preview": False,
             "strip_actions": [("↻", "Reset x-ups to 0", "xup_reset")],
             "render": XUpRenderer},
+    "combat": {"title": "Live Combat", "default_size": (260, 150),
+               "render": CombatRenderer},
+    "ewar": {"title": "Live EWAR", "default_size": (260, 140),
+             "render": EwarRenderer},
 }
 
 
@@ -3299,6 +3548,9 @@ class HudHost:
     #: callable and not required -- when absent this module builds its own,
     #: which merely re-parses the bundled table. Pass it.
     type_catalog: object = None
+    #: Optional ``() -> dict | None`` returning the latest FCToolHub room
+    #: snapshot for the ``combat`` and ``ewar`` tiles.
+    hub_snapshot: object = _none
 
 
 # ── controller ──────────────────────────────────────────────────────────────
@@ -3523,6 +3775,12 @@ class InfoTileController:
             view = _call(getattr(self._host, "ledger_view", None),
                          default=_UNKNOWN)
             return view is _UNKNOWN or battle_is_live(view)
+        if key in ("combat", "ewar"):
+            snap = _call(getattr(self._host, "hub_snapshot", None),
+                         default=_UNKNOWN)
+            if snap is _UNKNOWN:
+                return True
+            return isinstance(snap, dict) and snap.get("status") == "open"
         return True
 
     def _wants_visible(self, key) -> bool:
@@ -3855,6 +4113,16 @@ class InfoTileController:
             elif key == "xup":
                 model = build_xup_model(
                     _call(getattr(self._host, "xup_snapshot", None),
+                          default=None))
+                title = TILE_SPECS[key]["title"]
+            elif key == "combat":
+                model = build_combat_tile_model(
+                    _call(getattr(self._host, "hub_snapshot", None),
+                          default=None))
+                title = TILE_SPECS[key]["title"]
+            elif key == "ewar":
+                model = build_ewar_tile_model(
+                    _call(getattr(self._host, "hub_snapshot", None),
                           default=None))
                 title = TILE_SPECS[key]["title"]
             else:
