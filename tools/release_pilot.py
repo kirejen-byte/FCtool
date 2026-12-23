@@ -7,6 +7,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import shutil
 import sys
 from pathlib import Path
@@ -76,11 +77,35 @@ PILOT_FILES: tuple[str, ...] = (
     "jump_range.py",
     "system_coords.py",
     "esi_auth.py",
+    # Transitive local module dependencies
+    "client_toast.py",
+    "destination_scope.py",
+    "dogma_data.py",
+    "dwm_thumbs.py",
+    "esi_constants.py",
+    "evemail_send.py",
+    "ewar_icons.py",
+    "fit_models.py",
+    "fit_sim.py",
+    "fit_sim_links.py",
+    "fleet_stats.py",
+    "intel_stream.py",
+    "map_data.py",
+    "map_overlays.py",
+    "monitor_pin.py",
+    "preview_band.py",
+    "preview_ewar_band.py",
+    "preview_layout.py",
+    "preview_tile.py",
+    "rate_limiter.py",
+    "ship_classes.py",
+    "zkill_monitor.py",
     # Static data & assets
     "stargate_jumps.json",
     "system_coords.json",
     "map_layout.json",
     "fit_types.json",
+    "fit_dogma.json.gz",
     "inv_groups.json",
     "inv_categories.json",
     "fire_alert.mp3",
@@ -102,6 +127,47 @@ PILOT_FILES: tuple[str, ...] = (
 )
 
 
+def check_transitive_imports(repo_root: Path, listed_files: tuple[str, ...]) -> list[str]:
+    """Return sorted repo-root local modules imported transitively by listed .py
+    files that are missing from ``listed_files``."""
+    local_mods = {p.stem for p in repo_root.glob("*.py")}
+    listed_mods = {
+        Path(rel).stem for rel in listed_files
+        if rel.endswith(".py") and "/" not in rel and "\\" not in rel
+    }
+    cache: dict[str, set[str]] = {}
+
+    def _direct_local_imports(mod_name: str) -> set[str]:
+        if mod_name in cache:
+            return cache[mod_name]
+        deps: set[str] = set()
+        py_path = repo_root / f"{mod_name}.py"
+        if py_path.is_file():
+            tree = ast.parse(py_path.read_text(encoding="utf-8", errors="replace"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        deps.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    deps.add(node.module.split(".")[0])
+        deps &= local_mods
+        cache[mod_name] = deps
+        return deps
+
+    visited: set[str] = set()
+    stack = sorted(listed_mods)
+    while stack:
+        mod = stack.pop()
+        if mod in visited:
+            continue
+        visited.add(mod)
+        for dep in _direct_local_imports(mod):
+            if dep not in visited:
+                stack.append(dep)
+
+    return sorted(f"{m}.py" for m in (visited - listed_mods))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export FCToolPilot allowlist.")
     parser.add_argument("--out", default="", help="Destination directory")
@@ -116,7 +182,14 @@ def main() -> int:
             print(f"  - {m}", file=sys.stderr)
         return 1
 
-    print(f"Validated {len(PILOT_FILES)} FCToolPilot files (0 missing).")
+    missing_imports = check_transitive_imports(repo_root, PILOT_FILES)
+    if missing_imports:
+        print(f"MISSING {len(missing_imports)} transitive local import(s):", file=sys.stderr)
+        for m in missing_imports:
+            print(f"  - {m}", file=sys.stderr)
+        return 1
+
+    print(f"Validated {len(PILOT_FILES)} FCToolPilot files (0 missing, 0 missing transitive imports).")
     if args.dry_run:
         return 0
     if not args.out:

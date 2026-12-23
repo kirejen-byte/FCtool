@@ -38,7 +38,7 @@ a = Analysis(
     excludes=[
         # FC-only modules excluded from pilot binary
         'fc_gui', 'motd_doc', 'motd_builder', 'motd_markup', 'motd_palette',
-        'market_esi', 'market_scanner', 'zkill_monitor', 'ping_wiring',
+        'market_esi', 'market_scanner', 'ping_wiring',
         'battle_ledger', 'battle_ledger_panel', 'infra_store', 'infra_scan',
         'disband_dialog', 'hub_client', 'hub_telemetry_panel', 'hub_wiring',
         # Unused Pillow / ML stack excludes (mirror of FCTool.spec)
