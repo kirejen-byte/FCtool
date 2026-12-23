@@ -248,14 +248,17 @@ class HubClient:
         doctrine_name: str = "",
         allowed_weapons: dict[str, list[str]] | None = None,
         allowed_ammo: dict[str, list[str]] | None = None,
+        eve_fleet_id: int | None = None,
         token_override: str = "",
     ) -> dict[str, Any]:
-        body = {
+        body: dict[str, Any] = {
             "members": list(members)[:500],
             "doctrine_name": str(doctrine_name or "").strip()[:80],
             "allowed_weapons": dict(allowed_weapons or {}),
             "allowed_ammo": dict(allowed_ammo or {}),
         }
+        if eve_fleet_id is not None:
+            body["eve_fleet_id"] = int(eve_fleet_id)
         return self._request_json(
             "POST", f"/fc/v1/rooms/{room_id}/roster", body=body,
             token_override=token_override,

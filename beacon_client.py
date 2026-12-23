@@ -34,7 +34,7 @@ from telemetry_collector import TelemetryCollector
 
 log = logging.getLogger(__name__)
 
-_BACKOFF_STEPS_S = (2.0, 4.0, 8.0, 15.0, 30.0)
+_BACKOFF_STEPS_S = (2.0, 4.0, 8.0, 10.0)
 _CONFLICT_BACKOFF_S = 5.0
 _CONFLICT_MSG = "Another client is already sending for this pilot. Your FC can switch it."
 
@@ -103,6 +103,15 @@ def _payload_has_scout(payload: dict[str, Any] | None) -> bool:
     return bool(payload.get("scout_intel") or isinstance(payload.get("scout_episode"), dict))
 
 
+def _count_payload_scout(payload: dict[str, Any] | None) -> tuple[int, int]:
+    if not isinstance(payload, dict):
+        return (0, 0)
+    raw_i = payload.get("scout_intel") or ()
+    intel_n = sum(1 for it in raw_i if isinstance(it, dict)) if isinstance(raw_i, (list, tuple)) else 0
+    ep_n = 1 if isinstance(payload.get("scout_episode"), dict) else 0
+    return (intel_n, ep_n)
+
+
 def _extract_scout_only(payload: dict[str, Any] | None) -> dict[str, Any] | None:
     if not _payload_has_scout(payload):
         return None
@@ -131,7 +140,11 @@ def _advance_item_age(
     return copy
 
 
-def _prepare_retry_payload(payload: dict[str, Any], created_mono: float) -> dict[str, Any] | None:
+def _prepare_retry_payload(
+    payload: dict[str, Any],
+    created_mono: float,
+    expired_out: list[int] | None = None,
+) -> dict[str, Any] | None:
     """Return a copy of a held retry packet with monotonic ages added.
 
     Does not mutate ``payload`` or nested item dicts so repeated retries never
@@ -195,6 +208,7 @@ def _prepare_retry_payload(payload: dict[str, Any], created_mono: float) -> dict
     else:
         trimmed.pop("events_age_s", None)
 
+    expired_scout = 0
     if "scout_intel" in trimmed:
         new_intel: list[dict[str, Any]] = []
         for it in trimmed.get("scout_intel") or ():
@@ -202,14 +216,20 @@ def _prepare_retry_payload(payload: dict[str, Any], created_mono: float) -> dict
                 adv = _advance_item_age(it, elapsed, hp.MAX_SCOUT_AGE_S, 0.0)
                 if adv is not None:
                     new_intel.append(adv)
+                else:
+                    expired_scout += 1
         trimmed["scout_intel"] = new_intel
 
     if isinstance(trimmed.get("scout_episode"), dict):
         adv_ep = _advance_item_age(trimmed["scout_episode"], elapsed, hp.MAX_SCOUT_AGE_S, 0.0)
         if adv_ep is None:
             trimmed.pop("scout_episode", None)
+            expired_scout += 1
         else:
             trimmed["scout_episode"] = adv_ep
+
+    if expired_out is not None and expired_scout > 0:
+        expired_out.append(expired_scout)
 
     has_other = bool(
         trimmed.get("combat_out")
@@ -261,6 +281,14 @@ class BeaconClient:
         self._hub_url: str = ""
         self._room_code: str = ""
         self._pilot_name: str = ""
+        self._fleet_channel_id: str = ""
+        self._last_closed_channel_id: str = ""
+        self._inflight_scout_intel: int = 0
+        self._inflight_scout_episodes: int = 0
+        self._inflight_scout_count: int = 0
+        self._scout_dropped_seq: int = 0
+        self._scout_dropped_reason: str = ""
+        self._scout_expired_count: int = 0
         self._enabled: bool = True
         self._terminal_state: str = ""   # "closed" | "invalid_code" | "insecure_url" | ""
         self._next_send_at: float = 0.0
@@ -434,7 +462,7 @@ class BeaconClient:
         self._wake.set()
         self._emit_status()
 
-    def link_code(self, code: str, *, from_motd: bool = False) -> None:
+    def link_code(self, code: str, *, from_motd: bool = False, fleet_channel_id: str = "") -> None:
         clean = hp.normalize_member_code(code)
         if not clean:
             self.unlink()
@@ -443,6 +471,8 @@ class BeaconClient:
             log.warning("[beacon] rejected non-ASCII or malformed room code")
             with self._lock:
                 self._room_code = ""
+                self._fleet_channel_id = ""
+                self._last_closed_channel_id = ""
                 self._terminal_state = "invalid_code"
                 self.last_error = "This fleet code format is not valid. Waiting for a valid Fleet MOTD."
                 self._retry_payload = None
@@ -464,21 +494,46 @@ class BeaconClient:
         if from_motd and self._jitter_range[1] > self._jitter_range[0]:
             jitter = random.uniform(*self._jitter_range)
 
+        ch_id = str(fleet_channel_id or "").strip()
         clear_collector = False
         keep_scout = False
         salvage_scout: dict[str, Any] | None = None
+        had_retry_scout = False
+        switching = False
         with self._lock:
             old_code = self._room_code
-            if old_code and old_code != clean:
+            prev_closed = self._terminal_state == "closed"
+            prev_ch = self._fleet_channel_id or self._last_closed_channel_id
+            switching = (bool(old_code) and old_code != clean) or prev_closed
+            if old_code == clean and not prev_closed:
+                if ch_id:
+                    self._fleet_channel_id = ch_id
+            elif switching:
                 clear_collector = True
-                keep_scout = bool(self._enabled)
-                if keep_scout and self._retry_payload is not None:
-                    prepared = _prepare_retry_payload(self._retry_payload, self._retry_created_mono)
-                    salvage_scout = _extract_scout_only(prepared)
+                keep_scout = bool(ch_id) and bool(prev_ch) and ch_id == prev_ch and bool(self._enabled)
+                if keep_scout:
+                    if self._retry_payload is not None:
+                        exp: list[int] = []
+                        prepared = _prepare_retry_payload(
+                            self._retry_payload,
+                            self._retry_created_mono,
+                            expired_out=exp,
+                        )
+                        if exp:
+                            self._scout_expired_count += sum(exp)
+                        salvage_scout = _extract_scout_only(prepared)
+                else:
+                    had_retry_scout = _payload_has_scout(self._retry_payload)
                 self._retry_payload = None
                 self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
+                self._fleet_channel_id = ch_id
+                self._last_closed_channel_id = ""
+            else:
+                if ch_id:
+                    self._fleet_channel_id = ch_id
+                self._last_closed_channel_id = ""
             self._room_code = clean
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
@@ -488,15 +543,24 @@ class BeaconClient:
             self._next_send_at = time.monotonic() + jitter
             ready = self._is_ready_locked()
 
+        had_col_scout = False
+        if switching and not keep_scout:
+            had_col_scout = self.collector.has_pending_intel_or_episodes()
         self._sync_collector_active(ready, clear_now=clear_collector, keep_scout=keep_scout)
         if salvage_scout is not None:
-            self.collector.requeue_payload(salvage_scout)
+            self.collector.requeue_payload(salvage_scout, force_scout=True)
+        if switching and not keep_scout and (had_retry_scout or had_col_scout):
+            with self._lock:
+                self._scout_dropped_seq += 1
+                self._scout_dropped_reason = "Unsent scout reports were cleared because you changed fleets."
         self._wake.set()
         self._emit_status()
 
     def unlink(self) -> None:
         with self._lock:
             self._room_code = ""
+            self._fleet_channel_id = ""
+            self._last_closed_channel_id = ""
             self._retry_payload = None
             self._retry_created_mono = 0.0
             self._conflict = False
@@ -521,12 +585,27 @@ class BeaconClient:
             return list(self._inspector)
 
     def has_pending_scout(self) -> bool:
-        """Return True if any scout intel or capture is queued or held for retry."""
+        """Return True if any scout intel or capture is queued, held, or in flight."""
         with self._lock:
             retry_has = _payload_has_scout(self._retry_payload)
-        return retry_has or self.collector.has_pending_intel_or_episodes()
+            inflight_has = self._inflight_scout_count > 0
+        return retry_has or inflight_has or self.collector.has_pending_intel_or_episodes()
 
     def status_snapshot(self) -> dict[str, Any]:
+        stats_fn = getattr(self.collector, "scout_queue_stats", None)
+        if callable(stats_fn):
+            col_stats = stats_fn()
+        else:
+            has_col = bool(self.collector.has_pending_intel_or_episodes())
+            col_stats = {
+                "intel_count": 1 if has_col else 0,
+                "episode_count": 0,
+                "intel_cap": 20,
+                "episode_cap": 10,
+                "intel_full": False,
+                "episode_full": False,
+                "expired_count": 0,
+            }
         with self._lock:
             if not self._enabled:
                 state = "disabled"
@@ -542,7 +621,10 @@ class BeaconClient:
                 state = "conflict"
             else:
                 state = "linked"
-            retry_has_scout = _payload_has_scout(self._retry_payload)
+            retry_i, retry_e = _count_payload_scout(self._retry_payload)
+            pending_i = col_stats["intel_count"] + retry_i + self._inflight_scout_intel
+            pending_e = col_stats["episode_count"] + retry_e + self._inflight_scout_episodes
+            pending_total = pending_i + pending_e
             snap = {
                 "state": state,
                 "hub_url": self._hub_url,
@@ -554,10 +636,20 @@ class BeaconClient:
                 "packets_sent": self.packets_sent,
                 "packets_failed": self.packets_failed,
                 "scout_delivered_seq": self.scout_delivered_seq,
+                "scout_dropped_seq": self._scout_dropped_seq,
+                "scout_dropped_reason": self._scout_dropped_reason,
+                "scout_expired_count": col_stats["expired_count"] + self._scout_expired_count,
+                "scout_pending_intel": pending_i,
+                "scout_pending_episodes": pending_e,
+                "scout_pending_total": pending_total,
+                "scout_intel_full": col_stats["intel_full"],
+                "scout_episode_full": col_stats["episode_full"],
+                "scout_intel_cap": col_stats["intel_cap"],
+                "scout_episode_cap": col_stats["episode_cap"],
                 "last_http_status": self.last_http_status,
                 "last_error": self.last_error,
+                "has_pending_scout": pending_total > 0,
             }
-        snap["has_pending_scout"] = retry_has_scout or self.collector.has_pending_intel_or_episodes()
         return snap
 
     # -- lifecycle ----------------------------------------------------------
@@ -616,6 +708,7 @@ class BeaconClient:
             hub_url = self._hub_url
             room_code = self._room_code
             pilot = self._pilot_name
+            req_ch_id = self._fleet_channel_id
             terminal = self._terminal_state
             interval_ms = self.adaptive_interval_ms
             token_key = _token_key(hub_url, room_code, pilot)
@@ -658,7 +751,11 @@ class BeaconClient:
         attempt_created_mono = 0.0
         if held_payload is not None:
             if held_payload.get("code") == room_code:
-                prepared = _prepare_retry_payload(held_payload, held_created_mono)
+                exp: list[int] = []
+                prepared = _prepare_retry_payload(held_payload, held_created_mono, expired_out=exp)
+                if exp:
+                    with self._lock:
+                        self._scout_expired_count += sum(exp)
                 if prepared is not None:
                     base_payload = held_payload
                     send_payload = prepared
@@ -729,6 +826,14 @@ class BeaconClient:
             except Exception:
                 log.warning("[beacon] optional EVE login check failed", exc_info=True)
 
+        inflight_i, inflight_e = _count_payload_scout(send_payload)
+        has_scout_in_flight = bool(inflight_i or inflight_e)
+        if has_scout_in_flight:
+            with self._lock:
+                self._inflight_scout_intel += inflight_i
+                self._inflight_scout_episodes += inflight_e
+                self._inflight_scout_count += inflight_i + inflight_e
+
         status: int | None = None
         err = ""
         retry_after_s = 0.0
@@ -737,237 +842,275 @@ class BeaconClient:
         transient = False
         is_conflict = False
         in_fleet: bool | None = None
+        should_emit = True
         try:
-            resp = self._session.post(
-                url,
-                data=body,
-                headers=headers,
-                timeout=(4.0, 8.0),
-                allow_redirects=False,
-            )
-            status = resp.status_code
-            if status == 204:
-                raw_interval = resp.headers.get("X-FCT-Interval-Ms")
-                if raw_interval:
-                    try:
-                        parsed_interval_ms = max(1000, min(10_000, int(raw_interval)))
-                    except ValueError:
-                        pass
-                raw_in_fleet = resp.headers.get("X-FCT-In-Fleet")
-                if isinstance(raw_in_fleet, str) and raw_in_fleet.strip() == "0":
-                    in_fleet = False
-                else:
-                    in_fleet = True
-                raw_tok = resp.headers.get("X-FCT-Beacon-Token")
-                if raw_tok and isinstance(raw_tok, str):
-                    cand = raw_tok.strip()
-                    if _is_valid_beacon_token(cand):
-                        new_token = cand
+            try:
+                resp = self._session.post(
+                    url,
+                    data=body,
+                    headers=headers,
+                    timeout=(4.0, 8.0),
+                    allow_redirects=False,
+                )
+                status = resp.status_code
+                if status == 204:
+                    raw_interval = resp.headers.get("X-FCT-Interval-Ms")
+                    if raw_interval:
+                        try:
+                            parsed_interval_ms = max(1000, min(10_000, int(raw_interval)))
+                        except ValueError:
+                            pass
+                    raw_in_fleet = resp.headers.get("X-FCT-In-Fleet")
+                    if isinstance(raw_in_fleet, str) and raw_in_fleet.strip() == "0":
+                        in_fleet = False
                     else:
-                        log.warning("[beacon] ignored malformed client header from hub")
-            elif 300 <= status < 400:
-                err = "Hub sent an unexpected redirect. Check the Hub URL in Settings."
-                log.warning("[beacon] hub returned redirect HTTP %d; refusing to follow", status)
-            elif status == 403:
-                raw_conflict = str(resp.headers.get("X-FCT-Conflict", "") or "").strip().casefold()
-                detail = _extract_error_detail(resp)
-                detail_low = detail.casefold()
-                if raw_conflict in ("1", "true", "yes") or "conflict" in detail_low or "already sending" in detail_low or "already active" in detail_low:
-                    is_conflict = True
-                    err = _CONFLICT_MSG
-                    log.warning("[beacon] HTTP 403 pilot conflict; holding packet for retry")
-                elif detail and "token" not in detail_low:
-                    err = f"Hub refused the update: {detail}"
-                    log.warning("[beacon] HTTP 403 refused: %s", detail)
-                else:
-                    err = "Hub refused the update for this pilot. Check Settings or ask your FC."
-                    log.warning("[beacon] HTTP 403 refused")
-            elif status == 429:
-                transient = True
-                ra = resp.headers.get("Retry-After")
-                if ra:
-                    try:
-                        retry_after_s = max(1.0, min(60.0, float(ra)))
-                    except ValueError:
+                        in_fleet = True
+                    raw_tok = resp.headers.get("X-FCT-Beacon-Token")
+                    if raw_tok and isinstance(raw_tok, str):
+                        cand = raw_tok.strip()
+                        if _is_valid_beacon_token(cand):
+                            new_token = cand
+                        else:
+                            log.warning("[beacon] ignored malformed client header from hub")
+                elif 300 <= status < 400:
+                    err = "Hub sent an unexpected redirect. Check the Hub URL in Settings."
+                    log.warning("[beacon] hub returned redirect HTTP %d; refusing to follow", status)
+                elif status == 403:
+                    raw_conflict = str(resp.headers.get("X-FCT-Conflict", "") or "").strip().casefold()
+                    detail = _extract_error_detail(resp)
+                    detail_low = detail.casefold()
+                    if raw_conflict in ("1", "true", "yes") or "conflict" in detail_low or "already sending" in detail_low or "already active" in detail_low:
+                        is_conflict = True
+                        err = _CONFLICT_MSG
+                        log.warning("[beacon] HTTP 403 pilot conflict; holding packet for retry")
+                    elif detail and "token" not in detail_low:
+                        err = f"Hub refused the update: {detail}"
+                        log.warning("[beacon] HTTP 403 refused: %s", detail)
+                    else:
+                        err = "Hub refused the update for this pilot. Check Settings or ask your FC."
+                        log.warning("[beacon] HTTP 403 refused")
+                elif status == 429:
+                    transient = True
+                    ra = resp.headers.get("Retry-After")
+                    if ra:
+                        try:
+                            retry_after_s = max(1.0, min(60.0, float(ra)))
+                        except ValueError:
+                            retry_after_s = 5.0
+                    else:
                         retry_after_s = 5.0
-                else:
-                    retry_after_s = 5.0
-                retry_after_s += random.uniform(0.0, min(5.0, retry_after_s))
-                err = "Hub is busy right now. Retrying shortly."
-                log.warning("[beacon] HTTP 429 rate limited; retry after %.1fs", retry_after_s)
-            elif status == 410:
-                err = "This fleet room has closed. Waiting for a new Fleet MOTD."
-                log.warning("[beacon] HTTP 410 room closed")
-            elif status == 401:
-                err = "This fleet code was not accepted. Waiting for a valid Fleet MOTD."
-                log.warning("[beacon] HTTP 401 invalid code")
-            elif status >= 500:
-                transient = True
-                err = "Hub had a temporary problem. Retrying shortly."
-                log.warning("[beacon] HTTP %d server error; will retry", status)
-            else:
-                detail = _extract_error_detail(resp)
-                if detail and "token" not in detail.casefold():
-                    err = f"Hub could not accept this update: {detail}"
-                else:
-                    err = "Hub could not accept this update. Check Settings or try again."
-                log.warning("[beacon] HTTP %d ingest error", status)
-        except requests.RequestException as exc:
-            transient = True
-            err = "Cannot reach the Hub right now. Retrying shortly."
-            log.warning("[beacon] request failed: %s", type(exc).__name__)
-
-        now = time.monotonic()
-        closed_code = ""
-        invalid_code = ""
-        with self._lock:
-            self._inspector.append({
-                "utc": _utc_stamp(),
-                "status": status if status is not None else 0,
-                "bytes_gz": len(body),
-                "payload": send_payload,
-            })
-            same_target = (
-                self._hub_url == hub_url
-                and self._room_code == room_code
-                and self._pilot_name == pilot
-            )
-            if not same_target:
-                # Target changed while POST was in flight; never clobber the new room.
-                resp_in_fleet = in_fleet
-                requeue_off_target: dict[str, Any] | None = None
-                if status == 204 and new_token:
-                    prev_entry = self._beacon_tokens.get(token_key) or {}
-                    self._beacon_tokens[token_key] = {
-                        "token": new_token,
-                        "nonce": prev_entry.get("nonce", claim_nonce),
-                    }
-                    self._save_token_store_locked()
+                    retry_after_s += random.uniform(0.0, min(5.0, retry_after_s))
+                    err = "Hub is busy right now. Retrying shortly."
+                    log.warning("[beacon] HTTP 429 rate limited; retry after %.1fs", retry_after_s)
                 elif status == 410:
-                    self._clear_token_entry_locked(hub_url, room_code, pilot)
-                if (
-                    status == 204
-                    and resp_in_fleet is False
-                    and self._enabled
-                    and self._hub_url == hub_url
-                    and self._pilot_name == pilot
-                ):
-                    requeue_off_target = _extract_scout_only(send_payload)
-                # Release lock before calling into collector.
-                if requeue_off_target is not None:
-                    self._lock.release()
-                    try:
-                        self.collector.requeue_payload(requeue_off_target)
-                    finally:
-                        self._lock.acquire()
-                return status
+                    err = "This fleet room has closed. Waiting for a new Fleet MOTD."
+                    log.warning("[beacon] HTTP 410 room closed")
+                elif status == 401:
+                    err = "This fleet code was not accepted. Waiting for a valid Fleet MOTD."
+                    log.warning("[beacon] HTTP 401 invalid code")
+                elif status >= 500:
+                    transient = True
+                    err = "Hub had a temporary problem. Retrying shortly."
+                    log.warning("[beacon] HTTP %d server error; will retry", status)
+                else:
+                    detail = _extract_error_detail(resp)
+                    if detail and "token" not in detail.casefold():
+                        err = f"Hub could not accept this update: {detail}"
+                    else:
+                        err = "Hub could not accept this update. Check Settings or try again."
+                    log.warning("[beacon] HTTP %d ingest error", status)
+            except requests.RequestException as exc:
+                transient = True
+                err = "Cannot reach the Hub right now. Retrying shortly."
+                log.warning("[beacon] request failed: %s", type(exc).__name__)
 
+            now = time.monotonic()
+            closed_code = ""
+            invalid_code = ""
             requeue_scout: dict[str, Any] | None = None
-            self.last_http_status = status
-            self.last_error = err
-            if status == 204:
-                self.packets_sent += 1
-                if parsed_interval_ms is not None:
-                    self.adaptive_interval_ms = parsed_interval_ms
-                self._backoff_idx = 0
-                self._last_send_at = now
-                self._next_send_at = now + (self.adaptive_interval_ms / 1000.0)
-                self._retry_payload = None
-                self._retry_created_mono = 0.0
-                self._conflict = False
-                if force_jwt:
-                    self._force_send_eve_jwt = False
-                prev_in_fleet = self._in_fleet
-                self._in_fleet = in_fleet
-                if in_fleet is True and _payload_has_scout(send_payload):
-                    self.scout_delivered_seq += 1
-                if in_fleet is False:
-                    requeue_scout = _extract_scout_only(send_payload)
-                if (
-                    prev_in_fleet is not True
-                    and in_fleet is True
-                    and self.collector.has_pending_intel_or_episodes()
-                ):
-                    self._next_send_at = now + 0.1
-                if new_token:
-                    prev_entry = self._beacon_tokens.get(token_key) or {}
-                    self._beacon_tokens[token_key] = {
-                        "token": new_token,
-                        "nonce": prev_entry.get("nonce", claim_nonce),
-                    }
-                    self._save_token_store_locked()
+            requeue_off_target: dict[str, Any] | None = None
+            off_target = False
+            emit_off_target = False
+            had_retry_scout_on_401 = False
+            with self._lock:
+                self._inspector.append({
+                    "utc": _utc_stamp(),
+                    "status": status if status is not None else 0,
+                    "bytes_gz": len(body),
+                    "payload": send_payload,
+                })
+                same_target = (
+                    self._hub_url == hub_url
+                    and self._room_code == room_code
+                    and self._pilot_name == pilot
+                )
+                if not same_target:
+                    off_target = True
+                    # Target changed while POST was in flight; never clobber the new room.
+                    if status == 204 and new_token:
+                        prev_entry = self._beacon_tokens.get(token_key) or {}
+                        self._beacon_tokens[token_key] = {
+                            "token": new_token,
+                            "nonce": prev_entry.get("nonce", claim_nonce),
+                        }
+                        self._save_token_store_locked()
+                    elif status == 410:
+                        self._clear_token_entry_locked(hub_url, room_code, pilot)
+                    if status == 204 and in_fleet is True:
+                        # Old room accepted it -> do NOT requeue (prevents double delivery).
+                        if has_scout_in_flight:
+                            self.scout_delivered_seq += 1
+                            emit_off_target = True
+                    elif (
+                        has_scout_in_flight
+                        and self._enabled
+                        and self._hub_url == hub_url
+                        and self._pilot_name == pilot
+                    ):
+                        if bool(req_ch_id) and req_ch_id == self._fleet_channel_id:
+                            requeue_off_target = _extract_scout_only(send_payload)
+                        else:
+                            self._scout_dropped_seq += 1
+                            self._scout_dropped_reason = "Unsent scout reports were cleared because you changed fleets."
+                            emit_off_target = True
+                else:
+                    self.last_http_status = status
+                    self.last_error = err
+                    if status == 204:
+                        self.packets_sent += 1
+                        if parsed_interval_ms is not None:
+                            self.adaptive_interval_ms = parsed_interval_ms
+                        self._backoff_idx = 0
+                        self._last_send_at = now
+                        self._next_send_at = now + (self.adaptive_interval_ms / 1000.0)
+                        self._retry_payload = None
+                        self._retry_created_mono = 0.0
+                        self._conflict = False
+                        if force_jwt:
+                            self._force_send_eve_jwt = False
+                        prev_in_fleet = self._in_fleet
+                        self._in_fleet = in_fleet
+                        if in_fleet is True and has_scout_in_flight:
+                            self.scout_delivered_seq += 1
+                        if in_fleet is False:
+                            requeue_scout = _extract_scout_only(send_payload)
+                        if (
+                            prev_in_fleet is not True
+                            and in_fleet is True
+                            and self.collector.has_pending_intel_or_episodes()
+                        ):
+                            self._next_send_at = now + 0.1
+                        if new_token:
+                            prev_entry = self._beacon_tokens.get(token_key) or {}
+                            self._beacon_tokens[token_key] = {
+                                "token": new_token,
+                                "nonce": prev_entry.get("nonce", claim_nonce),
+                            }
+                            self._save_token_store_locked()
+                    elif status == 410:
+                        self.packets_failed += 1
+                        self._terminal_state = "closed"
+                        closed_code = self._room_code
+                        self._last_closed_channel_id = req_ch_id
+                        self._fleet_channel_id = ""
+                        self._room_code = ""
+                        self._retry_payload = None
+                        self._retry_created_mono = 0.0
+                        self._conflict = False
+                        self._in_fleet = None
+                        self._clear_token_entry_locked(hub_url, room_code, pilot)
+                        if has_scout_in_flight:
+                            requeue_scout = _extract_scout_only(send_payload)
+                    elif status == 401:
+                        self.packets_failed += 1
+                        self._terminal_state = "invalid_code"
+                        invalid_code = self._room_code
+                        had_retry_scout_on_401 = _payload_has_scout(self._retry_payload)
+                        self._room_code = ""
+                        self._retry_payload = None
+                        self._retry_created_mono = 0.0
+                        self._conflict = False
+                        self._in_fleet = None
+                    elif is_conflict:
+                        was_conflict = self._conflict
+                        sent_nonce = "X-FCT-Claim-Nonce" in headers
+                        self.packets_failed += 1
+                        self._conflict = True
+                        if not (self._beacon_tokens.get(token_key) or {}).get("nonce"):
+                            self._beacon_tokens[token_key] = {
+                                "token": (self._beacon_tokens.get(token_key) or {}).get("token", beacon_token),
+                                "nonce": claim_nonce or secrets.token_urlsafe(16),
+                            }
+                            self._save_token_store_locked()
+                        self._retry_payload = base_payload
+                        self._retry_created_mono = attempt_created_mono
+                        if not was_conflict and not sent_nonce:
+                            self._next_send_at = now
+                        else:
+                            self._next_send_at = now + _CONFLICT_BACKOFF_S
+                    elif status == 429:
+                        self.packets_failed += 1
+                        self._retry_payload = base_payload
+                        self._retry_created_mono = attempt_created_mono
+                        self._next_send_at = now + retry_after_s
+                    elif transient:
+                        self.packets_failed += 1
+                        self._retry_payload = base_payload
+                        self._retry_created_mono = attempt_created_mono
+                        delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
+                        self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
+                        self._next_send_at = now + delay
+                    else:
+                        self.packets_failed += 1
+                        self._retry_payload = None
+                        self._retry_created_mono = 0.0
+                        delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
+                        self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
+                        self._next_send_at = now + delay
+
+            if off_target:
+                if requeue_off_target is not None:
+                    self.collector.requeue_payload(requeue_off_target, force_scout=True)
+                should_emit = emit_off_target
             elif status == 410:
-                self.packets_failed += 1
-                self._terminal_state = "closed"
-                closed_code = self._room_code
-                self._room_code = ""
-                self._retry_payload = None
-                self._retry_created_mono = 0.0
-                self._conflict = False
-                self._in_fleet = None
-                self._clear_token_entry_locked(hub_url, room_code, pilot)
-            elif status == 401:
-                self.packets_failed += 1
-                self._terminal_state = "invalid_code"
-                invalid_code = self._room_code
-                self._room_code = ""
-                self._retry_payload = None
-                self._retry_created_mono = 0.0
-                self._conflict = False
-                self._in_fleet = None
-            elif is_conflict:
-                self.packets_failed += 1
-                self._conflict = True
-                if not (self._beacon_tokens.get(token_key) or {}).get("nonce"):
-                    self._beacon_tokens[token_key] = {
-                        "token": (self._beacon_tokens.get(token_key) or {}).get("token", beacon_token),
-                        "nonce": claim_nonce or secrets.token_urlsafe(16),
-                    }
-                    self._save_token_store_locked()
-                self._retry_payload = base_payload
-                self._retry_created_mono = attempt_created_mono
-                self._next_send_at = now + _CONFLICT_BACKOFF_S
-            elif status == 429:
-                self.packets_failed += 1
-                self._retry_payload = base_payload
-                self._retry_created_mono = attempt_created_mono
-                self._next_send_at = now + retry_after_s
-            elif transient:
-                self.packets_failed += 1
-                self._retry_payload = base_payload
-                self._retry_created_mono = attempt_created_mono
-                delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
-                self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
-                self._next_send_at = now + delay
+                self._sync_collector_active(False, clear_now=True, keep_scout=True)
+                if requeue_scout is not None:
+                    self.collector.requeue_payload(requeue_scout, force_scout=True)
+                cb_closed = self._on_room_closed
+                if cb_closed is not None:
+                    try:
+                        cb_closed(closed_code or room_code)
+                    except Exception:
+                        log.warning("[beacon] on_room_closed callback raised", exc_info=True)
             else:
-                self.packets_failed += 1
-                self._retry_payload = None
-                self._retry_created_mono = 0.0
-                delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
-                self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
-                self._next_send_at = now + delay
+                if requeue_scout is not None:
+                    self.collector.requeue_payload(requeue_scout, force_scout=True)
+                if status == 401:
+                    had_col_scout = self.collector.has_pending_intel_or_episodes()
+                    self._sync_collector_active(False, clear_now=True)
+                    if has_scout_in_flight or had_retry_scout_on_401 or had_col_scout:
+                        with self._lock:
+                            self._scout_dropped_seq += 1
+                            self._scout_dropped_reason = (
+                                "Unsent scout reports were cleared because the fleet code was not accepted."
+                            )
+                    cb_invalid = self._on_invalid_code
+                    if cb_invalid is not None:
+                        try:
+                            cb_invalid(invalid_code or room_code)
+                        except Exception:
+                            log.warning("[beacon] on_invalid_code callback raised", exc_info=True)
+        finally:
+            if has_scout_in_flight:
+                with self._lock:
+                    self._inflight_scout_intel = max(0, self._inflight_scout_intel - inflight_i)
+                    self._inflight_scout_episodes = max(0, self._inflight_scout_episodes - inflight_e)
+                    self._inflight_scout_count = max(
+                        0, self._inflight_scout_count - (inflight_i + inflight_e)
+                    )
 
-        if requeue_scout is not None:
-            self.collector.requeue_payload(requeue_scout)
-
-        if status == 410:
-            self._sync_collector_active(False, clear_now=True)
-            cb_closed = self._on_room_closed
-            if cb_closed is not None:
-                try:
-                    cb_closed(closed_code or room_code)
-                except Exception:
-                    log.warning("[beacon] on_room_closed callback raised", exc_info=True)
-        elif status == 401:
-            self._sync_collector_active(False, clear_now=True)
-            cb_invalid = self._on_invalid_code
-            if cb_invalid is not None:
-                try:
-                    cb_invalid(invalid_code or room_code)
-                except Exception:
-                    log.warning("[beacon] on_invalid_code callback raised", exc_info=True)
-
-        self._emit_status()
+        if should_emit:
+            self._emit_status()
         return status
 
     def _step(self) -> float:

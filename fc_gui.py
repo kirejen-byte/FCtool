@@ -36971,6 +36971,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # The capsule tracker is dead here (no member list), but the
                     # zKill side can still work — see _process_nonboss_losses.
                     self._post_ui(self._process_nonboss_losses, fleet_id)
+                    self._post_ui(self._hub_on_fleet_non_boss, fleet_id)
                     self._post_ui(self._arm_fleet_refresh, 60000)
                     return
                 else:

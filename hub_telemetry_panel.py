@@ -129,6 +129,12 @@ class HubTelemetryPanel:
         self._conflict_row_pool: list[tuple[tk.Frame, tk.Label, ttk.Button, list[str]]] = []
         self._conflict_overflow_lbl: tk.Label | None = None
         self._conflict_rendered_key: tuple[tuple[str, bool, str, str], ...] = ()
+        self._conflict_frozen: bool = False
+        self._conflict_render_gen: int = 0
+        self._pressed_conflict_state: tuple[int, str] | None = None
+        self._deferred_conflicts: Any = None
+        self._conflict_hover_override: bool | None = None
+        self._conflict_hover_after: str | None = None
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -165,6 +171,12 @@ class HubTelemetryPanel:
             pass
 
     def close(self) -> None:
+        if self._conflict_hover_after is not None:
+            try:
+                self.win.after_cancel(self._conflict_hover_after)
+            except tk.TclError:
+                pass
+            self._conflict_hover_after = None
         try:
             if self.exists():
                 self.win.destroy()
@@ -308,6 +320,8 @@ class HubTelemetryPanel:
             self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=FG_ORANGE, highlightthickness=1,
         )
+        self._conflict_bar.bind("<Enter>", lambda _e: None)
+        self._conflict_bar.bind("<Leave>", self._on_conflict_bar_leave)
 
     def _build_tabs(self) -> None:
         nb = ttk.Notebook(self.win)
@@ -520,6 +534,75 @@ class HubTelemetryPanel:
         )
         self._btn_rotate_secret.configure(state=(tk.NORMAL if can_rotate else tk.DISABLED))
 
+    def _is_pointer_over_conflict_bar(self) -> bool:
+        if self._conflict_hover_override is not None:
+            return bool(self._conflict_hover_override)
+        try:
+            if not self._conflict_bar.winfo_exists() or not self._conflict_bar.winfo_ismapped():
+                return False
+            px, py = self._conflict_bar.winfo_pointerxy()
+            rx = self._conflict_bar.winfo_rootx()
+            ry = self._conflict_bar.winfo_rooty()
+            rw = self._conflict_bar.winfo_width()
+            rh = self._conflict_bar.winfo_height()
+            return rx <= px < rx + rw and ry <= py < ry + rh
+        except tk.TclError:
+            return False
+
+    def _on_conflict_bar_leave(self, _event: Any = None) -> None:
+        if self._deferred_conflicts is not None and not self._is_pointer_over_conflict_bar():
+            self._flush_deferred_conflicts()
+
+    def _schedule_conflict_hover_poll(self) -> None:
+        if self._conflict_hover_after is not None:
+            return
+        try:
+            if self.exists():
+                self._conflict_hover_after = self.win.after(
+                    150, self._poll_conflict_hover_unfreeze
+                )
+        except tk.TclError:
+            self._conflict_hover_after = None
+
+    def _poll_conflict_hover_unfreeze(self) -> None:
+        self._conflict_hover_after = None
+        if not self.exists() or self._deferred_conflicts is None:
+            return
+        if self._is_pointer_over_conflict_bar():
+            self._schedule_conflict_hover_poll()
+        else:
+            self._flush_deferred_conflicts()
+
+    def _flush_deferred_conflicts(self) -> None:
+        if self._conflict_hover_after is not None:
+            try:
+                self.win.after_cancel(self._conflict_hover_after)
+            except tk.TclError:
+                pass
+            self._conflict_hover_after = None
+        pending = self._deferred_conflicts
+        self._deferred_conflicts = None
+        if pending is not None and not self._is_pointer_over_conflict_bar():
+            self._update_conflict_bar(pending)
+
+    def _on_conflict_press(self, slot_idx: int, ref: list[str], _event: Any = None) -> None:
+        self._pressed_conflict_state = (self._conflict_render_gen, str(ref[0] or ""))
+
+    def _on_conflict_btn_leave(self, _event: Any = None) -> None:
+        self._pressed_conflict_state = None
+
+    def _on_conflict_invoke(self, ref: list[str]) -> None:
+        pressed = self._pressed_conflict_state
+        self._pressed_conflict_state = None
+        current = str(ref[0] or "")
+        if not current:
+            return
+        if pressed is not None:
+            gen, pilot = pressed
+            if gen != self._conflict_render_gen or pilot != current:
+                return
+        self._on_release_single(current)
+
     def _update_conflict_bar(self, conflicts: Any) -> None:
         entries: list[tuple[str, bool, str, str]] = []
         seen: set[str] = set()
@@ -543,13 +626,36 @@ class HubTelemetryPanel:
                 if p and p.casefold() not in seen:
                     seen.add(p.casefold())
                     entries.append((p, ev_wait, _fmt_age(h_age_raw), _fmt_age(w_age_raw)))
+        if self._conflict_rows and self._is_pointer_over_conflict_bar():
+            self._deferred_conflicts = conflicts
+            self._conflict_frozen = True
+            by_pilot = {p.casefold(): (ev_wait, h_age, w_age) for p, ev_wait, h_age, w_age in entries}
+            try:
+                for displayed_pilot, _row, lbl, btn in self._conflict_rows:
+                    found = by_pilot.get(displayed_pilot.casefold())
+                    if found is not None:
+                        ev_wait, h_age, w_age = found
+                        lbl.configure(
+                            text=_format_conflict_text(displayed_pilot, ev_wait, h_age, w_age)
+                        )
+                        btn.configure(state=tk.NORMAL)
+                    else:
+                        btn.configure(state=tk.DISABLED)
+            except tk.TclError:
+                pass
+            self._schedule_conflict_hover_poll()
+            return
+        self._deferred_conflicts = None
         if not entries:
             self._conflict_pilots = []
             self._conflict_rendered_key = ()
             self._conflict_rows = []
+            self._conflict_frozen = False
+            self._conflict_render_gen += 1
             try:
-                for row, _lbl, _btn, ref in self._conflict_row_pool:
+                for row, _lbl, btn, ref in self._conflict_row_pool:
                     ref[0] = ""
+                    btn.configure(state=tk.NORMAL)
                     if row.winfo_manager():
                         row.pack_forget()
                 if self._conflict_overflow_lbl is not None and self._conflict_overflow_lbl.winfo_manager():
@@ -563,10 +669,12 @@ class HubTelemetryPanel:
         visible = entries[:_MAX_CONFLICT_ROWS]
         extra = max(0, len(entries) - _MAX_CONFLICT_ROWS)
         key = tuple(entries)
-        if key != self._conflict_rendered_key:
+        if key != self._conflict_rendered_key or self._conflict_frozen:
             self._conflict_rendered_key = key
+            self._conflict_frozen = False
             try:
                 while len(self._conflict_row_pool) < len(visible):
+                    slot_idx = len(self._conflict_row_pool)
                     row = tk.Frame(self._conflict_bar, bg=BG_PANEL)
                     lbl = tk.Label(
                         row, text="", font=_FONT_BOLD, fg=FG_ORANGE,
@@ -576,8 +684,13 @@ class HubTelemetryPanel:
                     ref = [""]
                     btn = ttk.Button(
                         row, text="Use the other one", style="Dark.TButton",
-                        command=lambda r=ref: self._on_release_single(r[0]),
+                        command=lambda r=ref: self._on_conflict_invoke(r),
                     )
+                    btn.bind(
+                        "<ButtonPress-1>",
+                        lambda e, i=slot_idx, r=ref: self._on_conflict_press(i, r, e),
+                    )
+                    btn.bind("<Leave>", self._on_conflict_btn_leave)
                     btn.pack(side=tk.RIGHT)
                     self._conflict_row_pool.append((row, lbl, btn, ref))
 
@@ -587,7 +700,10 @@ class HubTelemetryPanel:
                     ref[0] = pilot
                     row_text = _format_conflict_text(pilot, ev_wait, h_age, w_age)
                     lbl.configure(text=row_text)
-                    btn.configure(command=lambda r=ref: self._on_release_single(r[0]))
+                    btn.configure(
+                        state=tk.NORMAL,
+                        command=lambda r=ref: self._on_conflict_invoke(r),
+                    )
                     if not row.winfo_manager():
                         if self._conflict_overflow_lbl is not None and self._conflict_overflow_lbl.winfo_manager():
                             row.pack(fill=tk.X, padx=8, pady=2, before=self._conflict_overflow_lbl)
@@ -596,8 +712,9 @@ class HubTelemetryPanel:
                     active_rows.append((pilot, row, lbl, btn))
 
                 for idx in range(len(visible), len(self._conflict_row_pool)):
-                    row, _lbl, _btn, ref = self._conflict_row_pool[idx]
+                    row, _lbl, btn, ref = self._conflict_row_pool[idx]
                     ref[0] = ""
+                    btn.configure(state=tk.NORMAL)
                     if row.winfo_manager():
                         row.pack_forget()
 
