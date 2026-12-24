@@ -3519,7 +3519,42 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         # Track zkill alert notifications
         self._zkill_has_unread = False
+        self._last_tab_pad_x = 12
+        self._tab_measure_font = None
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.notebook.bind("<Configure>", self._on_notebook_configure)
+
+    def _on_notebook_configure(self, event=None) -> None:
+        """Step down notebook tab horizontal padding when tabs would overflow."""
+        if event is not None and event.widget is not self.notebook:
+            return
+        try:
+            avail = int(self.notebook.winfo_width())
+        except tk.TclError:
+            return
+        if avail <= 1:
+            return
+        try:
+            if self._tab_measure_font is None:
+                import tkinter.font as tkfont
+                self._tab_measure_font = tkfont.Font(root=self.root, family="Consolas", size=10)
+            texts = [
+                str(self.notebook.tab(tid, "text") or "")
+                for tid in self.notebook.tabs()
+                if str(self.notebook.tab(tid, "state") or "normal") != "hidden"
+            ]
+            text_w = sum(self._tab_measure_font.measure(t) for t in texts)
+            n = max(1, len(texts))
+            pad_x = 3
+            for cand in (12, 6, 3):
+                if text_w + n * (2 * cand + 4) <= avail - 8:
+                    pad_x = cand
+                    break
+            if pad_x != getattr(self, "_last_tab_pad_x", None):
+                self._last_tab_pad_x = pad_x
+                ttk.Style(self.root).configure("Dark.TNotebook.Tab", padding=[pad_x, 4])
+        except Exception:
+            pass
 
     # ── Title bar ─────────────────────────────────────────────────────────────
 

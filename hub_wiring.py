@@ -1258,9 +1258,13 @@ class HubWiringMixin:
 
     def _hub_notify_key_unreadable(self) -> None:
         self._hub_set_badge("HUB: KEY", FG_ORANGE)
+        msg = "Enter your hub key again on this PC."
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None:
+            tab_host.set_message(msg, FG_ORANGE)
         panel = getattr(self, "_hub_panel", None)
         if panel is not None and panel.exists():
-            panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
+            panel.set_message(msg, FG_ORANGE)
 
     def _hub_ensure_key_encrypted(self) -> None:
         raw_cfg = getattr(self, "config", None)
@@ -1374,6 +1378,9 @@ class HubWiringMixin:
 
     def _hub_save_cfg(self, values: dict[str, Any]) -> None:
         cfg = self._hub_cfg(create=True)
+        # Preserve effective enabled state before overwriting url (e.g. clearing URL in Setup).
+        if "enabled" not in values and not isinstance(cfg.get("enabled"), bool):
+            cfg["enabled"] = bool(self._hub_is_enabled())
         old_url = str(cfg.get("url") or "").strip()
         old_stored = str(cfg.get("fc_api_key") or "").strip()
         old_key, old_ok = dpapi_helper.unprotect_secret_checked(old_stored)
@@ -1917,6 +1924,43 @@ class HubWiringMixin:
                 tab_host.bring_to_front()
                 if not str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip():
                     tab_host.open_setup()
+            room = getattr(self, "_hub_room", None)
+            if room and not bool(self._hub_client.is_streaming):
+                rid = str(room.get("room_id") or "").strip()
+                if rid:
+                    if room.get("is_cofc_secret"):
+                        tok = str(getattr(self, "_hub_room_token_override", "") or "").strip()
+                        if not tok:
+                            self._hub_detach_room(mark_ended=False)
+                            self._hub_set_badge("HUB: KEY", FG_ORANGE)
+                            msg = "Co-FC session secret missing. Paste the co-FC invite to rejoin."
+                            if tab_host is not None:
+                                tab_host.set_message(msg, FG_ORANGE)
+                            panel = getattr(self, "_hub_panel", None)
+                            if panel is not None and panel.exists():
+                                panel.set_message(msg, FG_ORANGE)
+                            return True
+                    else:
+                        raw_stored = str(
+                            self._hub_cfg(create=True).get("fc_api_key") or ""
+                        ).strip()
+                        tok, key_ok = dpapi_helper.unprotect_secret_checked(raw_stored)
+                        tok = tok.strip()
+                        if not key_ok and raw_stored.startswith("dpapi:"):
+                            self._hub_key_unreadable = True
+                            self._hub_notify_key_unreadable()
+                            return True
+                        if not tok:
+                            self._hub_state = "unconfigured"
+                            self._hub_set_badge("HUB: NO CFG", FG_DIM)
+                            if tab_host is not None:
+                                tab_host.update_room_meta(room, "unconfigured")
+                            return True
+                    self._hub_state = "connecting"
+                    self._hub_set_badge("HUB: ...", FG_YELLOW)
+                    if tab_host is not None:
+                        tab_host.update_room_meta(room, "connecting")
+                    self._hub_start_room_stream(rid, tok)
             return True
 
         room = getattr(self, "_hub_room", None)
@@ -2129,6 +2173,25 @@ class HubWiringMixin:
         self._hub_cancel_auto_retry()
         self._hub_auto_retry_after = 0.0
         self._hub_auto_retry_fleet_id = None
+
+        if not self._hub_is_enabled():
+            rid = str(meta.get("room_id") or "").strip()
+            if meta.get("_created") and rid and not meta.get("is_cofc_secret"):
+                tok_override = str(token or "").strip()
+
+                def _close_aborted() -> None:
+                    try:
+                        self._hub_client.close_room(
+                            rid, disband=False, token_override=tok_override
+                        )
+                    except Exception:
+                        log.debug("[hub] best-effort close of aborted room %s failed", rid, exc_info=True)
+
+                threading.Thread(
+                    target=_close_aborted, daemon=True, name="hub-close-aborted"
+                ).start()
+            self._hub_detach_room(mark_ended=False)
+            return
 
         # R6: If an auto-created room returns after the fleet changed or ended,
         # detach cleanly instead of attaching the stale room.

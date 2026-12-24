@@ -189,7 +189,7 @@ class HubPanelCallbacks:
     is_popped_out: Callable[[], bool] | None = None
 
 
-_MAX_CONFLICT_ROWS = 8
+_MAX_CONFLICT_ROWS = 2
 
 
 def _fmt_dps(value: Any) -> str:
@@ -314,6 +314,13 @@ class HubTelemetryPanel:
             pass
 
     def close(self) -> None:
+        tid = getattr(self, "_msg_text_trace_id", None)
+        if tid is not None:
+            self._msg_text_trace_id = None
+            try:
+                self._msg_text_var.trace_remove("write", tid)
+            except tk.TclError:
+                pass
         if self._cyno_tick_after is not None:
             try:
                 self.win.after_cancel(self._cyno_tick_after)
@@ -612,6 +619,7 @@ class HubTelemetryPanel:
         self._lbl_combat_head.pack(fill=tk.X, padx=6, pady=(0, 1))
 
         meta_row = tk.Frame(box, bg=BG_PANEL)
+        self._summary_meta_row = meta_row
         meta_row.pack(fill=tk.X, padx=6, pady=(0, 2))
         self._lbl_fcs = tk.Label(
             meta_row, text="FCs: 0", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
@@ -700,7 +708,9 @@ class HubTelemetryPanel:
         in_row = tk.Frame(body, bg=BG_PANEL)
         in_row.pack(fill=tk.X, padx=5, pady=(0, 1))
         self._msg_text_var = tk.StringVar()
-        self._msg_text_var.trace_add("write", self._clamp_msg_text_len)
+        self._msg_text_trace_id: str | None = self._msg_text_var.trace_add(
+            "write", self._clamp_msg_text_len
+        )
         self._msg_entry = tk.Entry(
             in_row, textvariable=self._msg_text_var, font=_FONT,
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
@@ -1182,7 +1192,7 @@ class HubTelemetryPanel:
         self._lbl_msg_delivery.configure(text=f"Shown to {shown} of {total}", fg=color)
 
     def _build_tabs(self) -> None:
-        nb = ttk.Notebook(self._root_frame)
+        nb = ttk.Notebook(self._root_frame, style="Dark.TNotebook")
         self._notebook = nb
         nb.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 4))
 
@@ -1630,6 +1640,19 @@ class HubTelemetryPanel:
         self._lbl_in_dps.configure(text="IN  --")
         self._lbl_focus_pct.configure(text="Focus --")
         self._lbl_combat_head.configure(text=banner)
+        if banner:
+            try:
+                if not self._lbl_combat_head.winfo_manager():
+                    self._lbl_combat_head.pack(
+                        fill=tk.X, padx=6, pady=(0, 1), before=self._summary_meta_row
+                    )
+            except tk.TclError:
+                pass
+        elif self._lbl_combat_head.winfo_manager():
+            try:
+                self._lbl_combat_head.pack_forget()
+            except tk.TclError:
+                pass
         self._lbl_beacons.configure(text="0 pilots")
         self._lbl_fcs.configure(text="FCs: 0")
         self._lbl_interval.configure(text="Cadence: --")
@@ -1831,7 +1854,6 @@ class HubTelemetryPanel:
             self._setup_dlg.set_tidi(snap["tidi"])
 
         combat = snap.get("combat") or {}
-        track = combat.get("fleet_tracking") or {}
         self._lbl_out_dps.configure(
             text=f"OUT  {_fmt_dps(combat.get('applied_dps_10s', 0))}"
         )
@@ -1841,18 +1863,14 @@ class HubTelemetryPanel:
         self._lbl_focus_pct.configure(
             text=f"Focus {combat.get('primary_focus_pct', 0):.0f}%"
         )
-        self._lbl_combat_head.configure(
-            text=(
-                f"Applied DPS: {combat.get('applied_dps_10s', 0):.0f} (10s) / "
-                f"{combat.get('applied_dps_30s', 0):.0f} (30s)   |   "
-                f"Incoming DPS: {combat.get('incoming_dps_10s', 0):.0f} (10s)   |   "
-                f"Primary Focus: {combat.get('primary_focus_pct', 0):.0f}%   |   "
-                f"Miss: {track.get('miss_pct', 0):.0f}%  "
-                f"Graze: {track.get('graze_glance_pct', 0):.0f}%  "
-                f"Hit/Pen: {track.get('hit_pen_pct', 0):.0f}%  "
-                f"Smash/Wreck: {track.get('smash_wreck_pct', 0):.0f}%"
-            )
-        )
+        # Hide the redundant grey summary line during live snapshots to give
+        # more vertical room to the Combat/EWAR/Pilots tables.
+        self._lbl_combat_head.configure(text="")
+        if self._lbl_combat_head.winfo_manager():
+            try:
+                self._lbl_combat_head.pack_forget()
+            except tk.TclError:
+                pass
         target_rows = []
         for t in combat.get("top_targets") or ():
             q = t.get("quality") or {}

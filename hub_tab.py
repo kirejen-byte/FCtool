@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import re
+import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
@@ -34,12 +35,34 @@ _ROOM_RESET_STATES = frozenset({
 
 _FONT = ("Consolas", 9)
 _FONT_BOLD = ("Consolas", 9, "bold")
-_GEOM_RE = re.compile(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$")
+_GEOM_RE = re.compile(r"^(\d+)x(\d+)(?:\+(-?\d+)|([-+]\d+))(?:\+(-?\d+)|([-+]\d+))$")
+_STALE_SNAPSHOT_S = 30.0
 _POPOUT_MIN_W = 760
 _POPOUT_MIN_H = 560
 _POPOUT_DEFAULT_W = 960
 _POPOUT_DEFAULT_H = 700
 _POPOUT_TITLE = "FCTool Hub - Live Fleet Telemetry"
+
+
+def format_cofc_invite(room_id: str, secret: str) -> str:
+    """Format a copyable one-string co-FC invite (``"<room_id> <secret>"``)."""
+    rid = str(room_id or "").strip()
+    sec = str(secret or "").strip()
+    if not rid or not sec:
+        return ""
+    return f"{rid} {sec}"
+
+
+def parse_cofc_invite(raw_room: str, raw_secret: str = "") -> tuple[str, str]:
+    """Parse a pasted co-FC invite (space or ``:`` separated) or manual ID+secret."""
+    room_in = str(raw_room or "").strip()
+    sec_in = str(raw_secret or "").strip()
+    if not room_in:
+        return ("", sec_in)
+    m = re.match(r"^([^\s:]+)(?:\s*:\s*|\s+)(\S.*)$", room_in)
+    if m:
+        return (m.group(1).strip(), m.group(2).strip())
+    return (room_in, sec_in)
 
 
 def _virtual_screen_rect(root: tk.Misc) -> tuple[int, int, int, int]:
@@ -69,7 +92,10 @@ def _parse_geometry(geom: str) -> tuple[int, int, int, int] | None:
     if not m:
         return None
     try:
-        w, h, x, y = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        w = int(m.group(1))
+        h = int(m.group(2))
+        x = int(m.group(3) if m.group(3) is not None else m.group(4))
+        y = int(m.group(5) if m.group(5) is not None else m.group(6))
     except ValueError:
         return None
     if w <= 0 or h <= 0:
@@ -86,12 +112,12 @@ def _clamp_geometry(geom: str, root: tk.Misc) -> str | None:
     vx, vy, vw, vh = _virtual_screen_rect(root)
     w = max(_POPOUT_MIN_W, min(w, max(_POPOUT_MIN_W, vw)))
     h = max(_POPOUT_MIN_H, min(h, max(_POPOUT_MIN_H, vh)))
-    # Ensure at least the title bar and top-left margin are reachable on screen.
-    max_x = vx + vw - min(w, 200)
-    max_y = vy + vh - min(h, 80)
+    # Clamp the whole window onto the visible virtual screen.
+    max_x = max(vx, vx + vw - w)
+    max_y = max(vy, vy + vh - h)
     x = max(vx, min(x, max_x))
     y = max(vy, min(y, max_y))
-    return f"{w}x{h}{x:+d}{y:+d}"
+    return f"{w}x{h}+{x}+{y}"
 
 
 class HubSetupDialog:
@@ -110,6 +136,8 @@ class HubSetupDialog:
         self._room_meta: dict[str, Any] = dict(room_meta or {})
         self._show_token = False
         self._show_cofc_secret = False
+        self._parsing_invite = False
+        self._join_room_trace_id: str | None = None
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -172,6 +200,9 @@ class HubSetupDialog:
         tk.Label(row2b, text="Join Room:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
                  width=12, anchor="w").pack(side=tk.LEFT)
         self._join_room_var = tk.StringVar()
+        self._join_room_trace_id = self._join_room_var.trace_add(
+            "write", self._on_join_room_changed
+        )
         tk.Entry(row2b, textvariable=self._join_room_var, font=_FONT, bg=BG_ENTRY,
                  fg=FG_WHITE, insertbackground=FG_WHITE, width=16,
                  relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(0, 12))
@@ -188,6 +219,15 @@ class HubSetupDialog:
                    command=self._toggle_cofc_vis).pack(side=tk.LEFT, padx=(0, 6))
         tk.Label(row2b, text="(unsaved, join only)", font=_FONT, fg=FG_DIM,
                  bg=BG_PANEL).pack(side=tk.LEFT)
+
+        row_rid = tk.Frame(box, bg=BG_PANEL)
+        row_rid.pack(fill=tk.X, padx=10, pady=(0, 2))
+        tk.Label(row_rid, text="", width=12, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._room_id_lbl = tk.Label(
+            row_rid, text="Room ID: --", font=("Consolas", 8), fg=FG_DIM,
+            bg=BG_PANEL, anchor="w",
+        )
+        self._room_id_lbl.pack(side=tk.LEFT)
 
         row3 = tk.Frame(box, bg=BG_PANEL)
         row3.pack(fill=tk.X, padx=10, pady=6)
@@ -211,7 +251,7 @@ class HubSetupDialog:
                    command=self._save_settings).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(row4, text="Start / Join Room", style="Dark.TButton",
                    command=self._on_start_join).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(row4, text="Copy FC Secret", style="Dark.TButton",
+        ttk.Button(row4, text="Copy co-FC invite", style="Dark.TButton",
                    command=self._on_copy_fc_code).pack(side=tk.LEFT, padx=(0, 6))
         self._btn_rotate_secret = ttk.Button(
             row4, text="New co-FC code", style="Dark.TButton",
@@ -250,6 +290,13 @@ class HubSetupDialog:
             pass
 
     def close(self) -> None:
+        tid = getattr(self, "_join_room_trace_id", None)
+        if tid is not None:
+            self._join_room_trace_id = None
+            try:
+                self._join_room_var.trace_remove("write", tid)
+            except tk.TclError:
+                pass
         try:
             if self.exists():
                 self.win.destroy()
@@ -286,6 +333,11 @@ class HubSetupDialog:
         self._room_meta = dict(meta or {})
         if not self.exists():
             return
+        rid = str(self._room_meta.get("room_id") or "").strip()
+        try:
+            self._room_id_lbl.configure(text=f"Room ID: {rid}" if rid else "Room ID: --")
+        except tk.TclError:
+            pass
         can_rotate = (
             bool(self._room_meta.get("room_id"))
             and bool(self._room_meta.get("is_owner"))
@@ -333,10 +385,33 @@ class HubSetupDialog:
         if self.exists() and not getattr(self, "_msg_error_seen", False) and not self._msg_lbl.cget("text"):
             self.set_message("Saved.", FG_GREEN)
 
+    def _on_join_room_changed(self, *_args: Any) -> None:
+        if self._parsing_invite:
+            return
+        raw = self._join_room_var.get()
+        rid, sec = parse_cofc_invite(raw, "")
+        if rid and sec and rid != raw.strip():
+            self._parsing_invite = True
+            try:
+                self._join_room_var.set(rid)
+                self._cofc_secret_var.set(sec)
+            finally:
+                self._parsing_invite = False
+
     def _on_start_join(self) -> None:
         self._save_settings()
-        rid = self._join_room_var.get().strip()
-        cofc_secret = self._cofc_secret_var.get().strip() if rid else ""
+        raw_rid = self._join_room_var.get()
+        raw_sec = self._cofc_secret_var.get()
+        rid, cofc_secret = parse_cofc_invite(raw_rid, raw_sec)
+        if rid and cofc_secret and rid != raw_rid.strip():
+            self._parsing_invite = True
+            try:
+                self._join_room_var.set(rid)
+                self._cofc_secret_var.set(cofc_secret)
+            finally:
+                self._parsing_invite = False
+        if not rid:
+            cofc_secret = ""
         self._cb.start_room(rid, cofc_secret)
 
     def _on_tidi_change(self, _event: Any = None) -> None:
@@ -346,12 +421,14 @@ class HubSetupDialog:
             pass
 
     def _on_copy_fc_code(self) -> None:
-        code = str(self._room_meta.get("fc_code") or "")
-        if code:
-            self._cb.copy_text(code)
-            self.set_message("Copied per-room Co-FC secret.", FG_GREEN)
+        rid = str(self._room_meta.get("room_id") or "").strip()
+        code = str(self._room_meta.get("fc_code") or "").strip()
+        invite = format_cofc_invite(rid, code)
+        if invite:
+            self._cb.copy_text(invite)
+            self.set_message("Copied co-FC invite (room ID + secret).", FG_GREEN)
         else:
-            self.set_message("No Co-FC secret (only shown to room creator).", FG_ORANGE)
+            self.set_message("No co-FC invite (only shown to room creator).", FG_ORANGE)
 
     def _on_rotate_secret(self) -> None:
         if self._cb.rotate_secret is not None:
@@ -395,6 +472,7 @@ class HubTabHost:
         self._is_hidden = False
         self._tab_visible = False
         self._pending_snapshot: dict[str, Any] | None = None
+        self._pending_snapshot_ts: float = 0.0
         self._pending_snapshot_dirty = False
         self._snapshot_draw_count = 0
         self._last_room_meta: dict[str, Any] = {}
@@ -514,6 +592,15 @@ class HubTabHost:
             except Exception:
                 pass
 
+    def _can_apply_pending_snapshot(self) -> bool:
+        if self._pending_snapshot is None:
+            return False
+        if self._last_state != "connected":
+            return False
+        if (time.monotonic() - self._pending_snapshot_ts) > _STALE_SNAPSHOT_S:
+            return False
+        return True
+
     def _hydrate_new_panel(self, panel: HubTelemetryPanel) -> None:
         if self._hydrate_panel is not None:
             self._hydrate_panel(panel)
@@ -534,8 +621,9 @@ class HubTabHost:
             if self._pending_snapshot is not None:
                 if self.is_popped_out or self._tab_visible:
                     self._pending_snapshot_dirty = False
-                    self._snapshot_draw_count += 1
-                    panel.update_snapshot(self._pending_snapshot)
+                    if self._can_apply_pending_snapshot():
+                        self._snapshot_draw_count += 1
+                        panel.update_snapshot(self._pending_snapshot)
                 else:
                     self._pending_snapshot_dirty = True
             if self._last_message[0]:
@@ -568,7 +656,7 @@ class HubTabHost:
             x = int(win.winfo_x())
             y = int(win.winfo_y())
             if w > 1 and h > 1:
-                return f"{w}x{h}{x:+d}{y:+d}"
+                return f"{w}x{h}+{x}+{y}"
             return str(win.geometry() or "")
         except tk.TclError:
             return ""
@@ -743,8 +831,9 @@ class HubTabHost:
         if p is not None and not self.is_popped_out and self._pending_snapshot_dirty:
             snap = self._pending_snapshot
             self._pending_snapshot_dirty = False
-            self._snapshot_draw_count += 1
-            p.update_snapshot(snap)
+            if self._can_apply_pending_snapshot():
+                self._snapshot_draw_count += 1
+                p.update_snapshot(snap)
 
     def on_tab_hidden(self) -> None:
         self._tab_visible = False
@@ -823,6 +912,7 @@ class HubTabHost:
 
     def clear_snapshot(self) -> None:
         self._pending_snapshot = None
+        self._pending_snapshot_ts = 0.0
         self._pending_snapshot_dirty = False
 
     def set_setup_message(self, text: str, color: str = FG_DIM) -> None:
@@ -832,6 +922,7 @@ class HubTabHost:
 
     def update_snapshot(self, snap: dict[str, Any] | None) -> None:
         self._pending_snapshot = snap
+        self._pending_snapshot_ts = time.monotonic() if isinstance(snap, dict) else 0.0
         if isinstance(snap, dict):
             if "is_owner" in snap and isinstance(snap["is_owner"], bool):
                 self._last_room_meta["is_owner"] = snap["is_owner"]
@@ -862,6 +953,7 @@ class HubTabHost:
         )
         if room_reset:
             self._pending_snapshot = None
+            self._pending_snapshot_ts = 0.0
             self._pending_snapshot_dirty = False
             self._last_own_fleet = False
         if self._setup_dlg is not None and self._setup_dlg.exists():
@@ -875,7 +967,7 @@ class HubTabHost:
         p = self.active_panel
         if p is not None:
             p.set_message(text, color)
-        if color in (FG_RED, FG_ORANGE):
+        if str(text or ""):
             self.set_setup_message(text, color)
 
     def set_own_fleet_banner(self, visible: bool) -> None:
