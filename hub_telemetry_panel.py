@@ -811,13 +811,23 @@ class HubTelemetryPanel:
         )
         self._lbl_measured_pilots.pack(fill=tk.X, pady=(0, 1))
 
-        # Step 5: compact clickable FITS compliance row (hidden until hub advertises fit_check).
+        # Step 5 / AS2: compact clickable FITS compliance row (hidden until hub advertises fit_check).
         self._fits_slot = tk.Frame(box, bg=BG_PANEL)
         self._lbl_fits = tk.Label(
             self._fits_slot, text="", font=("Consolas", 8, "bold"),
-            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=330, cursor="hand2",
+            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=280, cursor="hand2",
         )
         self._lbl_fits.pack(fill=tk.X, pady=(0, 1))
+        def _on_fits_slot_configure(event: Any) -> None:
+            if event.widget is not self._fits_slot:
+                return
+            w = int(getattr(event, "width", 0) or 0)
+            if w > 1:
+                try:
+                    self._lbl_fits.configure(wraplength=max(120, w - 8))
+                except tk.TclError:
+                    pass
+        self._fits_slot.bind("<Configure>", _on_fits_slot_configure, add="+")
         self._on_fits_click: Callable[[], Any] | None = None
         self._lbl_fits.bind("<Button-1>", lambda _e: self._handle_fits_click())
 

@@ -5553,7 +5553,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if ver == 0:
             if cc is not None:
                 cc.set_doctrine_fits(None)
-            self._set_my_fit_status("")
+            self._post_ui(self._set_my_fit_status, "")
             return
         slots = getattr(self, "_pilot_slots", None)
         slot = slots.get(pilot_key) if isinstance(slots, dict) else None
