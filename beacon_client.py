@@ -498,7 +498,10 @@ class BeaconClient:
         self._on_role_ops_accepted = on_role_ops_accepted
         self._on_intel_acks = on_intel_acks
         self._on_doctrine_version = on_doctrine_version
-        self._doctrine_fits_version: int = 0
+        self._hub_doctrine_version: int = 0
+        self._doctrine_fits_version: int = 0  # AP4: updated ONLY after HTTP 200 download succeeds!
+        self._doctrine_retry_at: float = 0.0
+        self._doctrine_retry_step: int = 0
         self._accept_messages = bool(accept_messages)
         self._token_store_path = str(token_store_path) if token_store_path else None
         self._token_store_lock = (
@@ -741,6 +744,8 @@ class BeaconClient:
             if ver > 0:
                 with self._lock:
                     self._doctrine_fits_version = ver
+                    self._doctrine_retry_at = 0.0
+                    self._doctrine_retry_step = 0
             return data
         except Exception:
             return None
@@ -1356,10 +1361,27 @@ class BeaconClient:
                     if raw_dver is not None:
                         try:
                             dver_i = max(0, int(str(raw_dver).strip()))
+                            now_dv = time.monotonic()
                             with self._lock:
-                                if dver_i != self._doctrine_fits_version:
-                                    self._doctrine_fits_version = dver_i
-                                    new_doctrine_ver = dver_i
+                                prev_hub_v = self._hub_doctrine_version
+                                self._hub_doctrine_version = dver_i
+                                if dver_i == 0 and prev_hub_v > 0:
+                                    # AP5: Hub restarted or doctrine cleared -> reset & notify.
+                                    self._doctrine_fits_version = 0
+                                    self._doctrine_retry_at = 0.0
+                                    self._doctrine_retry_step = 0
+                                    new_doctrine_ver = 0
+                                elif dver_i > 0 and dver_i != self._doctrine_fits_version:
+                                    # AP4: Retry failed downloads with 15 -> 30 -> 60 s backoff.
+                                    if dver_i != prev_hub_v:
+                                        self._doctrine_retry_at = 0.0
+                                        self._doctrine_retry_step = 0
+                                    if now_dv >= self._doctrine_retry_at:
+                                        new_doctrine_ver = dver_i
+                                        delays = (15.0, 30.0, 60.0)
+                                        dly = delays[min(self._doctrine_retry_step, len(delays) - 1)]
+                                        self._doctrine_retry_at = now_dv + dly
+                                        self._doctrine_retry_step = min(self._doctrine_retry_step + 1, len(delays) - 1)
                         except ValueError:
                             pass
                     if accept_messages:
@@ -1744,7 +1766,7 @@ class BeaconClient:
                 except Exception:
                     log.warning("[beacon] on_intel_acks callback raised", exc_info=True)
 
-        if new_doctrine_ver is not None and new_doctrine_ver > 0 and not off_target and is_success:
+        if new_doctrine_ver is not None and not off_target and is_success:
             cb_dv = getattr(self, "_on_doctrine_version", None)
             if cb_dv is not None:
                 try:

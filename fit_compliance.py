@@ -9,9 +9,50 @@ matched fit name. Raw fitted module lists never leave the pilot's PC.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 from collections import Counter
 from typing import Any, Callable
+
+_VP_CACHE: tuple[dict[int, int], frozenset[int]] | None = None
+
+
+def load_variation_parents(path: str | None = None) -> tuple[dict[int, int], frozenset[int]]:
+    """Load CCP SDE ``variation_parents.json`` lazily (cached).
+
+    Returns ``(child_to_parent, parent_ids)`` so base T1 items share the same
+    ``vp:<parent_id>`` key as their T2/Compact/Enduring/Faction/Abyssal variants.
+    """
+    global _VP_CACHE
+    if path is None and _VP_CACHE is not None:
+        return _VP_CACHE
+    candidates: list[str] = []
+    if path:
+        candidates.append(path)
+    else:
+        try:
+            import app_path
+            candidates.append(os.path.join(app_path.resource_dir(), "variation_parents.json"))
+        except Exception:
+            pass
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "variation_parents.json"))
+    vp_map: dict[int, int] = {}
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                parents_raw = raw.get("parents") if isinstance(raw, dict) else None
+                if isinstance(parents_raw, dict):
+                    vp_map = {int(k): int(v) for k, v in parents_raw.items()}
+                    break
+            except Exception:
+                continue
+    parent_ids = frozenset(vp_map.values())
+    if path is None:
+        _VP_CACHE = (vp_map, parent_ids)
+    return (vp_map, parent_ids)
 
 SLOT_BUCKETS: tuple[str, ...] = ("high", "mid", "low", "rig", "subsystem")
 
@@ -122,7 +163,7 @@ def normalize_module_name(name: str) -> str:
 
 
 def is_abyssal_name(name: str) -> bool:
-    return str(name or "").strip().lower().startswith(_ABYSSAL_PREFIX)
+    return "abyssal" in str(name or "").strip().lower()
 
 
 def module_family_key(
@@ -138,8 +179,16 @@ def module_family_key(
     determined offline, or ``None`` if neither name nor parent id is available.
     """
     tid = int(type_id or 0)
-    if variation_parents and tid in variation_parents:
-        return f"vp:{int(variation_parents[tid])}"
+    if variation_parents is not None:
+        vp_map = variation_parents
+        vp_parents = frozenset(vp_map.values())
+    else:
+        vp_map, vp_parents = load_variation_parents()
+    if tid > 0:
+        if tid in vp_map:
+            return f"vp:{int(vp_map[tid])}"
+        if tid in vp_parents:
+            return f"vp:{tid}"
 
     resolved_name = str(name or "").strip()
     gid: int | None = None
@@ -159,10 +208,10 @@ def module_family_key(
         return f"tid:{tid}" if tid > 0 else None
 
     if is_abyssal_name(resolved_name):
-        base = normalize_module_name(resolved_name)
-        if not base or base in ("mutated", "unidentified", "unknown"):
-            return _UNKNOWN_ABYSSAL
-        return f"g:{gid}:{base}" if gid is not None else f"n:{base}"
+        # All unambiguous abyssal modules are already mapped in variation_parents.json.
+        # Any unmapped module with "abyssal" in its name (e.g. ambiguous armor plate sizes)
+        # returns _UNKNOWN_ABYSSAL so we never falsely mark a ship wrong.
+        return _UNKNOWN_ABYSSAL
 
     base = normalize_module_name(resolved_name)
     if not base:
@@ -343,9 +392,11 @@ def compare_ship_to_doctrine(
             "matched_fit_name": "",
         }
 
-    # Normalize fitted modules into family Counters per slot bucket.
-    fitted_fams: dict[str, Counter[str]] = {s: Counter() for s in SLOT_BUCKETS}
-    unknown_abyssal_by_slot: dict[str, int] = {s: 0 for s in SLOT_BUCKETS}
+    # AP1: Keep both type_id counts (exact match FIRST, even when unknown to catalog)
+    # and variation-family Counters per slot bucket.
+    fitted_tids: dict[str, Counter[int]] = {s: Counter() for s in SLOT_BUCKETS}
+    fitted_entries: dict[str, list[tuple[int, str, str | None]]] = {s: [] for s in SLOT_BUCKETS}
+    total_fitted = 0
     for sl in SLOT_BUCKETS:
         for entry in fitted_by_slot.get(sl) or ():
             if isinstance(entry, dict):
@@ -356,11 +407,29 @@ def compare_ship_to_doctrine(
                 mname = ""
             if mtid <= 0 and not mname:
                 continue
+            total_fitted += 1
+            if mtid > 0:
+                fitted_tids[sl][mtid] += 1
             fam = module_family_key(mtid, mname, catalog=catalog, variation_parents=variation_parents)
-            if fam == _UNKNOWN_ABYSSAL:
-                unknown_abyssal_by_slot[sl] += 1
-            elif fam is not None:
-                fitted_fams[sl][fam] += 1
+            fitted_entries[sl].append((mtid, mname, fam))
+
+    # AP2: Ship missing from ESI's stale asset list (0 fitted hardware modules total)
+    # must report "unknown", NEVER "14 modules differ"!
+    any_required = any(
+        bool(mod_list)
+        for fit_spec in candidates
+        for mod_list in (fit_spec.get("slots") or {}).values()
+    )
+    if total_fitted == 0 and any_required:
+        return {
+            "doctrine_version": d_ver,
+            "hull_type_id": tid,
+            "hull_name": str(hull_name or ""),
+            "status": "unknown",
+            "missing_modules": [],
+            "data_age_s": round(age, 1),
+            "matched_fit_name": "",
+        }
 
     best_tuple: tuple[int, int, str, str, list[str]] | None = None
     for fit_spec in candidates:
@@ -368,28 +437,56 @@ def compare_ship_to_doctrine(
         unk_covered = 0
         slots_spec = fit_spec.get("slots") or {}
         for sl in SLOT_BUCKETS:
-            avail = Counter(fitted_fams[sl])
-            unk_left = unknown_abyssal_by_slot[sl]
-            slot_missing: list[str] = []
+            # Pass 1: consume exact type_id matches FIRST (works even for unknown type_ids!).
+            avail_tids = Counter(fitted_tids[sl])
+            unmatched_req: list[dict[str, Any]] = []
             for mod_spec in slots_spec.get(sl) or ():
                 req_cnt = max(1, int(mod_spec.get("count", 1) or 1))
+                req_tid = int(mod_spec.get("type_id", 0) or 0)
+                exact = min(req_cnt, avail_tids.get(req_tid, 0)) if req_tid > 0 else 0
+                if exact:
+                    avail_tids[req_tid] -= exact
+                rem = req_cnt - exact
+                if rem > 0:
+                    unmatched_req.append({**mod_spec, "_rem": rem})
+
+            # Build remaining family counts from unconsumed fitted entries.
+            rem_tids_left = Counter(avail_tids)
+            avail_fams: Counter[str] = Counter()
+            unk_left = 0
+            for mtid, _mname, fam in fitted_entries[sl]:
+                if mtid > 0:
+                    if rem_tids_left.get(mtid, 0) > 0:
+                        rem_tids_left[mtid] -= 1
+                    else:
+                        continue
+                if fam == _UNKNOWN_ABYSSAL:
+                    unk_left += 1
+                elif fam is not None:
+                    avail_fams[fam] += 1
+
+            # Pass 2: match remaining requirements by variation family.
+            slot_missing: list[str] = []
+            for mod_spec in unmatched_req:
+                req_cnt = int(mod_spec["_rem"])
                 mname = str(mod_spec.get("name") or "")
-                fam = str(mod_spec.get("family") or "").strip() or module_family_key(
-                    int(mod_spec.get("type_id", 0) or 0),
+                req_tid = int(mod_spec.get("type_id", 0) or 0)
+                # Always prefer local variation_parents table over stale payload family field!
+                fam = module_family_key(
+                    req_tid,
                     mname,
                     catalog=catalog,
                     variation_parents=variation_parents,
                 )
-                matched = min(req_cnt, avail.get(fam, 0)) if fam else 0
+                matched = min(req_cnt, avail_fams.get(fam, 0)) if fam else 0
                 if matched:
-                    avail[fam] -= matched
+                    avail_fams[fam] -= matched
                 shortfall = req_cnt - matched
                 for _ in range(shortfall):
                     slot_missing.append(mname)
             if slot_missing and unk_left > 0:
                 covered = min(len(slot_missing), unk_left)
                 unk_covered += covered
-                # Keep names of missing modules if still unresolved
                 missing.extend(slot_missing)
             else:
                 missing.extend(slot_missing)
@@ -451,7 +548,7 @@ def aggregate_fleet_compliance(
 ) -> dict[str, Any]:
     """Aggregate pilot fit checks into fleet light, summary line, and mismatch list."""
     hulls = (doctrine_payload or {}).get("hulls") or {}
-    doctrine_hulls = {int(k) for k in hulls.keys() if str(k).isdigit()}
+    doctrine_hulls = {int(k) for k in hulls.keys() if str(k).isdecimal()}
     d_ver = int((doctrine_payload or {}).get("version", 0) or 0)
 
     def _exempt(tid: int) -> bool:
@@ -463,13 +560,14 @@ def aggregate_fleet_compliance(
             return False
 
     roster = roster_ships_by_pilot or {}
+    roster_cf = {str(k).casefold(): int(v or 0) for k, v in roster.items()}
     doctrine_fleet_total = sum(
-        1 for tid in roster.values()
-        if int(tid or 0) in doctrine_hulls and not _exempt(int(tid or 0))
+        1 for tid in roster_cf.values()
+        if tid in doctrine_hulls and not _exempt(tid)
     )
     off_doctrine_count = sum(
-        1 for tid in roster.values()
-        if int(tid or 0) > 0 and int(tid or 0) not in doctrine_hulls and not _exempt(int(tid or 0))
+        1 for tid in roster_cf.values()
+        if tid > 0 and tid not in doctrine_hulls and not _exempt(tid)
     )
 
     checked = 0
@@ -484,6 +582,11 @@ def aggregate_fleet_compliance(
         if d_ver > 0 and int(rec.get("doctrine_version", 0) or 0) != d_ver:
             continue
         hull_tid = int(rec.get("hull_type_id", 0) or 0)
+        # AP7: When a fleet roster is known, ignore pilots who left or swapped hull!
+        if roster_cf:
+            pk_cf = str(pk).casefold()
+            if pk_cf not in roster_cf or roster_cf[pk_cf] != hull_tid:
+                continue
         if _exempt(hull_tid):
             continue
         st = str(rec.get("status") or "")

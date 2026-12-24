@@ -12,6 +12,7 @@ a = Analysis(
         ('map_layout.json', '.'),
         ('fit_types.json', '.'),
         ('fit_dogma.json.gz', '.'),
+        ('variation_parents.json', '.'),
         ('inv_groups.json', '.'),
         ('inv_categories.json', '.'),
         ('assets/bursts/shield.png', 'assets/bursts'),

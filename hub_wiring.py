@@ -4208,8 +4208,37 @@ class HubWiringMixin:
         # Toast plumbing ONLY (empty rule registry by default).
         self._hub_toasts.evaluate(snap)
 
-    def _hub_push_doctrine_fits(self) -> None:
-        """Step 5: Upload sanitized active doctrine fits to Hub when fit_check is advertised."""
+    def _hub_schedule_doctrine_fits_push(self, delay_ms: int = 2000) -> None:
+        """AP6: Debounce doctrine/refit/library edits into one upload per 2 s."""
+        root = getattr(self, "root", None)
+        if root is None:
+            self._hub_push_doctrine_fits()
+            return
+        prev = getattr(self, "_hub_doc_fits_debounce_after", None)
+        if prev is not None:
+            try:
+                root.after_cancel(prev)
+            except Exception:
+                pass
+            self._hub_doc_fits_debounce_after = None
+
+        def _fire() -> None:
+            self._hub_doc_fits_debounce_after = None
+            self._hub_push_doctrine_fits()
+
+        try:
+            self._hub_doc_fits_debounce_after = root.after(int(delay_ms), _fire)
+        except Exception:
+            self._hub_doc_fits_debounce_after = None
+
+    def _hub_push_doctrine_fits(self, *, force: bool = False) -> None:
+        """Step 5 / AP5 / AP6: Upload sanitized active doctrine fits when fit_check is advertised.
+
+        - Clears hub fits (uploads ``hulls: {}``) when "No doctrine" is selected.
+        - Re-uploads only when content hash changes OR ``force=True`` (e.g. hub restarted to v0).
+        """
+        import hashlib
+
         room = getattr(self, "_hub_room", None)
         client = getattr(self, "_hub_client", None)
         if not room or client is None:
@@ -4225,39 +4254,53 @@ class HubWiringMixin:
         if not callable(doc_fn) or fittings is None:
             return
         doc = doc_fn()
+        cur_rev = fittings.revision() if callable(getattr(fittings, "revision", None)) else 0
+        cur_doc_id = str(getattr(doc, "id", "") or "") if doc is not None else ""
         if doc is None:
-            self._hub_doctrine_fits_payload = None
-            return
-        try:
-            import fit_compliance
-            import fleet_guidance
+            payload: dict[str, Any] = {"doctrine_name": "", "hulls": {}, "exemptions": []}
+        else:
+            try:
+                import fit_compliance
+                import fleet_guidance
 
-            fits_by_id = {}
-            for member in getattr(doc, "members", ()) or ():
-                for fid in [getattr(member, "fit_id", "")] + list(getattr(member, "refits", ()) or ()):
-                    if fid and fid not in fits_by_id:
-                        f = fittings.get_fit(fid)
-                        if f is not None:
-                            fits_by_id[fid] = f
-            payload = fit_compliance.build_doctrine_payload(
-                doc,
-                fits_by_id,
-                catalog=getattr(self, "type_catalog", None),
-                exemptions=fleet_guidance.effective_exemptions(doc),
-            )
-        except Exception as exc:
-            log.debug("[hub] build_doctrine_payload failed: %s", exc)
-            return
-        self._hub_doctrine_fits_payload = payload
+                fits_by_id = {}
+                for member in getattr(doc, "members", ()) or ():
+                    for fid in [getattr(member, "fit_id", "")] + list(getattr(member, "refits", ()) or ()):
+                        if fid and fid not in fits_by_id:
+                            f = fittings.get_fit(fid)
+                            if f is not None:
+                                fits_by_id[fid] = f
+                payload = fit_compliance.build_doctrine_payload(
+                    doc,
+                    fits_by_id,
+                    catalog=getattr(self, "type_catalog", None),
+                    exemptions=fleet_guidance.effective_exemptions(doc),
+                )
+            except Exception as exc:
+                log.debug("[hub] build_doctrine_payload failed: %s", exc)
+                return
+
+        canon = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        digest = hashlib.sha256(canon).hexdigest()
+        now_m = time.monotonic()
+        self._hub_doc_fits_last_rev = cur_rev
+        self._hub_doc_fits_last_doc_id = cur_doc_id
         rid = str(room.get("room_id") or "")
         if not rid:
             return
-        self._hub_doctrine_fits_pushed_room = rid
+        if not force and digest == getattr(self, "_hub_doc_fits_last_hash", "") and rid == getattr(self, "_hub_doc_fits_last_room", ""):
+            return
+        if force and (now_m - float(getattr(self, "_hub_doc_fits_last_try_mono", 0.0) or 0.0)) < 30.0:
+            return
+        self._hub_doc_fits_last_try_mono = now_m
+        self._hub_doctrine_fits_payload = payload if doc is not None else None
 
         def _upload() -> None:
             try:
                 res = client.push_doctrine_fits(rid, payload)
                 ver = int((res or {}).get("version", 0) or 0)
+                self._hub_doc_fits_last_hash = digest
+                self._hub_doc_fits_last_room = rid
                 if ver > 0 and isinstance(getattr(self, "_hub_doctrine_fits_payload", None), dict):
                     self._hub_doctrine_fits_payload["version"] = ver
             except Exception as exc:
@@ -4266,40 +4309,52 @@ class HubWiringMixin:
         threading.Thread(target=_upload, daemon=True, name="hub-doc-fits").start()
 
     def _hub_update_fit_compliance(self, snap: dict[str, Any]) -> None:
-        """Step 5: Aggregate pilot fit_checks and update Hub panel + Fleet tab readout."""
+        """Step 5 / AP5 / AP6 / AP11: Aggregate pilot fit_checks and update Hub panel + Fleet tab."""
         import fit_compliance
         import fleet_guidance
+
+        def _hide_fits() -> None:
+            self._hub_last_fit_compliance = None
+            panel = getattr(self, "_hub_panel", None)
+            if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
+                panel.set_fit_compliance(None)
+            flbl = getattr(self, "_lbl_fleet_fits", None)
+            if flbl is not None:
+                try:
+                    flbl.configure(text="")
+                except Exception:
+                    pass
 
         fit_checks = snap.get("fit_checks")
         d_ver = int(snap.get("doctrine_fits_version", 0) or 0)
         if "fit_check" not in (snap.get("features") or ()):
-            self._hub_last_fit_compliance = None
-            panel = getattr(self, "_hub_panel", None)
-            if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
-                panel.set_fit_compliance(None)
-            flbl = getattr(self, "_lbl_fleet_fits", None)
-            if flbl is not None:
-                try:
-                    flbl.configure(text="")
-                except Exception:
-                    pass
+            _hide_fits()
             return
         room = getattr(self, "_hub_room", None)
-        rid = str((room or {}).get("room_id") or "")
-        if d_ver == 0 and rid and getattr(self, "_hub_doctrine_fits_pushed_room", "") != rid:
-            self._hub_push_doctrine_fits()
+        is_owner = bool((room or {}).get("is_owner", True))
+        if is_owner:
+            doc_fn = getattr(self, "_active_fleet_doctrine", None)
+            fittings = getattr(self, "fittings", None)
+            doc = doc_fn() if callable(doc_fn) else None
+            cur_rev = fittings.revision() if (fittings is not None and callable(getattr(fittings, "revision", None))) else 0
+            cur_doc_id = str(getattr(doc, "id", "") or "") if doc is not None else ""
+            # AP5: Hub restarted (d_ver == 0) -> re-upload after 30 s cooldown.
+            if d_ver == 0 and doc is not None:
+                now_m = time.monotonic()
+                if (now_m - float(getattr(self, "_hub_doc_fits_last_try_mono", 0.0) or 0.0)) >= 30.0:
+                    self._hub_push_doctrine_fits(force=True)
+            # AP6: Doctrine/refit/library changed -> debounced upload.
+            elif (cur_rev, cur_doc_id) != (
+                getattr(self, "_hub_doc_fits_last_rev", None),
+                getattr(self, "_hub_doc_fits_last_doc_id", None),
+            ):
+                self._hub_schedule_doctrine_fits_push(2000)
+
         doc_payload = getattr(self, "_hub_doctrine_fits_payload", None)
-        if not isinstance(fit_checks, dict) or (not fit_checks and not doc_payload):
-            self._hub_last_fit_compliance = None
-            panel = getattr(self, "_hub_panel", None)
-            if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
-                panel.set_fit_compliance(None)
-            flbl = getattr(self, "_lbl_fleet_fits", None)
-            if flbl is not None:
-                try:
-                    flbl.configure(text="")
-                except Exception:
-                    pass
+        # AP11: Co-FC without the active doctrine payload must hide the readout
+        # instead of showing every ship as "not in doctrine".
+        if not isinstance(fit_checks, dict) or doc_payload is None:
+            _hide_fits()
             return
         if isinstance(doc_payload, dict) and d_ver > 0 and int(doc_payload.get("version", 0) or 0) == 0:
             doc_payload = {**doc_payload, "version": d_ver}

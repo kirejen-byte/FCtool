@@ -227,14 +227,16 @@ class PilotCharChecks:
         self._clock = clock
         self._get_open_char_keys = get_open_char_keys
 
-        # Step 5: fit compliance state (1h ESI assets TTL; zero ESI calls when disabled)
+        # Step 5: fit compliance state (1h ESI assets cache + Last-Modified/Expires; zero ESI when disabled)
         self._fit_check_lock = threading.Lock()
         self._doctrine_fits: dict[str, Any] | None = None
+        self._doctrine_gen: int = 0
         self._fit_check_enabled: bool = True
-        self._fit_check_last_key: dict[str, tuple[int, int]] = {}  # char_key -> (doc_ver, ship_item_id)
+        self._fit_check_last_key: dict[str, tuple[int, int, int]] = {}  # char_key -> (doc_gen, doc_ver, ship_item_id)
         self._fit_check_last_ts: dict[str, float] = {}
         self._fit_check_err_until: dict[str, float] = {}
         self._fit_check_results: dict[str, dict[str, Any]] = {}
+        self._fit_assets_cache: dict[str, tuple[list[dict[str, Any]], float | None, float, float]] = {}  # key -> (assets, last_mod_ts, expires_ts, fetched_wall_ts)
 
         self._stop_ev: threading.Event | None = None
         self._thread: threading.Thread | None = None
@@ -441,9 +443,19 @@ class PilotCharChecks:
     # -- polling ------------------------------------------------------------
 
     def set_doctrine_fits(self, payload: dict[str, Any] | None) -> None:
-        """Update the downloaded active-doctrine fits payload for local comparison."""
+        """Update the downloaded active-doctrine fits payload for local comparison.
+
+        AP5: Always bumps ``_doctrine_gen`` when payload or version changes so
+        pilots re-compare from cached assets and re-send after a hub restart.
+        """
         with self._fit_check_lock:
-            self._doctrine_fits = dict(payload) if isinstance(payload, dict) else None
+            new_p = dict(payload) if isinstance(payload, dict) else None
+            if new_p != self._doctrine_fits:
+                self._doctrine_fits = new_p
+                self._doctrine_gen += 1
+            elif new_p is not None:
+                # Re-received after hub restart -> force re-send on next poll.
+                self._doctrine_gen += 1
 
     def set_fit_check_enabled(self, enabled: bool) -> None:
         with self._fit_check_lock:
@@ -457,6 +469,19 @@ class PilotCharChecks:
         with self._fit_check_lock:
             return self._fit_check_enabled
 
+    @staticmethod
+    def _parse_http_date(raw: Any) -> float | None:
+        if not raw or not isinstance(raw, str):
+            return None
+        try:
+            import email.utils
+            dt = email.utils.parsedate_to_datetime(raw.strip())
+            if dt is None:
+                return None
+            return float(dt.timestamp())
+        except Exception:
+            return None
+
     def _fit_check_observe(
         self,
         key: str,
@@ -464,12 +489,22 @@ class PilotCharChecks:
         ship: dict[str, Any] | None,
         auth: Any,
         now: float,
+        *,
+        wall_now: float | None = None,
     ) -> None:
-        """Compare fitted ship modules locally against active doctrine (<=1/hr ESI assets pull)."""
+        """Compare fitted ship modules locally against active doctrine.
+
+        AP2: Uses real ``Last-Modified``/``Expires`` headers from ESI assets so
+        ``data_age_s`` is honest and re-checks run when EVE's cache expires.
+        AP8: Caches the asset list until ``Expires`` so doctrine changes never
+        trigger duplicate full hangar downloads.
+        """
         if not self._fit_check_is_enabled():
             return
+        w_now = time.time() if wall_now is None else float(wall_now)
         with self._fit_check_lock:
             doc_payload = self._doctrine_fits
+            doc_gen = self._doctrine_gen
             err_until = self._fit_check_err_until.get(key, 0.0)
         if not isinstance(doc_payload, dict) or now < err_until:
             return
@@ -483,22 +518,41 @@ class PilotCharChecks:
             return
         if hull_tid <= 0 or ship_item_id <= 0:
             return
-        cur_sig = (doc_ver, ship_item_id)
+
+        cur_sig = (doc_gen, doc_ver, ship_item_id)
         with self._fit_check_lock:
+            cached_assets = self._fit_assets_cache.get(key)
             prev_sig = self._fit_check_last_key.get(key)
-            prev_ts = self._fit_check_last_ts.get(key, -1e18)
-        if prev_sig == cur_sig and (now - prev_ts) < 3600.0:
+            prev_res = self._fit_check_results.get(key)
+        cache_valid = cached_assets is not None and w_now < float(cached_assets[2])
+        # Already compared this exact doctrine+ship against currently valid ESI data?
+        if prev_sig == cur_sig and cache_valid and prev_res is not None:
             return
-        try:
-            assets, complete = auth.get_assets(with_status=True)
-        except Exception:
+
+        if cache_valid and cached_assets is not None:
+            assets, last_mod_ts, expires_ts, fetched_wall_ts = cached_assets
+        else:
+            try:
+                assets, complete = auth.get_assets(with_status=True)
+            except Exception:
+                with self._fit_check_lock:
+                    self._fit_check_err_until[key] = now + 300.0
+                return
+            if not complete or not isinstance(assets, list):
+                with self._fit_check_lock:
+                    self._fit_check_err_until[key] = now + 300.0
+                return
+            hdrs = getattr(auth, "last_assets_headers", None) or {}
+            last_mod_ts = self._parse_http_date(hdrs.get("last_modified"))
+            expires_ts = self._parse_http_date(hdrs.get("expires"))
+            if expires_ts is None or expires_ts <= w_now:
+                expires_ts = w_now + 3600.0
+            fetched_wall_ts = w_now
             with self._fit_check_lock:
-                self._fit_check_err_until[key] = now + 300.0
-            return
-        if not complete or not isinstance(assets, list):
-            with self._fit_check_lock:
-                self._fit_check_err_until[key] = now + 300.0
-            return
+                self._fit_assets_cache[key] = (assets, last_mod_ts, expires_ts, fetched_wall_ts)
+
+        ref_ts = last_mod_ts if last_mod_ts is not None else fetched_wall_ts
+        data_age_s = max(0.0, w_now - ref_ts)
         import fit_compliance
         cat = self._ensure_catalog()
         fitted = fit_compliance.extract_fitted_modules_from_assets(assets, ship_item_id, catalog=cat)
@@ -509,7 +563,7 @@ class PilotCharChecks:
             except Exception:
                 hull_name = ""
         res = fit_compliance.compare_ship_to_doctrine(
-            hull_tid, hull_name, fitted, doc_payload, catalog=cat, data_age_s=0.0,
+            hull_tid, hull_name, fitted, doc_payload, catalog=cat, data_age_s=data_age_s,
         )
         with self._fit_check_lock:
             self._fit_check_last_key[key] = cur_sig
@@ -730,6 +784,10 @@ class PilotCharChecks:
         raw_ozone = cfg.get("ozone_watch")
         implant_on = implant_reminder.is_enabled(raw_implant)
         ozone_on = ozone_watch.is_enabled(raw_ozone)
+        # AP9: fit check runs on its own condition even when implant & ozone are both off!
+        with self._fit_check_lock:
+            has_doc_fits = self._doctrine_fits is not None
+        fit_on = self._fit_check_is_enabled() and has_doc_fits
 
         accounts = self._snapshot_accounts()
         live_keys = {key for key, _name, _auth in accounts}
@@ -743,14 +801,14 @@ class PilotCharChecks:
 
         open_keys = (
             self._read_open_char_keys()
-            if (accounts and (implant_on or ozone_on))
+            if (accounts and (implant_on or ozone_on or fit_on))
             else set()
         )
 
         new_status: dict[str, dict[str, Any]] = {}
         for key, name, auth in accounts:
             granted = read_pilot_scopes(auth)
-            if granted is None and (implant_on or ozone_on):
+            if granted is None and (implant_on or ozone_on or fit_on):
                 try:
                     _ = auth.access_token
                 except Exception:
@@ -773,7 +831,8 @@ class PilotCharChecks:
 
             need_implant = implant_on and has_implants
             need_ozone = ozone_on and has_assets
-            if need_implant or need_ozone:
+            need_fit = fit_on and has_assets and has_ship
+            if need_implant or need_ozone or need_fit:
                 is_open = key in open_keys
                 last_check, cached_online = self._get_online_cache(key)
                 fresh_online = False

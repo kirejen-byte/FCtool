@@ -13537,6 +13537,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """
         # A removed slot / deleted base fit ends its temporary fit (no push).
         temp_fit_wiring.notify(self, "library_change")
+        # AP6: Push updated active doctrine fits after refit edits / chat refit command.
+        sched_df = getattr(self, "_hub_schedule_doctrine_fits_push", None)
+        if callable(sched_df):
+            sched_df(2000)
         # (a) Doctrines detail pane.
         if getattr(self, "_doctrine_selected_id", None) == doctrine_id:
             pane = getattr(self, "_doctrine_detail", None)

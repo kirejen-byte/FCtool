@@ -1484,6 +1484,7 @@ class ESIAuth:
             return ([], False) if with_status else []
         all_assets = []
         complete = False
+        self.last_assets_headers: dict[str, str] = {}
         page = 1
         while True:
             token = self.access_token
@@ -1503,6 +1504,11 @@ class ESIAuth:
                     return ([], False) if with_status else []
                 if not resp.ok:
                     break
+                if page == 1:
+                    self.last_assets_headers = {
+                        "last_modified": str(resp.headers.get("Last-Modified") or resp.headers.get("last-modified") or ""),
+                        "expires": str(resp.headers.get("Expires") or resp.headers.get("expires") or ""),
+                    }
                 items = resp.json()
                 all_assets.extend(items)
                 total_pages = int(resp.headers.get("x-pages", 1))

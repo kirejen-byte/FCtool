@@ -5505,7 +5505,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             if lbl is not None:
                 lbl.configure(text="")
 
-    def _on_doctrine_version_changed(self, pilot_key: str, _ver: int) -> None:
+    def _on_doctrine_version_changed(self, pilot_key: str, ver: int) -> None:
+        cc = getattr(self, "_char_checks", None)
+        if ver == 0:
+            if cc is not None:
+                cc.set_doctrine_fits(None)
+            return
         slots = getattr(self, "_pilot_slots", None)
         slot = slots.get(pilot_key) if isinstance(slots, dict) else None
         if slot is None:
@@ -5515,30 +5520,32 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         def _fetch() -> None:
             data = bcn.fetch_doctrine_fits()
             if isinstance(data, dict):
-                cc = getattr(self, "_char_checks", None)
-                if cc is not None:
-                    cc.set_doctrine_fits(data)
+                cc_now = getattr(self, "_char_checks", None)
+                if cc_now is not None:
+                    cc_now.set_doctrine_fits(data)
 
         threading.Thread(target=_fetch, daemon=True, name="pilot-doc-fits").start()
 
     def _on_pilot_fit_check(self, pilot_key: str, result: dict[str, Any]) -> None:
+        # AP3: Strict privacy gate — if pilot_key has NO tracked slot, send NOTHING!
+        # Never fall back to self.collector (which belongs to the first tracked pilot).
         slots = getattr(self, "_pilot_slots", None)
-        slot = slots.get(pilot_key) if isinstance(slots, dict) else None
-        if slot is not None:
-            slot.collector.set_fit_check(result)
-            slot.beacon.trigger_flush()
-        else:
-            col = getattr(self, "collector", None)
-            if col is not None:
-                col.set_fit_check(result)
+        pk_cf = str(pilot_key or "").strip().casefold()
+        slot = slots.get(pk_cf) if isinstance(slots, dict) else None
+        if slot is None:
+            return
+        slot.collector.set_fit_check(result)
+        slot.beacon.trigger_flush()
         lbl = getattr(self, "_lbl_my_fit_status", None)
         if lbl is not None:
             import fit_compliance
             txt = fit_compliance.format_pilot_self_status(result)
+            disp_name = str(getattr(slot, "name", "") or pilot_key)
+            full_txt = f"{disp_name} — {txt}" if txt else ""
             st = str(result.get("status") or "")
             color = FG_GREEN if st == "match" else (FG_ORANGE if st == "no_match" else FG_DIM)
             try:
-                lbl.configure(text=txt, fg=color)
+                lbl.configure(text=full_txt, fg=color)
             except tk.TclError:
                 pass
 
