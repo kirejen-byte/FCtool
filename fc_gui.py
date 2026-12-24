@@ -4935,6 +4935,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # made a refit never sees the button on any refresh path.
         self._fleet_refits_btn = doctrine_refits.make_refits_button(
             doc_row, self._post_fleet_refits_menu)
+        # Step 5: compact clickable FITS compliance readout next to the doctrine selector.
+        self._lbl_fleet_fits = tk.Label(
+            doc_row, text="", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, cursor="hand2", anchor="w",
+        )
+        self._lbl_fleet_fits.pack(side=tk.LEFT, padx=(8, 0))
+        self._lbl_fleet_fits.bind(
+            "<Button-1>",
+            lambda _e: getattr(self, "_hub_show_fit_mismatches", lambda: None)(),
+        )
         self._refresh_fleet_doctrine_combo()
         self._refits_update_buttons()
 
@@ -16303,6 +16313,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._save_config()
         self._refresh_specialized_roles_from_cache()
         self._refits_update_buttons()
+        push_df = getattr(self, "_hub_push_doctrine_fits", None)
+        if callable(push_df):
+            push_df()
 
     def _auto_select_fleet_doctrine(self, doctrine_name):
         """After a successful MOTD push, point the Fleet-Management tab's doctrine

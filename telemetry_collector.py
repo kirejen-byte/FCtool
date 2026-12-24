@@ -124,6 +124,7 @@ class TelemetryCollector:
         self._scout_episodes: deque[dict[str, Any]] = deque()
         self._intel_report_parts: deque[dict[str, Any]] = deque()
         self._max_intel_report_parts = 30
+        self._fit_check_pending: dict[str, Any] | None = None
         self._scout_expired_count = 0
         self._last_cyno_mono: float | None = None
 
@@ -717,6 +718,14 @@ class TelemetryCollector:
             })
             return True
 
+    def set_fit_check(self, result: dict[str, Any] | None) -> None:
+        """Queue the latest privacy-safe ``fit_check`` status for the next beacon send."""
+        clean = hp.sanitize_fit_check(result) if result is not None else None
+        if clean is None:
+            return
+        with self._lock:
+            self._fit_check_pending = clean
+
     def queue_intel_report_parts(self, parts: list[dict[str, Any]]) -> bool:
         """Queue sanitized multi-part ``intel_report`` dicts atomically if active."""
         clean_parts = [hp.sanitize_intel_report_part(p) for p in (parts or ())]
@@ -1056,6 +1065,7 @@ class TelemetryCollector:
                 or self._combat_in
                 or self._ewar
                 or self._events
+                or self._fit_check_pending is not None
                 or (allow_scout_intel and (self._scout_intel or self._scout_episodes or self._intel_report_parts))
             )
             if not has_data and not force_heartbeat:
@@ -1117,6 +1127,14 @@ class TelemetryCollector:
                 if "scout_episode" in base:
                     self._scout_episodes.popleft()
                     added_any = True
+
+            if self._fit_check_pending is not None:
+                base["fit_check"] = dict(self._fit_check_pending)
+                if _json_len(base) <= _MAX_UNCOMPRESSED_BYTES:
+                    self._fit_check_pending = None
+                    added_any = True
+                else:
+                    base.pop("fit_check", None)
 
             # AM7: Drain at most one structured intel_report part FIRST so combat data
             # cannot crowd it out. Only drop it if it exceeds budget completely alone.

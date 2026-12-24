@@ -355,11 +355,11 @@ class TypeCatalog:
             names = set(SHIP_GROUP_NAMES.values())
         return sorted(names)
 
-    def category_of(self, type_id: int) -> str | None:
+    def category_of(self, type_id: int, *, offline: bool = False) -> str | None:
         """Return one of ship/module/charge/drone/fighter/subsystem/other, or
         ``None`` if the type cannot be resolved at all."""
         entry = self._by_id.get(type_id)
-        if entry is None:
+        if entry is None and not offline:
             entry = self._resolve_unknown(type_id)
         if entry is None:
             return None

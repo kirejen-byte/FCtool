@@ -478,6 +478,7 @@ class BeaconClient:
         on_role_state: Callable[[dict[str, Any]], None] | None = None,
         on_role_ops_accepted: Callable[[list[tuple[str, int]]], None] | None = None,
         on_intel_acks: Callable[[list[dict[str, str]]], None] | None = None,
+        on_doctrine_version: Callable[[int], None] | None = None,
         accept_messages: bool = True,
         token_store_path: str | None = None,
         token_store_lock: threading.Lock | None = None,
@@ -496,6 +497,8 @@ class BeaconClient:
         self._on_role_state = on_role_state
         self._on_role_ops_accepted = on_role_ops_accepted
         self._on_intel_acks = on_intel_acks
+        self._on_doctrine_version = on_doctrine_version
+        self._doctrine_fits_version: int = 0
         self._accept_messages = bool(accept_messages)
         self._token_store_path = str(token_store_path) if token_store_path else None
         self._token_store_lock = (
@@ -690,6 +693,57 @@ class BeaconClient:
         """Feature flags advertised by the connected hub via ``X-FCT-Features``."""
         with self._lock:
             return self._hub_features
+
+    @property
+    def doctrine_fits_version(self) -> int:
+        with self._lock:
+            return self._doctrine_fits_version
+
+    def fetch_doctrine_fits(self, *, timeout: float = 8.0) -> dict[str, Any] | None:
+        """Download active doctrine fits from Hub ``GET /v1/doctrine-fits``."""
+        with self._lock:
+            url = self._hub_url
+            code = self._room_code
+            pilot = self._pilot_name
+            token_key = _token_key(url, code, pilot)
+            tok = (self._beacon_tokens.get(token_key) or {}).get("token", "")
+        if not url or not code or not pilot:
+            return None
+        ok_url, _reason = hp.is_valid_hub_url(url)
+        if not ok_url:
+            return None
+        headers = {
+            "X-FCT-Code": code,
+            "X-FCT-Pilot": pilot,
+            "Accept": "application/json",
+        }
+        if tok:
+            headers["X-FCT-Beacon-Token"] = tok
+        try:
+            resp = self._session.get(
+                f"{url.rstrip('/')}/v1/doctrine-fits",
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except Exception:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            raw, exceeded = _read_bounded_response_bytes(resp, hp.MAX_DOCTRINE_FITS_BYTES + 1024)
+            if exceeded:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                return None
+            ver = int(data.get("version", 0) or 0)
+            if ver > 0:
+                with self._lock:
+                    self._doctrine_fits_version = ver
+            return data
+        except Exception:
+            return None
 
     @property
     def role_rev(self) -> int:
@@ -1260,6 +1314,7 @@ class BeaconClient:
         received_messages: list[dict[str, Any]] = []
         received_role_state: dict[str, Any] | None = None
         received_intel_acks: list[dict[str, str]] = []
+        new_doctrine_ver: int | None = None
         transient = False
         is_conflict = False
         in_fleet: bool | None = None
@@ -1295,6 +1350,16 @@ class BeaconClient:
                     if raw_interval:
                         try:
                             parsed_interval_ms = max(1000, min(10_000, int(raw_interval)))
+                        except ValueError:
+                            pass
+                    raw_dver = resp_headers.get(hp.DOCTRINE_VERSION_HEADER)
+                    if raw_dver is not None:
+                        try:
+                            dver_i = max(0, int(str(raw_dver).strip()))
+                            with self._lock:
+                                if dver_i != self._doctrine_fits_version:
+                                    self._doctrine_fits_version = dver_i
+                                    new_doctrine_ver = dver_i
                         except ValueError:
                             pass
                     if accept_messages:
@@ -1678,6 +1743,14 @@ class BeaconClient:
                     cb_ia(list(received_intel_acks))
                 except Exception:
                     log.warning("[beacon] on_intel_acks callback raised", exc_info=True)
+
+        if new_doctrine_ver is not None and new_doctrine_ver > 0 and not off_target and is_success:
+            cb_dv = getattr(self, "_on_doctrine_version", None)
+            if cb_dv is not None:
+                try:
+                    cb_dv(int(new_doctrine_ver))
+                except Exception:
+                    log.warning("[beacon] on_doctrine_version callback raised", exc_info=True)
 
         if should_emit:
             self._emit_status()

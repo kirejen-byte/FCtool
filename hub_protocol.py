@@ -42,13 +42,18 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check")
 WEAPON_CLASSES: tuple[str, ...] = ("gun", "drone", "area", "other")
 WeaponClass = Literal["gun", "drone", "area", "other"]
 ACCEPT_MESSAGES_HEADER = "X-FCT-Accept-Messages"
 ACCEPT_ROLES_HEADER = "X-FCT-Accept-Roles"
 ACCEPT_INTEL_ACKS_HEADER = "X-FCT-Accept-Intel-Acks"
 FC_ACCEPT_INTEL_REPORTS_HEADER = "X-FCT-Accept-Intel-Reports"
+DOCTRINE_VERSION_HEADER = "X-FCT-Doctrine-Version"
+MAX_DOCTRINE_FITS_BYTES = 131_072
+MAX_FIT_CHECK_MISSING = 40
+FIT_CHECK_TTL_S = 7200.0
+FIT_CHECK_SLOT_KEYS: tuple[str, ...] = ("high", "mid", "low", "rig", "subsystem")
 ROLE_REV_HEADER = "X-FCT-Role-Rev"
 IDLE_INTERVAL_HEADER = "X-FCT-Idle-Interval-Ms"
 MAX_INTEL_REPORT_ID_LEN = 40
@@ -601,3 +606,37 @@ def sanitize_fc_message_text(text: Any) -> str:
     cleaned = _BIDI_RE.sub("", raw)
     cleaned = _CTRL_RE.sub(" ", cleaned)
     return " ".join(cleaned.split())[:MAX_FC_MESSAGE_LEN].strip()
+
+
+def sanitize_fit_check(item: Any) -> dict[str, Any] | None:
+    """Validate and sanitize a privacy-safe ``fit_check`` payload (no raw modules)."""
+    if not isinstance(item, dict):
+        return None
+    status = str(item.get("status") or "").strip()
+    if status not in ("match", "no_match", "unknown", "off_doctrine"):
+        return None
+    try:
+        d_ver = max(0, min(MAX_INT64, int(item.get("doctrine_version", 0) or 0)))
+        hull_tid = max(0, min(MAX_INT64, int(item.get("hull_type_id", 0) or 0)))
+        age_s = float(item.get("data_age_s", 0.0) or 0.0)
+        if not math.isfinite(age_s):
+            age_s = 0.0
+        age_s = max(0.0, min(86_400.0, age_s))
+    except (TypeError, ValueError):
+        return None
+    missing_raw = item.get("missing_modules") or ()
+    missing: list[str] = []
+    if isinstance(missing_raw, (list, tuple)):
+        for m in missing_raw[:MAX_FIT_CHECK_MISSING]:
+            clean = sanitize_text(m, MAX_NAME_LEN, allow_newline=False)
+            if clean:
+                missing.append(clean)
+    return {
+        "doctrine_version": d_ver,
+        "hull_type_id": hull_tid,
+        "hull_name": sanitize_text(item.get("hull_name", ""), MAX_NAME_LEN, allow_newline=False),
+        "status": status,
+        "missing_modules": missing,
+        "data_age_s": round(age_s, 1),
+        "matched_fit_name": sanitize_text(item.get("matched_fit_name", ""), MAX_NAME_LEN, allow_newline=False),
+    }

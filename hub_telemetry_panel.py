@@ -811,6 +811,16 @@ class HubTelemetryPanel:
         )
         self._lbl_measured_pilots.pack(fill=tk.X, pady=(0, 1))
 
+        # Step 5: compact clickable FITS compliance row (hidden until hub advertises fit_check).
+        self._fits_slot = tk.Frame(box, bg=BG_PANEL)
+        self._lbl_fits = tk.Label(
+            self._fits_slot, text="", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=330, cursor="hand2",
+        )
+        self._lbl_fits.pack(fill=tk.X, pady=(0, 1))
+        self._on_fits_click: Callable[[], Any] | None = None
+        self._lbl_fits.bind("<Button-1>", lambda _e: self._handle_fits_click())
+
         self._app_tip_widgets = (self._lbl_app_title, self._lbl_app_dot, self._lbl_app_val)
         self._mit_tip_widgets = (self._lbl_mit_title, self._lbl_mit_dot, self._lbl_mit_val)
         app_default_tip = _format_readout_tooltip("app", None)
@@ -2172,6 +2182,45 @@ class HubTelemetryPanel:
         self._refresh_cyno_banner()
 
     # -- updates ------------------------------------------------------------
+
+    def _handle_fits_click(self) -> None:
+        cb = getattr(self, "_on_fits_click", None)
+        if callable(cb):
+            cb()
+
+    def set_fit_compliance(
+        self,
+        agg: dict[str, Any] | None,
+        *,
+        on_click: Callable[[], Any] | None = None,
+    ) -> None:
+        """Show/update the Step 5 FITS compliance readout row on the Hub summary card."""
+        if on_click is not None:
+            self._on_fits_click = on_click
+        slot = getattr(self, "_fits_slot", None)
+        lbl = getattr(self, "_lbl_fits", None)
+        if slot is None or lbl is None or not self.exists():
+            return
+        try:
+            if not agg:
+                if slot.winfo_manager():
+                    slot.pack_forget()
+                return
+            light = str(agg.get("light") or "grey")
+            col = {
+                "green": FG_GREEN,
+                "yellow": FG_YELLOW,
+                "red": FG_RED,
+            }.get(light, FG_DIM)
+            lbl.configure(text=str(agg.get("summary") or ""), fg=col)
+            if not slot.winfo_manager():
+                meta = getattr(self, "_summary_meta_row", None)
+                if meta is not None and meta.winfo_exists():
+                    slot.pack(fill=tk.X, padx=6, pady=(0, 1), before=meta)
+                else:
+                    slot.pack(fill=tk.X, padx=6, pady=(0, 1))
+        except tk.TclError:
+            pass
 
     def set_message(self, text: str, color: str = FG_DIM) -> None:
         if not self.exists():

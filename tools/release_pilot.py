@@ -78,6 +78,7 @@ PILOT_FILES: tuple[str, ...] = (
     "preview_wiring.py",
     "intel_episodes.py",
     "intel_report_builder.py",
+    "fit_compliance.py",
     "intel_capture_popup.py",
     "intel_flow_wiring.py",
     "intel_name_rescue.py",

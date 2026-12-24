@@ -3156,6 +3156,16 @@ class HubWiringMixin:
             and "role_signup" in feats
         )
 
+    def _hub_supports_fit_check(self) -> bool:
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if not isinstance(snap, dict):
+            return False
+        feats = snap.get("features")
+        return (
+            isinstance(feats, (list, tuple, set, frozenset))
+            and "fit_check" in feats
+        )
+
     def _hub_role_state_path(self) -> str:
         return os.path.join(app_path.app_dir(), role_signup.ROLE_STATE_FILE)
 
@@ -4160,6 +4170,7 @@ class HubWiringMixin:
             self._hub_maybe_embed_motd_async(
                 (self._hub_room or {}).get("eve_fleet_id"), force=True
             )
+            self._hub_push_doctrine_fits()
         conflict_count = _count_conflicts(
             snap.get("conflicts") if isinstance(snap, dict) else None
         )
@@ -4176,6 +4187,7 @@ class HubWiringMixin:
             self._hub_panel.update_snapshot(snap)
         if isinstance(snap, dict):
             self._hub_ingest_snapshot_intel(snap)
+            self._hub_update_fit_compliance(snap)
         # AF5: If we already have a pending own fleet (co-FC in ended room) and
         # the snapshot now reports fleet_ended=True, open our own room automatically.
         pending = getattr(self, "_hub_pending_own_fleet", None)
@@ -4195,6 +4207,192 @@ class HubWiringMixin:
         self._hub_sync_roles_from_snapshot(snap)
         # Toast plumbing ONLY (empty rule registry by default).
         self._hub_toasts.evaluate(snap)
+
+    def _hub_push_doctrine_fits(self) -> None:
+        """Step 5: Upload sanitized active doctrine fits to Hub when fit_check is advertised."""
+        room = getattr(self, "_hub_room", None)
+        client = getattr(self, "_hub_client", None)
+        if not room or client is None:
+            return
+        if not room.get("is_owner", True):
+            return
+        # Never POST doctrine fits to an old hub lacking fit_check.
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if isinstance(snap, dict) and "fit_check" not in (snap.get("features") or ()):
+            return
+        doc_fn = getattr(self, "_active_fleet_doctrine", None)
+        fittings = getattr(self, "fittings", None)
+        if not callable(doc_fn) or fittings is None:
+            return
+        doc = doc_fn()
+        if doc is None:
+            self._hub_doctrine_fits_payload = None
+            return
+        try:
+            import fit_compliance
+            import fleet_guidance
+
+            fits_by_id = {}
+            for member in getattr(doc, "members", ()) or ():
+                for fid in [getattr(member, "fit_id", "")] + list(getattr(member, "refits", ()) or ()):
+                    if fid and fid not in fits_by_id:
+                        f = fittings.get_fit(fid)
+                        if f is not None:
+                            fits_by_id[fid] = f
+            payload = fit_compliance.build_doctrine_payload(
+                doc,
+                fits_by_id,
+                catalog=getattr(self, "type_catalog", None),
+                exemptions=fleet_guidance.effective_exemptions(doc),
+            )
+        except Exception as exc:
+            log.debug("[hub] build_doctrine_payload failed: %s", exc)
+            return
+        self._hub_doctrine_fits_payload = payload
+        rid = str(room.get("room_id") or "")
+        if not rid:
+            return
+        self._hub_doctrine_fits_pushed_room = rid
+
+        def _upload() -> None:
+            try:
+                res = client.push_doctrine_fits(rid, payload)
+                ver = int((res or {}).get("version", 0) or 0)
+                if ver > 0 and isinstance(getattr(self, "_hub_doctrine_fits_payload", None), dict):
+                    self._hub_doctrine_fits_payload["version"] = ver
+            except Exception as exc:
+                log.debug("[hub] push_doctrine_fits skipped: %s", exc)
+
+        threading.Thread(target=_upload, daemon=True, name="hub-doc-fits").start()
+
+    def _hub_update_fit_compliance(self, snap: dict[str, Any]) -> None:
+        """Step 5: Aggregate pilot fit_checks and update Hub panel + Fleet tab readout."""
+        import fit_compliance
+        import fleet_guidance
+
+        fit_checks = snap.get("fit_checks")
+        d_ver = int(snap.get("doctrine_fits_version", 0) or 0)
+        if "fit_check" not in (snap.get("features") or ()):
+            self._hub_last_fit_compliance = None
+            panel = getattr(self, "_hub_panel", None)
+            if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
+                panel.set_fit_compliance(None)
+            flbl = getattr(self, "_lbl_fleet_fits", None)
+            if flbl is not None:
+                try:
+                    flbl.configure(text="")
+                except Exception:
+                    pass
+            return
+        room = getattr(self, "_hub_room", None)
+        rid = str((room or {}).get("room_id") or "")
+        if d_ver == 0 and rid and getattr(self, "_hub_doctrine_fits_pushed_room", "") != rid:
+            self._hub_push_doctrine_fits()
+        doc_payload = getattr(self, "_hub_doctrine_fits_payload", None)
+        if not isinstance(fit_checks, dict) or (not fit_checks and not doc_payload):
+            self._hub_last_fit_compliance = None
+            panel = getattr(self, "_hub_panel", None)
+            if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
+                panel.set_fit_compliance(None)
+            flbl = getattr(self, "_lbl_fleet_fits", None)
+            if flbl is not None:
+                try:
+                    flbl.configure(text="")
+                except Exception:
+                    pass
+            return
+        if isinstance(doc_payload, dict) and d_ver > 0 and int(doc_payload.get("version", 0) or 0) == 0:
+            doc_payload = {**doc_payload, "version": d_ver}
+            self._hub_doctrine_fits_payload = doc_payload
+        cat = getattr(self, "type_catalog", None)
+        exempt_list = (doc_payload or {}).get("exemptions") or []
+        is_exempt_fn = None
+        if exempt_list and cat is not None:
+            def _is_ex(tid: int) -> bool:
+                return fleet_guidance.is_exempt_type(
+                    tid,
+                    exempt_list,
+                    lambda t: cat.group_of(t, offline=True),
+                    lambda _t: False,
+                )
+            is_exempt_fn = _is_ex
+        roster = getattr(self, "_booster_roster", None)
+        agg = fit_compliance.aggregate_fleet_compliance(
+            fit_checks,
+            roster if isinstance(roster, dict) else None,
+            doc_payload,
+            is_exempt_fn=is_exempt_fn,
+        )
+        self._hub_last_fit_compliance = agg
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
+            panel.set_fit_compliance(agg, on_click=self._hub_show_fit_mismatches)
+        flbl = getattr(self, "_lbl_fleet_fits", None)
+        if flbl is not None:
+            try:
+                col = {
+                    "green": FG_GREEN,
+                    "yellow": FG_YELLOW,
+                    "red": FG_RED,
+                }.get(agg["light"], FG_DIM)
+                flbl.configure(text=agg["summary"], fg=col)
+            except Exception:
+                pass
+
+    def _hub_show_fit_mismatches(self) -> None:
+        """Step 5: Non-grab popup listing mismatched ships, missing doctrine modules, and age."""
+        agg = getattr(self, "_hub_last_fit_compliance", None)
+        if not isinstance(agg, dict):
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        prev = getattr(self, "_hub_fit_mismatch_win", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.lift()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(root)
+        win.title("Fit Compliance — Mismatches")
+        win.configure(bg=BG_DARK)
+        win.geometry("620x380")
+        self._hub_fit_mismatch_win = win
+        tk.Label(
+            win, text=str(agg.get("summary") or "Fit Compliance"),
+            font=("Consolas", 9, "bold"), fg=FG_ACCENT, bg=BG_DARK, anchor="w",
+        ).pack(fill=tk.X, padx=10, pady=(8, 4))
+        body = tk.Frame(win, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
+        txt = tk.Text(
+            body, bg=BG_ENTRY, fg=FG_TEXT, font=("Consolas", 9),
+            wrap=tk.WORD, relief=tk.FLAT,
+        )
+        sb = ttk.Scrollbar(body, orient=tk.VERTICAL, command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        txt.tag_configure("amber", foreground=FG_ORANGE)
+        mismatches = agg.get("mismatches") or []
+        if not mismatches:
+            txt.insert(tk.END, "No mismatched ships reported.\n")
+        else:
+            for row in mismatches:
+                n = int(row["missing_count"])
+                word = "module off" if n == 1 else "modules off"
+                age_m = int(round(float(row["data_age_s"]) / 60.0))
+                missing_str = ", ".join(row["missing_modules"][:8])
+                txt.insert(tk.END, f"{row['pilot']} — {row['hull_name']} ({n} {word}): ")
+                if missing_str:
+                    txt.insert(tk.END, f"{missing_str} ")
+                age_tag = "amber" if row.get("stale_amber") else None
+                if age_tag:
+                    txt.insert(tk.END, f"[{age_m} min ago]\n", age_tag)
+                else:
+                    txt.insert(tk.END, f"[{age_m} min ago]\n")
+        txt.configure(state=tk.DISABLED)
 
     def _hub_on_discrete_event(self, ev: dict[str, Any], expected_room_id: str | None = None) -> None:
         if not self._hub_matches_room(expected_room_id):
@@ -4402,6 +4600,7 @@ class HubWiringMixin:
             self._hub_maybe_embed_motd_async(
                 (self._hub_room or {}).get("eve_fleet_id"), force=True
             )
+            self._hub_push_doctrine_fits()
         else:
             self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
             if self._hub_panel and self._hub_panel.exists():

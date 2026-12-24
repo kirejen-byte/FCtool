@@ -463,6 +463,20 @@ class HubClient:
             token_override=token_override,
         )
 
+    def push_doctrine_fits(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        *,
+        token_override: str = "",
+    ) -> dict[str, Any]:
+        """Upload sanitized active-doctrine fits (no ammo/drones/cargo) for Step 5 fit checks."""
+        rid = _validate_room_id(room_id)
+        return self._request_json(
+            "POST", f"/fc/v1/rooms/{rid}/doctrine-fits", body=dict(payload),
+            token_override=token_override,
+        )
+
     def set_tidi(self, room_id: str, tidi: float, *, token_override: str = "") -> dict[str, Any]:
         rid = _validate_room_id(room_id)
         return self._request_json(

@@ -45,8 +45,10 @@ _OFFLINE_ONLINE_POLL_S = 60.0
 
 PILOT_PRIVACY_NOTE = (
     "EVE login can read: location, ship, online status, active implants, and "
-    "assets (for local alerts). The Hub never receives your assets, implants, "
-    "or location token — only a separate online-status-only proof of identity."
+    "assets (for local alerts and doctrine fit checks). Your fitted modules are "
+    "compared locally on this PC — the Hub never receives your assets, implants, "
+    "or location token, only match/missing-doctrine-module status and a separate "
+    "online-status-only proof of identity."
 )
 
 
@@ -212,6 +214,7 @@ class PilotCharChecks:
         poll_interval_s: float = 10.0,
         clock=time.monotonic,
         get_open_char_keys=None,
+        on_fit_check=None,
     ) -> None:
         self._config_provider = config_provider
         self._get_accounts = get_accounts
@@ -219,9 +222,19 @@ class PilotCharChecks:
         self._on_implant_toast = on_implant_toast
         self._on_ozone_toast = on_ozone_toast
         self._on_status_change = on_status_change
+        self._on_fit_check = on_fit_check
         self._poll_interval_s = max(0.5, float(poll_interval_s))
         self._clock = clock
         self._get_open_char_keys = get_open_char_keys
+
+        # Step 5: fit compliance state (1h ESI assets TTL; zero ESI calls when disabled)
+        self._fit_check_lock = threading.Lock()
+        self._doctrine_fits: dict[str, Any] | None = None
+        self._fit_check_enabled: bool = True
+        self._fit_check_last_key: dict[str, tuple[int, int]] = {}  # char_key -> (doc_ver, ship_item_id)
+        self._fit_check_last_ts: dict[str, float] = {}
+        self._fit_check_err_until: dict[str, float] = {}
+        self._fit_check_results: dict[str, dict[str, Any]] = {}
 
         self._stop_ev: threading.Event | None = None
         self._thread: threading.Thread | None = None
@@ -426,6 +439,88 @@ class PilotCharChecks:
             }
 
     # -- polling ------------------------------------------------------------
+
+    def set_doctrine_fits(self, payload: dict[str, Any] | None) -> None:
+        """Update the downloaded active-doctrine fits payload for local comparison."""
+        with self._fit_check_lock:
+            self._doctrine_fits = dict(payload) if isinstance(payload, dict) else None
+
+    def set_fit_check_enabled(self, enabled: bool) -> None:
+        with self._fit_check_lock:
+            self._fit_check_enabled = bool(enabled)
+
+    def _fit_check_is_enabled(self) -> bool:
+        cfg = self._safe_config()
+        cc = cfg.get("char_checks")
+        if isinstance(cc, dict) and "fit_check_enabled" in cc:
+            return bool(cc.get("fit_check_enabled"))
+        with self._fit_check_lock:
+            return self._fit_check_enabled
+
+    def _fit_check_observe(
+        self,
+        key: str,
+        name: str,
+        ship: dict[str, Any] | None,
+        auth: Any,
+        now: float,
+    ) -> None:
+        """Compare fitted ship modules locally against active doctrine (<=1/hr ESI assets pull)."""
+        if not self._fit_check_is_enabled():
+            return
+        with self._fit_check_lock:
+            doc_payload = self._doctrine_fits
+            err_until = self._fit_check_err_until.get(key, 0.0)
+        if not isinstance(doc_payload, dict) or now < err_until:
+            return
+        doc_ver = int(doc_payload.get("version", 0) or 0)
+        if not isinstance(ship, dict):
+            return
+        try:
+            hull_tid = int(ship.get("ship_type_id") or 0)
+            ship_item_id = int(ship.get("ship_item_id") or 0)
+        except (TypeError, ValueError):
+            return
+        if hull_tid <= 0 or ship_item_id <= 0:
+            return
+        cur_sig = (doc_ver, ship_item_id)
+        with self._fit_check_lock:
+            prev_sig = self._fit_check_last_key.get(key)
+            prev_ts = self._fit_check_last_ts.get(key, -1e18)
+        if prev_sig == cur_sig and (now - prev_ts) < 3600.0:
+            return
+        try:
+            assets, complete = auth.get_assets(with_status=True)
+        except Exception:
+            with self._fit_check_lock:
+                self._fit_check_err_until[key] = now + 300.0
+            return
+        if not complete or not isinstance(assets, list):
+            with self._fit_check_lock:
+                self._fit_check_err_until[key] = now + 300.0
+            return
+        import fit_compliance
+        cat = self._ensure_catalog()
+        fitted = fit_compliance.extract_fitted_modules_from_assets(assets, ship_item_id, catalog=cat)
+        hull_name = ""
+        if cat is not None:
+            try:
+                hull_name = str(cat.resolve_name(hull_tid, offline=True) or "")
+            except Exception:
+                hull_name = ""
+        res = fit_compliance.compare_ship_to_doctrine(
+            hull_tid, hull_name, fitted, doc_payload, catalog=cat, data_age_s=0.0,
+        )
+        with self._fit_check_lock:
+            self._fit_check_last_key[key] = cur_sig
+            self._fit_check_last_ts[key] = now
+            self._fit_check_results[key] = res
+        cb = getattr(self, "_on_fit_check", None)
+        if callable(cb):
+            try:
+                cb(key, dict(res))
+            except Exception:
+                pass
 
     @staticmethod
     def _read_online(auth: Any) -> bool | None:
@@ -714,7 +809,8 @@ class PilotCharChecks:
                             )
                 else:
                     loc = self._read_location(auth) if has_loc else None
-                    ship = self._read_ship(auth) if (has_ship and need_ozone) else None
+                    need_fit = self._fit_check_is_enabled() and self._doctrine_fits is not None and has_assets
+                    ship = self._read_ship(auth) if (has_ship and (need_ozone or need_fit)) else None
 
                     if loc:
                         docked = bool(loc.get("station_id") or loc.get("structure_id"))
@@ -752,6 +848,9 @@ class PilotCharChecks:
                                         ship_name = catalog.resolve_name(int(tid)) or ""
                                     except (TypeError, ValueError):
                                         ship_name = ""
+
+                    if need_fit and ship is not None:
+                        self._fit_check_observe(key, name, ship, auth, ts)
 
             new_status[key] = {
                 "name": name,

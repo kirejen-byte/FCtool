@@ -1160,6 +1160,7 @@ def default_pilot_config() -> dict[str, Any]:
         "optional_modules": pilot_optional_modules_default(),
         "implant_reminder": implant_reminder.normalize_config(None),
         "ozone_watch": ozone_watch.normalize_config(None),
+        "char_checks": {"fit_check_enabled": True},
         "hub": {
             "enabled": True,
             "url": "",
@@ -1308,6 +1309,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             on_implant_toast=self._show_implant_toast,
             on_ozone_toast=self._show_ozone_toast,
             on_status_change=self._refresh_chars_tab_rows,
+            on_fit_check=lambda pk, res: self._post_ui(self._on_pilot_fit_check, pk, res),
         )
 
         # Role / links / xup trackers
@@ -1546,6 +1548,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             on_role_state=lambda rs, _k=key, _n=clean: self._post_ui(self._on_role_state_received, _k, _n, rs),
             on_role_ops_accepted=lambda ops, _k=key: self._post_ui(self._on_role_ops_accepted, _k, ops),
             on_intel_acks=lambda acks, _k=key: self._post_ui(self._on_intel_acks_received, _k, acks),
+            on_doctrine_version=lambda ver, _k=key: self._on_doctrine_version_changed(_k, ver),
             accept_messages=bool(hub_cfg.get("show_fc_messages", True)),
             token_store_path=self._token_store_path,
             token_store_lock=self._token_store_lock,
@@ -2703,6 +2706,26 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             "<Configure>",
             lambda e, _lbl=privacy_lbl: _lbl.configure(wraplength=max(200, e.width - 8)),
         )
+
+        # Step 5: opt-out toggle for local doctrine fit checking + self status line.
+        cc_cfg = self.config.get("char_checks") if isinstance(self.config.get("char_checks"), dict) else {}
+        self._fit_check_enabled_var = tk.BooleanVar(value=bool(cc_cfg.get("fit_check_enabled", True)))
+        fit_row = tk.Frame(chars_box, bg=BG_PANEL)
+        fit_row.pack(fill=tk.X, padx=8, pady=(0, 4))
+        tk.Checkbutton(
+            fit_row,
+            text="Check my fitted ship against fleet doctrine",
+            variable=self._fit_check_enabled_var,
+            font=("Consolas", 9),
+            fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_WHITE,
+            command=self._on_fit_check_toggle,
+        ).pack(side=tk.LEFT)
+        self._lbl_my_fit_status = tk.Label(
+            fit_row, text="", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, anchor="e",
+        )
+        self._lbl_my_fit_status.pack(side=tk.RIGHT, padx=(8, 0))
 
         # Scrollable character list so controls stay visible and all rows stay
         # accessible at 780x560 and elevated tk scaling (e.g. 1.51) (Y15).
@@ -5469,6 +5492,55 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if lbl is not None:
             lbl.configure(text="Sending...", fg=FG_DIM)
         bcn.trigger_flush()
+
+    def _on_fit_check_toggle(self) -> None:
+        enabled = bool(self._fit_check_enabled_var.get())
+        self.config.setdefault("char_checks", {})["fit_check_enabled"] = enabled
+        self._save_config()
+        cc = getattr(self, "_char_checks", None)
+        if cc is not None:
+            cc.set_fit_check_enabled(enabled)
+        if not enabled:
+            lbl = getattr(self, "_lbl_my_fit_status", None)
+            if lbl is not None:
+                lbl.configure(text="")
+
+    def _on_doctrine_version_changed(self, pilot_key: str, _ver: int) -> None:
+        slots = getattr(self, "_pilot_slots", None)
+        slot = slots.get(pilot_key) if isinstance(slots, dict) else None
+        if slot is None:
+            return
+        bcn = slot.beacon
+
+        def _fetch() -> None:
+            data = bcn.fetch_doctrine_fits()
+            if isinstance(data, dict):
+                cc = getattr(self, "_char_checks", None)
+                if cc is not None:
+                    cc.set_doctrine_fits(data)
+
+        threading.Thread(target=_fetch, daemon=True, name="pilot-doc-fits").start()
+
+    def _on_pilot_fit_check(self, pilot_key: str, result: dict[str, Any]) -> None:
+        slots = getattr(self, "_pilot_slots", None)
+        slot = slots.get(pilot_key) if isinstance(slots, dict) else None
+        if slot is not None:
+            slot.collector.set_fit_check(result)
+            slot.beacon.trigger_flush()
+        else:
+            col = getattr(self, "collector", None)
+            if col is not None:
+                col.set_fit_check(result)
+        lbl = getattr(self, "_lbl_my_fit_status", None)
+        if lbl is not None:
+            import fit_compliance
+            txt = fit_compliance.format_pilot_self_status(result)
+            st = str(result.get("status") or "")
+            color = FG_GREEN if st == "match" else (FG_ORANGE if st == "no_match" else FG_DIM)
+            try:
+                lbl.configure(text=txt, fg=color)
+            except tk.TclError:
+                pass
 
     def _on_intel_acks_received(self, _pilot_key: str, acks: list[dict[str, str]]) -> None:
         lbl = getattr(self, "_lbl_intel_report_status", None)
