@@ -606,6 +606,55 @@ class HubWiringMixin:
             self._fleet_log_startup_once_chars = s
         return s
 
+    def _hub_auto_watch_enabled(self) -> bool:
+        """True only when Hub URL and FC key are configured AND auto_create_room is ON."""
+        try:
+            cfg = self._hub_cfg(create=False, side_effects=False)
+        except Exception:
+            return False
+        if not isinstance(cfg, dict):
+            return False
+        if not cfg.get("auto_create_room", True):
+            return False
+        url = str(cfg.get("url") or "").strip()
+        key = str(cfg.get("fc_api_key") or "").strip()
+        return bool(url and key)
+
+    def _hub_apply_fleet_log_nudge(self) -> None:
+        self._fleet_refresh_asap = True
+        arm_fn = getattr(self, "_arm_fleet_refresh", None)
+        if callable(arm_fn):
+            arm_fn(100)
+
+    def _hub_scan_fleet_logs_async(self) -> bool:
+        """Coalesced daemon-thread wrapper for :meth:`_hub_scan_fleet_logs` (Y12)."""
+        if not self._hub_auto_watch_enabled():
+            return False
+        with self._hub_get_fleet_log_lock():
+            if getattr(self, "_fleet_log_scan_inflight", False):
+                return False
+            self._fleet_log_scan_inflight = True
+
+        def _worker() -> None:
+            try:
+                self._hub_scan_fleet_logs()
+            except Exception as exc:
+                log.debug("[hub] fleet log scan error: %s", exc)
+            finally:
+                with self._hub_get_fleet_log_lock():
+                    self._fleet_log_scan_inflight = False
+
+        try:
+            threading.Thread(
+                target=_worker, daemon=True, name="hub-fleet-log-scan"
+            ).start()
+            return True
+        except Exception as exc:
+            with self._hub_get_fleet_log_lock():
+                self._fleet_log_scan_inflight = False
+            log.debug("[hub] failed to start fleet log scan thread: %s", exc)
+            return False
+
     def _hub_scan_fleet_logs(self) -> bool:
         """Lightweight mtime-gated os.scandir check for new Fleet*.txt logs.
 
@@ -621,6 +670,8 @@ class HubWiringMixin:
         ``fleet_`` and nudges the fleet poll when a signed-in character matches
         the ``Listener:`` header. Returns True if a nudge fired.
         """
+        if not self._hub_auto_watch_enabled():
+            return False
         cfg = getattr(self, "config", None)
         raw_dir = str((cfg or {}).get("eve_logs_path") or "").strip() if isinstance(cfg, dict) else ""
         if not raw_dir or not os.path.isdir(raw_dir):
@@ -771,10 +822,11 @@ class HubWiringMixin:
                 self._fleet_nudge_until = max(cur_until, now_mono + _FLEET_LOG_NUDGE_WINDOW_S)
 
         if matched_chars:
-            self._fleet_refresh_asap = True
-            arm_fn = getattr(self, "_arm_fleet_refresh", None)
-            if callable(arm_fn):
-                arm_fn(100)
+            post_ui = getattr(self, "_post_ui", None)
+            if callable(post_ui):
+                post_ui(self._hub_apply_fleet_log_nudge)
+            else:
+                self._hub_apply_fleet_log_nudge()
             return True
         return False
 
@@ -782,7 +834,7 @@ class HubWiringMixin:
         """Start the lightweight periodic Fleet*.txt log watcher."""
         self._hub_cancel_fleet_log_watch()
         try:
-            self._hub_scan_fleet_logs()
+            self._hub_scan_fleet_logs_async()
         except Exception as exc:
             log.debug("[hub] initial fleet log scan skipped: %s", exc)
         root = getattr(self, "root", None)
@@ -797,7 +849,7 @@ class HubWiringMixin:
     def _hub_fleet_log_watch_tick(self) -> None:
         self._fleet_log_watch_after_id = None
         try:
-            self._hub_scan_fleet_logs()
+            self._hub_scan_fleet_logs_async()
         except Exception as exc:
             log.debug("[hub] fleet log scan error: %s", exc)
         root = getattr(self, "root", None)
@@ -827,6 +879,8 @@ class HubWiringMixin:
         a one-shot recent Fleet log at startup, or are already the active
         ``_hub_boss_auth`` for an open room / pending own fleet.
         """
+        if not self._hub_auto_watch_enabled():
+            return False
         now_mono = time.monotonic()
         with self._hub_get_fleet_log_lock():
             nudge_chars = self._hub_nudge_chars_map()
@@ -835,7 +889,6 @@ class HubWiringMixin:
             active_nudge_names = set(nudge_chars.keys())
             startup_set = self._hub_startup_once_chars_set()
             startup_once = set(startup_set)
-            startup_set.clear()
 
         active_alt = getattr(self, "_hub_boss_auth", None)
         if active_alt is not None and not getattr(active_alt, "is_authenticated", False):
@@ -882,8 +935,15 @@ class HubWiringMixin:
         if not candidates:
             return False
 
+        def _clear_startup_once(name_cf: str) -> None:
+            if not name_cf:
+                return
+            with self._hub_get_fleet_log_lock():
+                self._hub_startup_once_chars_set().discard(name_cf)
+
         active_alt_end_mark: bool | None = None
         for acct in candidates:
+            acct_cf = str(getattr(acct, "character_name", "") or "").strip().casefold()
             try:
                 get_info_ex = getattr(acct, "get_fleet_info_ex", None)
                 if callable(get_info_ex):
@@ -894,14 +954,20 @@ class HubWiringMixin:
             except Exception as exc:
                 log.debug("[hub] alt fleet info poll failed: %s", exc)
                 continue
-            if info_status in (0, 420, 429) or (info_status is not None and info_status >= 500):
+            if (
+                info_status is None
+                or info_status in (0, 420, 429)
+                or info_status >= 500
+            ):
                 continue
             if not info or not info.get("fleet_id"):
+                _clear_startup_once(acct_cf)
                 if acct is active_alt:
                     active_alt_end_mark = True
                 continue
             is_boss_fn = getattr(acct, "is_boss", None)
             if not callable(is_boss_fn) or not is_boss_fn(info, getattr(acct, "character_id", None)):
+                _clear_startup_once(acct_cf)
                 if acct is active_alt:
                     # Still in fleet, just no longer boss -> do NOT mark fleet ended.
                     active_alt_end_mark = False
@@ -917,8 +983,13 @@ class HubWiringMixin:
             except Exception as exc:
                 log.debug("[hub] alt fleet members poll failed: %s", exc)
                 continue
-            if m_status in (0, 420, 429) or (m_status is not None and m_status >= 500):
+            if (
+                m_status is None
+                or m_status in (0, 420, 429)
+                or m_status >= 500
+            ):
                 continue
+            _clear_startup_once(acct_cf)
             if not members:
                 if acct is active_alt:
                     active_alt_end_mark = True
@@ -1148,7 +1219,7 @@ class HubWiringMixin:
             except Exception:
                 log.warning("[hub] failed to persist encrypted hub key", exc_info=True)
 
-    def _hub_cfg(self, create: bool = False) -> dict[str, Any]:
+    def _hub_cfg(self, create: bool = False, *, side_effects: bool = True) -> dict[str, Any]:
         if not create and CONFIG_KEY not in self.config:
             return dict(DEFAULTS)
         cfg = self.config.get(CONFIG_KEY)
@@ -1162,25 +1233,32 @@ class HubWiringMixin:
             out.pop("fc_codes", None)
             stored = str(out.get("fc_api_key") or "").strip()
             if stored and not stored.startswith("dpapi:"):
-                protected = dpapi_helper.protect_secret(stored)
-                if protected.startswith("dpapi:"):
-                    cfg["fc_api_key"] = protected
-                    self._hub_key_unreadable = False
-                    try:
-                        self._save_config()
-                    except Exception:
-                        log.warning("[hub] failed to persist encrypted hub key", exc_info=True)
+                if side_effects:
+                    protected = dpapi_helper.protect_secret(stored)
+                    if protected.startswith("dpapi:"):
+                        cfg["fc_api_key"] = protected
+                        self._hub_key_unreadable = False
+                        try:
+                            self._save_config()
+                        except Exception:
+                            log.warning("[hub] failed to persist encrypted hub key", exc_info=True)
                 out["fc_api_key"] = stored
             else:
                 plain, ok = dpapi_helper.unprotect_secret_checked(stored)
                 out["fc_api_key"] = plain
-                if not ok:
-                    if not getattr(self, "_hub_key_unreadable", False):
-                        self._hub_key_unreadable = True
-                        log.warning("[hub] stored hub key could not be decrypted on this PC")
-                        self._hub_notify_key_unreadable()
-                else:
-                    self._hub_key_unreadable = False
+                if side_effects:
+                    if not ok:
+                        if not getattr(self, "_hub_key_unreadable", False):
+                            self._hub_key_unreadable = True
+                            log.warning("[hub] stored hub key could not be decrypted on this PC")
+                            if threading.current_thread() is threading.main_thread():
+                                self._hub_notify_key_unreadable()
+                            else:
+                                post_ui = getattr(self, "_post_ui", None)
+                                if callable(post_ui):
+                                    post_ui(self._hub_notify_key_unreadable)
+                    else:
+                        self._hub_key_unreadable = False
             return out
         for k, v in DEFAULTS.items():
             cfg.setdefault(k, v)
@@ -1331,8 +1409,14 @@ class HubWiringMixin:
             self._hub_saved_fc_codes[rid] = plain
         return plain
 
-    def _hub_motd_code(self) -> str:
-        """Discreet member code to append to MOTD, or ``""``."""
+    def _hub_motd_code(self, fleet_id: int | None = None) -> str:
+        """Discreet member code to append to MOTD, or ``""``.
+
+        When *fleet_id* is omitted (e.g. MOTD tab composing for the primary
+        character's fleet) and an alt's room is open (``_hub_boss_auth`` set),
+        require an exact match with the primary's ``_last_polled_fleet_id`` so
+        the alt's room code is never leaked into the primary's fleet MOTD (Y24).
+        """
         if getattr(self, "_hub_auth_failed", False):
             return ""
         if getattr(self, "_hub_state", "") in ("not_found", "auth_error"):
@@ -1346,8 +1430,12 @@ class HubWiringMixin:
             return ""
         room_fid = room.get("eve_fleet_id")
         if room_fid is not None:
-            if getattr(self, "_hub_boss_auth", None) is not None:
-                cur_fleet = getattr(self, "_hub_last_roster_fleet_id", None)
+            if fleet_id is not None:
+                cur_fleet = fleet_id
+            elif getattr(self, "_hub_boss_auth", None) is not None:
+                cur_fleet = getattr(self, "_last_polled_fleet_id", None)
+                if cur_fleet is None:
+                    return ""
             elif hasattr(self, "_last_polled_fleet_id"):
                 cur_fleet = getattr(self, "_last_polled_fleet_id")
             else:
@@ -1417,7 +1505,7 @@ class HubWiringMixin:
             return
         if not getattr(self, "_hub_roster_synced_once", False):
             return
-        code = self._hub_motd_code()
+        code = self._hub_motd_code(fleet_id=fleet_id)
         if not code:
             return
         room = getattr(self, "_hub_room", None)
@@ -1463,9 +1551,30 @@ class HubWiringMixin:
         def _report_err(_rid: str, msg: str) -> None:
             if not self._hub_matches_room(_rid):
                 return
+            self._hub_motd_embed_last_err = msg
             panel = getattr(self, "_hub_panel", None)
             if panel is not None and panel.exists():
                 panel.set_message(msg, FG_ORANGE)
+
+        def _clear_err(_rid: str) -> None:
+            if not self._hub_matches_room(_rid):
+                return
+            last_err = getattr(self, "_hub_motd_embed_last_err", "")
+            if not last_err:
+                return
+            self._hub_motd_embed_last_err = ""
+            panel = getattr(self, "_hub_panel", None)
+            if panel is None or not panel.exists():
+                return
+            msg_lbl = getattr(panel, "_msg_lbl", None)
+            if msg_lbl is not None:
+                try:
+                    cur_txt = str(msg_lbl.cget("text") or "")
+                except Exception:
+                    cur_txt = last_err
+                if cur_txt != last_err:
+                    return
+            panel.set_message("", FG_DIM)
 
         def _inc_stuck(_rid: str, key: tuple[str, str]) -> None:
             if not self._hub_matches_room(_rid):
@@ -1480,10 +1589,10 @@ class HubWiringMixin:
             if not self._hub_matches_room(_rid):
                 return
             counts = getattr(self, "_hub_motd_embed_stuck_counts", None)
-            if not counts:
-                return
-            for k in [k for k in counts if len(k) == 2 and k[1] == target_code]:
-                counts.pop(k, None)
+            if counts:
+                for k in [k for k in counts if len(k) == 2 and k[1] == target_code]:
+                    counts.pop(k, None)
+            _clear_err(_rid)
 
         def _work() -> None:
             try:
@@ -1531,7 +1640,37 @@ class HubWiringMixin:
                     return
                 if self._hub_motd_embed_busy(include_self=False):
                     return
-                if not self._hub_matches_room(rid) or self._hub_motd_code() != code:
+                if not self._hub_matches_room(rid) or self._hub_motd_code(fleet_id=fid_int) != code:
+                    return
+                # Re-read fleet MOTD right before PUT so a concurrent EVE edit is not clobbered (Y24).
+                fresh_fleet = get_fleet_fn(fid_int)
+                if not isinstance(fresh_fleet, dict):
+                    self._post_ui(
+                        _report_err,
+                        rid,
+                        "Could not read fleet MOTD to add room code. Retrying in 60s.",
+                    )
+                    return
+                fresh_motd = str(fresh_fleet.get("motd") or "")
+                if fresh_motd != raw_motd:
+                    fresh_plain = _MOTD_TAG_RE.sub(" ", _MOTD_BR_SPLIT_RE.sub(" ", fresh_motd)).casefold()
+                    if disband_text and disband_text in fresh_plain:
+                        return
+                    updated, changed = embed_hub_code_in_motd(fresh_motd, code, prefix=prefix)
+                    if not changed:
+                        self._post_ui(_clear_stuck_for_code, rid, code)
+                        return
+                    motd_hash = hashlib.sha256(fresh_motd.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                    stuck_key = (motd_hash, code)
+                    if len(updated) > budget:
+                        self._post_ui(_report_err, rid, "MOTD too long for the code")
+                        return
+                    if int(stuck_snap.get(stuck_key, 0) or 0) >= 2:
+                        self._post_ui(_report_err, rid, "MOTD too long for the code")
+                        return
+                if self._hub_motd_embed_busy(include_self=False):
+                    return
+                if not self._hub_matches_room(rid) or self._hub_motd_code(fleet_id=fid_int) != code:
                     return
                 put_ex = getattr(auth, "set_fleet_motd_ex", None)
                 if callable(put_ex):
@@ -1547,6 +1686,7 @@ class HubWiringMixin:
                     )
                 else:
                     self._post_ui(_inc_stuck, rid, stuck_key)
+                    self._post_ui(_clear_err, rid)
             except Exception as exc:
                 log.warning("[hub] auto-embed MOTD check failed: %s", exc)
                 self._post_ui(

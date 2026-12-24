@@ -469,6 +469,65 @@ def _style_size(size) -> "int | None":
 
 # --- resolution walk ------------------------------------------------------
 
+_HUB_CODE_TAG_RE = re.compile(r"<[^>]*>")
+_HUB_CODE_EMPTY_TAG_RE = re.compile(
+    r"<(?P<tag>[a-zA-Z]+)(?:=[^>]*)?>\s*</(?P=tag)>", re.IGNORECASE
+)
+_HUB_CODE_BR_SPLIT_RE = re.compile(r"(<br\s*/?>)", re.IGNORECASE)
+_HUB_CROCKFORD_BODY = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+_HUB_CODE_DEFAULT_PREFIX = "MC"
+
+
+def _prune_empty_inline_tags(markup: str) -> str:
+    cur = markup
+    while True:
+        nxt = _HUB_CODE_EMPTY_TAG_RE.sub("", cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def _strip_standalone_hub_codes(motd: str, code: str) -> str:
+    """Pure inline removal of standalone Hub room code lines (avoids importing ``hub_wiring``)."""
+    raw = str(motd or "")
+    if not raw:
+        return ""
+    prefixes = {_HUB_CODE_DEFAULT_PREFIX}
+    if len(code) > 6 and all(ch in _HUB_CROCKFORD_BODY for ch in code[-6:]):
+        pfx = "".join(ch for ch in code[:-6] if ch.isascii() and ch.isalnum())[:8]
+        if pfx:
+            prefixes.add(pfx)
+    pat = re.compile(
+        r"^(?:" + "|".join(re.escape(px) for px in sorted(prefixes)) + r")["
+        + _HUB_CROCKFORD_BODY + r"]{6}$"
+    )
+    parts = _HUB_CODE_BR_SPLIT_RE.split(raw)
+    tokens: list[tuple[str, str]] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            tokens.append(("br", part))
+            continue
+        subs = re.split(r"(\r?\n)", part)
+        for j, sub in enumerate(subs):
+            if j % 2 == 1:
+                tokens.append(("nl", sub))
+            else:
+                tokens.append(("txt", sub))
+    keep = [True] * len(tokens)
+    for idx, (kind, val) in enumerate(tokens):
+        if kind != "txt":
+            continue
+        plain_line = _HUB_CODE_TAG_RE.sub("", val).strip().upper()
+        if not pat.match(plain_line):
+            continue
+        tokens[idx] = ("txt", _prune_empty_inline_tags("".join(_HUB_CODE_TAG_RE.findall(val))))
+        if idx > 0 and tokens[idx - 1][0] in ("br", "nl") and keep[idx - 1]:
+            keep[idx - 1] = False
+        elif idx + 1 < len(tokens) and tokens[idx + 1][0] in ("br", "nl") and keep[idx + 1]:
+            keep[idx + 1] = False
+    return _prune_empty_inline_tags("".join(val for flag, (_kind, val) in zip(keep, tokens) if flag))
+
+
 def resolve(doc: Doc, ctx: ResolveContext, compact: bool = False) -> ResolvedMotd:
     """Serialise ``doc`` to MOTD markup, resolving every token against ``ctx``.
 
@@ -531,8 +590,13 @@ def resolve(doc: Doc, ctx: ResolveContext, compact: bool = False) -> ResolvedMot
     if not body:
         return ResolvedMotd(markup="", warnings=warnings, unresolved=unresolved)
     code = str(getattr(ctx, "hub_member_code", "") or "").strip().upper()
-    if code and code not in body.upper():
-        body = f"{body}{LINE_BREAK} {_escape(code)} "
+    if code:
+        body = _strip_standalone_hub_codes(body, code)
+        plain_remaining = _HUB_CODE_TAG_RE.sub("", _HUB_CODE_BR_SPLIT_RE.sub("", body)).strip()
+        if plain_remaining:
+            body = f"{body}{LINE_BREAK} {_escape(code)} "
+        else:
+            body = f" {_escape(code)} "
     return ResolvedMotd(markup=f"{_ENVELOPE_HEAD}{body}{_ENVELOPE_TAIL}",
                         warnings=warnings, unresolved=unresolved)
 
