@@ -108,8 +108,8 @@ def _read_fleet_channel_id_header(filepath: str) -> str:
     """Read the ``Channel ID:`` header line via ``chat_monitor._header_meta``."""
     try:
         meta = chat_monitor._header_meta(filepath)
-        if isinstance(meta, dict):
-            ch_id = str(meta.get("channel_id") or "").strip()
+        if isinstance(meta, (tuple, list)) and len(meta) >= 3:
+            ch_id = str(meta[2] or "").strip()
             if ch_id:
                 return ch_id
     except Exception:
@@ -126,7 +126,7 @@ def _read_fleet_channel_id_header(filepath: str) -> str:
     else:
         text = raw.decode("utf-8", errors="ignore")
     for line in text.splitlines():
-        if line.lower().startswith("channel id:"):
+        if line.strip().lower().startswith("channel id:"):
             return line.split(":", 1)[1].strip()
     return ""
 
@@ -3462,7 +3462,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         if fp and fp != slot.linked_fleet_file:
                             old_fp = slot.linked_fleet_file
                             slot.linked_fleet_file = fp
-                            slot.current_fleet_channel_id = str(ch_id or "").strip()
+                            new_ch = str(ch_id or "").strip()
+                            slot.current_fleet_channel_id = new_ch
+                            active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+                            if (
+                                new_ch
+                                and new_ch.lower().startswith("fleet_")
+                                and active_ch
+                                and active_ch != new_ch
+                                and not any(
+                                    str(getattr(s, "current_fleet_channel_id", "") or "").strip() == active_ch
+                                    for s in slots.values()
+                                )
+                            ):
+                                self._active_chat_channel_id = new_ch
+                                self._active_chat_listener = slot.key
                             slot.fleet_seen_mono = time.monotonic()
                             slot.motd_state = "none"
                             prev_by_slot[slot.key] = (fp, cur_size, 0.0)
@@ -3520,6 +3534,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                                     else:
                                         self._on_fleet_motd(latest, filepath=fp, gen=gen)
                                 prev_by_slot[slot.key] = (fp, cur_size, time.monotonic())
+                    stop.wait(1.0)
                     continue
                 # P5/S17: detect rollover or resumed chat growth on a quiet Fleet session file.
                 pinned = cm.pinned_session_file(channel, tracked)
@@ -3661,7 +3676,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 action, code = slot.motd_linker.observe_motd(motd)
                 prev_slot_ch = slot.current_fleet_channel_id
                 if motd_ch_id and prev_slot_ch and motd_ch_id != prev_slot_ch:
-                    if str(getattr(self, "_active_chat_listener", "") or "").casefold() == slot.key:
+                    active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+                    if (
+                        active_ch
+                        and active_ch == prev_slot_ch
+                        and not any(
+                            s is not slot
+                            and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == active_ch
+                            for s in slots.values()
+                        )
+                    ):
                         self._active_chat_channel_id = ""
                         self._active_chat_listener = ""
                 if action in ("linked", "changed"):
@@ -3726,17 +3750,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return
         if ch_id:
             active_ch = str(getattr(self, "_active_chat_channel_id", "") or "")
-            active_ln = str(getattr(self, "_active_chat_listener", "") or "").casefold()
             if not active_ch:
                 self._active_chat_channel_id = ch_id
                 self._active_chat_listener = listener_cf
             elif ch_id != active_ch:
                 return
-            elif listener_cf:
-                if not active_ln or (slots is not None and active_ln not in slots):
-                    self._active_chat_listener = listener_cf
-                elif listener_cf != active_ln:
-                    return
         self._xup_counter.process_message(msg)
         if self._charge_tracker.record(msg.sender, msg.message):
             self._post_ui(self._refresh_links_ui)
