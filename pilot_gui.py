@@ -1274,6 +1274,8 @@ _GAMELOG_SCOPE_UNSET = object()
 class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.PreviewWiringMixin):
     """Lightweight standalone Tk client for fleet members and scouts."""
 
+    _preview_supports_cycle_roles = False
+
     def __init__(self, *, start_monitors: bool = True, config_path: str | None = None) -> None:
         self._config_path = config_path or os.path.join(app_path.app_dir(), PILOT_CONFIG_NAME)
         self.config: dict[str, Any] = self._load_config()
@@ -2186,14 +2188,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._preview_surface_hotkey_problems(svc, errors)
         return svc
 
-    def _ovscan_set_hotkey(self, combo: str):
-        res = super()._ovscan_set_hotkey(combo)
+    def _ovscan_restart_hotkey(self):
+        # AL1: Release Overview scan's old binding first, then let previews release
+        # any key matching the new Overview scan hotkey (and reclaim any old freed
+        # key) BEFORE Overview scan claims its new binding.
+        self._ovscan_stop_hotkey()
         if getattr(self, "_preview_hotkeys", None) is not None:
             try:
                 self._preview_restart_hotkeys()
             except Exception:
-                log.exception("[preview] hotkey refresh after overview scan change failed")
-        return res
+                log.exception("[preview] hotkey refresh before overview scan restart failed")
+        return super()._ovscan_restart_hotkey()
 
     def _preview_sync_native_widgets(self) -> None:
         spin_h = getattr(self, "_preview_tileh_spin", None)
@@ -4117,11 +4122,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             idx_settings = self._nb.index(self._tab_settings)
             if self._monitors_started:
                 self._ovscan_start()
-            if getattr(self, "_preview_hotkeys", None) is not None:
-                try:
-                    self._preview_restart_hotkeys()
-                except Exception:
-                    log.exception("[preview] hotkey refresh after intel enable failed")
         elif not want_intel and self._tab_intel is not None:
             if self._monitors_started:
                 try:

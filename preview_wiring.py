@@ -6492,6 +6492,8 @@ class PreviewWiringMixin:
             except Exception:
                 log.exception("[preview] hotkey preset re-register failed")
 
+    _preview_supports_cycle_roles = True
+
     def _open_preview_cycle_groups_dialog(self, _test_no_wait=False):
         """Modal CRUD manager for named cycle groups (spec §4). Left pane lists
         groups; right pane edits the selected group's name, next/prev cycle
@@ -6645,20 +6647,23 @@ class PreviewWiringMixin:
         # "slider"; §10 row 6). Active = sunken + accent — the SAME style as the
         # settings category buttons and deliberately NOT the mode buttons' green
         # ✓, which everywhere else in this app means "this feature is ON".
+        supports_roles = bool(getattr(self, "_preview_supports_cycle_roles", True))
         mode_row = tk.Frame(right, bg=BG_PANEL)
-        mode_row.pack(fill=tk.X, pady=(6, 0))
+        if supports_roles:
+            mode_row.pack(fill=tk.X, pady=(6, 0))
         tk.Label(mode_row, text="Cycle by:", bg=BG_PANEL, fg=FG_TEXT,
                  font=("Consolas", 9)).pack(side=tk.LEFT, padx=(0, 6))
         win._btn_mode_chars = tk.Button(
             mode_row, text="Characters", font=("Consolas", 9), relief=tk.RIDGE,
             bd=1, padx=8, pady=1, cursor="hand2", bg=BG_ENTRY, fg=FG_TEXT,
             command=lambda: _set_mode("chars"))
-        win._btn_mode_chars.pack(side=tk.LEFT, padx=(0, 4))
         win._btn_mode_roles = tk.Button(
             mode_row, text="Roles", font=("Consolas", 9), relief=tk.RIDGE,
             bd=1, padx=8, pady=1, cursor="hand2", bg=BG_ENTRY, fg=FG_TEXT,
             command=lambda: _set_mode("roles"))
-        win._btn_mode_roles.pack(side=tk.LEFT)
+        if supports_roles:
+            win._btn_mode_chars.pack(side=tk.LEFT, padx=(0, 4))
+            win._btn_mode_roles.pack(side=tk.LEFT)
         _tip(win._btn_mode_chars,
              "Cycle this group's hand-picked members, in your order. "
              "No members = cycles ALL clients.")
@@ -6832,6 +6837,8 @@ class PreviewWiringMixin:
 
         def _group_mode(g):
             """A group's cycle mode, absent/garbage → "chars" (design §B2)."""
+            if not supports_roles:
+                return "chars"
             mode = str(g.get("mode") or "chars")
             return "roles" if mode == "roles" else "chars"
 
