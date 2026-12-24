@@ -34,6 +34,8 @@ class ChatMessage:
     message: str
     channel: str
     raw_line: str
+    channel_id: str = ""
+    listener: str = ""
 
 
 @dataclass
@@ -479,6 +481,8 @@ class ChatLogFile:
                     message=body,
                     channel=self.channel_name,
                     raw_line=line,
+                    channel_id=self.channel_id,
+                    listener=self.listener,
                 ))
             # EVE flushes the entire MOTD block in one write; emit at batch end
             # while keeping _motd_active True in case a continuation line lands
@@ -984,7 +988,7 @@ class ChatMonitor:
                 continue
             if want_ch and log_file.group_key[0] != want_ch:
                 continue
-            if want_ln is not None and log_file.listener and log_file.listener.strip().lower() != want_ln:
+            if want_ln is not None and (not log_file.listener or log_file.listener.strip().lower() != want_ln):
                 continue
             if best is None or log_file.pin_rank > best.pin_rank:
                 best = log_file
@@ -1015,6 +1019,8 @@ class ChatMonitor:
     def get_available_listeners(self, max_age_days: int = 7) -> list[str]:
         """Scan log files to find all character names (listeners) with fleet channels.
         Only checks files modified within max_age_days to avoid scanning years of history."""
+        if not self.logs_path or not str(self.logs_path).strip() or not os.path.isdir(self.logs_path):
+            return []
         listeners = set()
         filter_prefix = (self.channel_filter or "").lower()
         cutoff = time.time() - (max_age_days * 86400)
@@ -1618,7 +1624,10 @@ class ChatMonitor:
     def _is_duplicate_motd(self, motd: MotdEvent) -> bool:
         ts_str = motd.timestamp.strftime("%Y.%m.%d %H:%M:%S") if isinstance(motd.timestamp, datetime) else str(motd.timestamp)
         body_hash = hashlib.sha1(motd.text.encode("utf-8", errors="replace")).hexdigest()[:16]
-        key = (motd.channel, ts_str, body_hash)
+        if self.listener_filter is None:
+            key = (motd.channel, motd.channel_id, (motd.listener or "").strip().casefold(), ts_str, body_hash)
+        else:
+            key = (motd.channel, ts_str, body_hash)
         now = time.time()
         if key in self._seen_motds:
             self._seen_motds[key] = now

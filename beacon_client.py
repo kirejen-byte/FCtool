@@ -53,6 +53,23 @@ _JARGON_WORDS = (
 )
 
 
+_TOKEN_STORE_LOCKS_GUARD = threading.Lock()
+_TOKEN_STORE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _token_store_lock_for(path: str | None) -> threading.Lock:
+    """Return a shared lock for canonicalized ``path`` so multiple BeaconClients never clobber writes."""
+    if not path:
+        return threading.Lock()
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _TOKEN_STORE_LOCKS_GUARD:
+        lk = _TOKEN_STORE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _TOKEN_STORE_LOCKS[key] = lk
+        return lk
+
+
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
 
@@ -282,6 +299,7 @@ class BeaconClient:
         on_room_closed: Callable[[str], None] | None = None,
         on_invalid_code: Callable[[str], None] | None = None,
         token_store_path: str | None = None,
+        token_store_lock: threading.Lock | None = None,
         eve_jwt_provider: Callable[[], str] | None = None,
         heartbeat_interval_s: float = 15.0,
         jitter_range: tuple[float, float] = (0.0, 5.0),
@@ -294,6 +312,11 @@ class BeaconClient:
         self._on_room_closed = on_room_closed
         self._on_invalid_code = on_invalid_code
         self._token_store_path = str(token_store_path) if token_store_path else None
+        self._token_store_lock = (
+            token_store_lock
+            if token_store_lock is not None
+            else _token_store_lock_for(self._token_store_path)
+        )
         self._eve_jwt_provider = eve_jwt_provider
         self.heartbeat_interval_s = max(5.0, float(heartbeat_interval_s))
         self._jitter_range = (max(0.0, float(jitter_range[0])),
@@ -322,6 +345,7 @@ class BeaconClient:
         self._last_send_at: float = 0.0
         self._backoff_idx: int = 0
         self._deleted_token_keys: set[str] = set()
+        self._dirty_token_keys: set[str] = set()
         self._beacon_tokens: dict[str, dict[str, str]] = self._load_token_store()
         self._retry_payload: dict[str, Any] | None = None
         self._retry_created_mono: float = 0.0
@@ -340,56 +364,71 @@ class BeaconClient:
     # -- internal helpers ---------------------------------------------------
 
     def _load_token_store(self) -> dict[str, dict[str, str]]:
-        if not self._token_store_path or not os.path.exists(self._token_store_path):
+        if not self._token_store_path:
             return {}
-        try:
-            with open(self._token_store_path, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-            if not isinstance(raw, dict):
+        with self._token_store_lock:
+            if not os.path.exists(self._token_store_path):
                 return {}
-            out: dict[str, dict[str, str]] = {}
-            for k, v in raw.items():
-                if not isinstance(k, str) or not k:
-                    continue
-                if _is_valid_beacon_token(v):
-                    # Legacy plain-string token format.
-                    out[k] = {"token": v, "nonce": ""}
-                elif isinstance(v, dict):
-                    raw_tok = v.get("token", "")
-                    raw_nonce = v.get("nonce", "")
-                    tok_val = raw_tok if _is_valid_beacon_token(raw_tok) else ""
-                    nonce_val = raw_nonce if _is_valid_claim_nonce(raw_nonce) else ""
-                    if tok_val or nonce_val:
-                        out[k] = {"token": tok_val, "nonce": nonce_val}
-            return out
-        except (OSError, ValueError):
-            log.warning("[beacon] failed to load saved client state; starting fresh")
-            return {}
+            try:
+                with open(self._token_store_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if not isinstance(raw, dict):
+                    return {}
+                out: dict[str, dict[str, str]] = {}
+                for k, v in raw.items():
+                    if not isinstance(k, str) or not k:
+                        continue
+                    if _is_valid_beacon_token(v):
+                        # Legacy plain-string token format.
+                        out[k] = {"token": v, "nonce": ""}
+                    elif isinstance(v, dict):
+                        raw_tok = v.get("token", "")
+                        raw_nonce = v.get("nonce", "")
+                        tok_val = raw_tok if _is_valid_beacon_token(raw_tok) else ""
+                        nonce_val = raw_nonce if _is_valid_claim_nonce(raw_nonce) else ""
+                        if tok_val or nonce_val:
+                            out[k] = {"token": tok_val, "nonce": nonce_val}
+                return out
+            except (OSError, ValueError):
+                log.warning("[beacon] failed to load saved client state; starting fresh")
+                return {}
 
     def _save_token_store_locked(self) -> None:
         if not self._token_store_path:
             return
-        try:
-            parent = os.path.dirname(self._token_store_path)
-            if parent and not os.path.isdir(parent):
-                os.makedirs(parent, exist_ok=True)
-            merged: dict[str, Any] = {}
-            if os.path.exists(self._token_store_path):
-                try:
-                    with open(self._token_store_path, "r", encoding="utf-8") as fh:
-                        disk_raw = json.load(fh)
-                    if isinstance(disk_raw, dict):
+        with self._token_store_lock:
+            try:
+                parent = os.path.dirname(self._token_store_path)
+                if parent and not os.path.isdir(parent):
+                    os.makedirs(parent, exist_ok=True)
+                merged: dict[str, Any] = {}
+                if os.path.exists(self._token_store_path):
+                    try:
+                        with open(self._token_store_path, "r", encoding="utf-8") as fh:
+                            disk_raw = json.load(fh)
+                        if not isinstance(disk_raw, dict):
+                            log.warning("[beacon] saved client state is not a JSON object; aborting save to preserve peer tokens")
+                            return
                         merged.update(disk_raw)
-                except (OSError, ValueError):
-                    pass
-            for k, v in self._beacon_tokens.items():
-                merged[k] = v
-            for dk in self._deleted_token_keys:
-                merged.pop(dk, None)
-            app_io.atomic_write_json(self._token_store_path, merged, indent=2)
-            self._deleted_token_keys.clear()
-        except Exception:
-            log.warning("[beacon] failed to persist client state", exc_info=True)
+                    except (OSError, ValueError):
+                        log.warning("[beacon] failed to read existing client state; aborting save to preserve peer tokens")
+                        return
+                dirty_keys = getattr(self, "_dirty_token_keys", None)
+                if dirty_keys is not None:
+                    for k in list(dirty_keys):
+                        if k in self._beacon_tokens:
+                            merged[k] = self._beacon_tokens[k]
+                else:
+                    for k, v in self._beacon_tokens.items():
+                        merged[k] = v
+                for dk in self._deleted_token_keys:
+                    merged.pop(dk, None)
+                app_io.atomic_write_json(self._token_store_path, merged, indent=2)
+                self._deleted_token_keys.clear()
+                if dirty_keys is not None:
+                    dirty_keys.clear()
+            except Exception:
+                log.warning("[beacon] failed to persist client state", exc_info=True)
 
     def _is_ready_locked(self) -> bool:
         return bool(
@@ -415,6 +454,7 @@ class BeaconClient:
         key = _token_key(hub_url, room_code, pilot_name)
         if key in self._beacon_tokens:
             self._beacon_tokens.pop(key, None)
+            self._dirty_token_keys.discard(key)
             self._deleted_token_keys.add(key)
             self._save_token_store_locked()
 
@@ -429,6 +469,7 @@ class BeaconClient:
             if removed:
                 for k in removed:
                     self._beacon_tokens.pop(k, None)
+                    self._dirty_token_keys.discard(k)
                     self._deleted_token_keys.add(k)
                 self._save_token_store_locked()
 
@@ -787,6 +828,7 @@ class BeaconClient:
                         "nonce": claim_nonce,
                     }
                     self._deleted_token_keys.discard(token_key)
+                    self._dirty_token_keys.add(token_key)
                     self._save_token_store_locked()
             jwt_provider = self._eve_jwt_provider
             held_payload = self._retry_payload
@@ -967,7 +1009,12 @@ class BeaconClient:
                     else:
                         retry_after_s = 5.0
                     retry_after_s += random.uniform(0.0, min(5.0, retry_after_s))
-                    err = "Hub is busy right now. Retrying shortly."
+                    detail = _extract_error_detail(resp)
+                    detail_low = detail.casefold()
+                    if detail and not any(w in detail_low for w in _JARGON_WORDS):
+                        err = f"Rate limited by hub: {detail}"
+                    else:
+                        err = "Rate limited by hub (e.g., too many new pilots from this IP); retrying shortly."
                     log.warning("[beacon] HTTP 429 rate limited; retry after %.1fs", retry_after_s)
                 elif status == 410:
                     err = "This fleet room has closed. Waiting for a new Fleet MOTD."
@@ -1011,6 +1058,7 @@ class BeaconClient:
             with self._lock:
                 self._inspector.append({
                     "utc": _utc_stamp(),
+                    "ts": time.time(),
                     "status": status if status is not None else 0,
                     "bytes_gz": len(body),
                     "payload": send_payload,
@@ -1030,6 +1078,7 @@ class BeaconClient:
                             "nonce": prev_entry.get("nonce", claim_nonce),
                         }
                         self._deleted_token_keys.discard(token_key)
+                        self._dirty_token_keys.add(token_key)
                         self._save_token_store_locked()
                     elif status == 410:
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
@@ -1084,6 +1133,7 @@ class BeaconClient:
                                 "nonce": prev_entry.get("nonce", claim_nonce),
                             }
                             self._deleted_token_keys.discard(token_key)
+                            self._dirty_token_keys.add(token_key)
                             self._save_token_store_locked()
                     elif status == 410:
                         self.packets_failed += 1
@@ -1120,6 +1170,7 @@ class BeaconClient:
                                 "nonce": claim_nonce or secrets.token_urlsafe(16),
                             }
                             self._deleted_token_keys.discard(token_key)
+                            self._dirty_token_keys.add(token_key)
                             self._save_token_store_locked()
                         self._retry_payload = base_payload
                         self._retry_created_mono = attempt_created_mono

@@ -19,6 +19,7 @@ class MotdAutoLinker:
         self,
         prefix: str = hp.DEFAULT_MOTD_PREFIX,
         auto_enabled: bool = True,
+        tracked_character: str = "",
     ) -> None:
         clean = (prefix or hp.DEFAULT_MOTD_PREFIX).strip().upper()
         self.prefix = (
@@ -27,6 +28,7 @@ class MotdAutoLinker:
             else hp.DEFAULT_MOTD_PREFIX
         )
         self.auto_enabled = bool(auto_enabled)
+        self.tracked_character: str = str(tracked_character or "").strip()
         self.auto_code: str = ""
         self.manual_code: str = ""
         self._suppressed_auto_code: str = ""
@@ -121,6 +123,10 @@ class MotdAutoLinker:
             text = event
             channel = ""
         else:
+            if self.tracked_character:
+                listener = str(getattr(event, "listener", "") or "").strip()
+                if listener and listener.casefold() != self.tracked_character.casefold():
+                    return "unchanged", self.effective_code
             text = str(getattr(event, "text", "") or "")
             channel = str(getattr(event, "channel", "") or "")
         before = self.effective_code
