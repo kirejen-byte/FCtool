@@ -667,6 +667,9 @@ class DoctrinesItem(_LibraryItem):
         if isinstance(honoured, dict):
             honoured.update({name: {"action": action, "local_id": local_id}
                              for name, (action, local_id) in merged.honoured.items()})
+        imported_doctrines = getattr(state, "imported_doctrines", None)
+        if isinstance(imported_doctrines, dict):
+            imported_doctrines.update(merged.doctrine_ids)
         return result
 
 

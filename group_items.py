@@ -163,11 +163,13 @@ class State:
     def __post_init__(self):
         self.aliases = {}
         self.honoured = {}
+        self.imported_doctrines = {}
 
     def copy(self):
         twin = State(**{key: deepcopy(getattr(self, key)) for key in FILE_NAMES})
         twin.aliases = deepcopy(self.aliases)
         twin.honoured = deepcopy(self.honoured)
+        twin.imported_doctrines = deepcopy(self.imported_doctrines)
         return twin
 
     def readable(self, key) -> bool:
@@ -1714,8 +1716,9 @@ def _apply(state, payloads, options, ctx, broken=None):
 
 
 def _clear_maps(state):
-    """Empty the two transient maps of a ``State`` (``aliases``, ``honoured``)."""
-    for name in ("aliases", "honoured"):
+    """Empty the transient maps of a ``State`` (``aliases``, ``honoured``,
+    ``imported_doctrines``)."""
+    for name in ("aliases", "honoured", "imported_doctrines"):
         found = getattr(state, name, None)
         if isinstance(found, dict):
             found.clear()

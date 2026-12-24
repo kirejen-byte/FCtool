@@ -270,8 +270,10 @@ class MergeResult:
     in it. `merged` lists ``(incoming name, local name, MergeCounts)`` for
     every merge that added something - a merge is otherwise reported like a
     write: `doctrines_updated`, or `doctrines_unchanged` when it added
-    nothing. Those four are plain attributes set in ``__post_init__``,
-    deliberately NOT dataclass fields: the field list is pinned
+    nothing. `doctrine_ids` maps each non-skipped library doctrine key to
+    ``"imported"``, ``"merged"`` (merge that changed the doctrine), or
+    ``"merged_unchanged"`` (merge that added nothing). Those five are plain
+    attributes set in ``__post_init__``, deliberately NOT dataclass fields: the field list is pinned
     (`test_fittings_merge_share`), and a result without choices compares and
     converts exactly as before."""
 
@@ -292,6 +294,8 @@ class MergeResult:
         # (incoming name, local name, MergeCounts) for every MERGE that added
         # something (a merge that adds nothing is `doctrines_unchanged`).
         self.merged: list[tuple[str, str, MergeCounts]] = []
+        # local_id -> "imported" | "merged" | "merged_unchanged" for every non-skipped doctrine.
+        self.doctrine_ids: dict[str, str] = {}
 
 
 class MergeCounts(NamedTuple):
@@ -511,6 +515,7 @@ def _share_doctrine(
         member.refits = refits if len(refits) > 1 else []
         members.append(member)
     doctrine.members = members
+    doctrine.group_source = None
     return doctrine_to_dict(doctrine), missing, tags_cut, refits_cut, refits_missing
 
 
@@ -1232,17 +1237,24 @@ class FittingsStore:
             self._fits[fid] = fit
             return fid
 
-    def update_fit(self, fit: Fit) -> bool:
+    def update_fit(self, fit: Fit, *, mark_doctrines: bool = True) -> bool:
         """Replace an existing fit (by id), refreshing its modified stamp.
 
         Returns True if the fit existed and was updated, False for an unknown
         id. (Additive: callers that ignore the return value are unaffected.)
+
+        ``mark_doctrines=False`` skips marking group-imported doctrines as
+        locally modified (used by ESI push, which only records ``esi_fitting_ids``).
         """
         with self._lock:
             if fit.id not in self._fits:
                 return False
             fit.modified = _now()
             self._fits[fit.id] = fit
+            if mark_doctrines:
+                for doctrine in self._doctrines.values():
+                    if fit.id in doctrine_fit_ids(doctrine, True):
+                        self._mark_group_modified(doctrine)
             return True
 
     def delete_fit(self, fit_id: str) -> None:
@@ -1265,6 +1277,7 @@ class FittingsStore:
         with self._lock:
             self._fits.pop(fit_id, None)
             for doctrine in self._doctrines.values():
+                had_fit = fit_id in doctrine_fit_ids(doctrine, True)
                 survivors: list[DoctrineMember] = []
                 for member in doctrine.members:
                     if not member.refits:
@@ -1280,6 +1293,8 @@ class FittingsStore:
                     member.refits = remaining if len(remaining) > 1 else []
                     survivors.append(member)
                 doctrine.members = survivors
+                if had_fit:
+                    self._mark_group_modified(doctrine)
 
     def delete_fits(self, fit_ids) -> None:
         """Delete several fits in ONE atomic batch, then persist ONCE.
@@ -1366,7 +1381,7 @@ class FittingsStore:
 
         with self._lock:
             fit.esi_fitting_ids[character_id] = new_id
-            self.update_fit(fit)
+            self.update_fit(fit, mark_doctrines=False)
             self.save()
         return True
 
@@ -1426,6 +1441,7 @@ class FittingsStore:
                 modified=stamp,
                 exemptions=copy.deepcopy(src.exemptions),
                 seed_target=src.seed_target,
+                group_source=None,
             )
             return did
 
@@ -1438,6 +1454,7 @@ class FittingsStore:
         with self._lock:
             if doctrine.id not in self._doctrines:
                 return False
+            self._mark_group_modified(doctrine)
             doctrine.modified = _now()
             self._doctrines[doctrine.id] = doctrine
             return True
@@ -1455,6 +1472,13 @@ class FittingsStore:
             return list(self._doctrines.values())
 
     # ── Membership (per-doctrine tags live on the link) ───────────────────────
+
+    @staticmethod
+    def _mark_group_modified(doctrine: Doctrine) -> None:
+        """Mark a group-imported doctrine as locally edited (idempotent)."""
+        if (isinstance(doctrine.group_source, dict)
+                and not doctrine.group_source.get("modified")):
+            doctrine.group_source = {**doctrine.group_source, "modified": True}
 
     @staticmethod
     def _slot_of(doctrine: Doctrine, fit_id: str) -> DoctrineMember | None:
@@ -1546,6 +1570,7 @@ class FittingsStore:
             doctrine.members.append(
                 DoctrineMember(fit_id=fit_id, tags=list(tags), order=len(doctrine.members))
             )
+            self._mark_group_modified(doctrine)
             doctrine.modified = _now()
             return True
 
@@ -1565,7 +1590,10 @@ class FittingsStore:
                 return
             member = self._slot_of(doctrine, fit_id)
             if member is not None:
-                member.tags = list(tags)
+                new_tags = list(tags)
+                if member.tags != new_tags:
+                    member.tags = new_tags
+                    self._mark_group_modified(doctrine)
             doctrine.modified = _now()
 
     def set_member_ideal(
@@ -1584,9 +1612,13 @@ class FittingsStore:
                 return
             member = self._slot_of(doctrine, fit_id)
             if member is not None:
-                member.ideal_mode = mode
-                member.ideal_min = ideal_min
-                member.ideal_max = ideal_max
+                if (member.ideal_mode, member.ideal_min, member.ideal_max) != (
+                    mode, ideal_min, ideal_max
+                ):
+                    member.ideal_mode = mode
+                    member.ideal_min = ideal_min
+                    member.ideal_max = ideal_max
+                    self._mark_group_modified(doctrine)
             doctrine.modified = _now()
 
     def set_member_seed_target(
@@ -1610,7 +1642,9 @@ class FittingsStore:
                 return
             member = self._slot_of(doctrine, fit_id)
             if member is not None:
-                member.seed_target = seed_target
+                if member.seed_target != seed_target:
+                    member.seed_target = seed_target
+                    self._mark_group_modified(doctrine)
             doctrine.modified = _now()
 
     def set_doctrine_exemptions(
@@ -1626,7 +1660,10 @@ class FittingsStore:
             doctrine = self._doctrines.get(doctrine_id)
             if doctrine is None:
                 return
-            doctrine.exemptions = None if entries is None else [dict(e) for e in entries]
+            new_entries = None if entries is None else [dict(e) for e in entries]
+            if doctrine.exemptions != new_entries:
+                doctrine.exemptions = new_entries
+                self._mark_group_modified(doctrine)
             doctrine.modified = _now()
 
     def set_doctrine_seed_target(
@@ -1644,7 +1681,9 @@ class FittingsStore:
             doctrine = self._doctrines.get(doctrine_id)
             if doctrine is None:
                 return
-            doctrine.seed_target = seed_target
+            if doctrine.seed_target != seed_target:
+                doctrine.seed_target = seed_target
+                self._mark_group_modified(doctrine)
             doctrine.modified = _now()
 
     def remove_fit_from_doctrine(self, doctrine_id: str, fit_id: str) -> None:
@@ -1664,6 +1703,7 @@ class FittingsStore:
             member = self._slot_of(doctrine, fit_id)
             if member is not None:
                 doctrine.members = [m for m in doctrine.members if m is not member]
+                self._mark_group_modified(doctrine)
             doctrine.modified = _now()
 
     # ── Refits (alternate fits of one slot) ───────────────────────────────────
@@ -1721,6 +1761,7 @@ class FittingsStore:
             else:
                 self._normalise_slot(member)
                 member.refits.append(new_fit_id)
+            self._mark_group_modified(doctrine)
             doctrine.modified = _now()
             return True
 
@@ -1754,6 +1795,7 @@ class FittingsStore:
                 member.fit_id = member.refits[0]
             if len(member.refits) <= 1:
                 member.refits = []
+            self._mark_group_modified(doctrine)
             doctrine.modified = _now()
             return True
 
@@ -1805,6 +1847,7 @@ class FittingsStore:
             if fit_id not in member.refits:
                 return False
             member.refits = [fit_id] + [f for f in member.refits if f != fit_id]
+            self._mark_group_modified(doctrine)
             doctrine.modified = _now()
             return True
 
@@ -1860,6 +1903,7 @@ class FittingsStore:
                         member.tags = [t for t in member.tags if t != name]
                         changed = True
                 if changed:
+                    self._mark_group_modified(doctrine)
                     doctrine.modified = _now()
 
     def rename_tag(self, old_name: str, new_name: str) -> bool:
@@ -1884,6 +1928,7 @@ class FittingsStore:
                         ]
                         changed = True
                 if changed:
+                    self._mark_group_modified(doctrine)
                     doctrine.modified = _now()
             self.save()
             return True
@@ -1907,7 +1952,9 @@ class FittingsStore:
                 doctrine = self._doctrines.get(did)
                 if doctrine is None:
                     continue
-                doctrines.append(doctrine_to_dict(doctrine))
+                d_dict = doctrine_to_dict(doctrine)
+                d_dict.pop("group_source", None)
+                doctrines.append(d_dict)
                 for member in doctrine.members:
                     for fid in slot_fit_ids(member):
                         if fid not in seen_fit_ids:
@@ -1978,6 +2025,7 @@ class FittingsStore:
                           < _CC_EXEMPTIONS_MIGRATED_VERSION)
             for raw_doctrine in payload.get("doctrines") or []:
                 incoming = doctrine_from_dict(raw_doctrine)
+                incoming.group_source = None
                 if migrate_cc:
                     upgraded = fleet_guidance.upgrade_pre_command_carrier_exemptions(
                         incoming.exemptions)
@@ -2202,8 +2250,10 @@ class FittingsStore:
                 # Doctrines.
                 released: list[str] = []           # fits replaced doctrines flew
                 vocabulary = set(self._tags)       # one build, not a scan per tag
+                id_to_key = {id(v): k for k, v in self._doctrines.items()}
                 for raw_doctrine in clean["doctrines"]:
                     incoming = doctrine_from_dict(raw_doctrine)
+                    incoming.group_source = None
                     choice = chosen.get(incoming.name)
                     if choice is None:
                         local = first_by_name.get(incoming.name)
@@ -2234,8 +2284,10 @@ class FittingsStore:
                         fill = (not (isinstance(mine, str) and mine.strip())
                                 and bool(incoming.description.strip()))
                         if not (any(counts) or fill):
+                            result.doctrine_ids[id_to_key[id(local)]] = "merged_unchanged"
                             result.doctrines_unchanged.append(incoming.name)
                             continue
+                        result.doctrine_ids[id_to_key[id(local)]] = "merged"
                         if fill:
                             local.description = incoming.description
                         local.members = members
@@ -2248,11 +2300,13 @@ class FittingsStore:
                         incoming.created = incoming.modified = stamp
                         self._doctrines[incoming.id] = incoming
                         first_by_name[incoming.name] = incoming
+                        result.doctrine_ids[incoming.id] = "imported"
                         result.doctrines_added.append(incoming.name)
                     elif (local.description == incoming.description
                           and self._same_slots(local.members, members)
                           and local.exemptions == incoming.exemptions
                           and local.seed_target == incoming.seed_target):
+                        result.doctrine_ids[id_to_key[id(local)]] = "imported"
                         result.doctrines_unchanged.append(incoming.name)
                         continue
                     else:
@@ -2264,6 +2318,7 @@ class FittingsStore:
                         local.exemptions = incoming.exemptions
                         local.seed_target = incoming.seed_target
                         local.modified = stamp
+                        result.doctrine_ids[id_to_key[id(local)]] = "imported"
                         result.doctrines_updated.append(incoming.name)
                     result.members_dropped.extend(dropped)
                     for member in members:

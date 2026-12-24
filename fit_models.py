@@ -12,6 +12,7 @@ keep persistence concerns out of the storage layer's hot path.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 
 # ── Fitting slots ────────────────────────────────────────────────────────────
@@ -122,6 +123,49 @@ class DoctrineMember:
     refits: list[str] = field(default_factory=list)
 
 
+_GROUP_SOURCE_STRIP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def _clean_group_source_str(value, max_len: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _GROUP_SOURCE_STRIP_RE.sub("", value).strip()[:max_len].rstrip()
+
+
+def normalize_group_source(raw) -> dict | None:
+    """Validate and clean a doctrine's ``group_source`` metadata dict.
+
+    Returns ``None`` when ``raw`` is not a dict or carries neither a non-empty
+    ``group_id`` nor a non-empty ``group_name``. Strips control characters
+    (``0x00–0x1F``, ``0x7F–0x9F``) and lone surrogates (``0xD800–0xDFFF``),
+    trims whitespace, and clips fields to their maximum lengths. Only includes
+    ``"merged": True`` / ``"modified": True`` when explicitly ``True``."""
+    if not isinstance(raw, dict):
+        return None
+    group_id = _clean_group_source_str(raw.get("group_id"), 64)
+    group_name = _clean_group_source_str(raw.get("group_name"), 80)
+    rev_raw = raw.get("revision")
+    revision = (
+        rev_raw
+        if isinstance(rev_raw, int) and not isinstance(rev_raw, bool) and rev_raw >= 0
+        else 0
+    )
+    imported_at = _clean_group_source_str(raw.get("imported_at"), 40)
+    if not group_id and not group_name:
+        return None
+    out: dict = {
+        "group_id": group_id,
+        "group_name": group_name,
+        "revision": revision,
+        "imported_at": imported_at,
+    }
+    if raw.get("merged") is True:
+        out["merged"] = True
+    if raw.get("modified") is True:
+        out["modified"] = True
+    return out
+
+
 @dataclass
 class Doctrine:
     id: str
@@ -141,6 +185,9 @@ class Doctrine:
     # — a throwaway-frigate doctrine and a battleship doctrine can want very
     # different targets. Resolved via fc_gui._market_seed_target.
     seed_target: int | None = None
+    # Optional origin metadata stamped when a doctrine arrives from (or is
+    # merged with) a group configuration file. Omitted from JSON when None.
+    group_source: dict | None = None
 
 
 # ── Content hashing (order-independent, for de-dupe) ──────────────────────────
@@ -349,6 +396,9 @@ def doctrine_to_dict(doctrine: Doctrine) -> dict:
     # back as None, unaffected).
     if doctrine.seed_target is not None:
         d["seed_target"] = doctrine.seed_target
+    src = normalize_group_source(doctrine.group_source)
+    if src is not None:
+        d["group_source"] = src
     return d
 
 
@@ -362,4 +412,5 @@ def doctrine_from_dict(data: dict) -> Doctrine:
         modified=data.get("modified", ""),
         exemptions=data.get("exemptions"),
         seed_target=data.get("seed_target"),
+        group_source=normalize_group_source(data.get("group_source")),
     )

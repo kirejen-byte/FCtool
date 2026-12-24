@@ -123,6 +123,7 @@ import burst_ui
 # Fitting / doctrine / MOTD service layer (Fittings tab). Tk-free pure modules;
 # type_catalog and fittings_store are instantiated per-app in __init__.
 import fit_models
+import doctrine_source
 import fleet_guidance
 import fit_parser
 import fit_dna
@@ -3582,6 +3583,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         style.map(
             "Dark.Treeview.Heading",
             background=[("active", BG_ENTRY)],
+        )
+        # Doctrines list variant: adds an icon column (#0) without an empty
+        # expand-arrow gutter while inheriting Dark.Treeview's colors/fonts.
+        style.configure("Doctrine.Dark.Treeview", indent=2)
+        style.layout(
+            "Doctrine.Dark.Treeview.Item",
+            [("Treeitem.padding", {
+                "sticky": "nswe",
+                "children": [
+                    ("Treeitem.image", {"side": "left", "sticky": ""}),
+                    ("Treeitem.text", {"sticky": "nswe"}),
+                ],
+            })],
         )
 
         # The drop-down POPUP is a plain Tk Listbox inside the combobox popdown
@@ -12589,11 +12603,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         columns = ("name", "fits")
         self._doctrine_tree = ttk.Treeview(
-            tree_wrap, columns=columns, show="headings",
-            style="Dark.Treeview", selectmode="browse")
+            tree_wrap, columns=columns, show="tree headings",
+            style="Doctrine.Dark.Treeview", selectmode="browse")
+        self._doctrine_tree.heading("#0", text="")
+        self._doctrine_tree.column("#0", width=26, minwidth=24,
+                                   stretch=False, anchor=tk.CENTER)
         self._doctrine_tree.heading("name", text="Name")
         self._doctrine_tree.heading("fits", text="#Fits")
-        self._doctrine_tree.column("name", width=150, anchor=tk.W)
+        self._doctrine_tree.column("name", width=130, anchor=tk.W)
         self._doctrine_tree.column("fits", width=44, anchor=tk.CENTER,
                                    stretch=False)
         self._doctrine_tree.grid(row=0, column=0, sticky="nsew")
@@ -12642,6 +12659,43 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """True once the doctrines sub-tab has been built (its tree exists)."""
         return getattr(self, "_doctrine_tree", None) is not None
 
+    def _get_group_doctrine_icon(self):
+        """Return a cached 15x13 ``[G]`` PhotoImage badge for doctrines that
+        came from (or were merged with) a group file, or None if unavailable."""
+        colors = (FG_ACCENT, BG_PANEL)
+        cached = getattr(self, "_group_doctrine_icon", None)
+        if cached is not None and getattr(self, "_group_doctrine_icon_colors", None) == colors:
+            return cached
+        pattern = (
+            ".bbbbbbbbbbbbb.",
+            "b             b",
+            "b             b",
+            "b    GGGGG    b",
+            "b   GG   GG   b",
+            "b   GG        b",
+            "b   GG  GGG   b",
+            "b   GG   GG   b",
+            "b   GG   GG   b",
+            "b    GGGGG    b",
+            "b             b",
+            "b             b",
+            ".bbbbbbbbbbbbb.",
+        )
+        try:
+            master = getattr(self, "root", None)
+            img = tk.PhotoImage(width=15, height=13, master=master)
+            palette = {"b": FG_ACCENT, "G": FG_ACCENT, " ": BG_PANEL}
+            for y, row in enumerate(pattern):
+                for x, ch in enumerate(row):
+                    color = palette.get(ch)
+                    if color is not None:
+                        img.put(color, to=(x, y))
+        except Exception:
+            return None
+        self._group_doctrine_icon = img
+        self._group_doctrine_icon_colors = colors
+        return img
+
     def _refresh_doctrine_list(self):
         """Clear + repopulate the doctrines Treeview, preserving the current
         selection when possible. Safe to call before the sub-tab exists."""
@@ -12652,27 +12706,41 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # tooltip (bound once).
         tree.tag_configure("warn", foreground=FG_RED)
         if not getattr(self, "_doctrine_tree_motion_bound", False):
+            def _on_doctrine_leave(_event):
+                self._doctrine_hover = None
+                self._doctrine_warn_hover = None
+                self._hide_tooltip()
             tree.bind("<Motion>", self._on_doctrine_tree_motion, add="+")
-            tree.bind("<Leave>", lambda e: self._hide_tooltip(), add="+")
+            tree.bind("<Leave>", _on_doctrine_leave, add="+")
             self._doctrine_tree_motion_bound = True
         prev = self._doctrine_selected_id
         for iid in tree.get_children():
             tree.delete(iid)
         self._doctrine_warn = {}
+        icon = self._get_group_doctrine_icon()
         restored = False
+        kept_ids = set()
         for doc in sorted(self.fittings.list_doctrines(),
                           key=lambda d: (d.name or "").lower()):
+            kept_ids.add(doc.id)
             # Warn when the doctrine has members and at least one carries no tags
             # (such fits can't be selected by role for the MOTD).
             warn = bool(doc.members) and any(
                 not (m.tags or []) for m in doc.members)
             self._doctrine_warn[doc.id] = warn
             display = f"⚠  {doc.name}" if warn else doc.name
+            has_src = fit_models.normalize_group_source(doc.group_source) is not None
             tree.insert("", tk.END, iid=doc.id,
+                        image=icon if (has_src and icon is not None) else "",
                         values=(display, len(doc.members)),
                         tags=("warn",) if warn else ())
             if doc.id == prev:
                 restored = True
+        hover = getattr(self, "_doctrine_hover", None)
+        if hover is not None and hover[0] not in kept_ids:
+            self._doctrine_hover = None
+            self._doctrine_warn_hover = None
+            self._hide_tooltip()
         if restored:
             tree.selection_set(prev)
         elif prev is not None and self.fittings.get_doctrine(prev) is None:
@@ -12686,18 +12754,25 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             pass
 
     def _on_doctrine_tree_motion(self, event):
-        """Show a warning tooltip while hovering a doctrine that has untagged
-        fits (re-shown only when the hovered row changes, to avoid flicker)."""
+        """Show group-source and/or untagged-fit warning tooltips while
+        hovering a doctrine row (re-shown only when row or text changes)."""
         tree = self._doctrine_tree
         row = tree.identify_row(event.y)
-        if getattr(self, "_doctrine_warn", {}).get(row):
-            if row != getattr(self, "_doctrine_warn_hover", None):
-                self._doctrine_warn_hover = row
-                self._show_tooltip(
-                    event,
-                    "Some fits without tags assigned — MOTD function may not "
-                    "work properly.")
+        warn = bool(getattr(self, "_doctrine_warn", {}).get(row))
+        doc = (
+            self.fittings.get_doctrine(row)
+            if (row and getattr(self, "fittings", None) is not None)
+            else None
+        )
+        tip = doctrine_source.doctrine_row_tooltip(
+            doc.group_source if doc is not None else None, warn)
+        if tip:
+            if (row, tip) != getattr(self, "_doctrine_hover", None):
+                self._doctrine_hover = (row, tip)
+                self._doctrine_warn_hover = row if warn else None
+                self._show_tooltip(event, tip)
         else:
+            self._doctrine_hover = None
             self._doctrine_warn_hover = None
             self._hide_tooltip()
 
@@ -12801,6 +12876,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         ttk.Button(head_btns, text="Delete", style="Red.TButton",
                    command=lambda: self._delete_doctrine(doctrine.id)).pack(
                        side=tk.LEFT, padx=2)
+
+        # Group-file origin line (when imported or merged from a group file).
+        src_line = doctrine_source.format_group_source(doctrine.group_source)
+        if src_line:
+            tk.Label(parent, text=src_line, font=("Consolas", 8),
+                     fg=FG_DIM, bg=BG_PANEL, anchor=tk.W, justify=tk.LEFT,
+                     wraplength=420).pack(anchor=tk.W, padx=12, pady=(4, 0))
 
         # Description.
         if (doctrine.description or "").strip():
@@ -13718,6 +13800,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # doctrine combos resolve it)? Asked while it still carries the name.
         shown = next((d for d in self.fittings.list_doctrines()
                       if (d.name or "") == old_name), None) is doctrine
+        old_src = doctrine.group_source
         doctrine.name = new_name
         renamed = False
         try:
@@ -13727,6 +13810,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         finally:
             if not renamed:                 # refused, or the save raised
                 doctrine.name = old_name
+                doctrine.group_source = old_src
         if not renamed:
             return
         self._motd_follow_doctrine_rename(old_name, new_name, shown)
@@ -13774,7 +13858,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         new_desc = self._prompt_text_block(
             "Edit Description", "Description for this doctrine:",
             doctrine.description or "")
-        if new_desc is None:
+        if new_desc is None or new_desc == (doctrine.description or ""):
             return
         doctrine.description = new_desc
         self.fittings.update_doctrine(doctrine)
@@ -19134,7 +19218,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         new_notes = self._prompt_text_block(
             "Edit Notes", "Notes for this fit:", fit.notes or "")
-        if new_notes is None:
+        if new_notes is None or new_notes == (fit.notes or ""):
             return
         fit.notes = new_notes
         self.fittings.update_fit(fit)
