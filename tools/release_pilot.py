@@ -104,6 +104,7 @@ PILOT_FILES: tuple[str, ...] = (
     "preview_tile.py",
     "rate_limiter.py",
     "ship_classes.py",
+    "staging_lists.py",
     "zkill_monitor.py",
     # Static data & assets
     "stargate_jumps.json",
