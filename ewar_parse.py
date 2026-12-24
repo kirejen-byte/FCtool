@@ -260,12 +260,14 @@ _SHIP_SINGLE_BRACKET_PILOT_RE = re.compile(
 )
 
 
-def parse_peer_fields(raw: str) -> tuple[str, str, str]:
+def parse_peer_fields(raw: str, *, allow_single_bracket: bool = False) -> tuple[str, str, str]:
     """Extract ``(name, corp, ship)`` from EVE combat/EWAR peer strings.
 
-    Handles ``Name[CORP](Ship)``, ``Ship [CORP] [ALLY] [Pilot]``,
-    ``Ship [Pilot Name]`` (no corp), and bare names. Strips a trailing `` -``.
-    Never raises.
+    Handles ``Name[CORP](Ship)``, ``Ship [CORP] [ALLY] [Pilot]``, and bare
+    names. The single-bracket ``Ship [Pilot Name]`` rule is gated behind
+    ``allow_single_bracket=True`` (used only by outgoing EWAR lines) so
+    damage/miss strings like ``Some Pilot[CORP]`` are never misparsed as pilot
+    ``"CORP"``. Strips a trailing `` -``. Never raises.
     """
     text = str(raw or "").strip() if isinstance(raw, str) else ""
     if text.endswith(" -"):
@@ -278,9 +280,10 @@ def parse_peer_fields(raw: str) -> tuple[str, str, str]:
     m = _SHIP_BRACKET_PILOT_RE.match(text)
     if m:
         return (m.group("name").strip(), m.group("corp").strip(), m.group("ship").strip())
-    m = _SHIP_SINGLE_BRACKET_PILOT_RE.match(text)
-    if m:
-        return (m.group("name").strip(), "", m.group("ship").strip())
+    if allow_single_bracket:
+        m = _SHIP_SINGLE_BRACKET_PILOT_RE.match(text)
+        if m:
+            return (m.group("name").strip(), "", m.group("ship").strip())
     return (text, "", "")
 
 
@@ -301,7 +304,7 @@ def parse_ewar_outgoing_line(line: str) -> EwarOutgoingHit | None:
 
     m = _OUT_TACKLE_RE.search(plain)
     if m:
-        name, _corp, ship = parse_peer_fields(m.group("target"))
+        name, _corp, ship = parse_peer_fields(m.group("target"), allow_single_bracket=True)
         return EwarOutgoingHit(m.group("kind").lower(), name, ship, "", 0)
 
     if "You're jammed by" not in plain:

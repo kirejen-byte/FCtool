@@ -2316,7 +2316,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                    command=self._on_manual_unlink).pack(side=tk.LEFT, padx=(0, 10))
         self._btn_cyno = ttk.Button(r2, text="Cyno up", style="Dark.TButton",
                                     command=self._on_cyno_toggle)
-        self._btn_cyno.pack(side=tk.LEFT, padx=(0, 10))
+        self._btn_cyno.pack(side=tk.LEFT, padx=(0, 6))
+        self._lbl_cyno_hint = tk.Label(r2, text="", font=("Consolas", 8),
+                                       fg=FG_ORANGE, bg=BG_PANEL)
+        self._lbl_cyno_hint.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(r2, text="Inspect Outbound Data...", style="Dark.TButton",
                    command=self._open_inspector).pack(side=tk.RIGHT)
 
@@ -4070,7 +4073,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if method_name == "observe_decloak":
             col.observe_decloak(ev, "")
         elif method_name == "observe_cyno_active":
-            col.observe_cyno_active(ev, _detect_pilot_system(logs_path, pilot_name))
+            if col.observe_cyno_active(ev, _detect_pilot_system(logs_path, pilot_name)):
+                if slots is not None:
+                    self._post_ui(self._mark_cyno_up_from_gamelog, slot.key)
+                else:
+                    self._post_ui(self._mark_cyno_up_single_from_gamelog)
         else:
             getattr(col, method_name)(ev)
 
@@ -4111,12 +4118,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         cm.on_motd(lambda m, _g=gen: self._on_fleet_motd(m, gen=_g))
         self.chat_monitor = cm
         tracked_names = self._configured_pilots()
-        for nm in tracked_names:
-            threading.Thread(
-                target=self._startup_chat_backfill,
-                args=(logs_path, channel, nm, gen),
-                daemon=True, name="pilot-chat-backfill",
-            ).start()
+        threading.Thread(
+            target=self._startup_chat_backfill_all,
+            args=(logs_path, channel, tracked_names, gen),
+            daemon=True, name="pilot-chat-backfill",
+        ).start()
         chat_stop = threading.Event()
         self._chat_stop = chat_stop
         self._chat_thread = threading.Thread(
@@ -4145,12 +4151,135 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         # 2. Shared Fleet ChatMonitor (listener_filter=None for multi-pilot MOTD routing).
         self._start_chat_monitor(logs_path, channel)
 
+    @staticmethod
+    def _scan_newest_fleet_logs_for_pilots(
+        logs_path: str,
+        channel: str,
+        tracked_names: list[str],
+        *,
+        max_age_s: float = 14.0 * 86400.0,
+        max_opens: int = 400,
+    ) -> dict[str, tuple[str, str]]:
+        """Single shared ``os.scandir`` pass matching newest ``Fleet*.txt`` per pilot (Y17).
+
+        Bounds startup I/O with an idle-age cutoff and header-open cap after
+        sorting newest-first. Returns ``{pilot_name_casefold: (filepath, channel_id)}``.
+        """
+        if not logs_path or not os.path.isdir(logs_path):
+            return {}
+        wanted = {
+            str(nm or "").strip().casefold()
+            for nm in tracked_names
+            if str(nm or "").strip()
+        }
+        if not wanted:
+            return {}
+        prefix = (channel or "Fleet").strip().lower()
+        cloud_mask = int(getattr(chat_monitor, "_CLOUD_PLACEHOLDER_ATTRS", 0) or 0)
+        cutoff = (time.time() - float(max_age_s)) if max_age_s and max_age_s > 0 else 0.0
+        candidates: list[tuple[tuple, float, str]] = []
+        try:
+            with os.scandir(logs_path) as it:
+                for entry in it:
+                    nm_low = entry.name.lower()
+                    if prefix and not nm_low.startswith(prefix):
+                        continue
+                    if not nm_low.endswith(".txt"):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if cloud_mask and (getattr(st, "st_file_attributes", 0) & cloud_mask):
+                        continue
+                    if cutoff and st.st_mtime < cutoff:
+                        continue
+                    full = entry.path
+                    m = chat_monitor._match_session_stamp(entry.name)
+                    if m:
+                        try:
+                            sort_key: tuple = (1, chat_monitor._stamp_datetime(m), full)
+                        except ValueError:
+                            sort_key = (0, st.st_mtime, full)
+                    else:
+                        sort_key = (0, st.st_mtime, full)
+                    candidates.append((sort_key, st.st_mtime, full))
+        except OSError:
+            return {}
+
+        if not candidates:
+            return {}
+        candidates.sort(key=lambda item: item[0], reverse=True)
+
+        found: dict[str, tuple[str, str]] = {}
+        remaining = set(wanted)
+        opens = 0
+        open_cap = max(0, int(max_opens))
+        for _sort_key, _mtime, full in candidates:
+            if not remaining or opens >= open_cap:
+                break
+            opens += 1
+            meta = chat_monitor._header_meta(full)
+            if meta is None:
+                continue
+            found_listener, found_ch, found_cid = meta
+            if not found_listener:
+                continue
+            if found_ch and found_ch.strip().lower() != "fleet":
+                continue
+            cid = str(found_cid or "").strip()
+            if not cid.lower().startswith("fleet_"):
+                continue
+            ln_cf = found_listener.strip().casefold()
+            if ln_cf in remaining:
+                found[ln_cf] = (full, cid)
+                remaining.discard(ln_cf)
+        return found
+
+    def _startup_chat_backfill_all(
+        self,
+        logs_path: str,
+        channel: str,
+        tracked_names: list[str],
+        gen: int | None = None,
+    ) -> None:
+        if not getattr(self, "_running", True) or (
+            gen is not None and gen != getattr(self, "_monitor_gen", gen)
+        ):
+            return
+        matched = self._scan_newest_fleet_logs_for_pilots(logs_path, channel, tracked_names)
+        for nm in tracked_names:
+            if not getattr(self, "_running", True) or (
+                gen is not None and gen != getattr(self, "_monitor_gen", gen)
+            ):
+                return
+            key = str(nm or "").strip().casefold()
+            hit = matched.get(key)
+            fp, ch_id = hit if hit is not None else (None, None)
+            self._startup_chat_backfill(
+                logs_path,
+                channel,
+                nm,
+                gen,
+                prefetched_fp=fp,
+                prefetched_ch_id=ch_id,
+                use_prefetched=True,
+                prefetched_peer_map=matched,
+            )
+
     def _startup_chat_backfill(
         self,
         logs_path: str,
         channel: str,
         tracked: str | None,
         gen: int | None = None,
+        *,
+        prefetched_fp: str | None = None,
+        prefetched_ch_id: str | None = None,
+        use_prefetched: bool = False,
+        prefetched_peer_map: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         def _stale() -> bool:
             return (
@@ -4163,15 +4292,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         slots = getattr(self, "_pilot_slots", None)
         slot = slots.get(str(tracked or "").strip().casefold()) if (slots and tracked) else None
         fp_is_old = False
+        fp: str | None = None
         try:
-            fp = chat_monitor.find_current_session_file(
-                logs_path,
-                channel,
-                tracked,
-                exact_channel="Fleet",
-                channel_id_prefix="fleet_",
-                require_listener=bool(tracked),
-            )
+            if use_prefetched:
+                fp = prefetched_fp
+            else:
+                fp = chat_monitor.find_current_session_file(
+                    logs_path,
+                    channel,
+                    tracked,
+                    exact_channel="Fleet",
+                    channel_id_prefix="fleet_",
+                    require_listener=bool(tracked),
+                )
             if _stale():
                 return
             if fp:
@@ -4185,10 +4318,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         slot.fleet_seen_mono = time.monotonic()
                 else:
                     self._linked_fleet_file = fp
-                fp_ch_id = _read_fleet_channel_id_header(fp)
+                fp_ch_id = (
+                    str(prefetched_ch_id or "").strip()
+                    if use_prefetched and prefetched_ch_id
+                    else _read_fleet_channel_id_header(fp)
+                )
                 motd = chat_monitor.read_latest_motd(fp)
                 if motd is None and fp_ch_id.lower().startswith("fleet_"):
-                    peer_motd = _find_peer_fleet_motd(logs_path, fp_ch_id, exclude_file=fp)
+                    peer_motd = None
+                    if prefetched_peer_map:
+                        want_cf = fp_ch_id.casefold()
+                        for _pk, (p_fp, p_cid) in prefetched_peer_map.items():
+                            if p_fp == fp or p_cid.casefold() != want_cf:
+                                continue
+                            peer_motd = chat_monitor.read_latest_motd(p_fp)
+                            if peer_motd is not None:
+                                break
+                    if peer_motd is None:
+                        peer_motd = _find_peer_fleet_motd(logs_path, fp_ch_id, exclude_file=fp)
                     if peer_motd is not None:
                         motd = _retag_motd_for_listener(peer_motd, tracked or "", fp_ch_id)
                 if _stale():
@@ -4222,19 +4369,30 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         should_backfill_links = False
                 elif active_ln and tracked_cf and tracked_cf != active_ln:
                     should_backfill_links = False
-            elif tracked_cf and slot is not None and not fp_is_old:
+            elif fp and slot is not None and slot.current_fleet_channel_id and tracked_cf and not fp_is_old:
                 self._active_chat_listener = tracked_cf
-                if slot.current_fleet_channel_id:
-                    self._active_chat_channel_id = slot.current_fleet_channel_id
-                    self._active_chat_from_backfill = True
+                self._active_chat_channel_id = slot.current_fleet_channel_id
+                self._active_chat_from_backfill = True
             if should_backfill_links:
-                chat_monitor.backfill_current_session(
-                    logs_path, channel, tracked,
-                    lambda msg: None if _stale() else self._charge_tracker.record(msg.sender, msg.message),
-                    exact_channel="Fleet",
-                    channel_id_prefix="fleet_",
-                    require_listener=bool(tracked),
-                )
+                if use_prefetched:
+                    if fp:
+                        try:
+                            session_msgs = chat_monitor.read_full_session(fp)
+                        except OSError:
+                            log.warning("[pilot] links backfill skipped unreadable log %s", fp, exc_info=True)
+                            return
+                        for msg in session_msgs:
+                            if _stale():
+                                return
+                            self._charge_tracker.record(msg.sender, msg.message)
+                else:
+                    chat_monitor.backfill_current_session(
+                        logs_path, channel, tracked,
+                        lambda msg: None if _stale() else self._charge_tracker.record(msg.sender, msg.message),
+                        exact_channel="Fleet",
+                        channel_id_prefix="fleet_",
+                        require_listener=bool(tracked),
+                    )
                 if _stale():
                     return
                 self._post_ui(self._refresh_links_ui)
@@ -4481,9 +4639,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     str(getattr(motd, "text", "") or ""),
                     prefix=slot.motd_linker.prefix,
                 )
-                slot.motd_state = "has_code" if extracted else "no_code"
+                if extracted:
+                    slot.motd_state = "has_code"
+                elif not from_old_log:
+                    slot.motd_state = "no_code"
                 if not extracted:
-                    changed_any = True
+                    changed_any = not from_old_log
                     snap_fn = getattr(slot.beacon, "status_snapshot", None)
                     if callable(snap_fn) and str(snap_fn().get("state") or "") == "invalid_code":
                         clear_fn = getattr(slot.beacon, "clear_invalid_code", None)
@@ -4675,6 +4836,33 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         except Exception:
             pass
 
+    def _show_cyno_hint(self, text: str) -> None:
+        lbl = getattr(self, "_lbl_cyno_hint", None)
+        root = getattr(self, "root", None)
+        old_aid = getattr(self, "_cyno_hint_after", None)
+        if old_aid is not None and root is not None:
+            try:
+                root.after_cancel(old_aid)
+            except Exception:
+                pass
+            self._cyno_hint_after = None
+        if lbl is not None:
+            try:
+                lbl.configure(text=str(text or ""), fg=FG_ORANGE)
+            except Exception:
+                pass
+        if text and root is not None and callable(getattr(root, "after", None)):
+            try:
+                self._cyno_hint_after = root.after(5000, lambda: self._show_cyno_hint(""))
+            except Exception:
+                self._cyno_hint_after = None
+
+    def _mark_cyno_up_from_gamelog(self, pilot_key: str) -> None:
+        self._set_cyno_state_for_pilot(pilot_key, True, emit_event=False)
+
+    def _mark_cyno_up_single_from_gamelog(self) -> None:
+        self._set_cyno_state(True, emit_event=False)
+
     def _on_cyno_toggle(self) -> None:
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None and len(slots) > 1:
@@ -4690,6 +4878,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     if slot.key in cyno_map or st.get("in_fleet") is not False:
                         candidates.append(slot)
             if not candidates:
+                self._show_cyno_hint("Link to a fleet room first to report a cyno.")
                 return
             if len(candidates) == 1:
                 only = candidates[0]
@@ -4759,6 +4948,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 cyno_map.pop(pilot_key, None)
                 self._cyno_is_up = bool(cyno_map)
                 self._refresh_cyno_button_label()
+                self._show_cyno_hint("Link to a fleet room first to report a cyno.")
                 return
             logs_path = str(self.config.get("eve_logs_path", "") or "")
             pilot_name = slot.name
@@ -4821,6 +5011,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         btn.configure(text="Cyno up")
                     except Exception:
                         pass
+                self._show_cyno_hint("Link to a fleet room first to report a cyno.")
                 return
             logs_path = str(self.config.get("eve_logs_path", "") or "")
             pilot_name = str(self.config.get("tracked_character", "") or "").strip()
@@ -5042,29 +5233,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             toasts = []
             self._active_fc_msg_toasts = toasts
         target_key = rect if rect is not None else fallback_xy
-        same_target_count = sum(
-            1 for t in toasts if getattr(t, "_fc_target_key", None) == target_key
-        )
-        show_rect = rect
-        show_fallback = fallback_xy
-        if same_target_count > 0:
-            y_offset = same_target_count * (toast_h + 6)
-            if rect is not None:
-                base_xy = client_toast.place_over(rect, client_toast.DEFAULT_W, toast_h)
-                if base_xy is not None:
-                    sx = base_xy[0]
-                    sy = min(max(rect[1], base_xy[1] + y_offset), max(rect[1], rect[3] - toast_h))
-                    show_rect = (sx, sy, sx + client_toast.DEFAULT_W, sy + toast_h)
-                    show_fallback = (sx, sy)
-            elif fallback_xy is not None:
-                sh = 1080
-                try:
-                    sh = int(root.winfo_screenheight())
-                except Exception:
-                    pass
-                sx = fallback_xy[0]
-                sy = min(fallback_xy[1] + y_offset, max(0, sh - toast_h))
-                show_fallback = (sx, sy)
+        active_same = [
+            t for t in toasts if getattr(t, "_fc_target_key", None) == target_key
+        ]
 
         toast_ref: list[Any] = []
 
@@ -5086,7 +5257,59 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 hint="click to dismiss",
                 on_dismiss=_on_dismiss,
             )
+            try:
+                sz = getattr(toast, "size", None)
+                actual_w = int(sz[0]) if sz and len(sz) >= 2 and int(sz[0]) > 0 else client_toast.DEFAULT_W
+                actual_h = int(sz[1]) if sz and len(sz) >= 2 and int(sz[1]) > 0 else toast_h
+            except (TypeError, ValueError, IndexError):
+                actual_w = client_toast.DEFAULT_W
+                actual_h = toast_h
+
+            occupied = sorted(
+                (
+                    int(getattr(t, "_fc_y_offset", 0)),
+                    int(getattr(t, "_fc_y_offset", 0)) + int(getattr(t, "_fc_h", actual_h)) + 6,
+                )
+                for t in active_same
+            )
+            y_offset = 0
+            need_end = y_offset + actual_h + 6
+            for occ_start, occ_end in occupied:
+                if need_end <= occ_start:
+                    break
+                if y_offset < occ_end:
+                    y_offset = occ_end
+                    need_end = y_offset + actual_h + 6
+
+            used_slots = {int(getattr(t, "_fc_slot_idx", 0)) for t in active_same}
+            slot_idx = 0
+            while slot_idx in used_slots:
+                slot_idx += 1
+
+            show_rect = rect
+            show_fallback = fallback_xy
+            if y_offset > 0:
+                if rect is not None:
+                    base_xy = client_toast.place_over(rect, actual_w, actual_h)
+                    if base_xy is not None:
+                        sx = base_xy[0]
+                        sy = min(max(rect[1], base_xy[1] + y_offset), max(rect[1], rect[3] - actual_h))
+                        show_rect = (sx, sy, sx + actual_w, sy + actual_h)
+                        show_fallback = (sx, sy)
+                elif fallback_xy is not None:
+                    sh = 1080
+                    try:
+                        sh = int(root.winfo_screenheight())
+                    except Exception:
+                        pass
+                    sx = fallback_xy[0]
+                    sy = min(fallback_xy[1] + y_offset, max(0, sh - actual_h))
+                    show_fallback = (sx, sy)
+
             toast._fc_target_key = target_key
+            toast._fc_slot_idx = slot_idx
+            toast._fc_y_offset = y_offset
+            toast._fc_h = actual_h
             toast_ref.append(toast)
             toasts.append(toast)
             toast.show(show_rect, fallback_xy=show_fallback)
