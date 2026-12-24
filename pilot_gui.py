@@ -8,8 +8,9 @@ Preserves:
 - Optional Navigation/Map tab (default OFF; strictly lazy-loaded so pygame is
   never imported when OFF)
 - Optional EVE login in the top bar (multi-character, 5 minimal read-only
-  scopes: location, ship type, online, implants, assets; zero ESI needed for
-  previews, telemetry, or local OCR scout captures)
+  scopes: location, ship type, online, implants, assets for local alerts only;
+  the Hub only ever receives a separate online-status-only proof of identity;
+  zero ESI needed for previews, telemetry, or local OCR scout captures)
 - Always-visible Characters tab ("Save my implants" + "Watch my ozone & fuel"
   with staging system override and per-character scope status)
 - Pilot Fleet Command Line (xup, range, help, fcmap, intel — excludes FC-only
@@ -300,7 +301,20 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
     import esi_auth
 
     class _PilotEveIdentityAuth(esi_auth.ESIAuth):
-        """PKCE EVE SSO login with the 5 minimal read-only pilot scopes."""
+        """PKCE EVE SSO login with the 5 minimal read-only pilot scopes.
+
+        The login can read location, ship, online status, active implants, and
+        assets for local alerts only. The full token stays inside FCToolPilot;
+        the Hub never receives assets, implants, or location access — only a
+        separate downscoped ``esi-location.read_online.v1`` proof of identity.
+        """
+
+        def __init__(self, *args, **kwargs):
+            self._hub_access_token: str | None = None
+            self._hub_expires_at: datetime | None = None
+            self._hub_refresh_failed_at: float | None = None
+            self._hub_refresh_backoff: float = 0.0
+            super().__init__(*args, **kwargs)
 
         @property
         def is_authenticated(self) -> bool:
@@ -320,11 +334,148 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
                 self._access_token = None
                 self._refresh_token = None
                 self._expires_at = None
+                self._hub_access_token = None
+                self._hub_expires_at = None
+                self._hub_refresh_failed_at = None
+                self._hub_refresh_backoff = 0.0
                 self._character_id = None
                 self._character_name = None
                 self._code_verifier = None
                 if hasattr(self, "_clear_refresh_backoff"):
                     self._clear_refresh_backoff()
+
+        def _in_hub_refresh_backoff(self) -> bool:
+            failed_at = getattr(self, "_hub_refresh_failed_at", None)
+            if failed_at is None:
+                return False
+            delay = getattr(self, "_hub_refresh_backoff", 0.0) or 0.0
+            return time.monotonic() - failed_at < delay
+
+        def _note_hub_refresh_failure(self) -> None:
+            prev = getattr(self, "_hub_refresh_backoff", 0.0) or 0.0
+            delay = (
+                self._REFRESH_BACKOFF_FIRST
+                if prev <= 0
+                else min(prev * 2, self._REFRESH_BACKOFF_MAX)
+            )
+            self._hub_refresh_backoff = delay
+            self._hub_refresh_failed_at = time.monotonic()
+
+        def _clear_hub_refresh_backoff(self) -> None:
+            self._hub_refresh_failed_at = None
+            self._hub_refresh_backoff = 0.0
+
+        def get_hub_identity_jwt(self) -> str:
+            """Return a cached downscoped Hub JWT (``esi-location.read_online.v1`` only).
+
+            Requests a separate access token from EVE SSO with
+            ``scope=esi-location.read_online.v1`` without ever overwriting the
+            full 5-scope ``_access_token`` / ``_expires_at``. Persists any
+            rotated ``refresh_token``. Degrades cleanly to ``""`` on failure,
+            backoff, or if the returned JWT contains any extra scope or cannot
+            be decoded. Must NOT be called on the Tk main thread.
+            """
+            margin = timedelta(seconds=5)
+            now = datetime.now(timezone.utc)
+            hub_tok = getattr(self, "_hub_access_token", None)
+            hub_exp = getattr(self, "_hub_expires_at", None)
+            if hub_tok and hub_exp and now + margin < hub_exp:
+                return (
+                    hub_tok
+                    if pilot_char_checks.is_allowed_hub_identity_jwt(hub_tok)
+                    else ""
+                )
+
+            with self._refresh_lock:
+                now = datetime.now(timezone.utc)
+                hub_tok = getattr(self, "_hub_access_token", None)
+                hub_exp = getattr(self, "_hub_expires_at", None)
+                if hub_tok and hub_exp and now + margin < hub_exp:
+                    return (
+                        hub_tok
+                        if pilot_char_checks.is_allowed_hub_identity_jwt(hub_tok)
+                        else ""
+                    )
+                if not self._refresh_token:
+                    return ""
+                if self._in_hub_refresh_backoff():
+                    return ""
+
+                headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                data = {
+                    "grant_type": "refresh_token",
+                    "refresh_token": self._refresh_token,
+                    "client_id": self.client_id,
+                    "scope": pilot_char_checks.HUB_IDENTITY_SCOPE,
+                }
+                try:
+                    resp = self._session.post(
+                        esi_auth.SSO_TOKEN_URL,
+                        headers=headers,
+                        data=data,
+                        timeout=15,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "[pilot] downscoped Hub JWT refresh failed: %s",
+                        type(exc).__name__,
+                    )
+                    self._hub_access_token = None
+                    self._hub_expires_at = None
+                    self._note_hub_refresh_failure()
+                    return ""
+
+                if not resp.ok:
+                    log.warning(
+                        "[pilot] downscoped Hub JWT refresh returned HTTP %d",
+                        resp.status_code,
+                    )
+                    self._hub_access_token = None
+                    self._hub_expires_at = None
+                    self._note_hub_refresh_failure()
+                    return ""
+
+                try:
+                    body = resp.json()
+                except Exception as exc:
+                    log.warning(
+                        "[pilot] downscoped Hub JWT response parse error: %s",
+                        type(exc).__name__,
+                    )
+                    self._hub_access_token = None
+                    self._hub_expires_at = None
+                    self._note_hub_refresh_failure()
+                    return ""
+
+                # Persist rotated refresh_token immediately so the full login
+                # remains valid even if the access token fails the scope guard.
+                new_rt = body.get("refresh_token") if isinstance(body, dict) else None
+                if isinstance(new_rt, str) and new_rt and new_rt != self._refresh_token:
+                    self._refresh_token = new_rt
+                    try:
+                        self._save_tokens()
+                    except Exception:
+                        log.warning(
+                            "[pilot] failed to persist rotated refresh token",
+                            exc_info=True,
+                        )
+
+                candidate = body.get("access_token") if isinstance(body, dict) else None
+                if not isinstance(candidate, str) or not pilot_char_checks.is_allowed_hub_identity_jwt(candidate):
+                    log.warning(
+                        "[pilot] rejecting Hub identity JWT (extra or undecodable scopes)"
+                    )
+                    self._hub_access_token = None
+                    self._hub_expires_at = None
+                    self._note_hub_refresh_failure()
+                    return ""
+
+                clean = candidate.strip()
+                expires_in = int((body.get("expires_in", 1199) if isinstance(body, dict) else 1199) or 1199)
+                self._hub_access_token = clean
+                self._hub_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+                self._clear_hub_refresh_backoff()
+                return clean
 
         def _exchange_code(self, code: str) -> bool:
             """Exchange PKCE auth code; accept missing refresh_token for empty scope (S18)."""
@@ -1732,8 +1883,43 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             command=self._on_eve_login_clicked,
         ).pack(side=tk.RIGHT)
 
-        self._chars_rows_frame = tk.Frame(chars_box, bg=BG_PANEL)
-        self._chars_rows_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        privacy_lbl = tk.Label(
+            chars_box,
+            text=pilot_char_checks.PILOT_PRIVACY_NOTE,
+            font=("Consolas", 8),
+            fg=FG_DIM,
+            bg=BG_PANEL,
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=700,
+        )
+        privacy_lbl.pack(fill=tk.X, padx=8, pady=(0, 4))
+        privacy_lbl.bind(
+            "<Configure>",
+            lambda e, _lbl=privacy_lbl: _lbl.configure(wraplength=max(200, e.width - 8)),
+        )
+
+        # Scrollable character list so controls stay visible and all rows stay
+        # accessible at 780x560 and elevated tk scaling (e.g. 1.51) (Y15).
+        list_wrap = tk.Frame(chars_box, bg=BG_PANEL)
+        list_wrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        chars_canvas = tk.Canvas(list_wrap, bg=BG_PANEL, highlightthickness=0, bd=0)
+        chars_vbar = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL, command=chars_canvas.yview)
+        chars_canvas.configure(yscrollcommand=chars_vbar.set)
+        chars_vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        chars_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self._chars_rows_frame = tk.Frame(chars_canvas, bg=BG_PANEL)
+        chars_win_id = chars_canvas.create_window((0, 0), window=self._chars_rows_frame, anchor="nw")
+        self._chars_rows_frame.bind(
+            "<Configure>",
+            lambda _e, _c=chars_canvas: _c.configure(scrollregion=_c.bbox("all")),
+        )
+        chars_canvas.bind(
+            "<Configure>",
+            lambda e, _c=chars_canvas, _wid=chars_win_id: _c.itemconfigure(_wid, width=e.width),
+        )
+        self._chars_canvas = chars_canvas
         self._char_row_cache = {}
         self._char_row_order = []
         self._refresh_chars_tab_rows()
@@ -2556,8 +2742,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         char_name = str(getattr(auth, "character_name", "") or "").strip()
         if not char_name or char_name.casefold() != target_cf:
             return ""
-        tok = getattr(auth, "access_token", None)
-        return tok if isinstance(tok, str) else ""
+        hub_jwt_fn = getattr(auth, "get_hub_identity_jwt", None)
+        if callable(hub_jwt_fn):
+            tok = hub_jwt_fn()
+        else:
+            # Non-ESIAuth test doubles lacking get_hub_identity_jwt still go
+            # through the hard pre-send scope guard below.
+            tok = getattr(auth, "access_token", None)
+        if not isinstance(tok, str):
+            return ""
+        clean = tok.strip()
+        if not pilot_char_checks.is_allowed_hub_identity_jwt(clean):
+            return ""
+        return clean
 
     def _set_eve_login_status(self, text: str, color: str = FG_DIM) -> None:
         self._eve_login_status_text = text

@@ -6,6 +6,8 @@ EVE-authenticated pilot accounts using the 5 minimal read-only ESI scopes.
 """
 from __future__ import annotations
 
+import base64
+import json
 import threading
 import time
 from typing import Any
@@ -32,6 +34,73 @@ PILOT_EVE_SCOPES: tuple[str, ...] = (
     SCOPE_IMPLANTS,
     SCOPE_ASSETS,
 )
+
+# Downscoped identity-only scope sent to the Hub (Y7).
+HUB_IDENTITY_SCOPE = SCOPE_ONLINE
+HUB_ALLOWED_SCOPES: frozenset[str] = frozenset({HUB_IDENTITY_SCOPE})
+
+# Offline characters with no open EVE client window are probed for /online/
+# at most once per minute (Y30).
+_OFFLINE_ONLINE_POLL_S = 60.0
+
+PILOT_PRIVACY_NOTE = (
+    "EVE login can read: location, ship, online status, active implants, and "
+    "assets (for local alerts). The Hub never receives your assets, implants, "
+    "or location token — only a separate online-status-only proof of identity."
+)
+
+
+def is_allowed_hub_identity_jwt(token: Any) -> bool:
+    """Hard pre-send guard for any EVE JWT leaving FCToolPilot to a Hub.
+
+    Decodes the JWT payload locally and allows ONLY ``scp`` claims whose
+    scopes are a subset of ``HUB_ALLOWED_SCOPES`` (empty or solely
+    ``esi-location.read_online.v1``). Returns False if any extra scope is
+    present or if the JWT cannot be decoded to confirm its scopes.
+    """
+    if not isinstance(token, str):
+        return False
+    parts = token.strip().split(".")
+    if len(parts) != 3 or not all(parts):
+        return False
+    try:
+        payload_b64 = parts[1]
+        padding = (-len(payload_b64)) % 4
+        if padding:
+            payload_b64 += "=" * padding
+        raw = base64.urlsafe_b64decode(payload_b64.encode("ascii"))
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    scp = payload.get("scp")
+    if scp is None:
+        scopes: set[str] = set()
+    elif isinstance(scp, str):
+        scopes = {s for s in scp.split() if s}
+    elif isinstance(scp, (list, tuple)):
+        if not all(isinstance(s, str) for s in scp):
+            return False
+        scopes = {s for s in scp if s}
+    else:
+        return False
+    return scopes <= HUB_ALLOWED_SCOPES
+
+
+def _default_open_char_keys() -> set[str]:
+    """Return casefolded names of characters with an open EVE client window."""
+    try:
+        import eve_client_tracker
+
+        return {
+            c.key.casefold()
+            for c in eve_client_tracker.find_clients()
+            if not c.is_login and c.key
+        }
+    except Exception:
+        log.debug("[pilot-checks] open EVE client lookup failed", exc_info=True)
+        return set()
 
 IMPLANT_TOOLTIP_BASE = (
     "Pops up a brief message over the EVE client reminding you to "
@@ -142,6 +211,7 @@ class PilotCharChecks:
         *,
         poll_interval_s: float = 10.0,
         clock=time.monotonic,
+        get_open_char_keys=None,
     ) -> None:
         self._config_provider = config_provider
         self._get_accounts = get_accounts
@@ -151,6 +221,7 @@ class PilotCharChecks:
         self._on_status_change = on_status_change
         self._poll_interval_s = max(0.5, float(poll_interval_s))
         self._clock = clock
+        self._get_open_char_keys = get_open_char_keys
 
         self._stop_ev: threading.Event | None = None
         self._thread: threading.Thread | None = None
@@ -176,6 +247,11 @@ class PilotCharChecks:
         # Per-character UI status snapshot keyed by casefold()
         self._status_lock = threading.Lock()
         self._status: dict[str, dict[str, Any]] = {}
+
+        # Per-character /online/ throttle cache for offline windows (Y30)
+        self._online_cache_lock = threading.Lock()
+        self._last_online_check: dict[str, float] = {}
+        self._last_online_value: dict[str, bool | None] = {}
 
     # -- lazy helpers -------------------------------------------------------
 
@@ -524,6 +600,33 @@ class PilotCharChecks:
         except Exception:
             log.exception("[ozone] pilot watch hook failed for %s", key)
 
+    def _read_open_char_keys(self) -> set[str]:
+        fn = self._get_open_char_keys
+        if fn is None:
+            return _default_open_char_keys()
+        try:
+            raw = fn()
+            return {str(k).strip().casefold() for k in (raw or ()) if str(k).strip()}
+        except Exception:
+            log.debug("[pilot-checks] get_open_char_keys failed", exc_info=True)
+            return set()
+
+    def _get_online_cache(self, key: str) -> tuple[float | None, bool | None]:
+        with self._online_cache_lock:
+            return self._last_online_check.get(key), self._last_online_value.get(key)
+
+    def _set_online_cache(self, key: str, ts: float, online: bool | None) -> None:
+        with self._online_cache_lock:
+            self._last_online_check[key] = ts
+            self._last_online_value[key] = online
+
+    def _prune_online_cache(self, live_keys: set[str]) -> None:
+        with self._online_cache_lock:
+            for k in [k for k in self._last_online_check if k not in live_keys]:
+                self._last_online_check.pop(k, None)
+            for k in [k for k in self._last_online_value if k not in live_keys]:
+                self._last_online_value.pop(k, None)
+
     def poll_once(self, now: float | None = None) -> None:
         ts = self._clock() if now is None else float(now)
         cfg = self._safe_config()
@@ -540,6 +643,13 @@ class PilotCharChecks:
         if rem is not None:
             rem.prune(live_keys)
         self._ozone_prune(live_keys)
+        self._prune_online_cache(live_keys)
+
+        open_keys = (
+            self._read_open_char_keys()
+            if (accounts and (implant_on or ozone_on))
+            else set()
+        )
 
         new_status: dict[str, dict[str, Any]] = {}
         for key, name, auth in accounts:
@@ -562,46 +672,73 @@ class PilotCharChecks:
             need_implant = implant_on and has_implants
             need_ozone = ozone_on and has_assets
             if need_implant or need_ozone:
-                loc = self._read_location(auth) if has_loc else None
-                online = self._read_online(auth) if has_online else None
-                ship = self._read_ship(auth) if (has_ship and need_ozone) else None
+                is_open = key in open_keys
+                last_check, cached_online = self._get_online_cache(key)
+                if is_open or cached_online is True:
+                    online = self._read_online(auth) if has_online else None
+                    self._set_online_cache(key, ts, online)
+                elif has_online and (
+                    last_check is None or (ts - last_check) >= _OFFLINE_ONLINE_POLL_S
+                ):
+                    online = self._read_online(auth)
+                    self._set_online_cache(key, ts, online)
+                else:
+                    online = cached_online
 
-                if loc:
-                    docked = bool(loc.get("station_id") or loc.get("structure_id"))
-                    sid = loc.get("solar_system_id")
-                    if sid:
-                        try:
-                            system_name = system_coords.get_name(int(sid)) or ""
-                        except (TypeError, ValueError):
-                            system_name = ""
+                if not is_open and online is not True:
+                    # Offline character with no open EVE window: skip /location/,
+                    # /ship/, /implants/, and /assets/ completely. Update edge
+                    # detectors on the initial offline probe or logout transition
+                    # without issuing any additional ESI requests.
+                    if online is False and (cached_online is True or last_check is None):
+                        if need_implant:
+                            self._ensure_implant_reminder().observe(
+                                key, name, None, auth, online=False, now=ts
+                            )
+                        if need_ozone:
+                            self._ozone_observe(
+                                key, name, None, False, None, auth, ts, raw_ozone
+                            )
+                else:
+                    loc = self._read_location(auth) if has_loc else None
+                    ship = self._read_ship(auth) if (has_ship and need_ozone) else None
 
-                if ship and ship.get("ship_type_id"):
-                    catalog = self._ensure_catalog()
-                    if catalog is not None:
-                        try:
-                            ship_name = catalog.resolve_name(int(ship["ship_type_id"])) or ""
-                        except (TypeError, ValueError):
-                            ship_name = ""
+                    if loc:
+                        docked = bool(loc.get("station_id") or loc.get("structure_id"))
+                        sid = loc.get("solar_system_id")
+                        if sid:
+                            try:
+                                system_name = system_coords.get_name(int(sid)) or ""
+                            except (TypeError, ValueError):
+                                system_name = ""
 
-                if need_implant:
-                    self._ensure_implant_reminder().observe(
-                        key, name, loc, auth, online=online, now=ts
-                    )
+                    if ship and ship.get("ship_type_id"):
+                        catalog = self._ensure_catalog()
+                        if catalog is not None:
+                            try:
+                                ship_name = catalog.resolve_name(int(ship["ship_type_id"])) or ""
+                            except (TypeError, ValueError):
+                                ship_name = ""
 
-                if need_ozone:
-                    self._ozone_observe(
-                        key, name, loc, online, ship, auth, ts, raw_ozone
-                    )
-                    if not ship_name:
-                        with self._ozone_lock:
-                            tid, _iid = self._ozone_ship.get(key, (None, 0))
-                        if tid:
-                            catalog = self._ensure_catalog()
-                            if catalog is not None:
-                                try:
-                                    ship_name = catalog.resolve_name(int(tid)) or ""
-                                except (TypeError, ValueError):
-                                    ship_name = ""
+                    if need_implant:
+                        self._ensure_implant_reminder().observe(
+                            key, name, loc, auth, online=online, now=ts
+                        )
+
+                    if need_ozone:
+                        self._ozone_observe(
+                            key, name, loc, online, ship, auth, ts, raw_ozone
+                        )
+                        if not ship_name:
+                            with self._ozone_lock:
+                                tid, _iid = self._ozone_ship.get(key, (None, 0))
+                            if tid:
+                                catalog = self._ensure_catalog()
+                                if catalog is not None:
+                                    try:
+                                        ship_name = catalog.resolve_name(int(tid)) or ""
+                                    except (TypeError, ValueError):
+                                        ship_name = ""
 
             new_status[key] = {
                 "name": name,
