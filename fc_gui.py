@@ -3042,8 +3042,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # The app's catalog, so the fleet tile's hull names cost no
                 # second parse of the bundled table.
                 type_catalog=self.type_catalog,
-                # Optional FCToolHub telemetry snapshot for live combat/EWAR tiles.
-                hub_snapshot=getattr(self, "_hub_snapshot", info_tiles._none))
+                # Optional FCToolHub telemetry snapshot for live combat/EWAR/calls tiles.
+                hub_snapshot=getattr(self, "_hub_snapshot", info_tiles._none),
+                calls_callbacks=(
+                    self._hub_calls_callbacks()
+                    if hasattr(self, "_hub_calls_callbacks") else None
+                ))
             self._info_tiles = info_tiles.InfoTileController(
                 self.root, self._hud_host,
                 # A PULL, not a push: the beat reads whatever the aggregator
@@ -3062,6 +3066,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._info_tiles.set_enabled(
                 bool(block.get("enabled", master_default))
                 if isinstance(block, dict) else master_default)
+            self._info_tiles.ensure_independent_tiles()
         except Exception:
             log.exception("[hud] info tiles could not be wired")
 
@@ -3595,6 +3600,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                                     font=("Consolas", 9, "bold"), fg=FG_DIM,
                                     bg=BG_DARK, cursor="hand2")
         self._hub_status.bind("<Button-1>", lambda e: self._hub_open_panel())
+        self._hub_status.bind("<Button-3>", lambda e: self._hub_toggle_calls_tile())
 
         # The logo block: a frame so the group tag ("by <tag>", group_wiring)
         # can sit under the word. With no tag it requests exactly what the bare

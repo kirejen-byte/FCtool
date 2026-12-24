@@ -956,6 +956,7 @@ class HubTabHost:
             self._pending_snapshot_ts = 0.0
             self._pending_snapshot_dirty = False
             self._last_own_fleet = False
+            self._last_draft = {}
         if self._setup_dlg is not None and self._setup_dlg.exists():
             self._setup_dlg.update_room_meta(self._last_room_meta)
         p = self.active_panel
@@ -1010,17 +1011,68 @@ class HubTabHost:
             p.append_event_line(line)
 
     def set_message_send_result(
-        self, text: str, *, is_error: bool = False, is_rate_limit: bool = False
+        self,
+        text: str,
+        *,
+        is_error: bool = False,
+        is_rate_limit: bool = False,
+        waiting_count: int = 0,
     ) -> None:
         p = self.active_panel
         if p is not None:
             p.set_message_send_result(
-                text, is_error=is_error, is_rate_limit=is_rate_limit
+                text,
+                is_error=is_error,
+                is_rate_limit=is_rate_limit,
+                waiting_count=waiting_count,
             )
 
     def track_sent_fc_message(
-        self, msg_id: int | None, shown: int, total: int
+        self,
+        msg_id: int | None,
+        shown: int,
+        total: int,
+        desc: str = "",
+        *,
+        waiting_count: int = 0,
     ) -> None:
         p = self.active_panel
         if p is not None:
-            p.track_sent_fc_message(msg_id, shown, total)
+            p.track_sent_fc_message(
+                msg_id, shown, total, desc=desc, waiting_count=waiting_count
+            )
+
+    def set_calls_waiting(self, waiting: bool, queued: int = 0) -> None:
+        p = self.active_panel
+        if p is not None:
+            p.set_calls_waiting(waiting, queued=queued)
+
+    def begin_calls_send(self) -> None:
+        p = self.active_panel
+        if p is not None:
+            p.begin_calls_send()
+
+    def restore_failed_call(
+        self, text: str, groups: list[str], hulls: list[str]
+    ) -> bool:
+        p = self.active_panel
+        if p is not None:
+            return bool(p.restore_failed_call(text, groups, hulls))
+        return False
+
+    def set_calls_last_status(self, text: str, color: str = FG_DIM) -> None:
+        p = self.active_panel
+        if p is not None:
+            p.set_calls_last_status(text, color)
+
+    def update_calls_config(
+        self, quick_texts: list[str], saved_calls: list[dict[str, Any]]
+    ) -> None:
+        p = self.active_panel
+        if p is not None:
+            p.update_calls_config(quick_texts, saved_calls)
+
+    def clear_calls_after_send(self) -> None:
+        p = self.active_panel
+        if p is not None:
+            p.clear_calls_after_send()

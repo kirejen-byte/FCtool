@@ -407,6 +407,7 @@ DEFAULT_CONFIG = {
             # FCToolHub live telemetry tiles (default OFF, gated on open room).
             "combat": {"enabled": False},
             "ewar": {"enabled": False},
+            "calls": {"enabled": False},
         },
         # tile_key -> [x, y, w, h], written on every move/resize end. Absent
         # entries are placed on the default grid; garbage is floored at boot by

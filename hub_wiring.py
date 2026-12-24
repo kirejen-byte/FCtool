@@ -22,6 +22,8 @@ from typing import Any
 
 import app_path
 import dpapi_helper
+import fast_calls
+import hotkey_service
 import hub_client
 import hub_protocol
 import hub_toasts
@@ -205,6 +207,8 @@ DEFAULTS: dict[str, Any] = {
     "auto_embed_motd": True,
     "toasts_enabled": False,
     "quick_texts": list(DEFAULT_QUICK_TEXTS),
+    "saved_calls": [],
+    "calls_hotkey": "",
     "enabled": None,
     "popped_out": False,
     "popout_geometry": "",
@@ -560,6 +564,14 @@ class HubWiringMixin:
         self._fleet_log_watch_after_id: Any = None
         self._hub_tab_host: Any = None
         self._hub_event_buffer: deque[str] = deque(maxlen=200)
+        self._hub_call_queue = fast_calls.CallSendQueue()
+        self._hub_call_retry_after_id: Any = None
+        self._hub_calls_hotkey_svc: hotkey_service.HotkeyService | None = None
+        self._hub_calls_hotkey_poll_id: Any = None
+        self._hub_calls_hotkey_map: dict[int, dict[str, Any]] = {}
+        self._hub_calls_editor_dlg: Any = None
+        self._hub_call_popup_dlg: Any = None
+        self._hub_last_call_desc: str = ""
         if isinstance(getattr(self, "config", None), dict):
             self._hub_ensure_key_encrypted()
 
@@ -898,6 +910,10 @@ class HubWiringMixin:
         self._hub_cancel_fleet_log_watch()
         if not self._hub_is_enabled():
             return
+        try:
+            self._hub_sync_calls_hotkeys()
+        except Exception as exc:
+            log.debug("[hub] calls hotkey sync skipped: %s", exc)
         try:
             self._hub_scan_fleet_logs_async()
         except Exception as exc:
@@ -1857,6 +1873,9 @@ class HubWiringMixin:
             open_setup=(_open_setup if tab_host is not None else None),
             toggle_popout=(_toggle_popout if tab_host is not None else None),
             is_popped_out=(_is_popped_out if tab_host is not None else None),
+            on_toggle_calls=self._hub_toggle_calls_tile,
+            get_saved_calls=self._hub_get_saved_calls,
+            open_calls_editor=self._hub_open_calls_editor,
         )
 
     def _hub_hydrate_panel(self, panel) -> None:
@@ -2003,6 +2022,9 @@ class HubWiringMixin:
             log.warning("[hub] failed to save hub disabled state", exc_info=True)
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
+        self._hub_stop_calls_hotkeys()
+        self._hub_cancel_call_queue_drain()
+        self._hub_close_calls_dialogs()
         if tab_host is not None:
             tab_host.set_enabled(False)
         self._hub_restore_normal_badge()
@@ -2261,6 +2283,13 @@ class HubWiringMixin:
         self._hub_closed_notice = ""
         self._hub_closed_notice_fleet_id = None
         self._hub_room = meta
+        if rid != old_rid:
+            cq = getattr(self, "_hub_call_queue", None)
+            if cq is not None:
+                cq.drop_other_rooms(rid)
+                if not cq.has_pending():
+                    self._hub_cancel_call_queue_drain()
+                    self._hub_set_calls_waiting(False)
         self._hub_room_token_override = token if is_cofc else ""
         self._hub_auto_fleet_id = meta.get("eve_fleet_id")
         self._hub_pending_bind_fleet_id = None
@@ -2666,6 +2695,17 @@ class HubWiringMixin:
         self._hub_state = "idle"
         self._hub_last_error_msg = ""
         self._hub_last_error_color = FG_DIM
+        self._hub_last_call_desc = ""
+        self._hub_cancel_call_queue_drain()
+        cq = getattr(self, "_hub_call_queue", None)
+        if cq is not None:
+            cq.clear()
+        calls_strip = self._hub_calls_tile_strip()
+        if calls_strip is not None:
+            try:
+                calls_strip.reset_room_state()
+            except Exception:
+                pass
         self._hub_set_badge("HUB: --", FG_DIM)
         tab_host = getattr(self, "_hub_tab_host", None)
         if tab_host is not None:
@@ -2713,81 +2753,456 @@ class HubWiringMixin:
 
     def _hub_get_quick_texts(self) -> list[str]:
         cfg = self._hub_cfg(create=False, side_effects=False)
-        raw = cfg.get("quick_texts")
-        if not isinstance(raw, (list, tuple)):
-            return list(DEFAULT_QUICK_TEXTS)
-        out: list[str] = []
-        for item in raw:
-            clean = hub_protocol.sanitize_fc_message_text(item)
-            if clean:
-                out.append(clean)
-            if len(out) >= _MAX_QUICK_TEXTS:
-                break
-        return out if out else list(DEFAULT_QUICK_TEXTS)
+        return fast_calls.sanitize_quick_texts(cfg.get("quick_texts"))
 
     def _hub_save_quick_texts(self, texts: list[str]) -> list[str]:
-        out: list[str] = []
-        for item in texts or ():
-            clean = hub_protocol.sanitize_fc_message_text(item)
-            if clean:
-                out.append(clean)
-            if len(out) >= _MAX_QUICK_TEXTS:
-                break
-        if not out:
-            out = list(DEFAULT_QUICK_TEXTS)
+        out = fast_calls.sanitize_quick_texts(texts)
         cfg = self._hub_cfg(create=True)
         cfg["quick_texts"] = list(out)
         try:
             self._save_config()
         except Exception:
             log.warning("[hub] failed to save quick texts", exc_info=True)
+        self._hub_push_calls_config(out, self._hub_get_saved_calls())
         return out
 
-    def _hub_send_fc_message(
-        self, text: str, groups: list[str], hulls: list[str]
-    ) -> None:
+    def _hub_get_saved_calls(self) -> list[dict[str, Any]]:
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        return fast_calls.sanitize_saved_calls(cfg.get("saved_calls"))
+
+    def _hub_get_calls_hotkey(self) -> str:
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        return fast_calls.sanitize_calls_hotkey(cfg.get("calls_hotkey"))
+
+    def _hub_save_calls_config(
+        self,
+        quick_texts: list[str],
+        saved_calls: list[dict[str, Any]],
+        calls_hotkey: str,
+    ) -> bool | str:
+        clean_qt = fast_calls.sanitize_quick_texts(quick_texts)
+        clean_sc = fast_calls.sanitize_saved_calls(saved_calls)
+        clean_hk = fast_calls.sanitize_calls_hotkey(calls_hotkey)
+        conflict = self._hub_check_calls_hotkey_conflicts(clean_hk, clean_sc)
+        if conflict:
+            return conflict
+        raw_cfg = self.config.get(CONFIG_KEY) if isinstance(getattr(self, "config", None), dict) else None
+        raw_dict = raw_cfg if isinstance(raw_cfg, dict) else {}
+        has_qt = "quick_texts" in raw_dict
+        has_sc = "saved_calls" in raw_dict
+        has_hk = "calls_hotkey" in raw_dict
+        prev_qt = raw_dict.get("quick_texts")
+        prev_sc = raw_dict.get("saved_calls")
+        prev_hk = raw_dict.get("calls_hotkey")
+        cfg = self._hub_cfg(create=True)
+        cfg["quick_texts"] = list(clean_qt)
+        cfg["saved_calls"] = [dict(c) for c in clean_sc]
+        cfg["calls_hotkey"] = clean_hk
+        reg_err = self._hub_sync_calls_hotkeys(report_to_ui=False)
+        if reg_err:
+            # AD10: Do NOT save a conflicting hotkey; restore previous bindings cleanly.
+            if has_qt:
+                cfg["quick_texts"] = prev_qt
+            else:
+                cfg.pop("quick_texts", None)
+            if has_sc:
+                cfg["saved_calls"] = prev_sc
+            else:
+                cfg.pop("saved_calls", None)
+            if has_hk:
+                cfg["calls_hotkey"] = prev_hk
+            else:
+                cfg.pop("calls_hotkey", None)
+            self._hub_sync_calls_hotkeys(report_to_ui=False)
+            return reg_err
+        try:
+            self._save_config()
+        except Exception:
+            log.warning("[hub] failed to save fast calls config", exc_info=True)
+        self._hub_push_calls_config(clean_qt, clean_sc)
+        return True
+
+    def _hub_calls_tile_strip(self) -> Any:
+        ctrl = getattr(self, "_info_tiles", None)
+        if ctrl is None:
+            return None
+        get_r = getattr(ctrl, "get_renderer", None)
+        renderer = get_r("calls") if callable(get_r) else None
+        return getattr(renderer, "strip", None) if renderer is not None else None
+
+    def _hub_msg_targets_ui(self) -> list[Any]:
+        out: list[Any] = []
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None and tab_host.exists():
+            out.append(tab_host)
         panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists() and panel is not tab_host:
+            out.append(panel)
+        return out
+
+    def _hub_push_calls_config(
+        self, quick_texts: list[str], saved_calls: list[dict[str, Any]]
+    ) -> None:
+        for ui in self._hub_msg_targets_ui():
+            fn = getattr(ui, "update_calls_config", None)
+            if callable(fn):
+                try:
+                    fn(quick_texts, saved_calls)
+                except Exception:
+                    pass
+        strip = self._hub_calls_tile_strip()
+        if strip is not None:
+            try:
+                strip.update_config(quick_texts, saved_calls)
+            except Exception:
+                pass
+
+    def _hub_set_calls_waiting(self, waiting: bool, queued: int = 0) -> None:
+        for ui in self._hub_msg_targets_ui():
+            fn = getattr(ui, "set_calls_waiting", None)
+            if callable(fn):
+                try:
+                    fn(waiting, queued=queued)
+                except TypeError:
+                    try:
+                        fn(waiting)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        strip = self._hub_calls_tile_strip()
+        if strip is not None:
+            try:
+                strip.set_waiting(waiting, queued=queued)
+            except TypeError:
+                try:
+                    strip.set_waiting(waiting)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    def _hub_begin_calls_send(self) -> None:
+        for ui in self._hub_msg_targets_ui():
+            fn = getattr(ui, "begin_calls_send", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        strip = self._hub_calls_tile_strip()
+        if strip is not None:
+            fn = getattr(strip, "begin_send", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
+    def _hub_restore_failed_call(
+        self, text: str, groups: list[str] | tuple[str, ...], hulls: list[str] | tuple[str, ...]
+    ) -> None:
+        for ui in self._hub_msg_targets_ui():
+            fn = getattr(ui, "restore_failed_call", None)
+            if callable(fn):
+                try:
+                    fn(text, list(groups), list(hulls))
+                except Exception:
+                    pass
+        strip = self._hub_calls_tile_strip()
+        if strip is not None:
+            fn = getattr(strip, "restore_failed_call", None)
+            if callable(fn):
+                try:
+                    fn(text, list(groups), list(hulls))
+                except Exception:
+                    pass
+
+    def _hub_set_calls_error(self, text: str, *, is_rate_limit: bool = False) -> None:
+        q = getattr(self, "_hub_call_queue", None)
+        q_count = q.pending_count() if q is not None else 0
+        for ui in self._hub_msg_targets_ui():
+            try:
+                if q_count > 0:
+                    ui.set_message_send_result(
+                        text, is_error=True, is_rate_limit=is_rate_limit, waiting_count=q_count
+                    )
+                else:
+                    ui.set_message_send_result(
+                        text, is_error=True, is_rate_limit=is_rate_limit
+                    )
+            except TypeError:
+                try:
+                    ui.set_message_send_result(
+                        text, is_error=True, is_rate_limit=is_rate_limit
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        strip = self._hub_calls_tile_strip()
+        if strip is not None:
+            try:
+                if is_rate_limit or q_count > 0:
+                    strip.set_waiting(True, queued=q_count)
+                    if not is_rate_limit:
+                        strip.set_last_status(text, FG_RED)
+                else:
+                    strip.set_waiting(False)
+                    strip.set_last_status(text, FG_RED)
+            except TypeError:
+                try:
+                    if not is_rate_limit:
+                        strip.set_last_status(text, FG_RED)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    def _hub_supports_fast_calls(self) -> bool:
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if not isinstance(snap, dict):
+            return False
+        feats = snap.get("features")
+        return (
+            isinstance(feats, (list, tuple, set, frozenset))
+            and "fast_calls" in feats
+        )
+
+    def _hub_toggle_calls_tile(self) -> None:
+        if not self._hub_is_enabled():
+            return
+        ctrl = getattr(self, "_info_tiles", None)
+        if ctrl is None:
+            return
+        cur = bool(getattr(ctrl, "_tile_enabled", lambda _k: False)("calls"))
+        if not cur and not self._hub_supports_fast_calls():
+            return
+        try:
+            ctrl.set_tile_enabled("calls", not cur)
+        except Exception:
+            log.debug("[hub] toggle calls tile failed", exc_info=True)
+
+    def _hub_calls_callbacks(self) -> dict[str, Any]:
+        return {
+            "on_send": self._hub_send_fc_message,
+            "on_open_editor": self._hub_open_calls_editor,
+            "get_quick_texts": self._hub_get_quick_texts,
+            "get_saved_calls": self._hub_get_saved_calls,
+        }
+
+    def _hub_active_sender_character(self) -> str:
+        try:
+            boss_auth = self._hub_active_boss_auth()
+            name = str(getattr(boss_auth, "character_name", "") or "").strip()
+            if name:
+                return name
+        except Exception:
+            pass
+        primary = getattr(self, "esi_auth", None)
+        return str(getattr(primary, "character_name", "") or "").strip()
+
+    def _hub_get_call_queue(self) -> fast_calls.CallSendQueue:
+        q = getattr(self, "_hub_call_queue", None)
+        if q is None:
+            q = fast_calls.CallSendQueue()
+            self._hub_call_queue = q
+        return q
+
+    def _hub_cancel_call_queue_drain(self) -> None:
+        aid = getattr(self, "_hub_call_retry_after_id", None)
+        self._hub_call_retry_after_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _hub_schedule_call_queue_drain(self, delay_ms: int) -> None:
+        self._hub_cancel_call_queue_drain()
+        root = getattr(self, "root", None)
+        if root is None or not callable(getattr(root, "after", None)):
+            return
+        ms = max(50, int(delay_ms or 50))
+        try:
+            self._hub_call_retry_after_id = root.after(
+                ms, self._hub_drain_call_queue
+            )
+        except Exception:
+            self._hub_call_retry_after_id = None
+
+    def _hub_drain_call_queue(self) -> None:
+        self._hub_call_retry_after_id = None
         room = getattr(self, "_hub_room", None)
+        q = self._hub_get_call_queue()
         if not room:
-            if panel is not None and panel.exists():
-                panel.set_message_send_result("Open or join a room first.", is_error=True)
+            q.clear()
+            self._hub_set_calls_waiting(False, queued=0)
             return
-        clean_text = hub_protocol.sanitize_fc_message_text(text)
-        if not clean_text:
-            if panel is not None and panel.exists():
-                panel.set_message_send_result("Enter a message first.", is_error=True)
+        cur_rid = str(room["room_id"])
+        q.drop_other_rooms(cur_rid)
+        now = time.monotonic()
+        item = q.pop_if_ready(now)
+        if item is None:
+            if q.has_pending():
+                self._hub_set_calls_waiting(True, queued=q.pending_count())
+                self._hub_schedule_call_queue_drain(q.remaining_ms(now))
+            else:
+                self._hub_set_calls_waiting(False, queued=0)
             return
-        clean_groups = [str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()]
-        clean_hulls = [str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()]
-        if not clean_groups and not clean_hulls:
-            if panel is not None and panel.exists():
-                panel.set_message_send_result("Select at least one group or hull.", is_error=True)
-            return
-        rid = str(room["room_id"])
+        self._hub_dispatch_fc_message(
+            cur_rid,
+            item.text,
+            list(item.groups),
+            list(item.hulls),
+            desc=item.desc,
+        )
+
+    def _hub_dispatch_fc_message(
+        self,
+        rid: str,
+        clean_text: str,
+        clean_groups: list[str],
+        clean_hulls: list[str],
+        *,
+        desc: str = "",
+    ) -> None:
+        q = self._hub_get_call_queue()
+        now = time.monotonic()
+        q.record_sent(now)
+        summary = fast_calls.format_target_summary(clean_groups, clean_hulls)
+        call_desc = str(desc or "").strip() or f'{summary} "{clean_text}"'
+        # AD1: Do NOT set _hub_last_call_desc until the hub accepts with a valid msg_id.
+        if q.has_pending():
+            self._hub_set_calls_waiting(True, queued=q.pending_count())
+            self._hub_schedule_call_queue_drain(q.remaining_ms(now))
+        else:
+            self._hub_set_calls_waiting(False, queued=0)
         tok_override = getattr(self, "_hub_room_token_override", "")
+        sender_char = self._hub_active_sender_character()
+        sent_call = (clean_text, list(clean_groups), list(clean_hulls), call_desc)
 
         def _work() -> None:
+            kwargs: dict[str, Any] = {"token_override": tok_override}
+            if sender_char:
+                kwargs["sender_character"] = sender_char
             ok, res = self._hub_client.send_fc_message(
-                rid, clean_text, clean_groups, clean_hulls, token_override=tok_override
+                rid,
+                clean_text,
+                clean_groups,
+                clean_hulls,
+                **kwargs,
             )
-            self._post_ui(self._hub_on_fc_message_sent, rid, ok, res)
+            self._post_ui(self._hub_on_fc_message_sent, rid, ok, res, sent_call)
 
         threading.Thread(target=_work, daemon=True, name="hub-fc-msg").start()
 
+    def _hub_send_fc_message(
+        self, text: str, groups: list[str], hulls: list[str], desc: str = ""
+    ) -> bool:
+        self._hub_last_call_desc = ""
+        self._hub_begin_calls_send()
+        room = getattr(self, "_hub_room", None)
+        if not room:
+            self._hub_set_calls_error("Open or join a room first.")
+            return False
+        clean_text = hub_protocol.sanitize_fc_message_text(text)
+        if not clean_text:
+            self._hub_set_calls_error("Enter a message first.")
+            return False
+        clean_groups = [str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()]
+        clean_hulls = [str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()]
+        if not clean_groups and not clean_hulls:
+            self._hub_set_calls_error("Select at least one group or hull.")
+            return False
+        rid = str(room["room_id"])
+        call_desc = (
+            str(desc or "").strip()
+            or f'{fast_calls.format_target_summary(clean_groups, clean_hulls)} "{clean_text}"'
+        )
+        q = self._hub_get_call_queue()
+        now = time.monotonic()
+        # Only reset retries when completely idle with no active 429 backoff.
+        if not q.has_pending() and not q.in_backoff(now) and q.can_send(now):
+            q.reset_retries()
+        if not q.can_send(now):
+            if not q.enqueue(
+                clean_text, clean_groups, clean_hulls, now, room_id=rid, desc=call_desc
+            ):
+                self._hub_set_calls_error("Wait a moment")
+                return False
+            self._hub_set_calls_waiting(True, queued=q.pending_count())
+            self._hub_schedule_call_queue_drain(q.remaining_ms(now))
+            return True
+        self._hub_dispatch_fc_message(
+            rid, clean_text, clean_groups, clean_hulls, desc=call_desc
+        )
+        return True
+
     def _hub_on_fc_message_sent(
-        self, rid: str, ok: bool, result: dict[str, Any]
+        self,
+        rid: str,
+        ok: bool,
+        result: dict[str, Any],
+        sent_call: tuple[Any, ...] | None = None,
     ) -> None:
         if not self._hub_matches_room(rid):
             return
-        panel = getattr(self, "_hub_panel", None)
-        if panel is None or not panel.exists():
-            return
+        sc_text = str(sent_call[0]) if sent_call is not None else ""
+        sc_groups = list(sent_call[1]) if sent_call is not None else []
+        sc_hulls = list(sent_call[2]) if sent_call is not None else []
+        sc_desc = (
+            str(sent_call[3])
+            if (sent_call is not None and len(sent_call) >= 4 and sent_call[3])
+            else (
+                f'{fast_calls.format_target_summary(sc_groups, sc_hulls)} "{sc_text}"'
+                if sent_call is not None
+                else ""
+            )
+        )
         data = result if isinstance(result, dict) else {}
         if not ok:
             err = str(data.get("error") or "Could not send message.")
             status = int(data.get("status") or 0)
-            panel.set_message_send_result(err, is_error=True, is_rate_limit=(status == 429))
+            if status == 429:
+                q = self._hub_get_call_queue()
+                now = time.monotonic()
+                retry_after = data.get("retry_after_s")
+                requeued = True
+                if sent_call is not None:
+                    requeued = q.requeue_front(
+                        sc_text, sc_groups, sc_hulls, room_id=rid, desc=sc_desc
+                    )
+                if not requeued:
+                    self._hub_set_calls_error("Wait a moment")
+                    if sent_call is not None:
+                        self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
+                    return
+                hold_until = q.record_rate_limited(now, retry_after_s=retry_after)
+                if hold_until is None:
+                    self._hub_cancel_call_queue_drain()
+                    dropped_total = q.last_dropped_count
+                    extra = max(0, dropped_total - (1 if sent_call is not None else 0))
+                    err_msg = (
+                        f"Hub busy (rate limited). {extra} queued call(s) not sent."
+                        if extra > 0
+                        else "Hub busy (rate limited). Please try again."
+                    )
+                    self._hub_set_calls_error(err_msg, is_rate_limit=False)
+                    if sent_call is not None:
+                        self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
+                    return
+                self._hub_set_calls_waiting(True, queued=q.pending_count())
+                self._hub_schedule_call_queue_drain(q.remaining_ms(now))
+                return
+            self._hub_set_calls_error(err, is_rate_limit=False)
+            if sent_call is not None:
+                self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
             return
+        q = self._hub_get_call_queue()
+        q.reset_retries()
         raw_id = data.get("id")
         if raw_id is None:
             raw_id = data.get("msg_id")
@@ -2809,7 +3224,331 @@ class HubWiringMixin:
             total_i = max(0, int(total or 0))
         except (TypeError, ValueError):
             total_i = 0
-        panel.track_sent_fc_message(msg_id, shown_i, total_i)
+        # AD1: Only record _hub_last_call_desc when hub returned a valid msg_id.
+        desc = sc_desc if msg_id is not None else ""
+        if msg_id is not None:
+            self._hub_last_call_desc = desc
+        else:
+            self._hub_last_call_desc = ""
+        waiting_count = q.pending_count()
+        for ui in self._hub_msg_targets_ui():
+            try:
+                if waiting_count > 0:
+                    ui.track_sent_fc_message(
+                        msg_id, shown_i, total_i, desc=desc, waiting_count=waiting_count
+                    )
+                else:
+                    ui.track_sent_fc_message(msg_id, shown_i, total_i, desc=desc)
+            except TypeError:
+                try:
+                    ui.track_sent_fc_message(msg_id, shown_i, total_i, desc=desc)
+                except TypeError:
+                    try:
+                        ui.track_sent_fc_message(msg_id, shown_i, total_i)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        strip = self._hub_calls_tile_strip()
+        if strip is not None:
+            try:
+                if waiting_count > 0:
+                    strip.set_waiting(True, queued=waiting_count)
+                else:
+                    strip.set_waiting(False, queued=0)
+                strip.track_sent_message(msg_id, shown_i, total_i, desc=desc)
+            except Exception:
+                pass
+
+    # -- Fast Calls editor, popup & global hotkeys --------------------------
+
+    def _hub_open_calls_editor(self) -> None:
+        from calls_panel import CallsEditorDialog
+
+        dlg = getattr(self, "_hub_calls_editor_dlg", None)
+        if dlg is not None and dlg.exists():
+            dlg.bring_to_front()
+            return
+        parent = getattr(self, "root", None)
+        if parent is None:
+            return
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        active_hulls: list[str] = []
+        if isinstance(snap, dict):
+            reach = snap.get("message_reach")
+            if isinstance(reach, dict) and isinstance(reach.get("by_hull"), dict):
+                active_hulls = [str(k) for k in reach["by_hull"].keys() if str(k).strip()]
+        self._hub_calls_editor_dlg = CallsEditorDialog(
+            parent,
+            quick_texts=self._hub_get_quick_texts(),
+            saved_calls=self._hub_get_saved_calls(),
+            calls_hotkey=self._hub_get_calls_hotkey(),
+            on_save=self._hub_save_calls_config,
+            on_close=lambda: setattr(self, "_hub_calls_editor_dlg", None),
+            active_hulls=active_hulls,
+        )
+
+    def _hub_open_call_popup(self, prefill_call: dict[str, Any] | None = None) -> None:
+        from calls_panel import CallHotkeyPopup
+
+        if not self._hub_is_enabled():
+            return
+        if not getattr(self, "_hub_room", None):
+            return
+        if not self._hub_supports_fast_calls():
+            return
+        dlg = getattr(self, "_hub_call_popup_dlg", None)
+        if dlg is not None and dlg.exists():
+            try:
+                dlg.cancel()
+            except Exception:
+                pass
+        parent = getattr(self, "root", None)
+        if parent is None:
+            return
+
+        def _get_reach() -> dict[str, Any]:
+            snap = getattr(self, "_hub_latest_snapshot", None)
+            if isinstance(snap, dict) and isinstance(snap.get("message_reach"), dict):
+                return snap["message_reach"]
+            return {}
+
+        self._hub_call_popup_dlg = CallHotkeyPopup(
+            parent,
+            get_reach=_get_reach,
+            on_send=self._hub_send_fc_message,
+            prefill_call=prefill_call,
+            on_close=lambda: setattr(self, "_hub_call_popup_dlg", None),
+            on_focus_failed=lambda msg: self._hub_set_calls_error(msg),
+        )
+
+    def _hub_close_calls_dialogs(self) -> None:
+        ed = getattr(self, "_hub_calls_editor_dlg", None)
+        self._hub_calls_editor_dlg = None
+        if ed is not None:
+            try:
+                ed.close()
+            except Exception:
+                pass
+        pop = getattr(self, "_hub_call_popup_dlg", None)
+        self._hub_call_popup_dlg = None
+        if pop is not None:
+            try:
+                pop.cancel()
+            except Exception:
+                pass
+
+    def _hub_external_hotkey_specs(self) -> dict[tuple[int, int], str]:
+        """Collect existing preview / overview-scan hotkey specs so they always win."""
+        out: dict[tuple[int, int], str] = {}
+        # 1. Preview hotkeys (live service bindings or config)
+        prev_svc = getattr(self, "_preview_hotkeys", None)
+        prev_bindings = getattr(prev_svc, "_bindings", None) if prev_svc is not None else None
+        if isinstance(prev_bindings, dict) and prev_bindings:
+            for spec in prev_bindings.values():
+                if isinstance(spec, tuple) and len(spec) == 2:
+                    out[spec] = "preview"
+        else:
+            prev_cfg_fn = getattr(self, "_preview_cfg", None)
+            prev_build_fn = getattr(self, "_preview_hotkey_bindings", None)
+            if callable(prev_cfg_fn) and callable(prev_build_fn):
+                try:
+                    pcfg = prev_cfg_fn() or {}
+                    live_keys = {
+                        c.key
+                        for c in (getattr(self, "_preview_clients", None) or {}).values()
+                        if not getattr(c, "is_login", False)
+                    }
+                    b_map, _a_map, _errs = prev_build_fn(pcfg.get("hotkeys", {}), live_keys)
+                    for spec in (b_map or {}).values():
+                        if isinstance(spec, tuple) and len(spec) == 2:
+                            out[spec] = "preview"
+                except Exception:
+                    pass
+        # 2. Overview scan hotkey (live service bindings or config)
+        ov_svc = getattr(self, "_ovscan_hotkeys", None)
+        ov_bindings = getattr(ov_svc, "_bindings", None) if ov_svc is not None else None
+        if isinstance(ov_bindings, dict) and ov_bindings:
+            for spec in ov_bindings.values():
+                if isinstance(spec, tuple) and len(spec) == 2:
+                    out[spec] = "overview scan"
+        else:
+            ov_cfg_fn = getattr(self, "_ovscan_cfg", None)
+            if callable(ov_cfg_fn):
+                try:
+                    combo = str((ov_cfg_fn() or {}).get("hotkey") or "").strip()
+                    if combo:
+                        out[hotkey_service.parse_hotkey(combo)] = "overview scan"
+                except Exception:
+                    pass
+        return out
+
+    def _hub_check_calls_hotkey_conflicts(
+        self, calls_hotkey: str, saved_calls: list[dict[str, Any]]
+    ) -> str:
+        """Check internal duplicates and collisions with existing preview/ovscan hotkeys."""
+        external = self._hub_external_hotkey_specs()
+        seen: dict[tuple[int, int], str] = {}
+        if calls_hotkey:
+            try:
+                spec = hotkey_service.parse_hotkey(calls_hotkey)
+            except ValueError:
+                return f"Invalid hotkey: {calls_hotkey}"
+            if spec in external:
+                return f"Hotkey conflict: {calls_hotkey} is already used by {external[spec]}."
+            seen[spec] = "quick-call hotkey"
+        for call in saved_calls:
+            hk = str(call.get("hotkey") or "").strip()
+            if not hk:
+                continue
+            try:
+                spec = hotkey_service.parse_hotkey(hk)
+            except ValueError:
+                return f"Invalid hotkey: {hk}"
+            if spec in external:
+                return f"Hotkey conflict: {hk} is already used by {external[spec]}."
+            if spec in seen:
+                return f"Hotkey conflict: {hk} is already used by {seen[spec]}."
+            seen[spec] = str(call.get("label") or call.get("text") or "saved call")
+        return ""
+
+    def _hub_build_calls_hotkey_bindings(self) -> tuple[dict[int, tuple[int, int]], dict[int, dict[str, Any]]]:
+        bindings: dict[int, tuple[int, int]] = {}
+        mapping: dict[int, dict[str, Any]] = {}
+        external = self._hub_external_hotkey_specs()
+        seen_specs: set[tuple[int, int]] = set(external.keys())
+        next_id = 100
+        global_hk = self._hub_get_calls_hotkey()
+        if global_hk:
+            try:
+                spec = hotkey_service.parse_hotkey(global_hk)
+                if spec in external:
+                    log.warning(
+                        "[hub] calls hotkey skipped (used by %s): %s",
+                        external[spec],
+                        global_hk,
+                    )
+                else:
+                    seen_specs.add(spec)
+                    bindings[next_id] = spec
+                    mapping[next_id] = {"kind": "input", "hotkey": global_hk}
+                    next_id += 1
+            except ValueError:
+                pass
+        for call in self._hub_get_saved_calls():
+            hk = str(call.get("hotkey") or "").strip()
+            if not hk:
+                continue
+            try:
+                spec = hotkey_service.parse_hotkey(hk)
+            except ValueError:
+                continue
+            if spec in seen_specs:
+                log.warning(
+                    "[hub] duplicate calls hotkey skipped for saved call %r: %s",
+                    call.get("label", ""),
+                    hk,
+                )
+                continue
+            seen_specs.add(spec)
+            bindings[next_id] = spec
+            mapping[next_id] = {"kind": "saved", "call": dict(call), "hotkey": hk}
+            next_id += 1
+        return bindings, mapping
+
+    def _hub_sync_calls_hotkeys(self, *, report_to_ui: bool = True) -> str:
+        if not self._hub_is_enabled():
+            self._hub_stop_calls_hotkeys()
+            return ""
+        bindings, mapping = self._hub_build_calls_hotkey_bindings()
+        if not bindings:
+            self._hub_stop_calls_hotkeys()
+            return ""
+        self._hub_calls_hotkey_map = mapping
+        svc = getattr(self, "_hub_calls_hotkey_svc", None)
+        if svc is None:
+            svc = hotkey_service.HotkeyService()
+            self._hub_calls_hotkey_svc = svc
+        svc.start(bindings)
+        warn_text = ""
+        failures = getattr(svc, "failures", None)
+        if isinstance(failures, dict) and failures:
+            failed_msgs: list[str] = []
+            for hk_id, err_code in failures.items():
+                entry = mapping.get(hk_id) or {}
+                hk_label = str(entry.get("hotkey") or hk_id)
+                desc = hotkey_service.format_error(int(err_code))
+                log.warning("[hub] calls hotkey %s failed: %s", hk_label, desc)
+                failed_msgs.append(f"{hk_label} ({desc})")
+            warn_text = "Call hotkey failed: " + ", ".join(failed_msgs)
+            if report_to_ui:
+                for ui in self._hub_msg_targets_ui():
+                    try:
+                        ui.set_message(warn_text, FG_ORANGE)
+                    except Exception:
+                        pass
+                ed = getattr(self, "_hub_calls_editor_dlg", None)
+                if ed is not None and ed.exists():
+                    try:
+                        ed._status_lbl.configure(text=warn_text, fg=FG_ORANGE)
+                    except Exception:
+                        pass
+        self._hub_schedule_calls_hotkey_poll()
+        return warn_text
+
+    def _hub_schedule_calls_hotkey_poll(self) -> None:
+        if getattr(self, "_hub_calls_hotkey_poll_id", None) is not None:
+            return
+        root = getattr(self, "root", None)
+        if root is None or not callable(getattr(root, "after", None)):
+            return
+        try:
+            self._hub_calls_hotkey_poll_id = root.after(
+                100, self._hub_poll_calls_hotkeys
+            )
+        except Exception:
+            self._hub_calls_hotkey_poll_id = None
+
+    def _hub_poll_calls_hotkeys(self) -> None:
+        self._hub_calls_hotkey_poll_id = None
+        svc = getattr(self, "_hub_calls_hotkey_svc", None)
+        if svc is None or not self._hub_is_enabled():
+            return
+        mapping = getattr(self, "_hub_calls_hotkey_map", {})
+        while True:
+            try:
+                hk_id = svc.events.get_nowait()
+            except queue.Empty:
+                break
+            entry = mapping.get(hk_id)
+            if not entry:
+                continue
+            if entry.get("kind") == "saved":
+                self._hub_open_call_popup(prefill_call=entry.get("call"))
+            else:
+                self._hub_open_call_popup(prefill_call=None)
+        self._hub_schedule_calls_hotkey_poll()
+
+    def _hub_stop_calls_hotkeys(self) -> None:
+        aid = getattr(self, "_hub_calls_hotkey_poll_id", None)
+        self._hub_calls_hotkey_poll_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+        svc = getattr(self, "_hub_calls_hotkey_svc", None)
+        self._hub_calls_hotkey_svc = None
+        self._hub_calls_hotkey_map = {}
+        if svc is not None:
+            try:
+                svc.stop()
+            except Exception:
+                pass
 
     @staticmethod
     def _safe_rest(fn, *args, **kwargs) -> None:
@@ -3744,6 +4483,9 @@ class HubWiringMixin:
     def _hub_shutdown(self) -> None:
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
+        self._hub_stop_calls_hotkeys()
+        self._hub_cancel_call_queue_drain()
+        self._hub_close_calls_dialogs()
         tab_host = getattr(self, "_hub_tab_host", None)
         if tab_host is not None:
             try:

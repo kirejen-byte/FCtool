@@ -429,6 +429,7 @@ def default_info_tiles_config() -> dict:
             "xup": {"enabled": False},
             "combat": {"enabled": False},
             "ewar": {"enabled": False},
+            "calls": {"enabled": False},
         },
         "layouts": {},
     }
@@ -3431,6 +3432,43 @@ class EwarRenderer(_TileRenderer):
             b.configure(text=vals[1], fg=self._dim)
 
 
+class CallsRenderer:
+    """HUD ``Calls`` tile body embedding ``CallsStrip(compact=True)``."""
+
+    def __init__(self, body, palette):
+        from calls_panel import CallsStrip
+
+        self._body = body
+        self._pal = palette
+        self._strip = CallsStrip(body, compact=True, palette=palette)
+        self._strip.pack(fill="both", expand=True)
+
+    @property
+    def strip(self):
+        return self._strip
+
+    def set_callbacks(self, callbacks) -> None:
+        if not isinstance(callbacks, dict):
+            return
+        self._strip.set_callbacks(
+            on_send=callbacks.get("on_send"),
+            on_open_editor=callbacks.get("on_open_editor"),
+        )
+        qt_fn = callbacks.get("get_quick_texts")
+        sc_fn = callbacks.get("get_saved_calls")
+        qt = _call(qt_fn) if callable(qt_fn) else None
+        sc = _call(sc_fn) if callable(sc_fn) else None
+        self._strip.update_config(qt, sc)
+
+    def update(self, snap) -> None:
+        if not isinstance(snap, dict):
+            self._strip.update_reach({})
+            return
+        if "message_reach" in snap:
+            self._strip.update_reach(snap.get("message_reach"))
+        self._strip.update_status_from_snapshot(snap)
+
+
 TILE_SPECS = {
     "battle": {"title": "Battle", "default_size": (260, 150),
                "render": BattleRenderer},
@@ -3484,6 +3522,10 @@ TILE_SPECS = {
                "render": CombatRenderer},
     "ewar": {"title": "Live EWAR", "default_size": (260, 140),
              "render": EwarRenderer},
+    "calls": {"title": "Calls", "default_size": (400, 220),
+              "min_size": (280, 150), "match_preview": False,
+              "independent_of_master": True,
+              "render": CallsRenderer},
 }
 
 
@@ -3916,8 +3958,11 @@ class HudHost:
     #: which merely re-parses the bundled table. Pass it.
     type_catalog: object = None
     #: Optional ``() -> dict | None`` returning the latest FCToolHub room
-    #: snapshot for the ``combat`` and ``ewar`` tiles.
+    #: snapshot for the ``combat``, ``ewar``, and ``calls`` tiles.
     hub_snapshot: object = _none
+    #: Optional dict of callbacks for the HUD ``Calls`` tile
+    #: (``on_send``, ``on_open_editor``, ``get_quick_texts``, ``get_saved_calls``).
+    calls_callbacks: object = None
 
 
 # ── controller ──────────────────────────────────────────────────────────────
@@ -4022,11 +4067,31 @@ class InfoTileController:
         return _clamp_jumps(
             self._tile_block("intel").get("max_jumps", DEFAULT_MAX_JUMPS))
 
+    @staticmethod
+    def _is_independent(key) -> bool:
+        return bool((TILE_SPECS.get(key) or {}).get("independent_of_master", False))
+
+    def get_renderer(self, key):
+        return self._renderers.get(key)
+
+    def ensure_independent_tiles(self) -> None:
+        """Spawn any ``independent_of_master`` tiles enabled in config."""
+        has_any = False
+        for key in TILE_SPECS:
+            if self._is_independent(key) and self._tile_enabled(key):
+                has_any = True
+                if key not in self._tiles:
+                    if not self._enabled:
+                        self._suspended = not self._should_show()
+                    self._spawn(key)
+        if has_any:
+            self.tick()
+
     # -- enable / disable ----------------------------------------------------
     def set_enabled(self, flag: bool) -> None:
-        """Master switch: spawn every per-tile-enabled tile, or tear them all
-        down. Config is written only on a real change, so the construct-time
-        call that mirrors the stored value costs no save."""
+        """Master switch: spawn every per-tile-enabled tile, or tear down
+        normal tiles (leaving ``independent_of_master`` tiles such as ``calls``
+        alive if enabled)."""
         flag = bool(flag)
         block = self._block(create=True)
         if bool(block.get("enabled", False)) != flag:
@@ -4051,7 +4116,8 @@ class InfoTileController:
             self.tick()
         else:
             for key in list(self._tiles):
-                self._teardown(key)
+                if not self._is_independent(key):
+                    self._teardown(key)
 
     def set_tile_enabled(self, key: str, flag: bool) -> None:
         """Per-tile switch. Also the close-glyph path: the tile's strip X and
@@ -4073,9 +4139,11 @@ class InfoTileController:
         if bool(entry.get("enabled", False)) != flag:
             entry["enabled"] = flag
             self._save()
-        if not self._enabled:
+        if not self._enabled and not self._is_independent(key):
             return
         if flag:
+            if not self._enabled:
+                self._suspended = not self._should_show()
             # `_spawn` always places and shows only when BOTH layers agree --
             # and when it does show, it renders first. So a tile checked while
             # the HUD is withdrawn (or while its subject is not live) appears
@@ -4148,6 +4216,16 @@ class InfoTileController:
             if snap is _UNKNOWN:
                 return True
             return isinstance(snap, dict) and snap.get("status") == "open"
+        if key == "calls":
+            snap = _call(getattr(self._host, "hub_snapshot", None),
+                         default=_UNKNOWN)
+            if snap is _UNKNOWN:
+                return True
+            if not isinstance(snap, dict) or snap.get("status") != "open":
+                return False
+            feats = snap.get("features")
+            return (isinstance(feats, (list, tuple, set, frozenset))
+                    and "fast_calls" in feats)
         return True
 
     def _wants_visible(self, key) -> bool:
@@ -4241,6 +4319,29 @@ class InfoTileController:
                 return x, y
         return preview_layout.clamp_visible(x, y, w, h, screens[0])
 
+    def _default_tile_size(self, key) -> tuple[int, int]:
+        """Default ``(w, h)`` for *key*; scales ``calls`` with Tk scaling."""
+        w, h = TILE_SPECS[key]["default_size"]
+        if key == "calls":
+            scale = 1.0
+            root = self._root
+            if root is not None:
+                try:
+                    raw_scale = float(root.tk.call("tk", "scaling"))
+                    if math.isfinite(raw_scale):
+                        scale = max(1.0, min(2.0, raw_scale / (96.0 / 72.0)))
+                except Exception:
+                    scale = 1.0
+            w = int(round(w * scale))
+            h = int(round(h * scale))
+            _bx, _by, bw, bh = self._bounds()
+            floor_w, floor_h = tile_min_size(key)
+            max_w = max(floor_w, bw - 2 * _ARRANGE_MARGIN)
+            max_h = max(floor_h, bh - 2 * _ARRANGE_MARGIN)
+            w = min(max(w, floor_w), max_w)
+            h = min(max(h, floor_h), max_h)
+        return (int(w), int(h))
+
     def _grid_rects(self, keys):
         """Default placement for `keys`: preview_layout's own grid math, then
         mirrored so the block sits against the primary monitor's top-RIGHT
@@ -4249,7 +4350,7 @@ class InfoTileController:
         overlapping when the tiles differ in size."""
         bounds = self._bounds()
         bx, by, bw, _bh = bounds
-        sizes = [TILE_SPECS[k]["default_size"] for k in keys] or [(240, 150)]
+        sizes = [self._default_tile_size(k) for k in keys] or [(240, 150)]
         cell_w = max(w for w, _h in sizes)
         cell_h = max(h for _w, h in sizes)
         laid = preview_layout.grid_arrange(
@@ -4260,7 +4361,7 @@ class InfoTileController:
         origin_x = bx + _ARRANGE_MARGIN
         right_cell = bx + bw - _ARRANGE_MARGIN - cell_w
         for key, (x, y, _w, _h) in zip(keys, laid):
-            tile_w, tile_h = TILE_SPECS[key]["default_size"]
+            tile_w, tile_h = self._default_tile_size(key)
             # Mirror the column, then right-align the tile inside its cell, so
             # a narrow tile still ends flush with the block's right edge.
             cell_x = right_cell - (x - origin_x)
@@ -4376,6 +4477,9 @@ class InfoTileController:
         # a renderer without the seam must cost the tile nothing.
         _call(getattr(renderer, "set_row_click", None),
               self._on_intel_row_click)
+        if key == "calls":
+            _call(getattr(renderer, "set_callbacks", None),
+                  getattr(self._host, "calls_callbacks", None))
         self._tiles[key] = tile
         self._renderers[key] = renderer
         self._tile_visible[key] = False
@@ -4448,6 +4552,23 @@ class InfoTileController:
         tile revealed by this beat's own sync then falls straight through into
         the loop below and picks up the current opacity/lock/snap."""
         if not self._enabled:
+            if not any(self._is_independent(k) for k in self._tiles):
+                return
+            if self._sync_visibility():
+                return
+            opacity = self._opacity()
+            lock = self._lock_layout()
+            snap = self._snap_enabled()
+            for key in list(self._tiles):
+                if not self._is_independent(key):
+                    continue
+                tile = self._tiles.get(key)
+                if tile is None or not self._tile_visible.get(key, False):
+                    continue
+                _call(tile.set_alpha, opacity)
+                _call(tile.set_lock_layout, lock)
+                _call(tile.configure_snap, snap)
+                self._render(key)
             return
         if self._sync_visibility():
             return
@@ -4491,6 +4612,10 @@ class InfoTileController:
                 model = build_ewar_tile_model(
                     _call(getattr(self._host, "hub_snapshot", None),
                           default=None))
+                title = TILE_SPECS[key]["title"]
+            elif key == "calls":
+                model = _call(getattr(self._host, "hub_snapshot", None),
+                              default=None)
                 title = TILE_SPECS[key]["title"]
             else:
                 model, title = self._intel_model()
