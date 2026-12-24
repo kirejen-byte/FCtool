@@ -40,7 +40,17 @@ _NON_BOSS_ROSTER_MSG = (
     "Take boss, or ask the boss to run FCTool."
 )
 _BOSS_HANDOFF_ROSTER_MSG = "Taking over the fleet list, about 1 minute."
+_CLOSED_BY_HAND_MSG = (
+    "This fleet's room was closed. Click Start / Join Room to open a new one."
+)
 _MOTD_EMBED_INTERVAL_S = 60.0
+_FLEET_LOG_NUDGE_WINDOW_S = 120.0
+_FLEET_LOG_STARTUP_MAX_AGE_S = 6 * 3600.0
+_FLEET_LOG_WATCH_MS = 4000
+_FLEET_LOG_RESCAN_BACKSTOP_S = 60.0
+_MAX_FLEET_LOG_READS_PER_SCAN = 16
+_UNREACHABLE_RETRY_MS = 30000
+_UNREACHABLE_RETRY_S = 30.0
 _MOTD_TAG_RE = re.compile(r"<[^>]*>")
 _MOTD_BR_SPLIT_RE = re.compile(r"(<br\s*/?>)", re.IGNORECASE)
 _CROCKFORD_BODY = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -194,6 +204,58 @@ def _safe_nonneg_int(raw: Any, default: int = 0) -> int:
     return n if n >= 0 else default
 
 
+def _is_hub_unreachable_error(status: int, message: str) -> bool:
+    """Return True for connection/timeout/5xx hub failures (not auth/config)."""
+    st = int(status or 0)
+    if 500 <= st <= 599:
+        return True
+    if st != 0:
+        return False
+    low = str(message or "").lower()
+    for bad in (
+        "https://",
+        "not configured",
+        "refused",
+        "401",
+        "403",
+        "size limit",
+        "invalid response",
+    ):
+        if bad in low:
+            return False
+    return True
+
+
+def _enrich_fleet_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enrich raw ESI fleet member records with names and tackle flags."""
+    try:
+        from zkill_monitor import resolve_name
+    except Exception:
+        resolve_name = None
+    try:
+        from ship_classes import is_tackle
+    except Exception:
+        is_tackle = None
+    enriched: list[dict[str, Any]] = []
+    for m in members or ():
+        char_id = m.get("character_id", 0)
+        stid = m.get("ship_type_id", 0)
+        sys_id = m.get("solar_system_id", 0)
+        enriched.append({
+            "character_id": char_id,
+            "character_name": resolve_name(char_id, "character") if (char_id and resolve_name) else "",
+            "ship_type_id": stid,
+            "ship_name": resolve_name(stid, "type") if (stid and resolve_name) else "",
+            "solar_system_id": sys_id,
+            "system_name": resolve_name(sys_id, "solar_system") if (sys_id and resolve_name) else "",
+            "station_id": m.get("station_id"),
+            "structure_id": m.get("structure_id"),
+            "role": m.get("role", ""),
+            "is_tackle": is_tackle(stid) if (stid and is_tackle) else False,
+        })
+    return enriched
+
+
 def _hub_episode_from_wire(ep_data: dict[str, Any]) -> ie.Episode:
     """Convert a wire ``scout_episode`` dict into an ``intel_episodes.Episode``."""
     scout = hub_protocol.sanitize_text(ep_data.get("scout"), 80) or "Scout"
@@ -291,6 +353,19 @@ class HubWiringMixin:
     _hub_last_error_color: str = FG_RED
     _hub_bind_forbidden_room_id: str = ""
     _hub_manual_open_inflight: bool = False
+    _hub_boss_auth: Any = None
+    _hub_pending_own_fleet: tuple[int | None, list[dict[str, Any]], Any] | None = None
+    _hub_auto_retry_after_id: Any = None
+    _fleet_log_seen: dict[str, float] | None = None
+    _fleet_log_seen_dir: str = ""
+    _fleet_log_dir_mtime: float | None = None
+    _fleet_log_last_scan_mono: float = 0.0
+    _fleet_log_pending_paths: set[str] | None = None
+    _fleet_log_lock: threading.Lock | None = None
+    _fleet_log_nudge_chars: dict[str, float] | None = None
+    _fleet_log_startup_once_chars: set[str] | None = None
+    _fleet_nudge_until: float = 0.0
+    _fleet_log_watch_after_id: Any = None
 
     def _hub_get_ep_lock(self) -> threading.Lock:
         lock = getattr(self, "_hub_ep_lock", None)
@@ -332,6 +407,12 @@ class HubWiringMixin:
         return left
 
     def _hub_pending_roster_message(self, *, forbidden: bool = False) -> str:
+        if getattr(self, "_hub_boss_auth", None) is not None:
+            if forbidden:
+                return _BOSS_HANDOFF_ROSTER_MSG
+            if time.monotonic() < float(getattr(self, "_hub_roster_retry_after", 0.0) or 0.0):
+                return _BOSS_HANDOFF_ROSTER_MSG
+            return "Waiting for fleet list before posting code..."
         is_boss = bool(getattr(self, "_last_polled_fleet_is_boss", False))
         polled_fid = getattr(self, "_last_polled_fleet_id", None)
         if forbidden:
@@ -404,8 +485,595 @@ class HubWiringMixin:
         self._hub_motd_embed_inflight: bool = False
         self._hub_motd_embed_next_at: float = 0.0
         self._hub_motd_embed_last_code: str = ""
+        self._hub_boss_auth: Any = None
+        self._hub_pending_own_fleet: tuple[int | None, list[dict[str, Any]], Any] | None = None
+        self._hub_auto_retry_after_id: Any = None
+        self._fleet_log_seen: dict[str, float] | None = None
+        self._fleet_log_seen_dir: str = ""
+        self._fleet_log_dir_mtime: float | None = None
+        self._fleet_log_last_scan_mono: float = 0.0
+        self._fleet_log_pending_paths: set[str] = set()
+        self._fleet_log_lock = threading.Lock()
+        self._fleet_log_nudge_chars: dict[str, float] = {}
+        self._fleet_log_startup_once_chars: set[str] = set()
+        self._fleet_nudge_until: float = 0.0
+        self._fleet_log_watch_after_id: Any = None
         if isinstance(getattr(self, "config", None), dict):
             self._hub_ensure_key_encrypted()
+
+    # -- Part 10a: Fleet log watcher, alt boss check, unreachable retry -----
+
+    def _hub_signed_in_accounts(self) -> list[Any]:
+        """Return deduplicated list of signed-in ESIAuth objects (primary + alts)."""
+        out: list[Any] = []
+        seen_ids: set[int] = set()
+        seen_names: set[str] = set()
+        candidates: list[Any] = []
+        primary = getattr(self, "esi_auth", None)
+        if primary is not None:
+            candidates.append(primary)
+        for acct in (getattr(self, "esi_accounts", None) or ()):
+            candidates.append(acct)
+        for acct in candidates:
+            if acct is None or not getattr(acct, "is_authenticated", False):
+                continue
+            cid = getattr(acct, "character_id", None)
+            cname = str(getattr(acct, "character_name", "") or "").strip().casefold()
+            if cid is not None and cid in seen_ids:
+                continue
+            if cname and cname in seen_names:
+                continue
+            if cid is not None:
+                seen_ids.add(cid)
+            if cname:
+                seen_names.add(cname)
+            out.append(acct)
+        return out
+
+    def _hub_active_boss_auth(self, boss_auth: Any = None) -> Any:
+        """Return the ESIAuth to use for room creation / MOTD embed."""
+        if boss_auth is not None and getattr(boss_auth, "is_authenticated", False):
+            return boss_auth
+        stored = getattr(self, "_hub_boss_auth", None)
+        if stored is not None and getattr(stored, "is_authenticated", False):
+            return stored
+        sel_fn = getattr(self, "_motd_selected_fc_auth", None)
+        sel = sel_fn() if callable(sel_fn) else None
+        if sel is not None and getattr(sel, "is_authenticated", False):
+            return sel
+        return getattr(self, "esi_auth", None)
+
+    def _hub_get_fleet_log_lock(self) -> threading.Lock:
+        lock = getattr(self, "_fleet_log_lock", None)
+        if lock is None:
+            with _HUB_INIT_LOCK:
+                lock = getattr(self, "_fleet_log_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._fleet_log_lock = lock
+        return lock
+
+    def _hub_nudge_chars_map(self) -> dict[str, float]:
+        m = getattr(self, "_fleet_log_nudge_chars", None)
+        if m is None:
+            m = {}
+            self._fleet_log_nudge_chars = m
+        return m
+
+    def _hub_startup_once_chars_set(self) -> set[str]:
+        s = getattr(self, "_fleet_log_startup_once_chars", None)
+        if s is None:
+            s = set()
+            self._fleet_log_startup_once_chars = s
+        return s
+
+    def _hub_scan_fleet_logs(self) -> bool:
+        """Lightweight mtime-gated os.scandir check for new Fleet*.txt logs.
+
+        On first call (baseline for the directory), records all existing files
+        without opening them, and checks only headers of recent local logs
+        (mtime within 6 h, capped, skipping cloud placeholders) to populate
+        ``_fleet_log_startup_once_chars`` for one-shot startup boss checks.
+
+        On subsequent calls, skips ``os.scandir`` whenever ``logs_dir``'s mtime
+        is unchanged (with a 60 s backstop) unless a freshly created log is
+        still waiting for its header. Reads headers only for newly appearing
+        local Fleet*.txt files (capped) whose ``Channel ID`` starts with
+        ``fleet_`` and nudges the fleet poll when a signed-in character matches
+        the ``Listener:`` header. Returns True if a nudge fired.
+        """
+        cfg = getattr(self, "config", None)
+        raw_dir = str((cfg or {}).get("eve_logs_path") or "").strip() if isinstance(cfg, dict) else ""
+        if not raw_dir or not os.path.isdir(raw_dir):
+            return False
+        logs_dir = os.path.normpath(raw_dir)
+        accounts = self._hub_signed_in_accounts()
+        if not accounts:
+            return False
+        primary = getattr(self, "esi_auth", None)
+        primary_cf = str(getattr(primary, "character_name", "") or "").strip().casefold() if primary is not None else ""
+        signed_names = {
+            str(getattr(a, "character_name", "") or "").strip().casefold()
+            for a in accounts
+            if str(getattr(a, "character_name", "") or "").strip()
+        }
+        if not signed_names:
+            return False
+
+        import chat_monitor
+
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        seen = getattr(self, "_fleet_log_seen", None)
+        is_baseline = seen is None or getattr(self, "_fleet_log_seen_dir", "") != logs_dir
+        pending_paths = getattr(self, "_fleet_log_pending_paths", None)
+        if pending_paths is None:
+            pending_paths = set()
+            self._fleet_log_pending_paths = pending_paths
+
+        try:
+            dir_mtime = os.path.getmtime(logs_dir)
+        except OSError:
+            return False
+
+        if not is_baseline:
+            last_dir_mtime = getattr(self, "_fleet_log_dir_mtime", None)
+            last_scan_mono = float(getattr(self, "_fleet_log_last_scan_mono", 0.0) or 0.0)
+            if (
+                not pending_paths
+                and last_dir_mtime is not None
+                and dir_mtime == last_dir_mtime
+                and (now_mono - last_scan_mono) < _FLEET_LOG_RESCAN_BACKSTOP_S
+            ):
+                return False
+
+        if is_baseline:
+            seen = {}
+            self._fleet_log_seen = seen
+            self._fleet_log_seen_dir = logs_dir
+            pending_paths.clear()
+
+        self._fleet_log_dir_mtime = dir_mtime
+        self._fleet_log_last_scan_mono = now_mono
+
+        cloud_attrs = chat_monitor._CLOUD_PLACEHOLDER_ATTRS
+        new_entries: list[tuple[float, str]] = []
+        try:
+            with os.scandir(logs_dir) as it:
+                for entry in it:
+                    name_low = entry.name.lower()
+                    if not (name_low.startswith("fleet") and name_low.endswith(".txt")):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mtime = st.st_mtime
+                    path = entry.path
+                    if getattr(st, "st_file_attributes", 0) & cloud_attrs:
+                        seen[path] = mtime
+                        pending_paths.discard(path)
+                        continue
+                    if is_baseline:
+                        seen[path] = mtime
+                        if (now_wall - mtime) <= _FLEET_LOG_STARTUP_MAX_AGE_S:
+                            new_entries.append((mtime, path))
+                    elif path not in seen:
+                        new_entries.append((mtime, path))
+        except OSError:
+            return False
+
+        if not new_entries:
+            pending_paths.clear()
+            return False
+
+        new_entries.sort(key=lambda item: item[0], reverse=True)
+        to_read = new_entries[:_MAX_FLEET_LOG_READS_PER_SCAN]
+        if not is_baseline:
+            for mtime, path in new_entries[_MAX_FLEET_LOG_READS_PER_SCAN:]:
+                seen[path] = mtime
+                pending_paths.discard(path)
+
+        if is_baseline:
+            matched_startup: list[str] = []
+            for _mtime, path in to_read:
+                meta = chat_monitor._header_meta(path)
+                if not meta:
+                    continue
+                listener, channel_name, channel_id = meta
+                if channel_name and channel_name.strip().casefold() != "fleet":
+                    continue
+                if not (channel_id or "").strip().lower().startswith("fleet_"):
+                    continue
+                char_cf = (listener or "").strip().casefold()
+                if not char_cf or char_cf not in signed_names:
+                    continue
+                if char_cf != primary_cf:
+                    matched_startup.append(char_cf)
+            if matched_startup:
+                with self._hub_get_fleet_log_lock():
+                    startup_chars = self._hub_startup_once_chars_set()
+                    startup_chars.update(matched_startup)
+            return False
+
+        new_pending: set[str] = set()
+        matched_chars: list[str] = []
+        for mtime, path in to_read:
+            meta = chat_monitor._header_meta(path)
+            if meta is None or (not meta[0] and (now_wall - mtime) < 30.0):
+                if (now_wall - mtime) >= 30.0:
+                    seen[path] = mtime
+                else:
+                    new_pending.add(path)
+                continue
+            seen[path] = mtime
+            listener, channel_name, channel_id = meta
+            if channel_name and channel_name.strip().casefold() != "fleet":
+                continue
+            if not (channel_id or "").strip().lower().startswith("fleet_"):
+                continue
+            char_cf = (listener or "").strip().casefold()
+            if not char_cf or char_cf not in signed_names:
+                continue
+            matched_chars.append(char_cf)
+        self._fleet_log_pending_paths = new_pending
+
+        with self._hub_get_fleet_log_lock():
+            nudge_chars = self._hub_nudge_chars_map()
+            for char_cf in matched_chars:
+                nudge_chars[char_cf] = now_mono + _FLEET_LOG_NUDGE_WINDOW_S
+            # Prune expired entries while holding the lock.
+            for k in [k for k, exp in nudge_chars.items() if exp <= now_mono]:
+                nudge_chars.pop(k, None)
+            if matched_chars:
+                cur_until = float(getattr(self, "_fleet_nudge_until", 0.0) or 0.0)
+                self._fleet_nudge_until = max(cur_until, now_mono + _FLEET_LOG_NUDGE_WINDOW_S)
+
+        if matched_chars:
+            self._fleet_refresh_asap = True
+            arm_fn = getattr(self, "_arm_fleet_refresh", None)
+            if callable(arm_fn):
+                arm_fn(100)
+            return True
+        return False
+
+    def _hub_start_fleet_log_watch(self) -> None:
+        """Start the lightweight periodic Fleet*.txt log watcher."""
+        self._hub_cancel_fleet_log_watch()
+        try:
+            self._hub_scan_fleet_logs()
+        except Exception as exc:
+            log.debug("[hub] initial fleet log scan skipped: %s", exc)
+        root = getattr(self, "root", None)
+        if root is not None and callable(getattr(root, "after", None)):
+            try:
+                self._fleet_log_watch_after_id = root.after(
+                    _FLEET_LOG_WATCH_MS, self._hub_fleet_log_watch_tick
+                )
+            except Exception:
+                self._fleet_log_watch_after_id = None
+
+    def _hub_fleet_log_watch_tick(self) -> None:
+        self._fleet_log_watch_after_id = None
+        try:
+            self._hub_scan_fleet_logs()
+        except Exception as exc:
+            log.debug("[hub] fleet log scan error: %s", exc)
+        root = getattr(self, "root", None)
+        if root is not None and callable(getattr(root, "after", None)):
+            try:
+                self._fleet_log_watch_after_id = root.after(
+                    _FLEET_LOG_WATCH_MS, self._hub_fleet_log_watch_tick
+                )
+            except Exception:
+                self._fleet_log_watch_after_id = None
+
+    def _hub_cancel_fleet_log_watch(self) -> None:
+        aid = getattr(self, "_fleet_log_watch_after_id", None)
+        self._fleet_log_watch_after_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None and callable(getattr(root, "after_cancel", None)):
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _hub_poll_alt_boss_fleet(self) -> bool:
+        """Worker-thread check for a non-primary signed-in fleet boss.
+
+        Polls ONLY non-primary accounts that have an active Fleet log nudge,
+        a one-shot recent Fleet log at startup, or are already the active
+        ``_hub_boss_auth`` for an open room / pending own fleet.
+        """
+        now_mono = time.monotonic()
+        with self._hub_get_fleet_log_lock():
+            nudge_chars = self._hub_nudge_chars_map()
+            for k in [k for k, exp in nudge_chars.items() if exp <= now_mono]:
+                nudge_chars.pop(k, None)
+            active_nudge_names = set(nudge_chars.keys())
+            startup_set = self._hub_startup_once_chars_set()
+            startup_once = set(startup_set)
+            startup_set.clear()
+
+        active_alt = getattr(self, "_hub_boss_auth", None)
+        if active_alt is not None and not getattr(active_alt, "is_authenticated", False):
+            active_alt = None
+        if active_alt is not None and not (
+            getattr(self, "_hub_room", None)
+            or getattr(self, "_hub_pending_own_fleet", None)
+            or getattr(self, "_hub_auto_retry_after_id", None) is not None
+        ):
+            active_alt = None
+
+        if not active_nudge_names and not startup_once and active_alt is None:
+            return False
+
+        primary = getattr(self, "esi_auth", None)
+        primary_id = getattr(primary, "character_id", None) if primary is not None else None
+        primary_cf = str(getattr(primary, "character_name", "") or "").strip().casefold() if primary is not None else ""
+
+        candidates: list[Any] = []
+        seen_accts: set[int] = set()
+        for acct in (getattr(self, "esi_accounts", None) or ()):
+            if acct is None or not getattr(acct, "is_authenticated", False):
+                continue
+            if acct is primary:
+                continue
+            cid = getattr(acct, "character_id", None)
+            cname_cf = str(getattr(acct, "character_name", "") or "").strip().casefold()
+            if primary_id is not None and cid == primary_id:
+                continue
+            if primary_cf and cname_cf == primary_cf:
+                continue
+            is_active = (acct is active_alt)
+            if not is_active and cname_cf not in active_nudge_names and cname_cf not in startup_once:
+                continue
+            if id(acct) in seen_accts:
+                continue
+            seen_accts.add(id(acct))
+            candidates.append(acct)
+
+        if active_alt is not None and id(active_alt) not in seen_accts:
+            if active_alt is not primary:
+                candidates.append(active_alt)
+
+        if not candidates:
+            return False
+
+        active_alt_end_mark: bool | None = None
+        for acct in candidates:
+            try:
+                get_info_ex = getattr(acct, "get_fleet_info_ex", None)
+                if callable(get_info_ex):
+                    info, info_status = get_info_ex()
+                else:
+                    info = acct.get_fleet_info()
+                    info_status = 200 if info else 404
+            except Exception as exc:
+                log.debug("[hub] alt fleet info poll failed: %s", exc)
+                continue
+            if info_status in (0, 420, 429) or (info_status is not None and info_status >= 500):
+                continue
+            if not info or not info.get("fleet_id"):
+                if acct is active_alt:
+                    active_alt_end_mark = True
+                continue
+            is_boss_fn = getattr(acct, "is_boss", None)
+            if not callable(is_boss_fn) or not is_boss_fn(info, getattr(acct, "character_id", None)):
+                if acct is active_alt:
+                    # Still in fleet, just no longer boss -> do NOT mark fleet ended.
+                    active_alt_end_mark = False
+                continue
+            fleet_id = info["fleet_id"]
+            try:
+                get_members_ex = getattr(acct, "get_fleet_members_ex", None)
+                if callable(get_members_ex):
+                    members, m_status = get_members_ex(fleet_id=fleet_id)
+                else:
+                    members = acct.get_fleet_members(fleet_id=fleet_id)
+                    m_status = 200 if members is not None else 404
+            except Exception as exc:
+                log.debug("[hub] alt fleet members poll failed: %s", exc)
+                continue
+            if m_status in (0, 420, 429) or (m_status is not None and m_status >= 500):
+                continue
+            if not members:
+                if acct is active_alt:
+                    active_alt_end_mark = True
+                continue
+            enriched = _enrich_fleet_members(members)
+            with self._hub_get_fleet_log_lock():
+                self._fleet_nudge_until = 0.0
+            self._post_ui(self._hub_on_fleet_roster, fleet_id, enriched, acct)
+            return True
+
+        if active_alt_end_mark is not None and active_alt is not None:
+            self._post_ui(self._hub_on_alt_fleet_ended, active_alt, active_alt_end_mark)
+        return False
+
+    def _hub_on_alt_fleet_ended(self, ended_auth: Any, mark_ended: bool = True) -> None:
+        was_active = getattr(self, "_hub_boss_auth", None) is ended_auth
+        if was_active:
+            self._hub_boss_auth = None
+        pending = getattr(self, "_hub_pending_own_fleet", None)
+        if pending is not None and len(pending) >= 3 and pending[2] is ended_auth:
+            self._hub_clear_pending_own_fleet()
+        room = getattr(self, "_hub_room", None)
+        if room is not None and not (
+            room.get("eve_fleet_id") is None
+            or room.get("is_cofc_secret", False)
+            or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
+        ):
+            self._hub_detach_room(mark_ended=bool(mark_ended))
+        elif was_active and room is None and getattr(self, "_hub_auto_retry_after_id", None) is not None:
+            self._hub_cancel_auto_retry()
+            self._hub_auto_retry_after = 0.0
+            if getattr(self, "_hub_last_error_msg", "") == "Hub unreachable — retrying in 30s.":
+                self._hub_last_error_msg = ""
+                self._hub_last_error_color = FG_DIM
+            self._hub_restore_normal_badge()
+
+    def _hub_on_primary_no_fleet(self) -> None:
+        """Called on main thread when primary hits NO_FLEET_GRACE."""
+        pending = getattr(self, "_hub_pending_own_fleet", None)
+        if pending is not None and len(pending) >= 3 and pending[2] is None:
+            self._hub_clear_pending_own_fleet()
+        if getattr(self, "_hub_boss_auth", None) is not None:
+            return
+        if getattr(self, "_hub_auto_retry_after_id", None) is not None:
+            self._hub_cancel_auto_retry()
+            self._hub_auto_retry_after = 0.0
+            if getattr(self, "_hub_last_error_msg", "") == "Hub unreachable — retrying in 30s.":
+                self._hub_last_error_msg = ""
+                self._hub_last_error_color = FG_DIM
+            if not getattr(self, "_hub_room", None):
+                self._hub_restore_normal_badge()
+
+    def _hub_schedule_auto_retry(self, delay_ms: int = _UNREACHABLE_RETRY_MS) -> None:
+        self._hub_cancel_auto_retry()
+        root = getattr(self, "root", None)
+        if root is not None and callable(getattr(root, "after", None)):
+            try:
+                self._hub_auto_retry_after_id = root.after(
+                    delay_ms, self._hub_auto_retry_tick
+                )
+            except Exception:
+                self._hub_auto_retry_after_id = None
+
+    def _hub_cancel_auto_retry(self) -> None:
+        aid = getattr(self, "_hub_auto_retry_after_id", None)
+        self._hub_auto_retry_after_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None and callable(getattr(root, "after_cancel", None)):
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _hub_auto_retry_tick(self) -> None:
+        self._hub_auto_retry_after_id = None
+        if getattr(self, "_hub_room", None) or getattr(self, "_hub_auto_inflight", False):
+            return
+        cfg = self._hub_cfg()
+        if not cfg.get("auto_create_room", True):
+            return
+        if not str(cfg.get("url") or "").strip() or not str(cfg.get("fc_api_key") or "").strip():
+            return
+        fid = getattr(self, "_hub_last_roster_fleet_id", None)
+        if fid is None:
+            return
+        closed, disbanded, suppressed = self._hub_fleet_id_sets()
+        left_ids = self._hub_left_fleet_id_set()
+        try:
+            fid_int = int(fid)
+            if fid_int in closed or fid_int in disbanded or fid_int in suppressed or fid_int in left_ids:
+                return
+        except (TypeError, ValueError):
+            return
+        self._hub_auto_retry_after = 0.0
+        self._hub_auto_retry_fleet_id = None
+        self._hub_auto_inflight = True
+        self._hub_start_or_join_room(
+            eve_fleet_id=fid,
+            _auto_created=True,
+            boss_auth=getattr(self, "_hub_boss_auth", None),
+        )
+
+    def _hub_set_pending_own_fleet(
+        self, fleet_id: int | None, members: list[dict[str, Any]], boss_auth: Any
+    ) -> None:
+        self._hub_pending_own_fleet = (fleet_id, list(members or ()), boss_auth)
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists():
+            fn = getattr(panel, "set_own_fleet_banner", None)
+            if callable(fn):
+                fn(True)
+
+    def _hub_clear_pending_own_fleet(self) -> None:
+        self._hub_pending_own_fleet = None
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists():
+            fn = getattr(panel, "set_own_fleet_banner", None)
+            if callable(fn):
+                fn(False)
+
+    def _hub_start_own_fleet_room(self) -> None:
+        """Leave the co-FC/other room and start a room for the FC's own fleet."""
+        pending = getattr(self, "_hub_pending_own_fleet", None)
+        self._hub_clear_pending_own_fleet()
+        if not pending:
+            return
+        own_fid, own_members, own_boss_auth = pending
+        old_fid = (
+            self._hub_room.get("eve_fleet_id")
+            if isinstance(getattr(self, "_hub_room", None), dict)
+            else None
+        )
+        if self._hub_room:
+            self._hub_leave_room()
+        if own_fid is not None:
+            try:
+                self._hub_left_fleet_id_set().discard(int(own_fid))
+            except (TypeError, ValueError):
+                pass
+        self._hub_boss_auth = own_boss_auth
+        self._hub_last_roster_fleet_id = own_fid
+        self._hub_last_enriched_members = list(own_members or ())
+        self._hub_start_or_join_room(
+            eve_fleet_id=own_fid,
+            _auto_created=False,
+            boss_auth=own_boss_auth,
+        )
+        if old_fid is not None:
+            try:
+                old_fid_int = int(old_fid)
+                if own_fid is None or old_fid_int != int(own_fid):
+                    self._hub_left_fleet_id_set().add(old_fid_int)
+            except (TypeError, ValueError):
+                pass
+
+    def _hub_maybe_open_pending_own_fleet(
+        self, pending: tuple[int | None, list[dict[str, Any]], Any] | None
+    ) -> bool:
+        """If the other room closed while FC has their own fleet, open it automatically."""
+        if not pending or getattr(self, "_hub_room", None):
+            return False
+        own_fid, own_members, own_boss_auth = pending
+        self._hub_clear_pending_own_fleet()
+        cfg = self._hub_cfg()
+        if (
+            not cfg.get("auto_create_room", True)
+            or not str(cfg.get("url") or "").strip()
+            or not str(cfg.get("fc_api_key") or "").strip()
+            or own_fid is None
+        ):
+            return False
+        closed, disbanded, suppressed = self._hub_fleet_id_sets()
+        left_ids = self._hub_left_fleet_id_set()
+        try:
+            fid_int = int(own_fid)
+            if fid_int in closed or fid_int in disbanded or fid_int in suppressed or fid_int in left_ids:
+                return False
+        except (TypeError, ValueError):
+            return False
+        self._hub_boss_auth = own_boss_auth
+        self._hub_last_roster_fleet_id = own_fid
+        self._hub_last_enriched_members = list(own_members or ())
+        self._hub_closed_notice = ""
+        self._hub_closed_notice_fleet_id = None
+        self._hub_auto_retry_after = 0.0
+        self._hub_auto_retry_fleet_id = None
+        self._hub_auto_inflight = True
+        self._hub_start_or_join_room(
+            eve_fleet_id=own_fid,
+            _auto_created=True,
+            boss_auth=own_boss_auth,
+        )
+        return True
 
     def _hub_notify_key_unreadable(self) -> None:
         self._hub_set_badge("HUB: KEY", FG_ORANGE)
@@ -485,7 +1153,10 @@ class HubWiringMixin:
         elif getattr(self, "_hub_auth_failed", False):
             self._hub_set_badge("HUB: KEY", FG_RED)
         elif not getattr(self, "_hub_room", None):
-            self._hub_set_badge("HUB: --", FG_DIM)
+            if getattr(self, "_hub_auto_retry_after_id", None) is not None:
+                self._hub_set_badge("HUB: RETRY", FG_ORANGE)
+            else:
+                self._hub_set_badge("HUB: --", FG_DIM)
         else:
             snap = getattr(self, "_hub_latest_snapshot", None)
             conflict_count = _count_conflicts(
@@ -555,6 +1226,8 @@ class HubWiringMixin:
             self._save_config()
         except Exception:
             log.warning("[hub] config save failed", exc_info=True)
+        if not cfg.get("auto_create_room", True):
+            self._hub_cancel_auto_retry()
         if preserve_unreadable:
             self._hub_notify_key_unreadable()
         elif self._hub_auth_failed:
@@ -573,6 +1246,7 @@ class HubWiringMixin:
                 self._hub_restore_normal_badge()
         else:
             if creds_changed and self._hub_last_roster_fleet_id is not None:
+                self._hub_cancel_auto_retry()
                 self._hub_auto_retry_after = 0.0
                 self._hub_auto_retry_fleet_id = None
             self._hub_set_badge("HUB: --", FG_DIM)
@@ -633,7 +1307,9 @@ class HubWiringMixin:
             return ""
         room_fid = room.get("eve_fleet_id")
         if room_fid is not None:
-            if hasattr(self, "_last_polled_fleet_id"):
+            if getattr(self, "_hub_boss_auth", None) is not None:
+                cur_fleet = getattr(self, "_hub_last_roster_fleet_id", None)
+            elif hasattr(self, "_last_polled_fleet_id"):
                 cur_fleet = getattr(self, "_last_polled_fleet_id")
             else:
                 cur_fleet = getattr(self, "_hub_last_roster_fleet_id", None)
@@ -724,8 +1400,7 @@ class HubWiringMixin:
         next_at = float(getattr(self, "_hub_motd_embed_next_at", 0.0) or 0.0)
         if not (force and code != last_code) and now < next_at:
             return
-        sel_fn = getattr(self, "_motd_selected_fc_auth", None)
-        auth = (sel_fn() if callable(sel_fn) else None) or getattr(self, "esi_auth", None)
+        auth = self._hub_active_boss_auth()
         if auth is None or not getattr(auth, "is_authenticated", False):
             return
         get_fleet_fn = getattr(auth, "get_fleet", None)
@@ -854,10 +1529,15 @@ class HubWiringMixin:
             release_single_pilot=self._hub_release_single_pilot,
             rotate_secret=self._hub_rotate_secret,
             leave_room=self._hub_leave_room,
+            start_own_fleet=self._hub_start_own_fleet_room,
         )
         self._hub_panel = HubTelemetryPanel(self.root, cbs)
         if self._hub_room:
             self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
+        if getattr(self, "_hub_pending_own_fleet", None) is not None:
+            fn = getattr(self._hub_panel, "set_own_fleet_banner", None)
+            if callable(fn):
+                fn(True)
         cynos = getattr(self, "_hub_active_cynos", None)
         if isinstance(cynos, dict):
             now_m = time.monotonic()
@@ -901,6 +1581,7 @@ class HubWiringMixin:
         room_id: str = "",
         token_override: str = "",
         _auto_created: bool = False,
+        boss_auth: Any = None,
     ) -> None:
         if not _auto_created and not room_id:
             if getattr(self, "_hub_manual_open_inflight", False):
@@ -916,6 +1597,7 @@ class HubWiringMixin:
                     self._hub_panel.set_message(f"Room already open ({code}).", FG_ORANGE)
                 return
         if not _auto_created:
+            self._hub_cancel_auto_retry()
             self._hub_closed_notice = ""
             self._hub_closed_notice_fleet_id = None
             self._hub_auto_retry_fleet_id = None
@@ -956,7 +1638,7 @@ class HubWiringMixin:
         self._hub_client.configure(url, saved_tok)
         self._hub_toasts.set_enabled(bool(cfg.get("toasts_enabled", False)))
         fc_char = ""
-        auth = getattr(self, "esi_auth", None)
+        auth = self._hub_active_boss_auth(boss_auth)
         if auth is not None:
             fc_char = str(getattr(auth, "character_name", "") or "")
         prefix = "".join(
@@ -1034,13 +1716,17 @@ class HubWiringMixin:
         self._hub_auto_inflight = False
         if not meta.get("_auto_created") and not meta.get("is_cofc_secret"):
             self._hub_manual_open_inflight = False
+        self._hub_cancel_auto_retry()
         self._hub_auto_retry_after = 0.0
         self._hub_auto_retry_fleet_id = None
 
         # R6: If an auto-created room returns after the fleet changed or ended,
         # detach cleanly instead of attaching the stale room.
         if meta.get("_auto_created") and meta.get("eve_fleet_id") is not None:
-            if hasattr(self, "_last_polled_fleet_id"):
+            cur_boss_auth = getattr(self, "_hub_boss_auth", None)
+            if cur_boss_auth is not None:
+                cur_fleet = getattr(self, "_hub_last_roster_fleet_id", None)
+            elif hasattr(self, "_last_polled_fleet_id"):
                 cur_fleet = getattr(self, "_last_polled_fleet_id")
             else:
                 cur_fleet = getattr(self, "_hub_last_roster_fleet_id", None)
@@ -1062,7 +1748,11 @@ class HubWiringMixin:
                     and int(cur_fleet) not in closed
                 ):
                     self._hub_auto_inflight = True
-                    self._hub_start_or_join_room(eve_fleet_id=int(cur_fleet), _auto_created=True)
+                    self._hub_start_or_join_room(
+                        eve_fleet_id=int(cur_fleet),
+                        _auto_created=True,
+                        boss_auth=cur_boss_auth,
+                    )
                 return
 
         rid = str(meta["room_id"])
@@ -1216,7 +1906,7 @@ class HubWiringMixin:
             except (TypeError, ValueError):
                 closed_fid = None
             self._hub_auto_retry_fleet_id = closed_fid
-            msg = "This fleet's room was closed. Click Start / Join Room to open a new one."
+            msg = _CLOSED_BY_HAND_MSG
             self._hub_closed_notice = msg
             self._hub_closed_notice_fleet_id = closed_fid
             log.info("[hub] auto-create waiting 60s for closed fleet %s", fleet_id)
@@ -1245,9 +1935,10 @@ class HubWiringMixin:
             else:
                 self._hub_set_badge("HUB: --", FG_DIM)
             return
-        self._hub_auto_retry_after = time.monotonic() + 30.0
+        self._hub_auto_retry_after = time.monotonic() + _UNREACHABLE_RETRY_S
         self._hub_auto_retry_fleet_id = None
         if is_auth:
+            self._hub_cancel_auto_retry()
             self._hub_last_error_msg = "Your hub key was refused. Check Settings."
             self._hub_last_error_color = FG_RED
             self._hub_set_badge("HUB: KEY", FG_RED)
@@ -1256,6 +1947,17 @@ class HubWiringMixin:
             self._hub_auth_failed = True
             self._hub_refresh_motd_preview()
             log.warning("[hub] room auth failed (%s): %s", status, message)
+            return
+        if auto_created and _is_hub_unreachable_error(status, message):
+            retry_msg = "Hub unreachable — retrying in 30s."
+            self._hub_last_error_msg = retry_msg
+            self._hub_last_error_color = FG_ORANGE
+            log.warning("[hub] hub unreachable (%s): %s; retrying in 30s", status, message)
+            self._hub_set_badge("HUB: RETRY", FG_ORANGE)
+            if self._hub_panel and self._hub_panel.exists():
+                self._hub_panel.set_message(retry_msg, FG_ORANGE)
+            if self._hub_cfg().get("auto_create_room", True):
+                self._hub_schedule_auto_retry(_UNREACHABLE_RETRY_MS)
             return
         self._hub_last_error_msg = str(message or "")
         self._hub_last_error_color = FG_RED
@@ -1276,6 +1978,7 @@ class HubWiringMixin:
                 ),
                 daemon=True, name="hub-fleet-ended",
             ).start()
+        self._hub_cancel_auto_retry()
         self._hub_client.stop_stream()
         self._hub_auto_fleet_id = None
         self._hub_roster_synced_once = False
@@ -1284,6 +1987,7 @@ class HubWiringMixin:
         self._hub_roster_retry_after = 0.0
         self._hub_pending_bind_fleet_id = None
         self._hub_bind_forbidden_room_id = ""
+        self._hub_boss_auth = None
         self._hub_clear_room_state(reason_state=reason_state)
 
     def _hub_leave_room(self) -> None:
@@ -1296,6 +2000,7 @@ class HubWiringMixin:
             except (TypeError, ValueError):
                 pass
         self._hub_detach_room(mark_ended=False, reason_state="left")
+        self._hub_boss_auth = None
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.set_message(
                 "You left this room. Click Start / Join Room to return.",
@@ -1303,6 +2008,7 @@ class HubWiringMixin:
             )
 
     def _hub_close_room(self, *, from_disband: bool = False) -> None:
+        self._hub_cancel_auto_retry()
         room = self._hub_room
         tok_override = self._hub_room_token_override
         if not room:
@@ -1342,6 +2048,7 @@ class HubWiringMixin:
     def _hub_close_succeeded(
         self, rid: str, fleet_id: Any, from_disband: bool = False
     ) -> None:
+        fid_int: int | None = None
         if fleet_id is not None:
             try:
                 fid_int = int(fleet_id)
@@ -1352,10 +2059,17 @@ class HubWiringMixin:
                 else:
                     suppressed.add(fid_int)
             except (TypeError, ValueError):
-                pass
+                fid_int = None
+        self._hub_cancel_auto_retry()
         self._hub_client.stop_stream()
         self._hub_auto_fleet_id = None
+        self._hub_boss_auth = None
         self._hub_clear_room_state(rid)
+        if not from_disband:
+            self._hub_closed_notice = _CLOSED_BY_HAND_MSG
+            self._hub_closed_notice_fleet_id = fid_int
+            if self._hub_panel and self._hub_panel.exists():
+                self._hub_panel.set_message(_CLOSED_BY_HAND_MSG, FG_ORANGE)
 
     def _hub_close_failed(self, rid: str, message: str) -> None:
         if not self._hub_matches_room(rid):
@@ -1464,6 +2178,9 @@ class HubWiringMixin:
         self._hub_last_error_color = FG_DIM
         self._hub_set_badge("HUB: --", FG_DIM)
         if self._hub_panel and self._hub_panel.exists():
+            fn = getattr(self._hub_panel, "set_own_fleet_banner", None)
+            if callable(fn):
+                fn(False)
             self._hub_panel.update_room_meta({}, reason_state)
             self._hub_panel.set_message("", FG_DIM)
         self._hub_refresh_motd_preview()
@@ -1540,8 +2257,14 @@ class HubWiringMixin:
             fid = room.get("eve_fleet_id")
             if fid is None:
                 fid = self._hub_last_roster_fleet_id
-            is_cofc = bool(room.get("is_cofc_secret"))
+            is_other_room = bool(
+                room.get("is_cofc_secret", False)
+                or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
+            )
+            pending = getattr(self, "_hub_pending_own_fleet", None)
             self._hub_detach_room(mark_ended=False)
+            if is_other_room and pending is not None and self._hub_maybe_open_pending_own_fleet(pending):
+                return
             cfg = self._hub_cfg()
             closed, _disbanded, _suppressed = self._hub_fleet_id_sets()
             try:
@@ -1549,7 +2272,7 @@ class HubWiringMixin:
             except (TypeError, ValueError):
                 fleet_closed = False
             if (
-                not is_cofc
+                not is_other_room
                 and cfg.get("auto_create_room", True)
                 and not fleet_closed
                 and time.monotonic() >= self._hub_recreate_after
@@ -1578,8 +2301,12 @@ class HubWiringMixin:
             if self._hub_panel and self._hub_panel.exists():
                 self._hub_panel.set_message("Hub connection error. Check Settings or network.", FG_RED)
         elif state == "closed":
+            pending = getattr(self, "_hub_pending_own_fleet", None)
             self._hub_auto_fleet_id = None
+            self._hub_boss_auth = None
             self._hub_clear_room_state(expected_room_id)
+            if pending is not None:
+                self._hub_maybe_open_pending_own_fleet(pending)
             return
         elif state in ("connecting", "reconnecting"):
             self._hub_set_badge("HUB: ...", FG_YELLOW)
@@ -1689,6 +2416,7 @@ class HubWiringMixin:
         if not self._hub_matches_room(target_rid):
             return
         reason = str((payload or {}).get("reason") or "").strip() if isinstance(payload, dict) else ""
+        pending = getattr(self, "_hub_pending_own_fleet", None)
         show_closed_notice = False
         if reason in ("owner_closed", "admin_closed"):
             room = self._hub_room or {}
@@ -1708,9 +2436,7 @@ class HubWiringMixin:
             else:
                 self._hub_auto_retry_after = time.monotonic() + 60.0
                 self._hub_auto_retry_fleet_id = fid_int
-                self._hub_closed_notice = (
-                    "This fleet's room was closed. Click Start / Join Room to open a new one."
-                )
+                self._hub_closed_notice = _CLOSED_BY_HAND_MSG
                 self._hub_closed_notice_fleet_id = fid_int
                 show_closed_notice = True
         elif reason == "disbanded":
@@ -1729,7 +2455,10 @@ class HubWiringMixin:
         log.info("[hub] room closed (reason=%s packets=%s peak=%s)",
                  reason or "unknown", aar.get("total_packets", 0), aar.get("peak_beacons", 0))
         self._hub_auto_fleet_id = None
+        self._hub_boss_auth = None
         self._hub_clear_room_state(target_rid)
+        if pending is not None and self._hub_maybe_open_pending_own_fleet(pending):
+            return
         if show_closed_notice and self._hub_panel and self._hub_panel.exists():
             self._hub_panel.set_message(self._hub_closed_notice, FG_ORANGE)
 
@@ -1847,7 +2576,42 @@ class HubWiringMixin:
                 self._hub_panel.set_message(msg, FG_ORANGE)
             log.warning("[hub] initial roster sync failed; keeping MOTD code withheld until retry succeeds")
 
-    def _hub_on_fleet_roster(self, fleet_id: int | None, enriched_members: list[dict[str, Any]]) -> None:
+    def _hub_on_fleet_roster(
+        self,
+        fleet_id: int | None,
+        enriched_members: list[dict[str, Any]],
+        boss_auth: Any = None,
+    ) -> None:
+        if fleet_id is not None:
+            with self._hub_get_fleet_log_lock():
+                self._fleet_nudge_until = 0.0
+        # Part 10a: Co-FC in someone else's room while boss of own fleet -> keep
+        # the co-FC room attached and show a one-line banner with "Start room".
+        room = self._hub_room
+        if room is not None and fleet_id is not None:
+            is_other_room = bool(
+                room.get("is_cofc_secret", False)
+                or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
+            )
+            if is_other_room:
+                room_fid = room.get("eve_fleet_id")
+                diff_fleet = room_fid is None
+                if not diff_fleet:
+                    try:
+                        diff_fleet = int(room_fid) != int(fleet_id)
+                    except (TypeError, ValueError):
+                        diff_fleet = True
+                if diff_fleet:
+                    self._hub_set_pending_own_fleet(fleet_id, enriched_members, boss_auth)
+                    self._hub_refresh_motd_preview()
+                    return
+                if getattr(self, "_hub_pending_own_fleet", None) is not None:
+                    self._hub_clear_pending_own_fleet()
+        elif getattr(self, "_hub_pending_own_fleet", None) is not None:
+            self._hub_clear_pending_own_fleet()
+
+        self._hub_boss_auth = boss_auth
+
         prev_fid = getattr(self, "_hub_last_roster_fleet_id", None)
         try:
             fleet_changed = (
@@ -1912,6 +2676,7 @@ class HubWiringMixin:
                         room["eve_fleet_id"], fleet_id,
                     )
                     self._hub_detach_room(mark_ended=False)
+                    self._hub_boss_auth = boss_auth
                     room = None
             except (TypeError, ValueError):
                 pass
@@ -1949,7 +2714,11 @@ class HubWiringMixin:
             and not fleet_closed
         ):
             self._hub_auto_inflight = True
-            self._hub_start_or_join_room(eve_fleet_id=fleet_id, _auto_created=True)
+            self._hub_start_or_join_room(
+                eve_fleet_id=fleet_id,
+                _auto_created=True,
+                boss_auth=boss_auth,
+            )
             return
 
         room = self._hub_room
@@ -2081,6 +2850,7 @@ class HubWiringMixin:
             or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
         ):
             return
+        self._hub_boss_auth = None
         self._hub_detach_room(mark_ended=True)
 
     def _hub_on_fleet_disbanded(self, res: Any) -> None:
@@ -2355,6 +3125,8 @@ class HubWiringMixin:
     # -- shutdown -----------------------------------------------------------
 
     def _hub_shutdown(self) -> None:
+        self._hub_cancel_fleet_log_watch()
+        self._hub_cancel_auto_retry()
         try:
             self._hub_client.close()
         except Exception:

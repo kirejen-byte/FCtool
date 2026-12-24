@@ -95,8 +95,20 @@ _MOTD_MISSING_HELP_TEXT = (
 _MOTD_NO_CODE_TEXT = "No code in the Fleet MOTD."
 
 
+_PEER_MOTD_EMPTY_CACHE: dict[str, tuple[int, float]] = {}
+_PEER_MOTD_MAX_OPENS = 16
+
+
 def _read_fleet_channel_id_header(filepath: str) -> str:
-    """Read the ``Channel ID:`` header line from an EVE chatlog (UTF-16/UTF-8)."""
+    """Read the ``Channel ID:`` header line via ``chat_monitor._header_meta``."""
+    try:
+        meta = chat_monitor._header_meta(filepath)
+        if isinstance(meta, dict):
+            ch_id = str(meta.get("channel_id") or "").strip()
+            if ch_id:
+                return ch_id
+    except Exception:
+        pass
     try:
         with open(filepath, "rb") as fh:
             raw = fh.read(4096)
@@ -104,6 +116,8 @@ def _read_fleet_channel_id_header(filepath: str) -> str:
         return ""
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         text = raw.decode("utf-16", errors="ignore")
+    elif b"\x00" in raw[:64]:
+        text = raw.decode("utf-16-le", errors="ignore")
     else:
         text = raw.decode("utf-8", errors="ignore")
     for line in text.splitlines():
@@ -122,7 +136,7 @@ def _find_peer_fleet_motd(
     """Look for a MOTD in another current Fleet log with the EXACT same ``channel_id``.
 
     Returns the newest ``MotdEvent`` found, or ``None``. Never reads a log with
-    a different Channel ID.
+    a different Channel ID, skips cloud placeholders, and caps opened files.
     """
     want_ch = str(channel_id or "").strip()
     if not logs_path or not os.path.isdir(logs_path) or not want_ch.lower().startswith("fleet_"):
@@ -130,7 +144,8 @@ def _find_peer_fleet_motd(
     want_cf = want_ch.casefold()
     excl = os.path.normcase(os.path.abspath(exclude_file)) if exclude_file else ""
     cutoff = time.time() - float(max_idle_s)
-    candidates: list[tuple[float, str]] = []
+    cloud_mask = int(getattr(chat_monitor, "_CLOUD_PLACEHOLDER_ATTRS", 0) or 0)
+    candidates: list[tuple[float, int, str]] = []
     try:
         with os.scandir(logs_path) as it:
             for entry in it:
@@ -138,25 +153,36 @@ def _find_peer_fleet_motd(
                     nm = entry.name
                     if not nm.lower().startswith("fleet") or not nm.lower().endswith(".txt"):
                         continue
-                    if not entry.is_file():
+                    if not entry.is_file(follow_symlinks=False):
                         continue
                     full = entry.path
                     if excl and os.path.normcase(os.path.abspath(full)) == excl:
                         continue
-                    mt = entry.stat().st_mtime
-                    if mt >= cutoff:
-                        candidates.append((mt, full))
+                    st = entry.stat(follow_symlinks=False)
+                    if cloud_mask and (getattr(st, "st_file_attributes", 0) & cloud_mask):
+                        continue
+                    if st.st_mtime >= cutoff:
+                        candidates.append((st.st_mtime, st.st_size, full))
                 except OSError:
                     continue
     except OSError:
         return None
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    for _mt, full in candidates:
+    candidates.sort(key=lambda tup: tup[0], reverse=True)
+    opened = 0
+    for mt, sz, full in candidates:
+        if opened >= _PEER_MOTD_MAX_OPENS:
+            break
+        cached = _PEER_MOTD_EMPTY_CACHE.get(full)
+        if cached == (sz, mt):
+            continue
+        opened += 1
         if _read_fleet_channel_id_header(full).casefold() != want_cf:
             continue
         motd = chat_monitor.read_latest_motd(full)
         if motd is not None:
+            _PEER_MOTD_EMPTY_CACHE.pop(full, None)
             return motd
+        _PEER_MOTD_EMPTY_CACHE[full] = (sz, mt)
     return None
 
 
@@ -166,6 +192,7 @@ def _retag_motd_for_listener(motd, listener: str, channel_id: str):
         timestamp=getattr(motd, "timestamp", datetime.now()),
         channel=getattr(motd, "channel", "Fleet") or "Fleet",
         text=str(getattr(motd, "text", "") or ""),
+        raw_lines=list(getattr(motd, "raw_lines", ()) or ()),
         channel_id=str(channel_id or getattr(motd, "channel_id", "") or ""),
         listener=str(listener or ""),
     )
@@ -3573,9 +3600,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         if callable(clear_fn):
                             clear_fn()
                 if extracted and closed_set and extracted in closed_set:
+                    slot.motd_state = "none"
                     log.info("[pilot] ignoring closed Fleet MOTD code %s for %s", extracted, slot.name)
                     continue
                 if extracted and FCToolPilotGUI._is_refused_motd_code(self, extracted):
+                    slot.motd_state = "none"
                     log.info("[pilot] ignoring refused Fleet MOTD code %s for %s", extracted, slot.name)
                     continue
                 action, code = slot.motd_linker.observe_motd(motd)

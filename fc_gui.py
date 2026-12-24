@@ -2137,6 +2137,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._fleet_fetch_inflight = False    # True while a fetch worker runs
         self._fleet_refresh_asap = False      # a Set Primary nudge awaits a fetch
         self._arm_fleet_refresh(5000)
+        self._hub_start_fleet_log_watch()
 
         # Start current system refresh loop (ESI character location)
         self.root.after(3000, self._refresh_current_system)
@@ -8836,6 +8837,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._clear_booster_state()
         if acct in self.esi_accounts:
             self.esi_accounts.remove(acct)
+        if getattr(self, "_hub_boss_auth", None) is acct:
+            try:
+                self._hub_on_alt_fleet_ended(acct, mark_ended=False)
+            except Exception:
+                pass
         if self.esi_auth is acct:
             self.esi_auth = self.esi_accounts[0] if self.esi_accounts else None
             # Stale-location guard -- see _esi_set_primary. The departing
@@ -36773,6 +36779,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """
         if getattr(self, "_fleet_refresh_asap", False):
             delay_ms = min(delay_ms, 100)
+        elif time.monotonic() < float(getattr(self, "_fleet_nudge_until", 0.0) or 0.0):
+            delay_ms = min(delay_ms, 15000)
         pending = getattr(self, "_fleet_refresh_after_id", None)
         if pending is not None:
             try:
@@ -36876,8 +36884,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     self._fleet_transient_since = None
                 verdict = classify_fleet_poll(info, polled_is_boss, members)
                 if verdict == FLEET_POLL_ROSTER:
-                    # Got a real fleet — reset miss counter
+                    # Got a real fleet — reset miss counter and fast-poll nudge
                     self._no_fleet_misses = 0
+                    self._fleet_nudge_until = 0.0
                     # Derive locations (pass pre-fetched members to avoid duplicate call)
                     locations = self.esi_auth.get_fleet_member_locations(members=members)
                     if locations:
@@ -36940,8 +36949,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # The capsule tracker is dead here (no member list), but the
                     # zKill side can still work — see _process_nonboss_losses.
                     self._post_ui(self._process_nonboss_losses, fleet_id)
-                    self._post_ui(self._hub_on_fleet_non_boss, fleet_id)
-                    self._post_ui(self._arm_fleet_refresh, 60000)
+                    alt_found = self._hub_poll_alt_boss_fleet()
+                    if not alt_found:
+                        self._post_ui(self._hub_on_fleet_non_boss, fleet_id)
+                    self._post_ui(self._arm_fleet_refresh, 15000 if alt_found else 60000)
                     return
                 else:
                     # No usable fleet answer: either ESI says we are in no fleet,
@@ -36961,12 +36972,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         # fleet_id that satisfies its status gate.
                         self._post_ui(self._clear_fleet_snapshot)
                         self._post_ui(self._process_loss_tracking, None, [])
+                        self._post_ui(self._hub_on_primary_no_fleet)
                         self._clear_booster_state()
                     else:
                         print(f"[Fleet] No fleet data (miss {self._no_fleet_misses}/"
                               f"{NO_FLEET_GRACE}) — keeping previous state")
-                    # Use longer backoff to reduce ESI 404 spam
-                    self._post_ui(self._arm_fleet_refresh, 60000)
+                    # Check any non-primary signed-in account with a Fleet log.
+                    alt_found = self._hub_poll_alt_boss_fleet()
+                    # Use longer backoff to reduce ESI 404 spam (clamped to 15s
+                    # during an active Fleet log nudge window).
+                    self._post_ui(self._arm_fleet_refresh, 15000 if alt_found else 60000)
                     return
             except Exception as e:
                 print(f"[Fleet] Location/composition fetch error: {e}")

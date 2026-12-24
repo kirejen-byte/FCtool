@@ -113,6 +113,7 @@ class HubPanelCallbacks:
     release_single_pilot: Callable[[str], None] | None = None
     rotate_secret: Callable[[], None] | None = None
     leave_room: Callable[[], None] | None = None
+    start_own_fleet: Callable[[], None] | None = None
 
 
 _MAX_CONFLICT_ROWS = 8
@@ -153,6 +154,7 @@ class HubTelemetryPanel:
         cfg = callbacks.get_cfg()
         self._build_header(cfg)
         self._build_status_strip()
+        self._build_own_fleet_bar()
         self._build_conflict_bar()
         self._build_tabs()
         self._apply_cfg_vars(cfg)
@@ -325,6 +327,47 @@ class HubTelemetryPanel:
         self._lbl_interval.pack(side=tk.LEFT, padx=(0, 14))
         self._lbl_state = tk.Label(strip, text="Idle", font=_FONT_BOLD, fg=FG_DIM, bg=BG_DARK)
         self._lbl_state.pack(side=tk.RIGHT)
+
+    def _build_own_fleet_bar(self) -> None:
+        self._own_fleet_bar = tk.Frame(
+            self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=FG_ACCENT, highlightthickness=1,
+        )
+        tk.Label(
+            self._own_fleet_bar,
+            text="You have your own fleet now",
+            font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL, anchor="w",
+        ).pack(side=tk.LEFT, padx=(8, 12), pady=4)
+        ttk.Button(
+            self._own_fleet_bar,
+            text="Start room",
+            style="Dark.TButton",
+            command=self._on_start_own_fleet,
+        ).pack(side=tk.RIGHT, padx=(0, 8), pady=3)
+
+    def _on_start_own_fleet(self) -> None:
+        if self._cb.start_own_fleet is not None:
+            self._cb.start_own_fleet()
+
+    def set_own_fleet_banner(self, visible: bool) -> None:
+        if not self.exists():
+            return
+        try:
+            if visible:
+                if not self._own_fleet_bar.winfo_manager():
+                    target = (
+                        self._conflict_bar
+                        if self._conflict_bar.winfo_manager()
+                        else self._notebook
+                    )
+                    self._own_fleet_bar.pack(
+                        fill=tk.X, padx=10, pady=(0, 6), before=target
+                    )
+            else:
+                if self._own_fleet_bar.winfo_manager():
+                    self._own_fleet_bar.pack_forget()
+        except tk.TclError:
+            pass
 
     def _build_conflict_bar(self) -> None:
         self._conflict_bar = tk.Frame(
