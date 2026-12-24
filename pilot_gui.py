@@ -5820,46 +5820,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             ).pack(side=tk.LEFT)
 
             p_map = all_states.get(pk) or {}
-            btn_grid = tk.Frame(p_block, bg=BG_PANEL)
-            btn_grid.pack(fill=tk.X)
 
-            enabled = bool(linked and supports)
-            cur_row: tk.Frame | None = None
-            for p_idx, p in enumerate(presets):
-                if p_idx % 4 == 0:
-                    cur_row = tk.Frame(btn_grid, bg=BG_PANEL)
-                    cur_row.pack(fill=tk.X, pady=(0, 1))
-                rk = p["key"]
-                title = p["title"]
-                disp_title = (
-                    "Conduit CC"
-                    if title.strip().casefold() == "conduit command carrier"
-                    else title
-                )
-                st_item = p_map.get(rk)
-                st_val = str(st_item.get("state") or "") if isinstance(st_item, dict) else ""
-                pinfo = pending.get((pk, rk))
-                is_signed_up = False
-                if pinfo:
-                    if pinfo.get("action") == "join":
-                        is_signed_up = True
-                    elif pinfo.get("action") == "leave" and not pinfo.get("hub_accepted"):
-                        is_signed_up = True
-                elif st_val in ("waiting", "placed"):
-                    is_signed_up = True
-
-                btn_text = f"{disp_title}: signed up" if is_signed_up else disp_title
-                btn_enabled = enabled and not is_signed_up
-                b = ttk.Button(
-                    cur_row,
-                    text=btn_text,
-                    style="RoleSignup.TButton",
-                    state=(tk.NORMAL if btn_enabled else tk.DISABLED),
-                    command=lambda _pk=pk, _rk=rk: self._on_role_signup_click(_pk, _rk),
-                )
-                b.pack(side=tk.LEFT, padx=1)
-
-            # Build "Your sign-ups" rows in steady order ("You are up" first, green).
+            # AH4: Build "Your sign-ups" ABOVE the role buttons so Cancel is visible
+            # without scrolling at 780x560, and keep role buttons compact ("Dictors ✓").
             ordered_rks: list[str] = [p["key"] for p in presets]
             extra_rks = sorted(
                 {rk for rk in p_map if rk not in title_by_key}
@@ -5902,11 +5865,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 fg = FG_GREEN if is_placed else (FG_ORANGE if st_val == "removed" else FG_ACCENT)
                 signup_rows.append((is_placed, rk, disp_role, state_txt, show_cancel, fg))
 
+            enabled = bool(linked and supports)
             if signup_rows:
                 # Stable sort: placed ("you are up") rows first, preserving preset order.
                 signup_rows.sort(key=lambda r: (0 if r[0] else 1))
                 list_frame = tk.Frame(p_block, bg=BG_PANEL)
-                list_frame.pack(fill=tk.X, pady=(3, 0))
+                list_frame.pack(fill=tk.X, pady=(1, 3))
                 tk.Label(
                     list_frame,
                     text="Your sign-ups",
@@ -5948,6 +5912,44 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     )
                     st_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
                     self._role_status_labels.append(st_lbl)
+
+            btn_grid = tk.Frame(p_block, bg=BG_PANEL)
+            btn_grid.pack(fill=tk.X)
+
+            cur_row: tk.Frame | None = None
+            for p_idx, p in enumerate(presets):
+                if p_idx % 4 == 0:
+                    cur_row = tk.Frame(btn_grid, bg=BG_PANEL)
+                    cur_row.pack(fill=tk.X, pady=(0, 1))
+                rk = p["key"]
+                title = p["title"]
+                disp_title = (
+                    "Conduit CC"
+                    if title.strip().casefold() == "conduit command carrier"
+                    else title
+                )
+                st_item = p_map.get(rk)
+                st_val = str(st_item.get("state") or "") if isinstance(st_item, dict) else ""
+                pinfo = pending.get((pk, rk))
+                is_signed_up = False
+                if pinfo:
+                    if pinfo.get("action") == "join":
+                        is_signed_up = True
+                    elif pinfo.get("action") == "leave" and not pinfo.get("hub_accepted"):
+                        is_signed_up = True
+                elif st_val in ("waiting", "placed"):
+                    is_signed_up = True
+
+                btn_text = f"{disp_title} \u2713" if is_signed_up else disp_title
+                btn_enabled = enabled and not is_signed_up
+                b = ttk.Button(
+                    cur_row,
+                    text=btn_text,
+                    style="RoleSignup.TButton",
+                    state=(tk.NORMAL if btn_enabled else tk.DISABLED),
+                    command=lambda _pk=pk, _rk=rk: self._on_role_signup_click(_pk, _rk),
+                )
+                b.pack(side=tk.LEFT, padx=1)
         sync_scroll = getattr(self, "_sync_role_signup_scroll", None)
         if callable(sync_scroll):
             try:

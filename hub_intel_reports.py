@@ -68,25 +68,33 @@ def format_age(ts: float, now: float) -> str:
     return f"{int(age // 60)} m"
 
 
-def _parse_ts(item: dict[str, Any], now: float) -> float:
-    raw_ts = item.get("ts")
-    if raw_ts is not None and not isinstance(raw_ts, bool):
-        try:
-            val = float(raw_ts)
-            if math.isfinite(val) and val > 0.0:
-                return val
-        except (TypeError, ValueError):
-            pass
+def _parse_age_s(item: dict[str, Any]) -> float:
+    """Return finite non-negative ``age_s`` (defaults to ``0.0`` when absent).
+
+    NOTE: Never treat ``item["ts"]`` as wall-clock time — FCToolHub emits
+    ``time.monotonic()`` there. Use ``ts`` strictly as an opaque dedup key.
+    """
     raw_age = item.get("age_s")
-    age_s = 0.0
     if raw_age is not None and not isinstance(raw_age, bool):
         try:
             val = float(raw_age)
             if math.isfinite(val) and val >= 0.0:
-                age_s = val
+                return val
         except (TypeError, ValueError):
             pass
-    return now - age_s
+    return 0.0
+
+
+def _raw_ts_key(item: dict[str, Any]) -> Any:
+    raw_ts = item.get("ts")
+    if raw_ts is not None and not isinstance(raw_ts, bool):
+        try:
+            val = float(raw_ts)
+            if math.isfinite(val):
+                return round(val, 3)
+        except (TypeError, ValueError):
+            pass
+    return "no_ts"
 
 
 @dataclass
@@ -115,6 +123,17 @@ class FleetIntelReportStore:
         self._max_reports = max(1, int(max_reports))
         self._ttl_s = max(1.0, float(ttl_s))
         self._by_key: dict[tuple[Any, ...], FleetIntelReport] = {}
+        self._seen_keys: set[tuple[Any, ...]] = set()
+        self._room_id: str = ""
+
+    def set_room_id(self, room_id: str) -> None:
+        """Reset seen-key memory when switching to a different room."""
+        rid = str(room_id or "").strip()
+        with self._lock:
+            if rid and rid != self._room_id:
+                self._room_id = rid
+                self._seen_keys.clear()
+                self._by_key.clear()
 
     def _prune_locked(self, now: float) -> bool:
         cutoff = now - self._ttl_s
@@ -138,18 +157,18 @@ class FleetIntelReportStore:
         if not isinstance(item, dict):
             return (None, False)
         now_ts = time.time() if now is None else float(now)
-        ts = _parse_ts(item, now_ts)
-        if (now_ts - ts) > self._ttl_s:
+        age_s = _parse_age_s(item)
+        if age_s > self._ttl_s:
             return (None, False)
+        ts = now_ts - age_s
         scout = sanitize_single_line(item.get("scout") or "Scout", 80) or "Scout"
         system = sanitize_single_line(item.get("system") or "", 80)
         summary = sanitize_plain_text(item.get("summary") or "", 1000)
         kind = sanitize_single_line(item.get("kind") or "chat", 32) or "chat"
         if not system and not summary:
             return (None, False)
-        # Dedup key matches both live SSE `scout_intel` and snapshot `recent_scout_intel`
-        # (same `ts` and `scout`).
-        key = ("intel", round(ts, 3), scout.casefold(), system.casefold(), summary)
+        # AH1/AH2: `item["ts"]` is hub monotonic seconds, so use it ONLY as a dedup key.
+        key = ("intel", _raw_ts_key(item), scout.casefold(), system.casefold(), summary)
         rec = FleetIntelReport(
             key=key,
             ts=ts,
@@ -163,6 +182,10 @@ class FleetIntelReportStore:
             self._prune_locked(now_ts)
             if key in self._by_key:
                 return (self._by_key[key], False)
+            if key in self._seen_keys:
+                # Already shown and expired/pruned in this room — never resurrect!
+                return (None, False)
+            self._seen_keys.add(key)
             self._by_key[key] = rec
             self._trim_locked()
             return (rec, True)
@@ -210,10 +233,16 @@ class FleetIntelReportStore:
         )
         with self._lock:
             self._prune_locked(now_ts)
-            is_new = key not in self._by_key
+            if key in self._by_key:
+                # Upgrade stub or existing episode in place without marking unread.
+                self._by_key[key] = rec
+                return (rec, False)
+            if key in self._seen_keys:
+                return (None, False)
+            self._seen_keys.add(key)
             self._by_key[key] = rec
             self._trim_locked()
-            return (rec, is_new)
+            return (rec, True)
 
     def add_recent_episode_stub(
         self, item: dict[str, Any], *, now: float | None = None
@@ -221,9 +250,10 @@ class FleetIntelReportStore:
         if not isinstance(item, dict):
             return (None, False)
         now_ts = time.time() if now is None else float(now)
-        ts = _parse_ts(item, now_ts)
-        if (now_ts - ts) > self._ttl_s:
+        age_s = _parse_age_s(item)
+        if age_s > self._ttl_s:
             return (None, False)
+        ts = now_ts - age_s
         ep_id = sanitize_single_line(item.get("id") or "", 64)
         scout = sanitize_single_line(item.get("scout") or item.get("source") or "Scout", 80) or "Scout"
         system = sanitize_single_line(item.get("system") or "", 80)
@@ -232,11 +262,13 @@ class FleetIntelReportStore:
         except (TypeError, ValueError):
             cnt = 0
         summary = f"Capture, {cnt} pilot(s)"
-        key = ("episode", ep_id) if ep_id else ("episode_ts", round(ts, 3), scout.casefold())
+        key = ("episode", ep_id) if ep_id else ("episode_ts", _raw_ts_key(item), scout.casefold())
         with self._lock:
             self._prune_locked(now_ts)
             if key in self._by_key:
                 return (self._by_key[key], False)
+            if key in self._seen_keys:
+                return (None, False)
             rec = FleetIntelReport(
                 key=key,
                 ts=ts,
@@ -247,6 +279,7 @@ class FleetIntelReportStore:
                 detail=summary,
                 extra={"episode_id": ep_id, "stub": True},
             )
+            self._seen_keys.add(key)
             self._by_key[key] = rec
             self._trim_locked()
             return (rec, True)
@@ -290,7 +323,10 @@ class FleetIntelReportsPanel:
         self._refresh_after: str | None = None
         self._age_after: str | None = None
         self._iid_to_key: dict[str, tuple[Any, ...]] = {}
+        self._rendered_keys: list[tuple[Any, ...]] = []
         self._selected_key: tuple[Any, ...] | None = None
+        self._detail_shown_key: tuple[Any, ...] | None = None
+        self._detail_shown_text: str = ""
         self._destroyed = False
 
         self.frame = tk.LabelFrame(
@@ -385,6 +421,10 @@ class FleetIntelReportsPanel:
                 self.frame.pack(**kw)
             elif not should_show and shown:
                 self.frame.pack_forget()
+                try:
+                    self._parent.configure(height=1)
+                except tk.TclError:
+                    pass
         except tk.TclError:
             pass
 
@@ -406,35 +446,49 @@ class FleetIntelReportsPanel:
         now_ts = time.time() if now is None else float(now)
         reports = self.store.list_reports(now_ts)
         self._sync_visibility()
+        new_keys = [r.key for r in reports]
         try:
-            self._tree.delete(*self._tree.get_children(""))
-            self._iid_to_key.clear()
-            restore_iid = None
-            for idx, r in enumerate(reports):
-                iid = f"fir:{idx}"
-                self._iid_to_key[iid] = r.key
-                vals = (
-                    format_age(r.ts, now_ts),
-                    sanitize_single_line(r.system, 40) or "-",
-                    r.preview_text(LIST_PREVIEW_MAX_LEN),
-                    sanitize_single_line(r.scout, 40),
-                )
-                self._tree.insert("", tk.END, iid=iid, values=vals)
-                if self._selected_key is not None and r.key == self._selected_key:
-                    restore_iid = iid
-            n = len(reports)
-            if n == 0:
-                self._lbl_count.configure(text="No reports yet.", fg=FG_DIM)
-            elif n == 1:
-                self._lbl_count.configure(text="1 report (last 30 min)", fg=FG_DIM)
+            # AH7: If the report list order is unchanged, update ONLY ages in place
+            # so a reading scroll position never jumps back to the top.
+            if new_keys == self._rendered_keys and self._rendered_keys:
+                for idx, r in enumerate(reports):
+                    iid = f"fir:{idx}"
+                    if self._tree.exists(iid):
+                        self._tree.set(iid, "age", format_age(r.ts, now_ts))
+                if self._selected_key is not None:
+                    rep = self.store.get(self._selected_key)
+                    if rep is not None:
+                        self._show_detail(rep, now_ts)
             else:
-                self._lbl_count.configure(text=f"{n} reports (last 30 min)", fg=FG_DIM)
-            if restore_iid is not None:
-                self._tree.selection_set(restore_iid)
-                self._show_detail(self.store.get(self._selected_key), now_ts)
-            else:
-                self._selected_key = None
-                self._hide_detail()
+                self._tree.delete(*self._tree.get_children(""))
+                self._iid_to_key.clear()
+                self._rendered_keys = list(new_keys)
+                restore_iid = None
+                for idx, r in enumerate(reports):
+                    iid = f"fir:{idx}"
+                    self._iid_to_key[iid] = r.key
+                    vals = (
+                        format_age(r.ts, now_ts),
+                        sanitize_single_line(r.system, 40) or "-",
+                        r.preview_text(LIST_PREVIEW_MAX_LEN),
+                        sanitize_single_line(r.scout, 40),
+                    )
+                    self._tree.insert("", tk.END, iid=iid, values=vals)
+                    if self._selected_key is not None and r.key == self._selected_key:
+                        restore_iid = iid
+                n = len(reports)
+                if n == 0:
+                    self._lbl_count.configure(text="No reports yet.", fg=FG_DIM)
+                elif n == 1:
+                    self._lbl_count.configure(text="1 report (last 30 min)", fg=FG_DIM)
+                else:
+                    self._lbl_count.configure(text=f"{n} reports (last 30 min)", fg=FG_DIM)
+                if restore_iid is not None:
+                    self._tree.selection_set(restore_iid)
+                    self._show_detail(self.store.get(self._selected_key), now_ts)
+                else:
+                    self._selected_key = None
+                    self._hide_detail()
         except tk.TclError:
             return
         if reports:
@@ -467,10 +521,14 @@ class FleetIntelReportsPanel:
             sys_part = sanitize_single_line(rep.system, 60) or "Unknown system"
             meta = f"{sys_part} · {format_age(rep.ts, now_ts)} ago · from {sanitize_single_line(rep.scout, 60)}"
             self._detail_meta.configure(text=meta)
-            self._detail_text.configure(state=tk.NORMAL)
-            self._detail_text.delete("1.0", tk.END)
-            self._detail_text.insert("1.0", sanitize_plain_text(rep.full_text(), 4000))
-            self._detail_text.configure(state=tk.DISABLED)
+            full_txt = sanitize_plain_text(rep.full_text(), 4000)
+            if rep.key != self._detail_shown_key or full_txt != self._detail_shown_text:
+                self._detail_text.configure(state=tk.NORMAL)
+                self._detail_text.delete("1.0", tk.END)
+                self._detail_text.insert("1.0", full_txt)
+                self._detail_text.configure(state=tk.DISABLED)
+                self._detail_shown_key = rep.key
+                self._detail_shown_text = full_txt
             self._btn_copy.configure(state=tk.NORMAL)
             if not self.detail_frame.winfo_manager():
                 self.detail_frame.pack(fill=tk.X)
@@ -478,6 +536,8 @@ class FleetIntelReportsPanel:
             pass
 
     def _hide_detail(self) -> None:
+        self._detail_shown_key = None
+        self._detail_shown_text = ""
         try:
             if self.detail_frame.winfo_manager():
                 self.detail_frame.pack_forget()

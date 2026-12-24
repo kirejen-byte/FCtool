@@ -4905,6 +4905,8 @@ class HubWiringMixin:
             self._hub_panel.append_event_line(ev_line)
         try:
             store = self._hub_get_intel_reports_store()
+            if expected_room_id:
+                store.set_room_id(str(expected_room_id))
             _rep, is_new = store.add_episode(ep)
             self._hub_after_intel_report(is_new)
         except Exception as exc:
@@ -4971,6 +4973,9 @@ class HubWiringMixin:
         if not raw_intel and not raw_eps:
             return
         store = self._hub_get_intel_reports_store()
+        room = getattr(self, "_hub_room", None)
+        if isinstance(room, dict) and room.get("room_id"):
+            store.set_room_id(str(room["room_id"]))
         added_any = False
         if isinstance(raw_intel, (list, tuple)):
             for item in raw_intel:
@@ -5014,6 +5019,8 @@ class HubWiringMixin:
             self._hub_panel.append_event_line(f"[scout_intel] {scout}: {text}{age_suffix}")
         try:
             store = self._hub_get_intel_reports_store()
+            if expected_room_id:
+                store.set_room_id(str(expected_room_id))
             _rep, is_new = store.add_scout_intel(item)
             self._hub_after_intel_report(is_new)
         except Exception as exc:

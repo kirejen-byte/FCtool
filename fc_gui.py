@@ -6570,10 +6570,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                        command=self._on_intel_mute_toggle,
                        ).pack(side=tk.LEFT, padx=15)
 
-        # ── Fleet intel reports (from FCPilot via Hub; always shown when room/report exists) ──
+        # ── Fleet intel reports (dedicated top holder so late room opens stay on top) ──
+        self._intel_reports_slot = tk.Frame(body, bg=BG_DARK, height=1)
+        self._intel_reports_slot.pack(fill=tk.X)
         build_fir = getattr(self, "_hub_build_intel_reports_panel", None)
         if callable(build_fir):
-            build_fir(body)
+            build_fir(self._intel_reports_slot)
 
         # ── Config-driven intel filter panel ───────────────────────────────
         self._build_intel_filter_panel(body)
