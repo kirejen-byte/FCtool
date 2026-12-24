@@ -1941,9 +1941,57 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _intelflow_finished(self, ep_id, pilots, unnamed, note, seconds):
         super()._intelflow_finished(ep_id, pilots, unnamed, note, seconds)
+        ep = self._intelflow_store.get(ep_id) if getattr(self, "_intelflow_store", None) else None
+        # AM11: If "New capture" was started from the "Send intel" panel, attach it to draft.
+        if getattr(self, "_intel_capture_for_draft", False):
+            self._intel_capture_for_draft = False
+            lbl = getattr(self, "_lbl_intel_report_status", None)
+            if ep is not None and ep.status == "ready" and pilots is not None:
+                include_friendly = bool(
+                    self.config.get("overview_scan", {}).get("episodes_include_friendly", False)
+                )
+                ep_to_use = ep
+                if not include_friendly:
+                    ep_to_use = ie.Episode(
+                        id=ep.id,
+                        created=ep.created,
+                        source=ep.source,
+                        captures=ep.captures,
+                        pilots=list(ep.hostiles()),
+                        unnamed=list(ep.unnamed),
+                        status=ep.status,
+                        note=ep.note,
+                    )
+                draft = getattr(self, "_intel_draft", None)
+                if draft is None:
+                    draft = intel_report_builder.IntelReportDraft()
+                    self._intel_draft = draft
+                was_empty = not draft.has_content()
+                sys_for_cap = ""
+                if was_empty and not getattr(self, "_intel_sys_typed", False):
+                    sys_name, src_lbl = intel_report_builder.detect_best_system(
+                        str(self.config.get("eve_logs_path", "") or ""),
+                        self._configured_pilots(),
+                        _detect_pilot_system,
+                        last_focused_char=str(getattr(self, "_preview_last_key", "") or ""),
+                    )
+                    sys_for_cap = sys_name
+                    if hasattr(self, "_intel_rep_sys_var"):
+                        self._intel_rep_sys_var.set(sys_name)
+                    draft.system = sys_name
+                    draft.system_from = "log" if sys_name else ""
+                    src_w = getattr(self, "_lbl_intel_sys_src", None)
+                    if src_w is not None:
+                        src_w.configure(text=src_lbl)
+                else:
+                    sys_for_cap = str(draft.system or "")
+                draft.capture = hub_protocol.serialize_episode(ep_to_use, system=sys_for_cap)
+                if lbl is not None:
+                    lbl.configure(text="Added capture", fg=FG_DIM)
+                self._refresh_intel_draft_ui()
+            return
         if not self.config.get("hub", {}).get("auto_send_episodes", False):
             return
-        ep = self._intelflow_store.get(ep_id) if getattr(self, "_intelflow_store", None) else None
         if ep is not None and ep.status == "ready" and pilots is not None:
             self._send_episode_to_fc(ep)
 
@@ -3312,6 +3360,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         sibox = tk.LabelFrame(parent, text="Send intel", font=("Consolas", 10, "bold"),
                               fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         sibox.pack(fill=tk.X, padx=10, pady=(0, 6))
+        self._intel_send_box = sibox
         self._intel_draft = intel_report_builder.IntelReportDraft()
         self._intel_report_status_by_id: dict[str, str] = {}
         self._intel_sys_typed = False
@@ -3324,7 +3373,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ttk.Button(sir_btns, text="Paste from clipboard", style="Dark.TButton",
                    command=self._on_intel_paste_clipboard).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(sir_btns, text="New capture", style="Dark.TButton",
-                   command=self._ovscan_capture).pack(side=tk.LEFT)
+                   command=self._start_capture_for_intel_draft).pack(side=tk.LEFT)
         self._lbl_intel_report_status = tk.Label(
             sir_btns, text="", font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="e"
         )
@@ -3376,9 +3425,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ).pack(anchor="w", padx=8, pady=(0, 6))
         self._refresh_intel_draft_ui()
 
-        # Local Paste Intel summary (kept for legacy hubs without intel_reports)
+        # Local Paste Intel summary (shown ONLY for legacy hubs without intel_reports)
         pbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
-        pbox.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self._legacy_paste_box = pbox
         tk.Label(pbox, text="Local Paste / D-Scan Note", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
         self._txt_paste = tk.Text(pbox, height=6, bg=BG_ENTRY, fg=FG_TEXT,
@@ -3388,6 +3437,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         pb.pack(fill=tk.X, padx=8, pady=(0, 6))
         ttk.Button(pb, text="Send Paste Summary to FC", style="Dark.TButton",
                    command=self._send_paste_intel).pack(side=tk.LEFT)
+        self._refresh_intel_send_box_visibility()
 
     def _push_staging_to_map(self) -> None:
         tab = getattr(self, "_map_tab_obj", None)
@@ -4781,6 +4831,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         self._refresh_hub_status_ui()
         self._refresh_role_signup_ui()
+        self._refresh_intel_send_box_visibility()
 
     @staticmethod
     def _slot_is_linked(st: dict[str, Any]) -> bool:
@@ -5230,6 +5281,31 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if lbl is not None:
             lbl.configure(text="from D-scan")
         self._refresh_intel_draft_ui()
+
+    def _start_capture_for_intel_draft(self) -> None:
+        """AM11: Start an overview capture and attach the finished episode to draft.capture."""
+        if not getattr(self, "_ovscan_busy", False):
+            self._intel_capture_for_draft = True
+        self._ovscan_capture()
+
+    def _refresh_intel_send_box_visibility(self) -> None:
+        """AM12: Show legacy Local Paste box only when connected to an old hub lacking intel_reports."""
+        pbox = getattr(self, "_legacy_paste_box", None)
+        if pbox is None:
+            return
+        slot = FCToolPilotGUI._primary_scout_slot(self)
+        bcn = slot.beacon if slot is not None else getattr(self, "beacon", None)
+        hub_feats_fn = getattr(bcn, "hub_features", None)
+        feats = hub_feats_fn() if callable(hub_feats_fn) else frozenset()
+        show_legacy = bool(feats) and ("intel_reports" not in feats)
+        try:
+            mapped = bool(pbox.winfo_manager())
+            if show_legacy and not mapped:
+                pbox.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+            elif not show_legacy and mapped:
+                pbox.pack_forget()
+        except tk.TclError:
+            pass
 
     def _on_intel_paste_clipboard(self) -> None:
         try:

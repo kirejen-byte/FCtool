@@ -17,6 +17,7 @@ import intel_paste
 import type_catalog
 
 MIN_LOCAL_NAMES = 3
+_EFT_HEADER_RE = re.compile(r"^\[[^,\[\]]+,[^\[\]]+\]$")
 _STARGATE_SYS_RE = re.compile(r"\(([^()]{2,24})\)")
 _CELESTIAL_SYS_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9\- ]{1,24}?)\s+(?:[IVXLC]+(?:\s*-\s*(?:Moon|Asteroid Belt).*)?|\-\s+.*)$")
 
@@ -91,6 +92,11 @@ def parse_clipboard_intel(
     if not raw.strip():
         return ParsedClipboardIntel(ok=False, error="This is not a D-scan or a Local list")
 
+    # AM13: Refuse EFT/pyfa ship fit headers outright (e.g. "[Abaddon, Fleet Fit]").
+    first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    if first_line and _EFT_HEADER_RE.match(first_line):
+        return ParsedClipboardIntel(ok=False, error="This is not a D-scan or a Local list")
+
     parsed = intel_paste.detect_and_parse(raw)
     if isinstance(parsed, intel_paste.DScan):
         if not parsed.rows:
@@ -144,9 +150,15 @@ def parse_clipboard_intel(
     if isinstance(parsed, intel_paste.LocalScan):
         deduped: list[str] = []
         seen_cf: set[str] = set()
+        item_hits = 0
+        has_resolve = catalog is not None and hasattr(catalog, "resolve_id")
         for nm in parsed.pilot_names:
             clean = hp.sanitize_text(nm, hp.MAX_NAME_LEN, allow_newline=False)
             if not clean:
+                continue
+            # AM13: Exclude lines that match EVE item/ship names in the offline catalog.
+            if has_resolve and catalog.resolve_id(clean) is not None:
+                item_hits += 1
                 continue
             cf = clean.casefold()
             if cf not in seen_cf:
@@ -154,7 +166,7 @@ def parse_clipboard_intel(
                 deduped.append(clean)
             if len(deduped) >= hp.MAX_INTEL_LOCAL_MAX_NAMES:
                 break
-        if len(deduped) < MIN_LOCAL_NAMES:
+        if len(deduped) < MIN_LOCAL_NAMES or (item_hits > 0 and item_hits >= len(deduped)):
             return ParsedClipboardIntel(ok=False, error="This is not a D-scan or a Local list")
         return ParsedClipboardIntel(ok=True, kind="local", local_names=deduped)
 
