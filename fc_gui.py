@@ -6539,6 +6539,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _build_intel_tab(self):
         tab = tk.Frame(self.notebook, bg=BG_DARK)
+        self._intel_tab = tab
         self.notebook.add(tab, text="  Intelligence  ")
 
         # Whole-tab scroll body. CARE: everything below keeps its own scrolling
@@ -6568,6 +6569,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                        activeforeground=FG_RED,
                        command=self._on_intel_mute_toggle,
                        ).pack(side=tk.LEFT, padx=15)
+
+        # ── Fleet intel reports (from FCPilot via Hub; always shown when room/report exists) ──
+        build_fir = getattr(self, "_hub_build_intel_reports_panel", None)
+        if callable(build_fir):
+            build_fir(body)
 
         # ── Config-driven intel filter panel ───────────────────────────────
         self._build_intel_filter_panel(body)
@@ -8509,15 +8515,75 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 )
             self._append_wh_log("\n", "dim")
 
+    def _intel_tab_id(self):
+        nb = getattr(self, "notebook", None)
+        if nb is None:
+            return None
+        intel_tab = getattr(self, "_intel_tab", None)
+        if intel_tab is not None:
+            tid = str(intel_tab)
+            try:
+                if tid in nb.tabs():
+                    return tid
+            except tk.TclError:
+                pass
+        try:
+            for tid in nb.tabs():
+                if "Intel" in str(nb.tab(tid, "text") or ""):
+                    return tid
+        except tk.TclError:
+            pass
+        return None
+
+    def _is_intel_tab_selected(self) -> bool:
+        nb = getattr(self, "notebook", None)
+        tid = self._intel_tab_id()
+        if nb is None or tid is None:
+            return False
+        try:
+            return str(nb.select()) == str(tid)
+        except tk.TclError:
+            return False
+
+    def _sync_intel_tab_title(self) -> None:
+        nb = getattr(self, "notebook", None)
+        tid = self._intel_tab_id()
+        if nb is None or tid is None:
+            return
+        try:
+            if str(nb.tab(tid, "state") or "normal") == "hidden":
+                return
+        except tk.TclError:
+            return
+        unread_reports = max(0, int(getattr(self, "_intel_reports_unread", 0) or 0))
+        if getattr(self, "_zkill_has_unread", False):
+            title = (
+                f"  ** Intel ALERT ** ({unread_reports})  "
+                if unread_reports > 0
+                else "  ** Intel ALERT **  "
+            )
+        elif unread_reports > 0:
+            title = f"  Intelligence ({unread_reports})  "
+        else:
+            title = "  Intelligence  "
+        try:
+            nb.tab(tid, text=title)
+        except tk.TclError:
+            return
+        sync_pad = getattr(self, "_sync_tab_padding", None)
+        if callable(sync_pad):
+            sync_pad()
+
     def _on_tab_changed(self, event=None):
         """Handle tab switches — clear zkill alerts, refresh character tab,
         gate star-map rendering on visibility."""
         current = self.notebook.index(self.notebook.select())
-        if current == 1 and self._zkill_has_unread:
-            # Switched to zKill tab — clear notification
-            self._zkill_has_unread = False
-            self.notebook.tab(1, text="  Intelligence  ")
-            self._zkill_status.config(bg=BG_DARK)
+        if self._is_intel_tab_selected() or current == 1:
+            if self._zkill_has_unread or getattr(self, "_intel_reports_unread", 0):
+                self._zkill_has_unread = False
+                self._intel_reports_unread = 0
+                self._sync_intel_tab_title()
+                self._zkill_status.config(bg=BG_DARK)
         elif current == 5 and hasattr(self, '_char_tab_content'):
             # Switched to Characters tab (index shifted 4->5 by the Map tab) —
             # auto-refresh.
@@ -8562,10 +8628,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _notify_zkill_tab(self):
         """Flash the zKill tab to indicate a new alert if not currently viewing it."""
-        current = self.notebook.index(self.notebook.select())
-        if current != 1:
+        if not self._is_intel_tab_selected():
             self._zkill_has_unread = True
-            self.notebook.tab(1, text="  ** Intel ALERT **  ")
+            self._sync_intel_tab_title()
             # Flash the ZKILL status label red
             self._flash_zkill_status(0)
 

@@ -244,6 +244,46 @@ _LOCAL_SYSTEM_RE = re.compile(
 )
 
 
+def format_paste_intel_summary(
+    raw: str, max_len: int = hub_protocol.MAX_TEXT_LEN
+) -> tuple[str, int, int]:
+    """Pack as many paste lines as fit within *max_len*.
+
+    Returns ``(summary, lines_sent, total_lines)``. When lines do not all fit,
+    ends with ``" (+M more)"`` so both sides see how many are missing.
+    """
+    lines: list[str] = []
+    for ln in str(raw or "").splitlines():
+        clean = " ".join(ln.replace("\r", " ").replace("\t", " ").split())
+        if clean:
+            lines.append(clean)
+    total = len(lines)
+    if total == 0:
+        return ("", 0, 0)
+    header = f"Paste, {total} line: " if total == 1 else f"Paste, {total} lines: "
+    best_summary = ""
+    best_sent = 0
+    for k in range(1, total + 1):
+        body = "; ".join(lines[:k])
+        suffix = f" (+{total - k} more)" if k < total else ""
+        cand = f"{header}{body}{suffix}"
+        if len(cand) <= max_len:
+            best_summary = cand
+            best_sent = k
+        else:
+            break
+    if best_sent == 0:
+        suffix = f" (+{total - 1} more)" if total > 1 else ""
+        room = max(0, max_len - len(header) - len(suffix))
+        if room > 1:
+            part = lines[0][: room - 1].rstrip() + "…"
+        else:
+            part = lines[0][:room]
+        best_summary = (header + part + suffix)[:max_len]
+        best_sent = 1
+    return (best_summary, best_sent, total)
+
+
 def _detect_pilot_system(logs_path: str, pilot_name: str | None) -> str:
     """Read the tail of ``pilot_name``'s newest Local chatlog for their system.
 
@@ -3999,25 +4039,39 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 slot.last_scout_dropped_seq = dropped_seq
                 slot.last_scout_expired_count = expired_count
                 slot.last_scout_delivered_seq = delivered_seq
+                slot.pending_paste_truncation = None
             else:
                 self._last_scout_dropped_seq = dropped_seq
                 self._last_scout_expired_count = expired_count
                 self._last_scout_delivered_seq = delivered_seq
+                self._pending_paste_truncation = None
             lbl.configure(text=dropped_reason, fg=FG_ORANGE)
         elif expired_count > last_expired:
             if slot is not None:
                 slot.last_scout_expired_count = expired_count
                 slot.last_scout_delivered_seq = delivered_seq
+                slot.pending_paste_truncation = None
             else:
                 self._last_scout_expired_count = expired_count
                 self._last_scout_delivered_seq = delivered_seq
+                self._pending_paste_truncation = None
             lbl.configure(text="Queued scout report(s) expired after 30 min.", fg=FG_ORANGE)
         elif delivered_seq > last_delivered:
             if slot is not None:
                 slot.last_scout_delivered_seq = delivered_seq
+                trunc = getattr(slot, "pending_paste_truncation", None)
+                slot.pending_paste_truncation = None
             else:
                 self._last_scout_delivered_seq = delivered_seq
-            lbl.configure(text="Sent to FC.", fg=FG_GREEN)
+                trunc = getattr(self, "_pending_paste_truncation", None)
+                self._pending_paste_truncation = None
+            if isinstance(trunc, tuple) and len(trunc) == 2 and trunc[0] < trunc[1]:
+                lbl.configure(
+                    text=f"Sent the first {trunc[0]} of {trunc[1]} lines.",
+                    fg=FG_GREEN,
+                )
+            else:
+                lbl.configure(text="Sent to FC.", fg=FG_GREEN)
         else:
             try:
                 cur_text = str(lbl.cget("text") or "")
@@ -4405,13 +4459,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if not raw:
             return
         sys_name = self._canonicalize_system_name(self._scout_sys_var.get())
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        summary = f"Paste intel ({len(lines)} lines): " + "; ".join(lines[:4])
+        summary, sent_n, total_n = format_paste_intel_summary(
+            raw, hub_protocol.MAX_TEXT_LEN
+        )
+        if not summary:
+            return
         lbl = getattr(self, "_lbl_intel_send", None)
         slot = FCToolPilotGUI._primary_scout_slot(self)
         col = slot.collector if slot is not None else self.collector
         bcn = slot.beacon if slot is not None else self.beacon
-        if not col.queue_scout_intel(sys_name, summary[:480], kind="paste"):
+        if not col.queue_scout_intel(sys_name, summary, kind="paste"):
             if lbl is not None:
                 is_full = getattr(col, "is_scout_intel_full", None)
                 if callable(is_full) and is_full():
@@ -4419,6 +4476,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 else:
                     lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
             return
+        trunc = (sent_n, total_n) if sent_n < total_n else None
+        if slot is not None:
+            slot.pending_paste_truncation = trunc
+        else:
+            self._pending_paste_truncation = trunc
         bcn.trigger_flush()
         FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
 

@@ -41,7 +41,7 @@ a = Analysis(
         'fc_gui', 'motd_doc', 'motd_builder', 'motd_markup', 'motd_palette',
         'market_esi', 'market_scanner', 'ping_wiring',
         'battle_ledger', 'battle_ledger_panel', 'infra_store', 'infra_scan',
-        'disband_dialog', 'hub_client', 'hub_telemetry_panel', 'hub_wiring',
+        'disband_dialog', 'hub_client', 'hub_intel_reports', 'hub_telemetry_panel', 'hub_wiring',
         'intel_assign', 'intel_assign_ui', 'intel_assign_wiring',
         'evemail_send', 'fleet_stats',
         # Unused Pillow / ML stack excludes (mirror of FCTool.spec)

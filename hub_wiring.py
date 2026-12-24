@@ -572,6 +572,9 @@ class HubWiringMixin:
         self._hub_role_publish_inflight: bool = False
         self._hub_role_publish_dirty: bool = False
         self._hub_role_last_published_json: str = ""
+        self._hub_intel_reports_store: Any = None
+        self._hub_intel_reports_panel: Any = None
+        self._intel_reports_unread: int = 0
         self._hub_role_slots_restored: bool = False
         wl = getattr(self, "_role_waiting", None)
         if wl is None:
@@ -2829,6 +2832,12 @@ class HubWiringMixin:
                 calls_strip.reset_room_state()
             except Exception:
                 pass
+        fir_panel = getattr(self, "_hub_intel_reports_panel", None)
+        if fir_panel is not None:
+            try:
+                fir_panel.set_has_room(False)
+            except Exception:
+                pass
         self._hub_set_badge("HUB: --", FG_DIM)
         tab_host = getattr(self, "_hub_tab_host", None)
         if tab_host is not None:
@@ -4152,6 +4161,8 @@ class HubWiringMixin:
             self._hub_restore_normal_badge()
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.update_snapshot(snap)
+        if isinstance(snap, dict):
+            self._hub_ingest_snapshot_intel(snap)
         # AF5: If we already have a pending own fleet (co-FC in ended room) and
         # the snapshot now reports fleet_ended=True, open our own room automatically.
         pending = getattr(self, "_hub_pending_own_fleet", None)
@@ -4892,6 +4903,92 @@ class HubWiringMixin:
             rec(ev_line)
         elif self._hub_panel and self._hub_panel.exists():
             self._hub_panel.append_event_line(ev_line)
+        try:
+            store = self._hub_get_intel_reports_store()
+            _rep, is_new = store.add_episode(ep)
+            self._hub_after_intel_report(is_new)
+        except Exception as exc:
+            log.warning("[hub] fleet intel report (episode) failed: %s", exc)
+
+    def _hub_get_intel_reports_store(self):
+        store = getattr(self, "_hub_intel_reports_store", None)
+        if store is None:
+            import hub_intel_reports
+            store = hub_intel_reports.FleetIntelReportStore()
+            self._hub_intel_reports_store = store
+        return store
+
+    def _hub_build_intel_reports_panel(self, parent):
+        import hub_intel_reports
+        store = self._hub_get_intel_reports_store()
+
+        def _copy(text: str) -> None:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(text)
+            except Exception:
+                pass
+
+        panel = hub_intel_reports.FleetIntelReportsPanel(
+            parent, store, copy_cb=_copy,
+        )
+        self._hub_intel_reports_panel = panel
+        panel.set_has_room(bool(getattr(self, "_hub_room", None)))
+        return panel
+
+    def _hub_after_intel_report(self, is_new: bool, *, count_unread: bool = True) -> None:
+        panel = getattr(self, "_hub_intel_reports_panel", None)
+        if panel is not None:
+            try:
+                panel.schedule_refresh()
+            except Exception:
+                pass
+        if not is_new or not count_unread:
+            return
+        is_sel = getattr(self, "_is_intel_tab_selected", None)
+        try:
+            viewing = bool(is_sel()) if callable(is_sel) else False
+        except Exception:
+            viewing = False
+        if not viewing:
+            self._intel_reports_unread = max(0, int(getattr(self, "_intel_reports_unread", 0) or 0)) + 1
+            sync_title = getattr(self, "_sync_intel_tab_title", None)
+            if callable(sync_title):
+                try:
+                    sync_title()
+                except Exception:
+                    pass
+
+    def _hub_ingest_snapshot_intel(self, snap: dict[str, Any]) -> None:
+        panel = getattr(self, "_hub_intel_reports_panel", None)
+        if panel is not None:
+            try:
+                panel.set_has_room(True)
+            except Exception:
+                pass
+        raw_intel = snap.get("recent_scout_intel")
+        raw_eps = snap.get("recent_episodes")
+        if not raw_intel and not raw_eps:
+            return
+        store = self._hub_get_intel_reports_store()
+        added_any = False
+        if isinstance(raw_intel, (list, tuple)):
+            for item in raw_intel:
+                if isinstance(item, dict):
+                    _rep, is_new = store.add_scout_intel(item)
+                    if is_new:
+                        added_any = True
+        if isinstance(raw_eps, (list, tuple)):
+            for item in raw_eps:
+                if isinstance(item, dict):
+                    _rep, is_new = store.add_recent_episode_stub(item)
+                    if is_new:
+                        added_any = True
+        if added_any and panel is not None:
+            try:
+                panel.schedule_refresh()
+            except Exception:
+                pass
 
     def _hub_on_scout_intel(
         self, item: dict[str, Any], expected_room_id: str | None = None
@@ -4915,6 +5012,12 @@ class HubWiringMixin:
             rec(f"[scout_intel] {scout}: {text}{age_suffix}")
         elif self._hub_panel and self._hub_panel.exists():
             self._hub_panel.append_event_line(f"[scout_intel] {scout}: {text}{age_suffix}")
+        try:
+            store = self._hub_get_intel_reports_store()
+            _rep, is_new = store.add_scout_intel(item)
+            self._hub_after_intel_report(is_new)
+        except Exception as exc:
+            log.warning("[hub] fleet intel report failed: %s", exc)
         ingest = getattr(self, "_intel_stream_ingest", None)
         if not callable(ingest):
             return
