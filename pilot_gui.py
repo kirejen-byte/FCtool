@@ -69,6 +69,7 @@ import ozone_watch
 import pilot_char_checks
 import range_check
 import role_presets
+import role_signup
 import settings_fleet_cmdline
 import single_instance
 import system_coords
@@ -1377,6 +1378,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             on_room_closed=lambda code, _k=key: self._post_ui(self._on_beacon_room_closed, code, _k),
             on_invalid_code=lambda code, _k=key: self._post_ui(self._on_beacon_invalid_code, code, _k),
             on_fc_message=lambda msg, _k=key, _n=clean: self._post_ui(self._on_fc_message_received, _k, _n, msg),
+            on_role_state=lambda rs, _k=key, _n=clean: self._post_ui(self._on_role_state_received, _k, _n, rs),
             accept_messages=bool(hub_cfg.get("show_fc_messages", True)),
             token_store_path=self._token_store_path,
             token_store_lock=self._token_store_lock,
@@ -2408,7 +2410,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         msg_sb.pack(side=tk.RIGHT, fill=tk.Y)
         self._refresh_fc_messages_ui()
 
-        # 3. Role Tracking summary
+        # 3. Role Tracking summary + Sign up for a role strip
         role_box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         role_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 6))
         rh = tk.Frame(role_box, bg=BG_PANEL)
@@ -2417,6 +2419,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                  fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
         ttk.Button(rh, text="Clear", style="Dark.TButton",
                    command=self._clear_roles).pack(side=tk.RIGHT)
+
+        signup_box = tk.LabelFrame(
+            role_box, text="Sign up for a role", font=("Consolas", 8, "bold"),
+            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        signup_box.pack(fill=tk.X, padx=8, pady=(2, 4))
+        self._lbl_role_signup_hint = tk.Label(
+            signup_box, text="Join a fleet with a code first",
+            font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_role_signup_hint.pack(fill=tk.X, padx=6, pady=(2, 0))
+        self._role_signup_rows_frame = tk.Frame(signup_box, bg=BG_PANEL)
+        self._role_signup_rows_frame.pack(fill=tk.X, padx=6, pady=(2, 4))
+        self._refresh_role_signup_ui()
+
         self._role_tree = ttk.Treeview(
             role_box, columns=("role", "pilot", "note"), show="headings",
             height=8, style="Dark.Treeview",
@@ -3489,6 +3507,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 slot.current_fleet_channel_id = ""
                 slot.last_linked_from_old_log = False
                 slot.beacon.unlink()
+                self._clear_pilot_role_state(slot.key)
             FCToolPilotGUI._refresh_hub_status_ui(self)
             scout_slot = FCToolPilotGUI._primary_scout_slot(self)
             snap_fn = getattr(scout_slot.beacon, "status_snapshot", None) if scout_slot is not None else None
@@ -3569,6 +3588,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 slot.motd_linker.clear_auto()
             slot.linked_fleet_file = ""
             slot.last_linked_from_old_log = False
+            self._clear_pilot_role_state(pilot_key)
             if cleared_manual:
                 fallback = slot.motd_linker.effective_code
                 if fallback and fallback != closed:
@@ -3632,6 +3652,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     slot.beacon.link_code(fallback, from_motd=False, fleet_channel_id="")
             elif slot.motd_linker.auto_code and (not bad or slot.motd_linker.auto_code == bad):
                 slot.motd_linker.clear_auto()
+            self._clear_pilot_role_state(pilot_key)
             FCToolPilotGUI._refresh_hub_status_ui(self)
             return
         if self.motd_linker.manual_code and (not bad or self.motd_linker.manual_code == bad):
@@ -3783,6 +3804,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if slots is not None and pilot_key not in slots:
             return
         self._refresh_hub_status_ui()
+        self._refresh_role_signup_ui()
 
     @staticmethod
     def _slot_is_linked(st: dict[str, Any]) -> bool:
@@ -4943,6 +4965,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._match_role_callout(msg)
 
     def _match_role_callout(self, msg: chat_monitor.ChatMessage) -> None:
+        # When linked to a hub advertising role_signup, FCTool's slot_summary is
+        # authoritative — never populate _role_tree with local chat guesses.
+        slots = getattr(self, "_pilot_slots", None)
+        if isinstance(slots, dict):
+            for s in slots.values():
+                st = s.beacon.status_snapshot()
+                if (
+                    str(st.get("state") or "") == "linked"
+                    and bool(st.get("room_code"))
+                    and "role_signup" in getattr(s.beacon, "hub_features", frozenset())
+                ):
+                    return
         text = str(msg.message or "").strip()
         if not text or "?" in text:
             return
@@ -4987,6 +5021,385 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             for iid in tree.get_children():
                 tree.delete(iid)
         self._role_seen_keys.clear()
+
+    # ── Part 6: Role sign-up (authoritative state from FCTool via Hub) ──────
+
+    def _clear_pilot_role_state(self, pilot_key: str) -> None:
+        pstates = getattr(self, "_role_statuses_by_pilot", None)
+        if isinstance(pstates, dict):
+            pstates.pop(pilot_key, None)
+        pending = getattr(self, "_role_pending_clicks", None)
+        if isinstance(pending, dict):
+            for k in [k for k in pending if k[0] == pilot_key]:
+                pending.pop(k, None)
+        prev = getattr(self, "_prev_pilot_role_states", None)
+        if isinstance(prev, dict):
+            for k in [k for k in prev if k[0] == pilot_key]:
+                prev.pop(k, None)
+        seeded = getattr(self, "_role_state_seeded", None)
+        if isinstance(seeded, set):
+            seeded.discard(pilot_key)
+        if not pstates:
+            self._role_auth_presets = None
+            self._role_slot_summary = None
+            self._role_state_room_code = ""
+        self._refresh_role_signup_ui()
+
+    def _role_signup_presets(self) -> list[dict[str, Any]]:
+        auth = getattr(self, "_role_auth_presets", None)
+        if isinstance(auth, list) and auth:
+            return auth
+        out: list[dict[str, Any]] = []
+        for idx, (label, letter, title, cap) in enumerate(
+            role_presets.default_presets(getattr(self, "config", None))
+        ):
+            out.append({
+                "key": role_presets.preset_role_key(title, index=idx),
+                "label": label,
+                "letter": letter,
+                "title": title,
+                "cap": cap,
+            })
+        return out
+
+    def _on_role_signup_click(self, pilot_key: str, role_key: str) -> None:
+        slots = getattr(self, "_pilot_slots", None)
+        if not isinstance(slots, dict):
+            return
+        slot = slots.get(pilot_key)
+        if slot is None:
+            return
+        st = slot.beacon.status_snapshot()
+        linked = (
+            str(st.get("state") or "") == "linked"
+            and bool(st.get("room_code"))
+        )
+        if not linked:
+            return
+        feats = getattr(slot.beacon, "hub_features", frozenset())
+        if "role_signup" not in feats:
+            return
+        pstates = (getattr(self, "_role_statuses_by_pilot", None) or {}).get(pilot_key) or {}
+        pending = getattr(self, "_role_pending_clicks", None)
+        if pending is None:
+            pending = {}
+            self._role_pending_clicks = pending
+        cur = pstates.get(role_key)
+        cur_state = str(cur.get("state") or "") if isinstance(cur, dict) else ""
+        pend_info = pending.get((pilot_key, role_key))
+        # L3: clicking while "Sending..." a join cancels cleanly with "leave".
+        if pend_info and pend_info.get("action") == "join":
+            action = "leave"
+        elif cur_state in ("waiting", "placed"):
+            action = "leave"
+        else:
+            action = "join"
+        op_id = slot.beacon.enqueue_role_signup(role_key, action)
+        pending[(pilot_key, role_key)] = {"action": action, "op_id": op_id}
+        self._refresh_role_signup_ui()
+
+    def _on_role_state_received(
+        self, pilot_key: str, pilot_name: str, role_state: dict[str, Any]
+    ) -> None:
+        if not isinstance(role_state, dict):
+            return
+        # Scope shared presets / slot_summary to the active room code so stale
+        # callbacks from a previous room cannot overwrite current room state.
+        slots = getattr(self, "_pilot_slots", None)
+        slot_obj = slots.get(pilot_key) if isinstance(slots, dict) else None
+        cur_room_code = ""
+        if slot_obj is not None:
+            try:
+                cur_room_code = str(slot_obj.beacon.status_snapshot().get("room_code") or "").strip().upper()
+            except Exception:
+                cur_room_code = ""
+        active_code = str(getattr(self, "_role_state_room_code", "") or "")
+        if cur_room_code and active_code and cur_room_code != active_code:
+            # Ignore stale payload if another pilot slot is already on a newer room.
+            self._role_state_room_code = cur_room_code
+            self._role_auth_presets = None
+            self._role_slot_summary = None
+            seeded_reset = getattr(self, "_role_state_seeded", None)
+            if isinstance(seeded_reset, set):
+                seeded_reset.discard(pilot_key)
+        elif cur_room_code and not active_code:
+            self._role_state_room_code = cur_room_code
+
+        raw_presets = role_state.get("presets")
+        if isinstance(raw_presets, list) and raw_presets:
+            clean_presets: list[dict[str, Any]] = []
+            for p in raw_presets:
+                if not isinstance(p, dict):
+                    continue
+                k = str(p.get("key") or "").strip().casefold()
+                t = str(p.get("title") or "").strip()
+                if not k or not t:
+                    continue
+                clean_presets.append({
+                    "key": k,
+                    "label": str(p.get("label") or t).strip(),
+                    "title": t,
+                    "letter": str(p.get("letter") or "").strip(),
+                    "cap": p.get("cap"),
+                })
+            if clean_presets:
+                self._role_auth_presets = clean_presets
+
+        raw_summary = role_state.get("slot_summary")
+        if isinstance(raw_summary, list):
+            self._role_slot_summary = list(raw_summary)
+            self._render_authoritative_role_slots(self._role_slot_summary)
+
+        # H1: Real Hub key is "my_roles" (keep fallbacks for compatibility).
+        statuses_raw = role_state.get("my_roles")
+        if statuses_raw is None and isinstance(role_state.get("statuses"), list):
+            statuses_raw = role_state.get("statuses")
+        if statuses_raw is None and isinstance(role_state.get("my_statuses"), list):
+            statuses_raw = role_state.get("my_statuses")
+        if not isinstance(statuses_raw, list):
+            statuses_raw = []
+
+        new_map: dict[str, dict[str, Any]] = {}
+        for item in statuses_raw:
+            if not isinstance(item, dict):
+                continue
+            rk = str(item.get("role_key") or "").strip().casefold()
+            st_val = str(item.get("state") or "").strip()
+            if not rk or st_val not in ("waiting", "placed", "removed"):
+                continue
+            new_map[rk] = dict(item)
+
+        all_states = getattr(self, "_role_statuses_by_pilot", None)
+        if all_states is None:
+            all_states = {}
+            self._role_statuses_by_pilot = all_states
+        all_states[pilot_key] = new_map
+
+        pending = getattr(self, "_role_pending_clicks", None)
+        if pending is None:
+            pending = {}
+            self._role_pending_clicks = pending
+        for rk in list(k[1] for k in pending if k[0] == pilot_key):
+            pinfo = pending.get((pilot_key, rk))
+            if not pinfo:
+                continue
+            cur = new_map.get(rk)
+            if pinfo["action"] == "join":
+                if cur is not None:
+                    cur_state = str(cur.get("state") or "")
+                    cur_op = int(cur.get("op_id") or 0)
+                    # L2: clear only when snapshot confirms placed, same/newer op, or chat-merged op 0.
+                    if cur_state == "placed" or cur_op >= int(pinfo["op_id"]) or cur_op == 0:
+                        pending.pop((pilot_key, rk), None)
+            elif pinfo["action"] == "leave":
+                if cur is None or str(cur.get("state") or "") not in ("waiting", "placed"):
+                    pending.pop((pilot_key, rk), None)
+
+        prev_states = getattr(self, "_prev_pilot_role_states", None)
+        if prev_states is None:
+            prev_states = {}
+            self._prev_pilot_role_states = prev_states
+        seeded = getattr(self, "_role_state_seeded", None)
+        if seeded is None:
+            seeded = set()
+            self._role_state_seeded = seeded
+        is_first_snapshot = pilot_key not in seeded
+        seeded.add(pilot_key)
+
+        for rk, item in new_map.items():
+            prev_st = prev_states.get((pilot_key, rk), "")
+            cur_st = str(item.get("state") or "")
+            prev_states[(pilot_key, rk)] = cur_st
+            # M4: suppress "You are up" toast on first snapshot after restart/join.
+            if not is_first_snapshot and cur_st == "placed" and prev_st != "placed":
+                self._show_role_placed_toast(pilot_name, item)
+        for k in [k for k in prev_states if k[0] == pilot_key and k[1] not in new_map]:
+            prev_states.pop(k, None)
+
+        self._refresh_role_signup_ui()
+
+    def _show_role_placed_toast(self, pilot_name: str, status_item: dict[str, Any]) -> None:
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        slot_name = str(status_item.get("slot") or status_item.get("role_key") or "Role").strip()
+        try:
+            num = int(status_item.get("number") or 0)
+        except (TypeError, ValueError):
+            num = 0
+        body = (
+            f"You are up: {slot_name}, number {num}"
+            if num > 0
+            else f"You are up: {slot_name}"
+        )
+        rect, _is_fb, fallback_xy = self._find_fc_toast_rect(pilot_name)
+        title = f"Role tracker ({pilot_name})" if pilot_name else "Role tracker"
+        try:
+            toast = client_toast.ClientToast(
+                root,
+                title,
+                body,
+                seconds=10.0,
+                accent=FG_GREEN,
+                hint="click to dismiss",
+            )
+            toast.show(rect, fallback_xy=fallback_xy or (40, 40))
+        except Exception:
+            pass
+
+    def _render_authoritative_role_slots(self, slot_summary: list[dict[str, Any]]) -> None:
+        tree = getattr(self, "_role_tree", None)
+        if tree is None:
+            return
+        for iid in tree.get_children():
+            tree.delete(iid)
+        self._role_seen_keys.clear()
+        for entry in slot_summary:
+            if not isinstance(entry, dict):
+                continue
+            slot_name = str(entry.get("slot") or entry.get("role_key") or "").strip()
+            pilots = entry.get("pilots") or []
+            if not isinstance(pilots, list):
+                continue
+            cap = entry.get("cap")
+            for num, p_name in enumerate(pilots, start=1):
+                clean_p = str(p_name or "").strip()
+                if not clean_p:
+                    continue
+                note = f"#{num}/{cap}" if isinstance(cap, int) and cap > 0 else f"#{num}"
+                tree.insert("", tk.END, values=(slot_name, clean_p, note))
+
+    def _refresh_role_signup_ui(self) -> None:
+        frame = getattr(self, "_role_signup_rows_frame", None)
+        hint_lbl = getattr(self, "_lbl_role_signup_hint", None)
+        if frame is None:
+            return
+        slots_dict = getattr(self, "_pilot_slots", None)
+        slot_list = list(slots_dict.values()) if isinstance(slots_dict, dict) else []
+        presets = self._role_signup_presets()
+        title_by_key = {p["key"]: p["title"] for p in presets}
+        all_states = getattr(self, "_role_statuses_by_pilot", None) or {}
+        pending = getattr(self, "_role_pending_clicks", None) or {}
+
+        any_linked = False
+        any_supports = False
+        per_pilot_state: list[tuple[str, str, bool, bool]] = []
+        for s in slot_list:
+            st = s.beacon.status_snapshot()
+            linked = str(st.get("state") or "") == "linked" and bool(st.get("room_code"))
+            supports = linked and ("role_signup" in getattr(s.beacon, "hub_features", frozenset()))
+            if linked:
+                any_linked = True
+            if supports:
+                any_supports = True
+            per_pilot_state.append((s.key, s.name, linked, supports))
+
+        if hint_lbl is not None:
+            if not any_linked:
+                hint_lbl.config(text="Join a fleet with a code first", fg=FG_DIM)
+            elif not any_supports:
+                hint_lbl.config(text="Hub does not support role sign-up yet", fg=FG_YELLOW)
+            else:
+                hint_lbl.config(text="Click a role to sign up or leave.", fg=FG_DIM)
+
+        # Build structural render key so 1 Hz polls don't churn buttons needlessly.
+        render_key = (
+            tuple((p["key"], p["title"]) for p in presets),
+            tuple(
+                (
+                    pk,
+                    pname,
+                    linked,
+                    supports,
+                    tuple(
+                        sorted(
+                            (rk, str(v.get("state")), int(v.get("pos") or 0), int(v.get("total") or 0), str(v.get("slot") or ""), int(v.get("number") or 0))
+                            for rk, v in (all_states.get(pk) or {}).items()
+                        )
+                    ),
+                    tuple(sorted((rk, info["action"]) for (p2, rk), info in pending.items() if p2 == pk)),
+                )
+                for pk, pname, linked, supports in per_pilot_state
+            ),
+        )
+        if render_key == getattr(self, "_role_signup_render_key", None):
+            return
+        self._role_signup_render_key = render_key
+
+        for child in list(frame.winfo_children()):
+            child.destroy()
+
+        if not per_pilot_state:
+            tk.Label(
+                frame, text="No tracked pilot configured.",
+                font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+            ).pack(fill=tk.X)
+            return
+
+        for pk, pname, linked, supports in per_pilot_state:
+            p_block = tk.Frame(frame, bg=BG_PANEL)
+            p_block.pack(fill=tk.X, pady=(1, 2))
+            btn_rows_wrap = tk.Frame(p_block, bg=BG_PANEL)
+            btn_rows_wrap.pack(fill=tk.X)
+            tk.Label(
+                btn_rows_wrap, text=pname, font=("Consolas", 8, "bold"),
+                fg=FG_TEXT, bg=BG_PANEL, width=18, anchor="w",
+            ).pack(side=tk.LEFT, anchor="n", padx=(0, 4))
+            btn_grid = tk.Frame(btn_rows_wrap, bg=BG_PANEL)
+            btn_grid.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            p_map = all_states.get(pk) or {}
+            enabled = bool(linked and supports)
+            cur_row: tk.Frame | None = None
+            for p_idx, p in enumerate(presets):
+                if p_idx % 5 == 0:
+                    cur_row = tk.Frame(btn_grid, bg=BG_PANEL)
+                    cur_row.pack(fill=tk.X, pady=(0, 1))
+                rk = p["key"]
+                title = p["title"]
+                st_item = p_map.get(rk)
+                is_pending = (pk, rk) in pending
+                btn_text = title
+                if is_pending:
+                    btn_text = f"{title} ..."
+                elif isinstance(st_item, dict):
+                    st_val = str(st_item.get("state") or "")
+                    if st_val == "waiting":
+                        btn_text = f"{title} *"
+                    elif st_val == "placed":
+                        btn_text = f"{title} \u2713"
+                b = ttk.Button(
+                    cur_row,
+                    text=btn_text,
+                    style="Dark.TButton",
+                    state=(tk.NORMAL if enabled else tk.DISABLED),
+                    command=lambda _pk=pk, _rk=rk: self._on_role_signup_click(_pk, _rk),
+                )
+                b.pack(side=tk.LEFT, padx=1)
+
+            status_parts: list[str] = []
+            for p in presets:
+                rk = p["key"]
+                if (pk, rk) in pending:
+                    status_parts.append(f"{title_by_key.get(rk, rk)}: Sending...")
+                elif rk in p_map:
+                    status_parts.append(
+                        role_signup.format_pilot_role_status(
+                            p_map[rk], title_by_key.get(rk, rk)
+                        )
+                    )
+            for rk, item in p_map.items():
+                if rk not in title_by_key and (pk, rk) not in pending:
+                    status_parts.append(role_signup.format_pilot_role_status(item, rk))
+            if status_parts:
+                tk.Label(
+                    p_block,
+                    text="   ".join(status_parts),
+                    font=("Consolas", 8),
+                    fg=FG_GREEN if any(": you are up" in s for s in status_parts) else FG_ACCENT,
+                    bg=BG_PANEL,
+                    anchor="w",
+                ).pack(fill=tk.X, padx=(18, 0))
 
     def _refresh_xup_ui(self, state) -> None:
         cnt = getattr(state, "count", 0)

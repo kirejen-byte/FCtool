@@ -46,6 +46,7 @@ PILOT_FILES: tuple[str, ...] = (
     "command_bursts.py",
     "burst_ui.py",
     "role_presets.py",
+    "role_signup.py",
     "spec_roles.py",
     "settings_fleet_cmdline.py",
     "range_check.py",
