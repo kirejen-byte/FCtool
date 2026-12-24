@@ -40,6 +40,42 @@ CROCKFORD_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 DEFAULT_MOTD_PREFIX = "MC"
 MEMBER_CODE_BODY_LEN = 6
 
+# Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
+ACCEPT_MESSAGES_HEADER = "X-FCT-Accept-Messages"
+IDLE_INTERVAL_HEADER = "X-FCT-Idle-Interval-Ms"
+MAX_FC_MESSAGE_LEN = 120
+MAX_FC_MESSAGE_BODY_BYTES = 8192
+MAX_FC_MESSAGE_ACK_IDS = 32
+FC_MESSAGE_TTL_S = 60.0
+FC_MESSAGE_RATE_LIMIT_S = 2.0
+IDLE_POLL_INTERVAL_OPEN_ROOM_MS = 5000
+SHIP_MESSAGE_GROUPS: tuple[str, ...] = (
+    "everyone",
+    "dreads",
+    "carriers_supers",
+    "titans",
+    "fax",
+    "blops",
+    "logi",
+    "links",
+    "dictors_hics",
+    "webs",
+    "cyno",
+)
+SHIP_MESSAGE_GROUP_LABELS: dict[str, str] = {
+    "everyone": "Everyone",
+    "dreads": "Dreads",
+    "carriers_supers": "Carriers & Supers",
+    "titans": "Titans",
+    "fax": "FAX",
+    "blops": "Black Ops",
+    "logi": "Logi",
+    "links": "Links",
+    "dictors_hics": "Dictors & HICs",
+    "webs": "Webs",
+    "cyno": "Cyno ships",
+}
+
 EWAR_EFFECTS: tuple[str, ...] = (
     "jam",
     "scramble",
@@ -412,3 +448,11 @@ def encode_ingest_gzip(payload: dict[str, Any]) -> bytes:
     """Serialize ingest dict to compact UTF-8 JSON and gzip-compress it."""
     raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return gzip.compress(raw, compresslevel=6)
+
+
+def sanitize_fc_message_text(text: Any) -> str:
+    """Return clean single-line plain text capped at ``MAX_FC_MESSAGE_LEN`` chars."""
+    raw = str(text or "")
+    cleaned = _BIDI_RE.sub("", raw)
+    cleaned = _CTRL_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())[:MAX_FC_MESSAGE_LEN].strip()
