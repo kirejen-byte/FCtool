@@ -2182,7 +2182,7 @@ class HubWiringMixin:
                 def _close_aborted() -> None:
                     try:
                         self._hub_client.close_room(
-                            rid, disband=False, token_override=tok_override
+                            rid, disband=False, aborted=True, token_override=tok_override
                         )
                     except Exception:
                         log.debug("[hub] best-effort close of aborted room %s failed", rid, exc_info=True)

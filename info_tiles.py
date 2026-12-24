@@ -2947,6 +2947,9 @@ _COMBAT_MIT_DISCLAIMER = (
     "How well hostile guns hit us. Large slow ships often show red. "
     "Does not show resistances or whether we hold."
 )
+_COMBAT_DPS_LAG_NOTE = (
+    "Live DPS trails steady fire by ~6-14% while the newest packets are in flight."
+)
 _COMBAT_VALID_LIGHTS = frozenset({"green", "yellow", "red", "grey"})
 
 
@@ -2972,7 +2975,7 @@ def _build_combat_tooltip(kind: str, data) -> str:
     title = "Application" if kind == "app" else "Mitigation"
     disclaimer = _COMBAT_APP_DISCLAIMER if kind == "app" else _COMBAT_MIT_DISCLAIMER
     if not isinstance(data, dict):
-        return f"{title}: no data yet\n{disclaimer}"
+        return f"{title}: no data yet\n{_COMBAT_DPS_LAG_NOTE}\n{disclaimer}"
     light, pct = _parse_combat_light(data)
     pct_txt = f"{light.upper()} {pct}%" if (light != "grey" and pct is not None) else "GREY --"
     shots = max(0, _safe_int(data.get("shots")))
@@ -2994,6 +2997,9 @@ def _build_combat_tooltip(kind: str, data) -> str:
     note = str(data.get("note") or "").strip()
     if note:
         lines.append(f"Note: {note}")
+    if light == "grey" and not note:
+        lines.append("Not enough gun shots for a verdict.")
+    lines.append(_COMBAT_DPS_LAG_NOTE)
     lines.append(disclaimer)
     return "\n".join(lines)
 
@@ -3211,9 +3217,9 @@ class CombatRenderer(_TileRenderer):
         self._ro_app_tip_widgets = (self._ro_app_lbl, self._ro_app_dot, self._ro_app_val)
         self._ro_mit_tip_widgets = (self._ro_mit_lbl, self._ro_mit_dot, self._ro_mit_val)
         for w in self._ro_app_tip_widgets:
-            attach_tooltip(w, _COMBAT_APP_DISCLAIMER, topmost=True)
+            attach_tooltip(w, _build_combat_tooltip("app", None), topmost=True)
         for w in self._ro_mit_tip_widgets:
-            attach_tooltip(w, _COMBAT_MIT_DISCLAIMER, topmost=True)
+            attach_tooltip(w, _build_combat_tooltip("mit", None), topmost=True)
 
         self._lbl_dps = tk.Label(self._grid, text="", bg=bg, fg=acc,
                                  font=self._font_b, anchor="w", **_FLEET_TIGHT)
@@ -3225,7 +3231,7 @@ class CombatRenderer(_TileRenderer):
                                    font=self._font, anchor="w", **_FLEET_TIGHT)
         self._lbl_track.grid(row=2, column=0, columnspan=3, sticky="ew")
         attach_tooltip(self._lbl_dps,
-                       "Live applied/incoming DPS from FCToolHub beacons",
+                       f"Live applied/incoming DPS from FCToolHub beacons\n{_COMBAT_DPS_LAG_NOTE}",
                        topmost=True)
 
         self._t_rows = []
@@ -3314,9 +3320,9 @@ class CombatRenderer(_TileRenderer):
                 self._ro_measured.configure(wraplength=max(80, fw - 8))
             self._ro_measured.configure(text=model.measured_line, fg=self._dim)
             for w in self._ro_app_tip_widgets:
-                update_tooltip(w, model.app_tooltip or _COMBAT_APP_DISCLAIMER)
+                update_tooltip(w, model.app_tooltip or _build_combat_tooltip("app", None))
             for w in self._ro_mit_tip_widgets:
-                update_tooltip(w, model.mit_tooltip or _COMBAT_MIT_DISCLAIMER)
+                update_tooltip(w, model.mit_tooltip or _build_combat_tooltip("mit", None))
             return
 
         if self._readout_frame.winfo_manager():

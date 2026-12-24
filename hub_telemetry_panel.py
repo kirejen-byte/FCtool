@@ -189,7 +189,7 @@ class HubPanelCallbacks:
     is_popped_out: Callable[[], bool] | None = None
 
 
-_MAX_CONFLICT_ROWS = 2
+_MAX_CONFLICT_ROWS = 1
 
 
 def _fmt_dps(value: Any) -> str:
@@ -225,6 +225,9 @@ _APP_TOOLTIP_DISCLAIMER = (
 _MIT_TOOLTIP_DISCLAIMER = (
     "How well hostile guns hit us. Large slow ships often show red. "
     "Does not show resistances or whether we hold."
+)
+_DPS_LAG_NOTE = (
+    "Live DPS trails steady fire by ~6-14% while the newest packets are in flight."
 )
 _LIGHT_COLORS: dict[str, tuple[str, str]] = {
     "green": ("GREEN", FG_GREEN),
@@ -274,7 +277,7 @@ def _format_readout_tooltip(kind: str, data: Any) -> str:
     disclaimer = _APP_TOOLTIP_DISCLAIMER if kind == "app" else _MIT_TOOLTIP_DISCLAIMER
     title = "Application" if kind == "app" else "Mitigation"
     if not isinstance(data, dict):
-        return f"{title}: no data yet\n{disclaimer}"
+        return f"{title}: no data yet\n{_DPS_LAG_NOTE}\n{disclaimer}"
     light, text, _color = _format_light_label(data)
     shots = _safe_readout_int(data.get("shots"))
     pilots = _safe_readout_int(data.get("pilots"))
@@ -297,6 +300,7 @@ def _format_readout_tooltip(kind: str, data: Any) -> str:
         lines.append(f"Note: {note}")
     if light == "grey" and not note:
         lines.append("Not enough gun shots for a verdict.")
+    lines.append(_DPS_LAG_NOTE)
     lines.append(disclaimer)
     return "\n".join(lines)
 
@@ -1372,7 +1376,7 @@ class HubTelemetryPanel:
         self._tree_targets.tag_configure("app_green", foreground=FG_GREEN)
         self._tree_targets.tag_configure("app_yellow", foreground=FG_YELLOW)
         self._tree_targets.tag_configure("app_red", foreground=FG_RED)
-        self._tree_targets.tag_configure("app_grey", foreground=FG_DIM)
+        self._tree_targets.tag_configure("app_grey", foreground=FG_TEXT)
         tk.Label(t_combat, text="Top Friendly Incoming Damage", font=("Consolas", 8, "bold"),
                  fg=FG_ORANGE, bg=BG_DARK, anchor="w").grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_incoming = self._make_tree(

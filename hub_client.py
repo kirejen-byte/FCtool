@@ -464,13 +464,17 @@ class HubClient:
         room_id: str,
         *,
         disband: bool = False,
+        aborted: bool = False,
         token_override: str = "",
     ) -> dict[str, Any]:
         rid = _validate_room_id(room_id)
+        body: dict[str, Any] = {"disband": bool(disband)}
+        if aborted:
+            body["aborted"] = True
         return self._request_json(
             "POST",
             f"/fc/v1/rooms/{rid}/close",
-            body={"disband": bool(disband)},
+            body=body,
             token_override=token_override,
         )
 
