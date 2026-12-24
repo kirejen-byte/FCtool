@@ -48,6 +48,14 @@ EWAR_EFFECTS: tuple[str, ...] = (
     "nos",
 )
 
+DEFAULT_EWAR_CYCLE_S: dict[str, float] = {
+    "jam": 20.0,
+    "scramble": 30.0,
+    "disruption": 30.0,
+    "neut": 12.0,
+    "nos": 12.0,
+}
+
 QUALITY_KEYS: tuple[str, ...] = (
     "wreck",
     "smash",

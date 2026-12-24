@@ -244,7 +244,7 @@ class EwarOutgoingHit:
 
 _OUT_TACKLE_RE = re.compile(
     r"Warp\s+(?P<kind>scramble|disruption)\s+attempt\s+from\s+you\s+to\s+"
-    r"(?P<target>.+?)!",
+    r"(?P<target>.+?)\s*(?:!|\s-)?\s*$",
     re.IGNORECASE,
 )
 _OUT_JAM_RE = re.compile(r"(?P<target>.+?)\s+-\s+jammed\b", re.IGNORECASE)
@@ -255,15 +255,21 @@ _SHIP_BRACKET_PILOT_RE = re.compile(
     r"^\s*(?P<ship>[^\[\]]+?)\s*\[(?P<corp>[^\[\]]*)\]"
     r"(?:\s*\[[^\[\]]*\])*\s*\[(?P<name>[^\[\]]+)\]\s*$"
 )
+_SHIP_SINGLE_BRACKET_PILOT_RE = re.compile(
+    r"^\s*(?P<ship>[^\[\]]+?)\s*\[(?P<name>[^\[\]]+)\]\s*$"
+)
 
 
 def parse_peer_fields(raw: str) -> tuple[str, str, str]:
     """Extract ``(name, corp, ship)`` from EVE combat/EWAR peer strings.
 
-    Handles ``Name[CORP](Ship)``, ``Ship [CORP] [ALLY] [Pilot]``, and bare NPC
-    names. Never raises.
+    Handles ``Name[CORP](Ship)``, ``Ship [CORP] [ALLY] [Pilot]``,
+    ``Ship [Pilot Name]`` (no corp), and bare names. Strips a trailing `` -``.
+    Never raises.
     """
     text = str(raw or "").strip() if isinstance(raw, str) else ""
+    if text.endswith(" -"):
+        text = text[:-2].strip()
     if not text:
         return ("", "", "")
     m = _BRACKET_SHIP_RE.match(text)
@@ -272,6 +278,9 @@ def parse_peer_fields(raw: str) -> tuple[str, str, str]:
     m = _SHIP_BRACKET_PILOT_RE.match(text)
     if m:
         return (m.group("name").strip(), m.group("corp").strip(), m.group("ship").strip())
+    m = _SHIP_SINGLE_BRACKET_PILOT_RE.match(text)
+    if m:
+        return (m.group("name").strip(), "", m.group("ship").strip())
     return (text, "", "")
 
 
