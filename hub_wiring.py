@@ -52,7 +52,19 @@ _MAX_FLEET_LOG_READS_PER_SCAN = 16
 _UNREACHABLE_RETRY_MS = 30000
 _UNREACHABLE_RETRY_S = 30.0
 _MOTD_TAG_RE = re.compile(r"<[^>]*>")
+_MOTD_EMPTY_TAG_RE = re.compile(
+    r"<(?P<tag>[a-zA-Z]+)(?:=[^>]*)?>\s*</(?P=tag)>", re.IGNORECASE
+)
 _MOTD_BR_SPLIT_RE = re.compile(r"(<br\s*/?>)", re.IGNORECASE)
+
+
+def _prune_empty_inline_tags(markup: str) -> str:
+    cur = markup
+    while True:
+        nxt = _MOTD_EMPTY_TAG_RE.sub("", cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
 _CROCKFORD_BODY = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 _TRAILING_COLOR_CLOSE_RE = re.compile(r"(</color>)(\s*)$", re.IGNORECASE)
 
@@ -170,7 +182,7 @@ def strip_hub_code_from_motd(motd: str, prefix: str = "MC") -> str:
         plain_line = _MOTD_TAG_RE.sub("", val).strip()
         if not _is_standalone_member_code(plain_line, prefix=prefix):
             continue
-        tokens[idx] = ("txt", "".join(_MOTD_TAG_RE.findall(val)))
+        tokens[idx] = ("txt", _prune_empty_inline_tags("".join(_MOTD_TAG_RE.findall(val))))
         if idx > 0 and tokens[idx - 1][0] in ("br", "nl") and keep[idx - 1]:
             keep[idx - 1] = False
         elif idx + 1 < len(tokens) and tokens[idx + 1][0] in ("br", "nl") and keep[idx + 1]:
