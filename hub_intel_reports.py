@@ -143,6 +143,7 @@ class FleetIntelReportStore:
         self._rev: int = 0
         self._aff_rev: int = 0
         self._sys_cache: dict[tuple[str, float | None], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        self._sys_local_names_cf: dict[str, set[str]] = {}
         self._save_lock = threading.Lock()
         self._save_timer: threading.Timer | None = None
         self._save_path: str = ""
@@ -441,6 +442,7 @@ class FleetIntelReportStore:
         if not aff_map:
             return 0
         updated = 0
+        changed_cfs: set[str] = set()
         with self._lock:
             for k, v in aff_map.items():
                 if not k or not isinstance(v, dict):
@@ -448,10 +450,19 @@ class FleetIntelReportStore:
                 cf = str(k).strip().casefold()
                 if self._affiliations.get(cf) != v:
                     self._affiliations[cf] = dict(v)
+                    changed_cfs.add(cf)
                     updated += 1
             if updated:
                 self._rev += 1
                 self._aff_rev += 1
+                # AO5: Invalidate ONLY cached systems whose Local contains a changed pilot name.
+                if self._sys_cache and changed_cfs:
+                    drop_keys = [
+                        ck for ck in self._sys_cache
+                        if self._sys_local_names_cf.get(ck[0], set()) & changed_cfs
+                    ]
+                    for ck in drop_keys:
+                        del self._sys_cache[ck]
         return updated
 
     def unresolved_local_names(self, now: float | None = None) -> list[str]:
@@ -507,7 +518,6 @@ class FleetIntelReportStore:
             if max_age_s is not None:
                 cutoff = now_ts - max(0.0, float(max_age_s))
                 structured = [r for r in structured if r.ts >= cutoff]
-            aff_rev = self._aff_rev
             aff_snapshot = dict(self._affiliations)
             rev_snapshot = self._rev
 
@@ -523,12 +533,11 @@ class FleetIntelReportStore:
             newest = reps[0]
             ck = (sys_key, max_age_s)
             live_cache_keys.add(ck)
-            # AN4: Per-system cache keyed by in-window report tuple + context + aff rev.
-            # Works identically with max_age_s=1800 (map) and max_age_s=None (tab).
+            # AN4/AO5: Per-system cache keyed by in-window report tuple + context.
+            # Affiliation edits selectively evict ONLY affected systems in update_affiliations().
             sig = (
                 tuple((r.key, r.ts, bool(r.extra.get("incomplete", False))) for r in reps),
                 cache_key,
-                aff_rev,
             )
             with self._lock:
                 cached = self._sys_cache.get(ck)
@@ -607,6 +616,12 @@ class FleetIntelReportStore:
                 "dscan_ts": newest_dscan.ts if newest_dscan is not None else None,
             }
             with self._lock:
+                if newest_local is not None:
+                    self._sys_local_names_cf[sys_key] = {
+                        nm.casefold() for nm in newest_local.extra["local_names"]
+                    }
+                else:
+                    self._sys_local_names_cf.pop(sys_key, None)
                 if self._rev == rev_snapshot:
                     self._sys_cache[ck] = (sig, entry)
             merged.append(entry)
@@ -939,10 +954,18 @@ def format_headline(merged_sys: dict[str, Any]) -> str:
     return "; ".join(bits) + "." if bits else "No details."
 
 
-def format_hover_lines(merged_sys: dict[str, Any], *, now: float | None = None) -> list[str]:
-    now_ts = time.time() if now is None else float(now)
-    age_s = max(0.0, now_ts - float(merged_sys.get("ts", now_ts)))
-    age_txt = "<1 min ago" if age_s < 60.0 else f"{int(age_s // 60)} min ago"
+def format_hover_lines(
+    merged_sys: dict[str, Any],
+    *,
+    now: float | None = None,
+    age_token: bool = False,
+) -> list[str]:
+    if age_token:
+        age_txt = "{age}"
+    else:
+        now_ts = time.time() if now is None else float(now)
+        age_s = max(0.0, now_ts - float(merged_sys.get("ts", now_ts)))
+        age_txt = "<1 min ago" if age_s < 60.0 else f"{int(age_s // 60)} min ago"
     lines = [f"{merged_sys.get('system', '?')} · {age_txt} · {merged_sys.get('scout', 'Scout')}"]
     loc = merged_sys.get("local")
     if loc:
@@ -1169,13 +1192,14 @@ def format_full_detail_text(
     merged_sys: dict[str, Any],
     *,
     now: float | None = None,
+    include_headline: bool = True,
 ) -> str:
     """Comprehensive plain-text breakdown for the Intelligence tab detail pane."""
-    now_ts = time.time() if now is None else float(now)
-    lines: list[str] = [format_headline(merged_sys)]
+    lines: list[str] = [format_headline(merged_sys)] if include_headline else []
     loc = merged_sys.get("local")
     if loc:
-        lines.append("")
+        if lines:
+            lines.append("")
         fr = int(loc.get("friendly", 0) or 0)
         unk = int(loc.get("unknown", 0) or 0)
         hdr = f"Local ({int(loc.get('total', 0) or 0)} total: {int(loc.get('hostile', 0) or 0)} hostile"
@@ -1326,12 +1350,18 @@ class FleetIntelReportsPanel:
             fg=FG_TEXT, bg=BG_PANEL, anchor="w", justify=tk.LEFT, wraplength=740,
         )
         self._detail_headline.pack(fill=tk.X, padx=6, pady=(0, 2))
+        # AO7: 12-line scrollable detail box (headline shown once above, not duplicated).
+        detail_wrap = tk.Frame(self.detail_frame, bg=BG_PANEL)
+        detail_wrap.pack(fill=tk.X, padx=6, pady=(0, 3))
         self._detail_text = tk.Text(
-            self.detail_frame, height=6, font=("Consolas", 9),
+            detail_wrap, height=12, font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_TEXT, relief=tk.RIDGE, bd=1,
             wrap=tk.WORD, state=tk.DISABLED,
         )
-        self._detail_text.pack(fill=tk.X, padx=6, pady=(0, 3))
+        detail_sb = ttk.Scrollbar(detail_wrap, orient=tk.VERTICAL, command=self._detail_text.yview)
+        self._detail_text.configure(yscrollcommand=detail_sb.set)
+        self._detail_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        detail_sb.pack(side=tk.RIGHT, fill=tk.Y)
 
         btn_row = tk.Frame(self.detail_frame, bg=BG_PANEL)
         btn_row.pack(fill=tk.X, padx=6, pady=(0, 4))
@@ -1611,7 +1641,7 @@ class FleetIntelReportsPanel:
             meta_bits.append(f"from {sanitize_single_line(m.get('scout') or 'Scout', 40)}")
         eid = f"sys:{sys_name.casefold()}"
         headline = format_headline(m)
-        full_txt = format_full_detail_text(m, now=now_ts)
+        full_txt = format_full_detail_text(m, now=now_ts, include_headline=False)
         try:
             self._detail_meta.configure(text=" · ".join(meta_bits))
             self._detail_headline.configure(text=headline)

@@ -260,10 +260,10 @@ class TypeCatalog:
 
     # ── Lookups ──────────────────────────────────────────────────────────────
 
-    def resolve_name(self, type_id: int) -> str | None:
+    def resolve_name(self, type_id: int, *, offline: bool = False) -> str | None:
         """Return the display name for ``type_id``, or ``None`` if unresolvable."""
         entry = self._by_id.get(type_id)
-        if entry is None:
+        if entry is None and not offline:
             entry = self._resolve_unknown(type_id)
         if entry is None:
             return None

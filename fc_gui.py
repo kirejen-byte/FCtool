@@ -7698,6 +7698,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     roster[name.lower()] = tid
         self._booster_roster = roster
         self._schedule_booster_refresh()
+        sched_ir = getattr(self, "_hub_schedule_intel_refresh", None)
+        if callable(sched_ir):
+            sched_ir()
         # The FC HUD's fleet DPS/volley aggregate rides the same Tk-side applier
         # every fleet poll already reaches, and coalesces the same way: the
         # snapshot it needs (_last_specialized_args) was written above.
@@ -9432,9 +9435,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             print(f"[MAP] WH route marshal failed: {exc}")
 
     def _on_map_intel_click(self, system_id):
-        """Map intel click (Task 31 + Step 4): focus the Intelligence tab and open
-        the structured Fleet intel report for that system if one exists (report
-        wins over chat pulse); otherwise reveal the chat pulse line."""
+        """Map intel click (Task 31 + Step 4 + AO6): bring FCTool to front, focus
+        the Intelligence tab, and open the structured Fleet intel report for that
+        system if one exists (report wins over chat pulse)."""
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                root.deiconify()
+                root.lift()
+                root.attributes("-topmost", True)
+                root.after(120, lambda: root.attributes("-topmost", False))
+                root.focus_force()
+            except Exception:
+                pass
         try:
             self._select_intel_tab()
         except Exception:
@@ -31424,6 +31437,9 @@ $bmp.Dispose()
         self._update_standings_label()
         # The own alliance may have changed -> which Ansiblexes are usable did.
         gate_access.of(self).own_changed()
+        sched_ir = getattr(self, "_hub_schedule_intel_refresh", None)
+        if callable(sched_ir):
+            sched_ir()
         msg = (
             f"Standings refreshed. {len(self._standings_cache.friendly_ids)} "
             f"friendly, {len(self._standings_cache.hostile_ids)} hostile."
@@ -31480,6 +31496,12 @@ $bmp.Dispose()
                     if hasattr(self, "_paste_standings_age"):
                         try:
                             self._post_ui(self._update_standings_label)
+                        except Exception:
+                            pass
+                    sched_ir = getattr(self, "_hub_schedule_intel_refresh", None)
+                    if callable(sched_ir):
+                        try:
+                            self._post_ui(sched_ir)
                         except Exception:
                             pass
                     # Own alliance may have changed: redraw Ansiblexes (Tk thread).

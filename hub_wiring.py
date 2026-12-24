@@ -4947,36 +4947,40 @@ class HubWiringMixin:
 
     def _hub_intel_system_info(self, system_name: str) -> tuple[str, bool]:
         """Return ``(region_name, on_map)`` using the loaded MapTab model (no ESI)."""
-        mt = getattr(self, "map_tab", None)
-        model = getattr(getattr(mt, "state", None), "model", None)
-        name_to_id = getattr(getattr(mt, "state", None), "_name_to_id", None)
         clean = str(system_name or "").strip().casefold()
-        if not clean or model is None or not isinstance(name_to_id, dict):
-            return ("", not clean.startswith("j") if clean else True)
-        sid = name_to_id.get(clean)
-        if sid is None:
+        if not clean:
             return ("", False)
-        sys_obj = getattr(model, "systems", {}).get(sid)
-        if sys_obj is None:
-            return ("", False)
-        reg = ""
-        reg_id = getattr(sys_obj, "region_id", None)
-        if reg_id is not None:
-            reg_obj = getattr(model, "regions", {}).get(reg_id)
-            if reg_obj is not None:
-                reg = str(getattr(reg_obj, "name", "") or "")
-        return (reg, True)
-
-    def _hub_intel_jumps(self, system_name: str) -> int | None:
-        """Gate jump distance from own system using the loaded MapTab model (zero ESI)."""
         mt = getattr(self, "map_tab", None)
         st = getattr(mt, "state", None)
         model = getattr(st, "model", None)
         name_to_id = getattr(st, "_name_to_id", None)
+        # AO2: Before the map model finishes loading, never misclassify Jita/etc. as "not on map".
+        if model is None or not isinstance(name_to_id, dict) or not name_to_id:
+            return ("", True)
+        sid = name_to_id.get(clean)
+        if sid is None:
+            return ("", False)
+        sys_obj = model.systems.get(sid)
+        if sys_obj is None:
+            return ("", False)
+        # AO3: Region names live in model.region_anchors[region_id][0].
+        anchor = model.region_anchors.get(sys_obj.region_id)
+        reg = str(anchor[0]) if anchor else ""
+        return (reg, True)
+
+    def _hub_intel_jumps(self, system_name: str) -> int | None:
+        """Gate jump distance from own system using the loaded MapTab model (zero ESI)."""
         clean = str(system_name or "").strip().casefold()
-        if not clean or model is None or not isinstance(name_to_id, dict) or not hasattr(model, "gate_distances"):
+        if not clean:
             return None
-        own_sid = getattr(st, "own_location_id", None) or getattr(self, "_own_system_id", None)
+        mt = getattr(self, "map_tab", None)
+        st = getattr(mt, "state", None)
+        model = getattr(st, "model", None)
+        name_to_id = getattr(st, "_name_to_id", None)
+        if model is None or not isinstance(name_to_id, dict) or not name_to_id:
+            return None
+        # AO3: MapTabState uses own_system_id (and FCToolGUI tracks _own_location_sid).
+        own_sid = st.own_system_id if st.own_system_id is not None else getattr(self, "_own_location_sid", None)
         target_sid = name_to_id.get(clean)
         if own_sid is None or target_sid is None:
             return None
@@ -4989,49 +4993,74 @@ class HubWiringMixin:
         if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == own_i:
             dists = cache[1]
         else:
-            try:
-                dists = model.gate_distances(own_i)
-            except Exception:
-                return None
+            dists = model.gate_distances(own_i)
             self._hub_intel_jump_cache = (own_i, dists)
         val = dists.get(target_i)
         return int(val) if val is not None else None
 
     def _hub_intel_merge_context(self) -> dict[str, Any]:
-        """Best-effort friendly/catalog context for merged intel summaries (pure local, zero ESI)."""
+        """AO1: Friendly/fleet/catalog context from FCToolGUI's REAL attributes (zero ESI)."""
         ctx: dict[str, Any] = {}
-        try:
-            cat = getattr(self, "type_catalog", None)
+        cat = getattr(self, "type_catalog", None)
+        if cat is not None:
+            ctx["catalog"] = cat
+        sc = getattr(self, "_standings_cache", None)
+        if sc is not None:
+            if sc.friendly_ids:
+                ctx["friendly_ids"] = set(sc.friendly_ids)
+            if sc.own_alliance_id:
+                ctx["own_alliance_id"] = int(sc.own_alliance_id)
+        roster = getattr(self, "_booster_roster", None)
+        if isinstance(roster, dict) and roster:
+            ctx["fleet_pilot_names"] = set(roster.keys())
             if cat is not None:
-                ctx["catalog"] = cat
-            auth = getattr(self, "esi_auth", None)
-            ally_id = getattr(auth, "alliance_id", None) if auth is not None else None
-            if isinstance(ally_id, int) and ally_id > 0:
-                ctx["own_alliance_id"] = ally_id
-            roster = getattr(self, "_hub_last_roster_names", None) or getattr(self, "_last_fleet_members", None)
-            if isinstance(roster, (list, tuple, set)):
-                names: set[str] = set()
-                for m in roster:
-                    if isinstance(m, str) and m.strip():
-                        names.add(m.strip())
-                    elif isinstance(m, dict):
-                        nm = str(m.get("character_name") or m.get("name") or "").strip()
-                        if nm:
-                            names.add(nm)
-                if names:
-                    ctx["fleet_pilot_names"] = names
-            fleet_sys = getattr(self, "_hub_last_fleet_system", None)
-            if isinstance(fleet_sys, str) and fleet_sys.strip():
-                ctx["fleet_system"] = fleet_sys.strip()
-            fleet_ships = getattr(self, "_hub_last_fleet_ship_counts", None)
-            if isinstance(fleet_ships, dict) and fleet_ships:
-                ctx["fleet_ship_counts"] = dict(fleet_ships)
-        except Exception:
-            pass
+                counts: dict[str, int] = {}
+                for tid in roster.values():
+                    sname = cat.resolve_name(int(tid), offline=True) if tid else None
+                    if sname:
+                        counts[sname] = counts.get(sname, 0) + 1
+                if counts:
+                    ctx["fleet_ship_counts"] = counts
+        own_sid = getattr(self, "_own_location_sid", None)
+        if own_sid:
+            sys_name = ""
+            mt = getattr(self, "map_tab", None)
+            model = getattr(getattr(mt, "state", None), "model", None)
+            if model is not None:
+                sys_obj = model.systems.get(int(own_sid))
+                if sys_obj is not None:
+                    sys_name = str(sys_obj.name)
+            if not sys_name and callable(getattr(self, "_system_name_from_id", None)):
+                sys_name = str(self._system_name_from_id(int(own_sid)) or "")
+            if sys_name:
+                ctx["fleet_system"] = sys_name
         return ctx
 
+    def _hub_schedule_intel_refresh(self, delay_ms: int = 1000) -> None:
+        """AO5: Coalesce rapid affiliation/standings/roster updates into one refresh + map push."""
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        if getattr(self, "_hub_intel_refresh_after", None) is not None:
+            return
+
+        def _flush() -> None:
+            self._hub_intel_refresh_after = None
+            panel = getattr(self, "_hub_intel_reports_panel", None)
+            if panel is not None:
+                try:
+                    panel.refresh()
+                except Exception:
+                    pass
+            self._hub_push_intel_markers_to_map()
+
+        try:
+            self._hub_intel_refresh_after = root.after(int(delay_ms), _flush)
+        except Exception:
+            self._hub_intel_refresh_after = None
+
     def _hub_push_intel_markers_to_map(self) -> None:
-        """Push 30-min structured intel report markers + hover lines to all live maps."""
+        """Push 30-min structured intel report markers + live-age hover lines to all live maps."""
         import hub_intel_reports
         import map_fanout
 
@@ -5058,7 +5087,7 @@ class HubWiringMixin:
             loc = m.get("local")
             ds = m.get("dscan")
             if loc:
-                cnt = int(loc.get("hostile", 0) or loc.get("total", 0) or 0)
+                cnt = int(loc.get("hostile", 0) or 0)
             elif ds:
                 cnt = int(ds.get("total_ships", 0) or 0)
             else:
@@ -5066,7 +5095,8 @@ class HubWiringMixin:
             markers[sys_name] = {
                 "count": cnt,
                 "ts": float(m["ts"]),
-                "lines": hub_intel_reports.format_hover_lines(m, now=now_ts),
+                # AO4: Use {age} token so MapTab renders live age on every hover!
+                "lines": hub_intel_reports.format_hover_lines(m, now=now_ts, age_token=True),
             }
         map_fanout.push(self, "set_intel_markers", markers)
 
@@ -5233,10 +5263,7 @@ class HubWiringMixin:
                 store = self._hub_get_intel_reports_store()
                 if store.update_affiliations(aff_map):
                     store.schedule_save(self._hub_intel_state_path())
-                    panel = getattr(self, "_hub_intel_reports_panel", None)
-                    if panel is not None:
-                        panel.schedule_refresh()
-                    self._hub_push_intel_markers_to_map()
+                    self._hub_schedule_intel_refresh()
             self._post_ui(_apply)
 
         resolver = hub_intel_reports.BoundedAffiliationResolver(

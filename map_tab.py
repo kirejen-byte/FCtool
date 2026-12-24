@@ -1636,6 +1636,7 @@ class MapTab:
         self._intel_cache: dict[int, float] = {}
         self._intel_struct_ms = 0.0
         self._intel_markers: dict[int, dict[str, Any]] = {}
+        self._intel_markers_raw: list[tuple[Any, dict[str, Any]]] = []
         self._intel_markers_after: str | None = None
         self._press_xy: tuple[int, int] | None = None
 
@@ -2212,6 +2213,9 @@ class MapTab:
         if self.renderer is None:
             model = self._model_loader()
             self.state.attach_model(model)
+            # AO2: Resolve any intel report markers that arrived before the model loaded.
+            if self._intel_markers_raw:
+                self._resolve_raw_intel_markers(time.time())
             if not self._compact:    # fcmap popup: frames a region (or keeps
                 self.state.restore_camera(self.cfg.get("camera") or {})  # universe)
             self.renderer = mr.Renderer(model)
@@ -3248,22 +3252,35 @@ class MapTab:
         except Exception:
             return fg_hex
 
+    def _resolve_raw_intel_markers(self, now_ts: float) -> None:
+        resolved: dict[int, dict[str, Any]] = {}
+        for key, entry in self._intel_markers_raw:
+            if (now_ts - float(entry["ts"])) >= INTEL_MARKER_TTL_S:
+                continue
+            sid = self._resolve_intel_target(key)
+            if sid is None:
+                continue
+            resolved[sid] = entry
+        self._intel_markers = resolved
+        if resolved:
+            self._schedule_intel_markers_timer()
+        else:
+            self._cancel_intel_markers_timer()
+
     def set_intel_markers(self, markers, now: float | None = None) -> None:
         """Set structured intel report markers (pure data, no intel module coupling).
 
         Accepts ``{system_id_or_name: {"count": int, "ts": float, "lines": [str], ...}}``
-        or a list of dicts carrying a ``"system"`` key. Redraws on a separate 30 s timer.
+        or a list of dicts carrying a ``"system"`` key. Preserves raw markers if the
+        map model is not loaded yet (resolved in ``on_shown``). Redraws on a 30 s timer.
         """
         now_ts = time.time() if now is None else float(now)
-        resolved: dict[int, dict[str, Any]] = {}
+        raw_list: list[tuple[Any, dict[str, Any]]] = []
         items = markers.items() if isinstance(markers, dict) else (
             ((m.get("system"), m) for m in markers) if isinstance(markers, (list, tuple)) else ()
         )
         for key, raw in items:
             if not isinstance(raw, dict):
-                continue
-            sid = self._resolve_intel_target(key)
-            if sid is None:
                 continue
             try:
                 ts = float(raw.get("ts", now_ts))
@@ -3273,17 +3290,14 @@ class MapTab:
             if (now_ts - ts) >= INTEL_MARKER_TTL_S:
                 continue
             lines = [str(x) for x in (raw.get("lines") or ()) if x is not None]
-            resolved[sid] = {
+            raw_list.append((key, {
                 "count": cnt,
                 "ts": ts,
                 "lines": lines,
                 "color": str(raw.get("color") or INTEL_MARKER_COLOR),
-            }
-        self._intel_markers = resolved
-        if resolved:
-            self._schedule_intel_markers_timer()
-        else:
-            self._cancel_intel_markers_timer()
+            }))
+        self._intel_markers_raw = raw_list
+        self._resolve_raw_intel_markers(now_ts)
         if self._layer_on("intel"):
             self._schedule_overlay_redraw()
 
@@ -3291,10 +3305,15 @@ class MapTab:
         entry = self._intel_markers.get(sid)
         if not entry:
             return None
-        if (time.time() - float(entry["ts"])) >= INTEL_MARKER_TTL_S:
+        age_s = time.time() - float(entry["ts"])
+        if age_s >= INTEL_MARKER_TTL_S:
             return None
         lines = entry.get("lines")
-        return list(lines) if lines else None
+        if not lines:
+            return None
+        # AO4: Render live age at hover time whenever {age} placeholder is present.
+        age_txt = "<1 min ago" if age_s < 60.0 else f"{int(max(0.0, age_s) // 60)} min ago"
+        return [ln.replace("{age}", age_txt) if "{age}" in ln else ln for ln in lines]
 
     def _schedule_intel_markers_timer(self) -> None:
         if self._intel_markers_after is not None or self._torn_down:
