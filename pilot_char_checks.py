@@ -498,6 +498,7 @@ class PilotCharChecks:
                     (prev_online is False and online is True)
                     or (
                         first_sighting
+                        and online is True
                         and (now - self._ozone_started_at) > _OZONE_LOGIN_GRACE_S
                     )
                 )
@@ -654,6 +655,12 @@ class PilotCharChecks:
         new_status: dict[str, dict[str, Any]] = {}
         for key, name, auth in accounts:
             granted = read_pilot_scopes(auth)
+            if granted is None and (implant_on or ozone_on):
+                try:
+                    _ = auth.access_token
+                except Exception:
+                    pass
+                granted = read_pilot_scopes(auth)
             missing = missing_pilot_scopes(auth, scopes=granted)
             if granted is None:
                 has_loc = has_online = has_ship = has_implants = has_assets = False
@@ -674,13 +681,19 @@ class PilotCharChecks:
             if need_implant or need_ozone:
                 is_open = key in open_keys
                 last_check, cached_online = self._get_online_cache(key)
+                fresh_online = False
                 if is_open or cached_online is True:
-                    online = self._read_online(auth) if has_online else None
+                    if has_online:
+                        online = self._read_online(auth)
+                        fresh_online = True
+                    else:
+                        online = None
                     self._set_online_cache(key, ts, online)
                 elif has_online and (
                     last_check is None or (ts - last_check) >= _OFFLINE_ONLINE_POLL_S
                 ):
                     online = self._read_online(auth)
+                    fresh_online = True
                     self._set_online_cache(key, ts, online)
                 else:
                     online = cached_online
@@ -688,9 +701,9 @@ class PilotCharChecks:
                 if not is_open and online is not True:
                     # Offline character with no open EVE window: skip /location/,
                     # /ship/, /implants/, and /assets/ completely. Update edge
-                    # detectors on the initial offline probe or logout transition
-                    # without issuing any additional ESI requests.
-                    if online is False and (cached_online is True or last_check is None):
+                    # detectors on every fresh "offline" answer without issuing
+                    # any additional ESI requests.
+                    if online is False and fresh_online:
                         if need_implant:
                             self._ensure_implant_reminder().observe(
                                 key, name, None, auth, online=False, now=ts

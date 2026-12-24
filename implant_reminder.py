@@ -831,6 +831,7 @@ class ReminderState:
             return CLEAR
         logged_in = ((prev is False and cur is True)
                      or (first_sighting
+                         and cur is True
                          and (ts - self._started_at) > self.login_grace_s))
         if not logged_in:
             return CLEAR

@@ -395,6 +395,16 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
                     if pilot_char_checks.is_allowed_hub_identity_jwt(hub_tok)
                     else ""
                 )
+            full_tok = getattr(self, "_access_token", None)
+            full_exp = getattr(self, "_expires_at", None)
+            if (
+                isinstance(full_tok, str)
+                and full_tok
+                and full_exp
+                and now + margin < full_exp
+                and pilot_char_checks.is_allowed_hub_identity_jwt(full_tok)
+            ):
+                return full_tok.strip()
 
             with self._refresh_lock:
                 now = datetime.now(timezone.utc)
@@ -406,6 +416,16 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
                         if pilot_char_checks.is_allowed_hub_identity_jwt(hub_tok)
                         else ""
                     )
+                full_tok = getattr(self, "_access_token", None)
+                full_exp = getattr(self, "_expires_at", None)
+                if (
+                    isinstance(full_tok, str)
+                    and full_tok
+                    and full_exp
+                    and now + margin < full_exp
+                    and pilot_char_checks.is_allowed_hub_identity_jwt(full_tok)
+                ):
+                    return full_tok.strip()
                 if not self._refresh_token:
                     return ""
                 if self._in_hub_refresh_backoff():
@@ -1932,6 +1952,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             lambda e, _c=chars_canvas, _wid=chars_win_id: _c.itemconfigure(_wid, width=e.width),
         )
         self._chars_canvas = chars_canvas
+        self._register_scroll_canvas(chars_canvas)
         self._char_row_cache = {}
         self._char_row_order = []
         self._refresh_chars_tab_rows()
