@@ -42,7 +42,7 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts",)
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls")
 WEAPON_CLASSES: tuple[str, ...] = ("gun", "drone", "area", "other")
 WeaponClass = Literal["gun", "drone", "area", "other"]
 ACCEPT_MESSAGES_HEADER = "X-FCT-Accept-Messages"

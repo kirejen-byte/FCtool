@@ -187,6 +187,9 @@ class HubPanelCallbacks:
     open_setup: Callable[[], None] | None = None
     toggle_popout: Callable[[], None] | None = None
     is_popped_out: Callable[[], bool] | None = None
+    on_toggle_calls: Callable[[], None] | None = None
+    get_saved_calls: Callable[[], list[dict[str, Any]]] | None = None
+    open_calls_editor: Callable[[], None] | None = None
 
 
 _MAX_CONFLICT_ROWS = 1
@@ -367,6 +370,10 @@ class HubTelemetryPanel:
         self._middle_two_col: bool | None = None
         self._middle_resize_after: str | None = None
         self._btn_popout: ttk.Button | None = None
+        self._btn_calls: ttk.Button | None = None
+        self._using_fast_calls: bool = False
+        self._legacy_msg_frame: tk.Frame | None = None
+        self._calls_strip: Any = None
 
         if container is None:
             win = tk.Toplevel(parent)
@@ -488,6 +495,10 @@ class HubTelemetryPanel:
             "msg_groups": list(groups),
             "msg_hulls": list(hulls),
             "msg_collapsed": bool(self._msg_collapsed),
+            "calls_draft": (
+                self._calls_strip.capture_draft_state()
+                if self._calls_strip is not None else {}
+            ),
             "active_subtab": subtab,
         }
 
@@ -520,6 +531,8 @@ class HubTelemetryPanel:
                 pass
         if "msg_collapsed" in state:
             self._toggle_message_bar(bool(state.get("msg_collapsed")))
+        if self._calls_strip is not None and isinstance(state.get("calls_draft"), dict):
+            self._calls_strip.restore_draft_state(state.get("calls_draft"))
         if "active_subtab" in state:
             try:
                 idx = int(state["active_subtab"])
@@ -581,6 +594,11 @@ class HubTelemetryPanel:
             command=self._on_open_setup,
         )
         self._btn_setup.pack(side=tk.RIGHT, padx=(4, 0))
+
+        self._btn_calls = ttk.Button(
+            right, text="Calls", style="HubCompact.TButton",
+            command=self._on_toggle_calls,
+        )
 
         self._btn_start_join = ttk.Button(
             right, text="Start / Join", style="HubCompact.TButton",
@@ -792,8 +810,33 @@ class HubTelemetryPanel:
         self._lbl_interval.pack(side=tk.LEFT)
 
     def _build_message_bar_contents(self, box: tk.Frame) -> None:
+        from calls_panel import CallsStrip
+
+        legacy = tk.Frame(box, bg=BG_PANEL)
+        self._legacy_msg_frame = legacy
+        legacy.pack(fill=tk.X)
+
+        initial_qt = (
+            self._cb.get_quick_texts()
+            if self._cb.get_quick_texts is not None
+            else list(_DEFAULT_QUICK_TEXTS)
+        )
+        initial_sc = (
+            self._cb.get_saved_calls()
+            if self._cb.get_saved_calls is not None
+            else []
+        )
+        self._calls_strip = CallsStrip(
+            box,
+            compact=False,
+            on_send=self._on_calls_strip_send,
+            on_open_editor=self._on_open_calls_editor,
+            quick_texts=initial_qt,
+            saved_calls=initial_sc,
+        )
+
         # Collapsible header row
-        hdr = tk.Frame(box, bg=BG_PANEL)
+        hdr = tk.Frame(legacy, bg=BG_PANEL)
         hdr.pack(fill=tk.X, padx=5, pady=(2, 0))
         tk.Label(
             hdr, text="Message pilots", font=_FONT_BOLD,
@@ -805,7 +848,7 @@ class HubTelemetryPanel:
         )
         self._btn_msg_toggle.pack(side=tk.RIGHT)
 
-        body = tk.Frame(box, bg=BG_PANEL)
+        body = tk.Frame(legacy, bg=BG_PANEL)
         self._msg_body = body
         body.pack(fill=tk.X)
 
@@ -1277,6 +1320,80 @@ class HubTelemetryPanel:
         if self._cb.send_fc_message is not None:
             self._cb.send_fc_message(text, groups, hulls)
 
+    def _on_toggle_calls(self) -> None:
+        if self._cb.on_toggle_calls is not None:
+            self._cb.on_toggle_calls()
+
+    def _on_calls_strip_send(
+        self, text: str, groups: list[str], hulls: list[str]
+    ) -> None:
+        if self._cb.send_fc_message is not None:
+            self._cb.send_fc_message(text, groups, hulls)
+
+    def _on_open_calls_editor(self) -> None:
+        if self._cb.open_calls_editor is not None:
+            self._cb.open_calls_editor()
+        else:
+            self._open_quick_text_editor()
+
+    def _set_fast_calls_mode(self, enabled: bool) -> None:
+        want = bool(enabled)
+        btn_calls = self._btn_calls
+        if btn_calls is not None:
+            try:
+                if want and self._cb.on_toggle_calls is not None:
+                    if not btn_calls.winfo_manager():
+                        btn_calls.pack(side=tk.RIGHT, padx=(4, 0), after=self._btn_setup)
+                else:
+                    if btn_calls.winfo_manager():
+                        btn_calls.pack_forget()
+            except tk.TclError:
+                pass
+        if want == self._using_fast_calls:
+            return
+        self._using_fast_calls = want
+        legacy = self._legacy_msg_frame
+        strip = self._calls_strip
+        if legacy is None or strip is None:
+            return
+        try:
+            if want:
+                if legacy.winfo_manager():
+                    legacy.pack_forget()
+                if not strip.winfo_manager():
+                    strip.pack(fill=tk.BOTH, expand=True)
+            else:
+                if strip.winfo_manager():
+                    strip.pack_forget()
+                if not legacy.winfo_manager():
+                    legacy.pack(fill=tk.X)
+        except tk.TclError:
+            pass
+
+    def set_calls_waiting(self, waiting: bool) -> None:
+        if not self.exists() or self._calls_strip is None:
+            return
+        self._calls_strip.set_waiting(waiting)
+
+    def set_calls_last_status(self, text: str, color: str = FG_DIM) -> None:
+        if not self.exists() or self._calls_strip is None:
+            return
+        self._calls_strip.set_last_status(text, color)
+
+    def update_calls_config(
+        self, quick_texts: list[str], saved_calls: list[dict[str, Any]]
+    ) -> None:
+        if not self.exists():
+            return
+        self._render_quick_texts(quick_texts)
+        if self._calls_strip is not None:
+            self._calls_strip.update_config(quick_texts, saved_calls)
+
+    def clear_calls_after_send(self) -> None:
+        if not self.exists() or self._calls_strip is None:
+            return
+        self._calls_strip.clear_after_send()
+
     def set_message_send_result(
         self, text: str, *, is_error: bool = False, is_rate_limit: bool = False
     ) -> None:
@@ -1284,9 +1401,15 @@ class HubTelemetryPanel:
             return
         color = FG_ORANGE if is_rate_limit else (FG_RED if is_error else FG_GREEN)
         self._lbl_msg_delivery.configure(text=str(text or ""), fg=color)
+        if self._calls_strip is not None:
+            if is_rate_limit:
+                self._calls_strip.set_waiting(True)
+            else:
+                self._calls_strip.set_waiting(False)
+                self._calls_strip.set_last_status(str(text or ""), color)
 
     def track_sent_fc_message(
-        self, msg_id: int | None, shown: int, total: int
+        self, msg_id: int | None, shown: int, total: int, desc: str = ""
     ) -> None:
         if not self.exists():
             return
@@ -1297,6 +1420,9 @@ class HubTelemetryPanel:
             text=f"Shown to {max(0, int(shown or 0))} of {max(0, int(total or 0))}",
             fg=color,
         )
+        if self._calls_strip is not None:
+            self._calls_strip.set_waiting(False)
+            self._calls_strip.track_sent_message(msg_id, shown, total, desc=desc)
 
     def _refresh_message_delivery_from_snapshot(self, snap: dict[str, Any]) -> None:
         status_obj = snap.get("fc_messages_status")
@@ -1835,6 +1961,9 @@ class HubTelemetryPanel:
         self._last_sent_msg_total = 0
         self._lbl_msg_delivery.configure(text="", fg=FG_DIM)
         self._refresh_message_reach({})
+        if self._calls_strip is not None:
+            self._calls_strip.reset_room_state()
+        self._set_fast_calls_mode(False)
         self.clear_all_cynos()
 
     # -- lit cynos pinned at top of Scout & Events --------------------------
@@ -2068,6 +2197,15 @@ class HubTelemetryPanel:
             isinstance(raw_features, (list, tuple, set, frozenset))
             and "fc_readouts" in raw_features
         )
+        has_fast_calls = (
+            isinstance(raw_features, (list, tuple, set, frozenset))
+            and "fast_calls" in raw_features
+        )
+        self._set_fast_calls_mode(has_fast_calls)
+        if has_fast_calls and self._calls_strip is not None:
+            if "message_reach" in snap:
+                self._calls_strip.update_reach(snap.get("message_reach"))
+            self._calls_strip.update_status_from_snapshot(snap)
         self._lbl_out_dps.configure(
             text=f"OUT  {_fmt_dps(combat.get('applied_dps_10s', 0))}", fg=FG_GREEN
         )

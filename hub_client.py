@@ -159,10 +159,18 @@ _JARGON_WORDS = (
 class HubClientError(RuntimeError):
     """Raised when an FC REST call fails."""
 
-    def __init__(self, status: int, detail: str, *, code: str = "") -> None:
+    def __init__(
+        self,
+        status: int,
+        detail: str,
+        *,
+        code: str = "",
+        retry_after_s: float | None = None,
+    ) -> None:
         self.status = int(status)
         self.detail = str(detail)
         self.code = str(code or "")
+        self.retry_after_s: float | None = retry_after_s
         super().__init__(self._format_message())
 
     def _generic_status_message(self) -> str:
@@ -357,10 +365,21 @@ class HubClient:
                             err_code = str(data.get("code") or data.get("error") or "")
                     except ValueError:
                         detail = _strip_html_error(raw_text, 160)
+                    retry_after_s: float | None = None
+                    if resp.status_code == 429:
+                        ra_raw = str((resp.headers or {}).get("Retry-After") or "").strip()
+                        if ra_raw:
+                            try:
+                                ra_val = float(ra_raw)
+                                if ra_val == ra_val and ra_val != float("inf") and ra_val != float("-inf"):
+                                    retry_after_s = max(1.0, min(15.0, ra_val))
+                            except ValueError:
+                                retry_after_s = None
                     raise HubClientError(
                         resp.status_code,
                         detail or f"HTTP {resp.status_code}",
                         code=err_code,
+                        retry_after_s=retry_after_s,
                     )
                 try:
                     raw_bytes = _read_bounded_body(
@@ -520,6 +539,7 @@ class HubClient:
         groups: list[str] | tuple[str, ...],
         hulls: list[str] | tuple[str, ...],
         *,
+        sender_character: str = "",
         token_override: str = "",
     ) -> tuple[bool, dict[str, Any]]:
         """Send a short FC message to selected ship groups/hulls.
@@ -530,11 +550,14 @@ class HubClient:
         """
         try:
             rid = _validate_room_id(room_id)
-            body = {
+            body: dict[str, Any] = {
                 "text": str(text or ""),
                 "groups": list(groups or ()),
                 "hulls": list(hulls or ()),
             }
+            sender = hub_protocol.sanitize_text(sender_character, hub_protocol.MAX_NAME_LEN)
+            if sender:
+                body["sender_character"] = sender
             data = self._request_json(
                 "POST",
                 f"/fc/v1/rooms/{rid}/messages",
@@ -546,11 +569,14 @@ class HubClient:
             err_msg = str(exc)
             if exc.status == 429 and "wait" not in err_msg.lower():
                 err_msg = "Too many messages sent. Wait a moment and try again."
-            return False, {
+            err_dict: dict[str, Any] = {
                 "error": err_msg,
                 "status": exc.status,
                 "code": exc.code,
             }
+            if exc.retry_after_s is not None:
+                err_dict["retry_after_s"] = exc.retry_after_s
+            return False, err_dict
         except Exception as exc:
             log.warning("[hub] send_fc_message failed: %s", exc)
             return False, {

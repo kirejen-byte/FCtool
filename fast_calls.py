@@ -1,0 +1,633 @@
+"""Pure helpers for Step 2 (Part 5: Fast Calls).
+
+Tk-free, no network, stdlib + local ``hub_protocol`` / ``hotkey_service`` only.
+All config values live under ``config["hub"]`` (never top-level keys in
+``DEFAULT_CONFIG``).
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+import hotkey_service
+import hub_protocol
+
+DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
+    "Cap up",
+    "Siege green",
+    "Siege red",
+    "Align out",
+    "Jump on contact",
+)
+DEFAULT_SAVED_CALLS: tuple[dict[str, Any], ...] = ()
+MAX_SAVED_CALLS = 8
+MAX_SAVED_CALL_LABEL_LEN = 40
+MAX_QUICK_TEXTS = 12
+FC_MESSAGE_RATE_LIMIT_S = float(hub_protocol.FC_MESSAGE_RATE_LIMIT_S)
+
+_GROUP_REACH_NOUNS: dict[str, str] = {
+    "everyone": "pilots",
+    "dreads": "dreads",
+    "carriers_supers": "carriers & supers",
+    "titans": "titans",
+    "fax": "FAX",
+    "blops": "Black Ops",
+    "logi": "logi",
+    "links": "links",
+    "dictors_hics": "dictors & HICs",
+    "webs": "webs",
+    "cyno": "cyno ships",
+}
+
+_GROUP_PREFIX_ALIASES: dict[str, tuple[str, ...]] = {
+    "everyone": ("everyone", "all", "fleet"),
+    "dreads": ("dread", "dreads", "dreadnought", "dreadnoughts"),
+    "carriers_supers": ("carrier", "carriers", "super", "supers", "carriers_supers", "carriers & supers"),
+    "titans": ("titan", "titans"),
+    "fax": ("fax",),
+    "blops": ("blops", "blackops", "black ops"),
+    "logi": ("logi", "logistics"),
+    "links": ("link", "links"),
+    "dictors_hics": ("dictor", "dictors", "hic", "hics", "interdictor", "interdictors", "dictors_hics", "dictors & hics"),
+    "webs": ("web", "webs"),
+    "cyno": ("cyno", "cynos", "cyno ships"),
+}
+
+_VALID_GROUPS: frozenset[str] = frozenset(hub_protocol.SHIP_MESSAGE_GROUPS)
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return 0
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _extract_reach_pair(entry: Any) -> tuple[int, int] | None:
+    if isinstance(entry, Mapping):
+        total = entry.get("total", entry.get("fleet", entry.get("count", 0)))
+        linked = entry.get(
+            "with_pilot",
+            entry.get(
+                "linked",
+                entry.get("with_beacon", entry.get("beacons", entry.get("reachable", 0))),
+            ),
+        )
+        return (_safe_nonneg_int(linked), _safe_nonneg_int(total))
+    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+        return (_safe_nonneg_int(entry[0]), _safe_nonneg_int(entry[1]))
+    return None
+
+
+def sanitize_calls_hotkey(raw: Any) -> str:
+    """Validate a global hotkey string; return ``""`` if empty or invalid."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        hotkey_service.parse_hotkey(text)
+    except ValueError:
+        return ""
+    return text
+
+
+def sanitize_quick_texts(raw: Any) -> list[str]:
+    """Return bounded, sanitized quick texts (falls back to defaults if empty)."""
+    if not isinstance(raw, (list, tuple)):
+        return list(DEFAULT_QUICK_TEXTS)
+    out: list[str] = []
+    for item in raw:
+        clean = hub_protocol.sanitize_fc_message_text(item)
+        if clean:
+            out.append(clean)
+        if len(out) >= MAX_QUICK_TEXTS:
+            break
+    return out if out else list(DEFAULT_QUICK_TEXTS)
+
+
+def format_target_summary(
+    groups: Iterable[str],
+    hulls: Iterable[str],
+) -> str:
+    """Human summary of selected target groups and hulls."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for g in groups or ():
+        key = str(g or "").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        labels.append(hub_protocol.SHIP_MESSAGE_GROUP_LABELS.get(key, key))
+    for h in hulls or ():
+        name = str(h or "").strip()
+        if not name:
+            continue
+        low = f"hull:{name.casefold()}"
+        if low in seen:
+            continue
+        seen.add(low)
+        labels.append(name)
+    return ", ".join(labels)
+
+
+def sanitize_saved_calls(raw: Any) -> list[dict[str, Any]]:
+    """Sanitize and bound saved calls stored inside ``config["hub"]``."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if len(out) >= MAX_SAVED_CALLS:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        text = hub_protocol.sanitize_fc_message_text(item.get("text"))
+        if not text:
+            continue
+        groups: list[str] = []
+        seen_g: set[str] = set()
+        raw_groups = item.get("groups")
+        if isinstance(raw_groups, (list, tuple)):
+            for g in raw_groups:
+                gk = str(g or "").strip().lower()
+                if gk in _VALID_GROUPS and gk not in seen_g:
+                    seen_g.add(gk)
+                    groups.append(gk)
+        hulls: list[str] = []
+        seen_h: set[str] = set()
+        raw_hulls = item.get("hulls")
+        if isinstance(raw_hulls, (list, tuple)):
+            for h in raw_hulls:
+                hc = hub_protocol.sanitize_text(h, hub_protocol.MAX_NAME_LEN)
+                if not hc:
+                    continue
+                hk = hc.casefold()
+                if hk in seen_h:
+                    continue
+                seen_h.add(hk)
+                hulls.append(hc)
+                if len(hulls) >= hub_protocol.MAX_LIST_ITEMS:
+                    break
+        if not groups and not hulls:
+            continue
+        raw_label = hub_protocol.sanitize_text(
+            item.get("label"), MAX_SAVED_CALL_LABEL_LEN
+        )
+        if not raw_label:
+            summary = format_target_summary(groups, hulls)
+            raw_label = hub_protocol.sanitize_text(
+                f"{summary}: {text}", MAX_SAVED_CALL_LABEL_LEN
+            )
+        hotkey = sanitize_calls_hotkey(item.get("hotkey"))
+        out.append({
+            "label": raw_label,
+            "text": text,
+            "groups": groups,
+            "hulls": hulls,
+            "hotkey": hotkey,
+        })
+    return out
+
+
+def build_call_targets(
+    message_reach: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return ``(group_items, hull_items)`` for active fleet classes and hulls.
+
+    Only entries with ``total > 0`` are included. Sorted biggest-first
+    (``total`` descending, then ``label`` casefold ascending). ``"everyone"``
+    is included in ``group_items`` whenever ``total > 0``.
+    """
+    if not isinstance(message_reach, Mapping):
+        return ([], [])
+    by_group = message_reach.get("by_group")
+    by_hull = message_reach.get("by_hull")
+
+    group_items: list[dict[str, Any]] = []
+    if isinstance(by_group, Mapping):
+        for gkey, entry in by_group.items():
+            gk = str(gkey or "").strip().lower()
+            if not gk:
+                continue
+            pair = _extract_reach_pair(entry)
+            if pair is None or pair[1] <= 0:
+                continue
+            linked, total = pair
+            label = hub_protocol.SHIP_MESSAGE_GROUP_LABELS.get(gk, str(gkey))
+            group_items.append({
+                "key": gk,
+                "kind": "group",
+                "label": label,
+                "with_pilot": linked,
+                "total": total,
+            })
+
+    hull_items: list[dict[str, Any]] = []
+    if isinstance(by_hull, Mapping):
+        for hkey, entry in by_hull.items():
+            hn = str(hkey or "").strip()
+            if not hn:
+                continue
+            pair = _extract_reach_pair(entry)
+            if pair is None or pair[1] <= 0:
+                continue
+            linked, total = pair
+            hull_items.append({
+                "key": hn,
+                "kind": "hull",
+                "label": hn,
+                "with_pilot": linked,
+                "total": total,
+            })
+
+    group_items.sort(key=lambda it: (-it["total"], it["label"].casefold()))
+    hull_items.sort(key=lambda it: (-it["total"], it["label"].casefold()))
+    return (group_items, hull_items)
+
+
+def _lookup_hull_entry(by_hull: Mapping[str, Any], hull_name: str) -> Any:
+    if hull_name in by_hull:
+        return by_hull[hull_name]
+    want = hull_name.casefold()
+    for k, v in by_hull.items():
+        if str(k or "").strip().casefold() == want:
+            return v
+    return None
+
+
+def compute_selected_reach(
+    message_reach: Any,
+    selected_groups: Iterable[str],
+    selected_hulls: Iterable[str],
+) -> tuple[int, int]:
+    """Compute exact deduplicated ``(with_pilot, total)`` across targets.
+
+    Uses set union over ``pilot_ids`` and ``total_ids`` when available so no
+    pilot is ever counted twice (e.g., selecting Dreads + Revelation, or
+    Everyone + Logi). Falls back safely for legacy dicts without ``*_ids``.
+    """
+    norm_groups: list[str] = []
+    seen_g: set[str] = set()
+    for g in selected_groups or ():
+        gk = str(g or "").strip().lower()
+        if gk and gk not in seen_g:
+            seen_g.add(gk)
+            norm_groups.append(gk)
+    norm_hulls: list[str] = []
+    seen_h: set[str] = set()
+    for h in selected_hulls or ():
+        hn = str(h or "").strip()
+        hk = hn.casefold()
+        if hn and hk not in seen_h:
+            seen_h.add(hk)
+            norm_hulls.append(hn)
+
+    if not norm_groups and not norm_hulls:
+        return (0, 0)
+    if not isinstance(message_reach, Mapping):
+        return (0, 0)
+
+    by_group = message_reach.get("by_group")
+    by_hull = message_reach.get("by_hull")
+    by_group = by_group if isinstance(by_group, Mapping) else {}
+    by_hull = by_hull if isinstance(by_hull, Mapping) else {}
+
+    entries: list[Any] = []
+    for gk in norm_groups:
+        ent = by_group.get(gk)
+        if ent is not None:
+            entries.append(ent)
+    for hn in norm_hulls:
+        ent = _lookup_hull_entry(by_hull, hn)
+        if ent is not None:
+            entries.append(ent)
+
+    if not entries:
+        return (0, 0)
+
+    union_total: set[str] | None = set()
+    union_pilot: set[str] | None = set()
+    for ent in entries:
+        if not isinstance(ent, Mapping):
+            union_total = None
+            union_pilot = None
+            break
+        raw_t = ent.get("total_ids")
+        raw_p = ent.get("pilot_ids")
+        if (
+            isinstance(raw_t, (list, tuple, set, frozenset))
+            and isinstance(raw_p, (list, tuple, set, frozenset))
+        ):
+            assert union_total is not None and union_pilot is not None
+            union_total.update(str(pid).casefold() for pid in raw_t)
+            union_pilot.update(str(pid).casefold() for pid in raw_p)
+            continue
+        # Legacy dict key compatibility (hub_telemetry_panel.py fallback).
+        raw_pilots = ent.get("pilots")
+        raw_linked = ent.get("linked_pilots")
+        if (
+            isinstance(raw_pilots, (list, tuple, set, frozenset))
+            and isinstance(raw_linked, (list, tuple, set, frozenset))
+        ):
+            assert union_total is not None and union_pilot is not None
+            union_total.update(str(pid).casefold() for pid in raw_pilots)
+            union_pilot.update(str(pid).casefold() for pid in raw_linked)
+            continue
+        union_total = None
+        union_pilot = None
+        break
+
+    if union_total is not None and union_pilot is not None:
+        return (len(union_pilot), len(union_total))
+
+    # Fallback when ID lists are absent.
+    if "everyone" in seen_g:
+        pair = _extract_reach_pair(by_group.get("everyone")) or _extract_reach_pair(message_reach)
+        return pair if pair is not None else (0, 0)
+    if len(entries) == 1:
+        pair = _extract_reach_pair(entries[0])
+        return pair if pair is not None else (0, 0)
+    linked_sum = 0
+    total_sum = 0
+    for ent in entries:
+        pair = _extract_reach_pair(ent)
+        if pair is not None:
+            linked_sum += pair[0]
+            total_sum += pair[1]
+    ev_pair = _extract_reach_pair(by_group.get("everyone")) or _extract_reach_pair(message_reach)
+    if ev_pair is not None and ev_pair[1] > 0:
+        return (min(linked_sum, ev_pair[0]), min(total_sum, ev_pair[1]))
+    return (linked_sum, total_sum)
+
+
+def stabilize_order(
+    prev_keys: Iterable[str],
+    items: list[dict[str, Any]],
+    *,
+    hovered: bool,
+    prev_items: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Keep target button order stable while the pointer hovers the strip.
+
+    When ``hovered=True``, existing keys remain in their previous order with
+    counts updated in place, disappeared keys stay in place at ``0/0`` so
+    nothing shifts under the cursor, and brand-new keys are appended at the
+    end. When ``hovered=False``, returns ``items`` as sorted.
+    """
+    if not hovered:
+        return list(items)
+    by_key = {str(it["key"]): it for it in items}
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_k in prev_keys or ():
+        k = str(raw_k)
+        if k in seen:
+            continue
+        seen.add(k)
+        if k in by_key:
+            out.append(by_key[k])
+        else:
+            old = prev_items.get(k) if isinstance(prev_items, Mapping) else None
+            kind = str(old.get("kind") or ("group" if k in _VALID_GROUPS else "hull")) if old else ("group" if k in _VALID_GROUPS else "hull")
+            label = str(old.get("label") or hub_protocol.SHIP_MESSAGE_GROUP_LABELS.get(k, k)) if old else hub_protocol.SHIP_MESSAGE_GROUP_LABELS.get(k, k)
+            out.append({
+                "key": k,
+                "kind": kind,
+                "label": label,
+                "with_pilot": 0,
+                "total": 0,
+            })
+    for it in items:
+        k = str(it["key"])
+        if k not in seen:
+            seen.add(k)
+            out.append(it)
+    return out
+
+
+class CallSendQueue:
+    """Pure 2.0 s cooldown + bounded 429 retry-hold state machine holding 1 pending call."""
+
+    def __init__(
+        self,
+        cooldown_s: float = FC_MESSAGE_RATE_LIMIT_S,
+        max_retries: int = 3,
+    ) -> None:
+        self._cooldown_s = max(0.0, float(cooldown_s))
+        self._max_retries = max(0, int(max_retries))
+        self._last_sent_at: float | None = None
+        self._hold_until: float = 0.0
+        self._pending: tuple[str, list[str], list[str]] | None = None
+        self._retry_count: int = 0
+
+    @property
+    def retry_count(self) -> int:
+        return self._retry_count
+
+    def reset_retries(self) -> None:
+        self._retry_count = 0
+
+    def ready_at(self, now: float) -> float:
+        t_sent = (
+            (self._last_sent_at + self._cooldown_s)
+            if self._last_sent_at is not None
+            else 0.0
+        )
+        return max(t_sent, self._hold_until)
+
+    def can_send(self, now: float) -> bool:
+        return float(now) >= self.ready_at(now)
+
+    def record_sent(self, now: float) -> None:
+        t = float(now)
+        self._last_sent_at = t
+        if self._hold_until <= t:
+            self._hold_until = 0.0
+
+    def record_rate_limited(
+        self, now: float, retry_after_s: float | None = None
+    ) -> float | None:
+        """Record an HTTP 429 and hold retries.
+
+        Returns the monotonic ready timestamp if retries remain, or ``None``
+        once ``max_retries`` consecutive 429 responses have been hit (clearing
+        the pending call so it cannot retry indefinitely).
+        """
+        t = float(now)
+        if retry_after_s is None:
+            wait = self._cooldown_s
+        else:
+            try:
+                val = float(retry_after_s)
+                wait = max(0.1, min(15.0, val)) if math.isfinite(val) else self._cooldown_s
+            except (TypeError, ValueError):
+                wait = self._cooldown_s
+        self._hold_until = max(self._hold_until, t + wait)
+        self._retry_count += 1
+        if self._retry_count > self._max_retries:
+            self._pending = None
+            return None
+        return self._hold_until
+
+    def enqueue(
+        self,
+        text: str,
+        groups: Iterable[str],
+        hulls: Iterable[str],
+        now: float,
+    ) -> None:
+        clean_text = hub_protocol.sanitize_fc_message_text(text)
+        clean_groups = [str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()]
+        clean_hulls = [str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()]
+        if not clean_text or (not clean_groups and not clean_hulls):
+            return
+        self._pending = (clean_text, clean_groups, clean_hulls)
+
+    def pop_if_ready(self, now: float) -> tuple[str, list[str], list[str]] | None:
+        if self._pending is None or not self.can_send(now):
+            return None
+        item = self._pending
+        self._pending = None
+        return item
+
+    def has_pending(self) -> bool:
+        return self._pending is not None
+
+    def is_waiting(self, now: float) -> bool:
+        return self._pending is not None and not self.can_send(now)
+
+    def remaining_ms(self, now: float) -> int:
+        rem = self.ready_at(now) - float(now)
+        if rem <= 0.0:
+            return 0
+        return int(math.ceil(rem * 1000.0))
+
+    def clear(self) -> None:
+        self._pending = None
+        self._last_sent_at = None
+        self._hold_until = 0.0
+        self._retry_count = 0
+
+
+def parse_quick_call_input(raw_text: str, message_reach: Any) -> dict[str, Any]:
+    """Parse ``"<target_prefix> <message>"`` against active fleet targets.
+
+    Returns dict with keys: ``status``, ``groups``, ``hulls``, ``text``,
+    ``matches``, ``label``. Status is one of ``"ok"``, ``"ambiguous"``,
+    ``"no_match"``, ``"no_text"``, ``"empty"``.
+    """
+    raw = str(raw_text or "").strip()
+    if not raw:
+        return {
+            "status": "empty",
+            "groups": [],
+            "hulls": [],
+            "text": "",
+            "matches": [],
+            "label": "",
+        }
+    parts = raw.split(None, 1)
+    token = parts[0].strip().casefold()
+    msg_text = hub_protocol.sanitize_fc_message_text(parts[1]) if len(parts) > 1 else ""
+
+    group_items, hull_items = build_call_targets(message_reach)
+    candidates: list[tuple[dict[str, Any], tuple[str, ...]]] = []
+    for it in group_items:
+        gk = it["key"]
+        aliases = set(_GROUP_PREFIX_ALIASES.get(gk, ()))
+        aliases.add(gk.casefold())
+        aliases.add(it["label"].casefold())
+        candidates.append((it, tuple(sorted(aliases))))
+    for it in hull_items:
+        candidates.append((it, (it["label"].casefold(), it["key"].casefold())))
+
+    exact_matches = [
+        it for it, aliases in candidates
+        if any(token == a for a in aliases)
+    ]
+    if exact_matches:
+        matched = exact_matches
+    else:
+        matched = [
+            it for it, aliases in candidates
+            if any(a.startswith(token) for a in aliases)
+        ]
+
+    if not matched:
+        return {
+            "status": "no_match",
+            "groups": [],
+            "hulls": [],
+            "text": msg_text,
+            "matches": [],
+            "label": "",
+        }
+    if len(matched) > 1:
+        names = [it["label"] for it in matched]
+        return {
+            "status": "ambiguous",
+            "groups": [],
+            "hulls": [],
+            "text": msg_text,
+            "matches": names,
+            "label": "",
+        }
+    winner = matched[0]
+    groups = [winner["key"]] if winner["kind"] == "group" else []
+    hulls = [winner["key"]] if winner["kind"] == "hull" else []
+    if not msg_text:
+        return {
+            "status": "no_text",
+            "groups": groups,
+            "hulls": hulls,
+            "text": "",
+            "matches": [winner["label"]],
+            "label": winner["label"],
+        }
+    return {
+        "status": "ok",
+        "groups": groups,
+        "hulls": hulls,
+        "text": msg_text,
+        "matches": [winner["label"]],
+        "label": winner["label"],
+    }
+
+
+def format_send_preview(
+    groups: Iterable[str],
+    hulls: Iterable[str],
+    text: str,
+    message_reach: Any,
+) -> str:
+    """Format the preview line next to ``[ SEND ]``."""
+    summary = format_target_summary(groups, hulls)
+    clean_text = hub_protocol.sanitize_fc_message_text(text)
+    if not summary and not clean_text:
+        return "Select target & message"
+    if not summary:
+        return f'Select target for: "{clean_text}"'
+    linked, total = compute_selected_reach(message_reach, groups, hulls)
+    if not clean_text:
+        return f"To {summary} ({linked}/{total}): pick message"
+    return f'To {summary} ({linked}/{total}): "{clean_text}"'
+
+
+def extract_msg_status_pair(entry: Any) -> tuple[int, int] | None:
+    """Extract ``(shown, total)`` from an ``fc_messages_status`` entry."""
+    if not isinstance(entry, Mapping):
+        return None
+    shown = entry.get(
+        "acked",
+        entry.get("shown", entry.get("delivered", entry.get("acked_count", 0))),
+    )
+    total = entry.get(
+        "targeted",
+        entry.get("total", entry.get("recipient_count", entry.get("sent_to", entry.get("targets", 0)))),
+    )
+    return (_safe_nonneg_int(shown), _safe_nonneg_int(total))
