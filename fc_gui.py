@@ -119,6 +119,7 @@ import spec_roles
 import spec_roles_ui
 import charge_tracker
 import command_bursts
+import burst_ui
 # Fitting / doctrine / MOTD service layer (Fittings tab). Tk-free pure modules;
 # type_catalog and fittings_store are instantiated per-app in __init__.
 import fit_models
@@ -8186,35 +8187,21 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                  ).pack(side=tk.LEFT)
         if prow is None or not prow.cells:
             return
-        if prow.over_limit:
-            warn = tk.Label(rf, text=" ⚠", bg=BG_PANEL, fg=FG_YELLOW,
-                            font=("Consolas", 8, "bold"))
-            warn.pack(side=tk.LEFT)
-            wt = command_bursts.over_limit_tip(prow.charge_count)
-            warn.bind("<Enter>", lambda e, t=wt: self._show_tooltip(e, t))
-            warn.bind("<Leave>", lambda e: self._hide_tooltip())
         ship_name = (self._booster_ship_names.get(prow.ship_type_id)
                      if prow.ship_type_id is not None else None)
-        for cell in prow.cells:
-            cf = tk.Frame(rf, bg=BG_PANEL)
-            cf.pack(side=tk.LEFT, padx=(8, 0))
-            icon = self._burst_icons_small.get(cell.discipline)
-            if icon is not None:
-                di = tk.Label(cf, image=icon, bg=BG_PANEL)
-            else:
-                di = tk.Label(cf, text=command_bursts.DISCIPLINE_LABEL[cell.discipline][:2],
-                              bg=BG_PANEL, fg=FG_TEXT, font=("Consolas", 8))
-            di.pack(side=tk.LEFT)
-            gl = tk.Label(cf, text=command_bursts.VERDICT_GLYPH[cell.verdict],
-                          bg=BG_PANEL, fg=VERDICT_COLOR[cell.verdict],
-                          font=("Consolas", 9, "bold"))
-            gl.pack(side=tk.LEFT)
-            tip = command_bursts.verdict_text(
-                cell.verdict, command_bursts.DISCIPLINE_LABEL[cell.discipline],
-                cell.charges, ship_name)
-            for wdg in (di, gl):
-                wdg.bind("<Enter>", lambda e, t=tip: self._show_tooltip(e, t))
-                wdg.bind("<Leave>", lambda e: self._hide_tooltip())
+        burst_ui.render_pilot_burst_cells(
+            rf,
+            prow,
+            self._burst_icons_small,
+            show_tooltip=self._show_tooltip,
+            hide_tooltip=self._hide_tooltip,
+            bg=BG_PANEL,
+            fg_text=FG_TEXT,
+            fg_yellow=FG_YELLOW,
+            verdict_colors=VERDICT_COLOR,
+            ship_name=ship_name,
+            show_verdict=True,
+        )
 
     def _clear_waypoint_frame(self):
         """Remove all waypoint buttons."""
@@ -34760,38 +34747,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     # ── Command-burst / charge tracking ───────────────────────────────────────
 
     def _load_burst_icons(self):
-        """Load discipline icons once. self._burst_icons holds the full 64px
-        PhotoImages; self._burst_icons_small holds crisp ~21px copies used by
-        both the top coverage strip and the per-pilot Links rows (33% larger
-        than the former 16px). The small set is a pre-rendered LANCZOS downscale
-        of the 64px master (assets/bursts/<disc>_21.png) loaded natively to
-        avoid runtime scaling artifacts; if that asset is absent we fall back to
-        an integer subsample of the master. Glyph fallback on any failure.
+        """Load discipline icons once via shared ``burst_ui`` helper.
         Called during UI build, after self.root exists."""
-        from app_path import bundle_dir
-        files = {
-            command_bursts.SHIELD: "shield",
-            command_bursts.ARMOR: "armor",
-            command_bursts.SKIRMISH: "skirmish",
-            command_bursts.INFORMATION: "info",
-        }
-        base = os.path.join(bundle_dir(), "assets", "bursts")
-        for disc, stem in files.items():
-            try:
-                full = tk.PhotoImage(file=os.path.join(base, f"{stem}.png"))
-                self._burst_icons[disc] = full
-                # Crisp ~21px copy for the inline top strip and per-pilot Links
-                # rows. Prefer the pre-rendered downscale; fall back to an
-                # integer subsample of the 64px master (no upscaling). References
-                # are retained in the dict so Tk won't GC them.
-                small_path = os.path.join(base, f"{stem}_21.png")
-                if os.path.exists(small_path):
-                    self._burst_icons_small[disc] = tk.PhotoImage(file=small_path)
-                else:
-                    self._burst_icons_small[disc] = full.subsample(3, 3)
-            except Exception:
-                self._burst_icons[disc] = None  # fall back to Unicode glyph
-                self._burst_icons_small[disc] = None
+        self._burst_icons, self._burst_icons_small = burst_ui.load_burst_icons(
+            master=getattr(self, "root", None)
+        )
 
     # A few tries, not one: the log can be transiently unopenable — this box's
     # documented open-failure class, where an external filesystem filter fails
@@ -35133,34 +35093,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         Clears and rebuilds the children of the persistent _booster_strip, one
         cell per discipline showing the small icon + a ✓/✗ full/missing glyph
         with a tooltip. Runs regardless of boss status."""
-        # Drop any tooltip bound to a strip cell about to be destroyed (its
-        # <Leave> never fires once destroyed, which would orphan the tooltip).
-        self._hide_tooltip()
-        for w in self._booster_strip.winfo_children():
-            w.destroy()
-        for disc in command_bursts.DISCIPLINES:
-            status = coverage[disc]
-            cell = tk.Frame(self._booster_strip, bg=BG_PANEL)
-            cell.pack(side=tk.LEFT, padx=(0, 10))
-            icon = self._burst_icons_small.get(disc)
-            if icon is not None:
-                lbl = tk.Label(cell, image=icon, bg=BG_PANEL)
-            else:
-                lbl = tk.Label(cell, text=command_bursts.DISCIPLINE_LABEL[disc][:2],
-                               bg=BG_PANEL, fg=FG_TEXT, font=("Consolas", 9, "bold"))
-            lbl.pack(side=tk.LEFT)
-            glyph = "✓" if status.full else "✗"
-            color = FG_GREEN if status.full else FG_RED
-            mark = tk.Label(cell, text=glyph, bg=BG_PANEL, fg=color,
-                            font=("Consolas", 10, "bold"))
-            mark.pack(side=tk.LEFT)
-            if status.full and status.redundancy >= 2:
-                tk.Label(cell, text=f"{status.redundancy}x", bg=BG_PANEL,
-                         fg=FG_ACCENT, font=("Consolas", 8, "bold")).pack(side=tk.LEFT)
-            tip = command_bursts.coverage_tip(status, command_bursts.DISCIPLINE_LABEL[disc])
-            for wdg in (lbl, mark):
-                wdg.bind("<Enter>", lambda e, t=tip: self._show_tooltip(e, t))
-                wdg.bind("<Leave>", lambda e: self._hide_tooltip())
+        burst_ui.render_coverage_strip(
+            self._booster_strip,
+            coverage,
+            self._burst_icons_small,
+            show_tooltip=self._show_tooltip,
+            hide_tooltip=self._hide_tooltip,
+            bg=BG_PANEL,
+            fg_text=FG_TEXT,
+            fg_green=FG_GREEN,
+            fg_red=FG_RED,
+            fg_accent=FG_ACCENT,
+        )
 
     def _render_boss_banner(self):
         """Show/hide the non-boss warning banner (Tk thread).

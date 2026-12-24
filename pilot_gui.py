@@ -44,6 +44,7 @@ import app_io
 import app_log
 import app_path
 import beacon_client
+import burst_ui
 import charge_tracker
 import chat_monitor
 import command_bursts
@@ -487,6 +488,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._configure_ttk_style()
 
+        self._tooltip = None
+        self._burst_icons, self._burst_icons_small = burst_ui.load_burst_icons(master=self.root)
+        self._links_coverage_tips: dict[str, str] = {}
+        self._links_row_tips: dict[str, list[str]] = {}
+
         self._build_header()
         self._build_notebook()
         self._sync_optional_tabs()
@@ -752,12 +758,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         mid.pack(fill=tk.X, padx=10, pady=4)
 
         xup_box = tk.Frame(mid, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
-        xup_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
+        xup_box.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 5))
         tk.Label(xup_box, text="X-up Counter", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
         self._lbl_xup = tk.Label(xup_box, text="0 / 30", font=("Consolas", 18, "bold"),
                                  fg=FG_TEXT, bg=BG_PANEL)
-        self._lbl_xup.pack(pady=4)
+        self._lbl_xup.pack(padx=14, pady=4)
         ttk.Button(xup_box, text="Reset X-ups", style="Dark.TButton",
                    command=self._reset_xup).pack(pady=(0, 6))
 
@@ -769,12 +775,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                  fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
         ttk.Button(lk_head, text="Clear", style="Dark.TButton",
                    command=self._clear_links).pack(side=tk.RIGHT)
-        self._lbl_links = tk.Label(
-            links_box,
-            text="Shield: 0  Armor: 0  Skirmish: 0  Info: 0",
-            font=("Consolas", 10), fg=FG_TEXT, bg=BG_PANEL, justify="left",
-        )
-        self._lbl_links.pack(anchor="w", padx=8, pady=8)
+        self._booster_strip = tk.Frame(links_box, bg=BG_PANEL)
+        self._booster_strip.pack(fill=tk.X, padx=8, pady=(4, 2))
+        self._links_pilots_frame = tk.Frame(links_box, bg=BG_PANEL)
+        self._links_pilots_frame.pack(fill=tk.X, padx=8, pady=(2, 6))
+        self._refresh_links_ui()
 
         # 3. Role Tracking summary
         role_box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
@@ -2237,19 +2242,90 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._xup_counter.reset()
         self._refresh_xup_ui(self._xup_counter.state)
 
+    def _show_tooltip(self, event, text: str) -> None:
+        self._hide_tooltip()
+        root = getattr(self, "root", None)
+        if root is None or not text:
+            return
+        tip = tk.Toplevel(root)
+        self._tooltip = tip
+        tip.wm_overrideredirect(True)
+        lbl = tk.Label(
+            tip, text=text, font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL,
+            borderwidth=1, relief=tk.SOLID, padx=4, pady=2,
+            wraplength=420, justify=tk.LEFT,
+        )
+        lbl.pack()
+        tip.update_idletasks()
+        tw, th = tip.winfo_reqwidth(), tip.winfo_reqheight()
+        sw, sh = tip.winfo_screenwidth(), tip.winfo_screenheight()
+        x = min(max(0, getattr(event, "x_root", 0) + 12), max(0, sw - tw - 4))
+        y = min(max(0, getattr(event, "y_root", 0) + 16), max(0, sh - th - 4))
+        tip.wm_geometry(f"+{x}+{y}")
+
+    def _hide_tooltip(self) -> None:
+        tip = getattr(self, "_tooltip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+            self._tooltip = None
+
     def _clear_links(self) -> None:
         self._charge_tracker.clear()
         self._refresh_links_ui()
 
     def _refresh_links_ui(self) -> None:
+        strip = getattr(self, "_booster_strip", None)
+        pilots_frame = getattr(self, "_links_pilots_frame", None)
+        if strip is None or pilots_frame is None:
+            return
+        snap = self._charge_tracker.snapshot()
         cov = self._charge_tracker.coverage()
-        parts = []
-        for d in command_bursts.DISCIPLINES:
-            lbl = command_bursts.DISCIPLINE_LABEL.get(d, d.title())
-            st = cov.get(d)
-            count = len(st.present) if st is not None else 0
-            parts.append(f"{lbl}: {count}")
-        self._lbl_links.configure(text="  ".join(parts))
+        breakdown = burst_ui.build_pilot_breakdown(snap)
+        icons_small = getattr(self, "_burst_icons_small", {}) or {}
+
+        self._links_coverage_tips = burst_ui.render_coverage_strip(
+            strip,
+            cov,
+            icons_small,
+            show_tooltip=self._show_tooltip,
+            hide_tooltip=self._hide_tooltip,
+            bg=BG_PANEL,
+            fg_text=FG_TEXT,
+            fg_green=FG_GREEN,
+            fg_red=FG_RED,
+            fg_accent=FG_ACCENT,
+            fg_dim=FG_DIM,
+            pilot_breakdown=breakdown,
+            empty_text="No links posted yet",
+        )
+
+        for w in pilots_frame.winfo_children():
+            w.destroy()
+        self._links_row_tips = {}
+        if not snap:
+            return
+        rows = command_bursts.build_pilot_rows(snap, {}, lambda _tid: None)
+        for prow in rows:
+            rf = tk.Frame(pilots_frame, bg=BG_PANEL)
+            rf.pack(anchor=tk.W, fill=tk.X, pady=(1, 0))
+            tk.Label(
+                rf, text=prow.name, font=("Consolas", 8),
+                fg=FG_GREEN, bg=BG_PANEL, anchor=tk.W,
+            ).pack(side=tk.LEFT)
+            self._links_row_tips[prow.name] = burst_ui.render_pilot_burst_cells(
+                rf,
+                prow,
+                icons_small,
+                show_tooltip=self._show_tooltip,
+                hide_tooltip=self._hide_tooltip,
+                bg=BG_PANEL,
+                fg_text=FG_TEXT,
+                fg_yellow=FG_YELLOW,
+                show_verdict=False,
+            )
 
     @staticmethod
     def _stop_monitor_bundle(stop_ev, thread, chat_mon, game_mon) -> None:
