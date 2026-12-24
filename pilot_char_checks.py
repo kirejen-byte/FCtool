@@ -1,0 +1,674 @@
+"""FCToolPilot character checks: Save my implants + Watch my ozone & fuel.
+
+Pure stdlib + local domain modules (NO ``fc_gui``, ``info_tiles``, ``pygame``,
+or ``tkinter`` imports). Runs a single stoppable daemon poller over
+EVE-authenticated pilot accounts using the 5 minimal read-only ESI scopes.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+import implant_reminder
+import ozone_watch
+import system_coords
+from app_log import get_logger
+
+log = get_logger(__name__)
+
+# Minimal read-only ESI scopes for FCToolPilot (A1 single-tier decision).
+# NO fleet, mail, contacts, structures, fittings, skills, or write scopes.
+SCOPE_LOCATION = "esi-location.read_location.v1"
+SCOPE_SHIP = "esi-location.read_ship_type.v1"
+SCOPE_ONLINE = "esi-location.read_online.v1"
+SCOPE_IMPLANTS = "esi-clones.read_implants.v1"
+SCOPE_ASSETS = "esi-assets.read_assets.v1"
+
+PILOT_EVE_SCOPES: tuple[str, ...] = (
+    SCOPE_LOCATION,
+    SCOPE_SHIP,
+    SCOPE_ONLINE,
+    SCOPE_IMPLANTS,
+    SCOPE_ASSETS,
+)
+
+IMPLANT_TOOLTIP_BASE = (
+    "Pops up a brief message over the EVE client reminding you to "
+    "remove your implants when you dock at your staging system -- and "
+    "when a character logs in wearing implants worth pulling, wherever "
+    "it is."
+)
+
+_OZONE_LOGIN_GRACE_S = 120.0
+
+
+_MISSING = object()
+
+
+def read_pilot_scopes(auth: Any) -> set[str] | None:
+    """Non-blocking read of granted scopes for *auth*.
+
+    Checks in-memory ``_access_token`` (decoded via ``_decode_jwt_payload`` /
+    ``_scopes_from_payload``) and cached ``_last_scopes`` without ever reading
+    ``auth.access_token`` (zero SSO POSTs on the Tk thread or while both toggles
+    are OFF). Returns ``None`` when unknown/offline (``_refresh_token`` present
+    but no token or cached scope set in memory). Falls back to ``has_scope``
+    only for simple test doubles lacking ``ESIAuth`` token attributes.
+    """
+    if auth is None:
+        return set()
+    raw_at = getattr(auth, "_access_token", _MISSING)
+    raw_rt = getattr(auth, "_refresh_token", _MISSING)
+    raw_last = getattr(auth, "_last_scopes", _MISSING)
+    if (raw_at is not _MISSING) or (raw_rt is not _MISSING) or (raw_last is not _MISSING):
+        token = None if raw_at is _MISSING else raw_at
+        if isinstance(token, str) and token:
+            decoder = getattr(auth, "_decode_jwt_payload", None)
+            extractor = getattr(auth, "_scopes_from_payload", None)
+            if callable(decoder) and callable(extractor):
+                try:
+                    payload = decoder(token)
+                    scopes = extractor(payload)
+                    if payload and isinstance(scopes, (set, frozenset)):
+                        try:
+                            auth._last_scopes = frozenset(scopes)
+                        except Exception:
+                            pass
+                    return set(scopes) if scopes is not None else set()
+                except Exception:
+                    pass
+        cached = None if raw_last is _MISSING else raw_last
+        if cached is not None:
+            try:
+                return set(cached)
+            except TypeError:
+                pass
+        rt = None if raw_rt is _MISSING else raw_rt
+        if rt:
+            return None
+        return set()
+    checker = getattr(auth, "has_scope", None)
+    if not callable(checker):
+        return set()
+    out: set[str] = set()
+    for scope in PILOT_EVE_SCOPES:
+        try:
+            if checker(scope):
+                out.add(scope)
+        except Exception:
+            continue
+    return out
+
+
+def _has_scope(auth: Any, scope: str) -> bool:
+    granted = read_pilot_scopes(auth)
+    if granted is None:
+        return False
+    return scope in granted
+
+
+def missing_pilot_scopes(auth: Any, *, scopes: Any = _MISSING) -> list[str] | None:
+    """Return any of ``PILOT_EVE_SCOPES`` missing from ``auth``, or ``None`` if unknown."""
+    granted = read_pilot_scopes(auth) if scopes is _MISSING else scopes
+    if granted is None:
+        return None
+    return [scope for scope in PILOT_EVE_SCOPES if scope not in granted]
+
+
+def _char_name_of(key_hint: str, auth: Any) -> str:
+    name = str(getattr(auth, "character_name", "") or "").strip()
+    if name:
+        return name
+    return str(key_hint or "").strip()
+
+
+class PilotCharChecks:
+    """Background poller bridging authenticated pilot accounts to
+    ``implant_reminder.ImplantReminder`` and ``ozone_watch.WatchState``.
+
+    All UI callbacks are invoked via ``post_ui(fn, *args)`` using positional
+    arguments only (no ``**kwargs``).
+    """
+
+    def __init__(
+        self,
+        config_provider,
+        get_accounts,
+        post_ui,
+        on_implant_toast,
+        on_ozone_toast,
+        on_status_change=None,
+        *,
+        poll_interval_s: float = 10.0,
+        clock=time.monotonic,
+    ) -> None:
+        self._config_provider = config_provider
+        self._get_accounts = get_accounts
+        self._post_ui = post_ui
+        self._on_implant_toast = on_implant_toast
+        self._on_ozone_toast = on_ozone_toast
+        self._on_status_change = on_status_change
+        self._poll_interval_s = max(0.5, float(poll_interval_s))
+        self._clock = clock
+
+        self._stop_ev: threading.Event | None = None
+        self._thread: threading.Thread | None = None
+        self._lifecycle_lock = threading.Lock()
+
+        # Lazy ImplantReminder
+        self._implant_reminder: implant_reminder.ImplantReminder | None = None
+        self._implant_lock = threading.Lock()
+
+        # Lazy lock-guarded ozone watch state
+        self._ozone_lock = threading.RLock()
+        self._ozone_state: ozone_watch.WatchState | None = None
+        self._ozone_prev: dict[str, tuple[bool | None, bool | None]] = {}
+        self._ozone_ship: dict[str, tuple[int | None, int]] = {}
+        self._ozone_asset_cache: dict[tuple[str, int], tuple[float, ozone_watch.ShipCargo]] = {}
+        self._ozone_started_at: float | None = None
+        self._ozone_scope_logged: set[str] = set()
+
+        # Lazy offline TypeCatalog (bundled fit_types.json only, zero ESI)
+        self._catalog = None
+        self._catalog_lock = threading.Lock()
+
+        # Per-character UI status snapshot keyed by casefold()
+        self._status_lock = threading.Lock()
+        self._status: dict[str, dict[str, Any]] = {}
+
+    # -- lazy helpers -------------------------------------------------------
+
+    def _safe_config(self) -> dict[str, Any]:
+        try:
+            cfg = self._config_provider()
+            return cfg if isinstance(cfg, dict) else {}
+        except Exception:
+            return {}
+
+    def _ensure_implant_reminder(self) -> implant_reminder.ImplantReminder:
+        with self._implant_lock:
+            if self._implant_reminder is None:
+                self._implant_reminder = implant_reminder.ImplantReminder(
+                    config_provider=self._safe_config,
+                    implants_provider=lambda a: a.get_implants(),
+                    on_remind=lambda k, n, names: self._post_ui(
+                        self._on_implant_toast, k, n, names, False
+                    ),
+                    on_login_remind=lambda k, n, names: self._post_ui(
+                        self._on_implant_toast, k, n, names, True
+                    ),
+                    resolve_system_name=system_coords.resolve_name,
+                    clock=self._clock,
+                )
+            return self._implant_reminder
+
+    def _ensure_catalog(self):
+        with self._catalog_lock:
+            if self._catalog is None:
+                try:
+                    from type_catalog import TypeCatalog
+
+                    self._catalog = TypeCatalog(esi=None)
+                except Exception:
+                    log.warning("[pilot-checks] offline TypeCatalog unavailable", exc_info=True)
+                    return None
+            return self._catalog
+
+    def _ozone_watch_state(self, cfg: dict[str, Any]) -> ozone_watch.WatchState:
+        with self._ozone_lock:
+            if self._ozone_state is None:
+                self._ozone_state = ozone_watch.WatchState(
+                    min_activations=int(cfg["min_activations"]),
+                )
+            else:
+                self._ozone_state.min_activations = int(cfg["min_activations"])
+            return self._ozone_state
+
+    def _snapshot_accounts(self) -> list[tuple[str, str, Any]]:
+        try:
+            raw = self._get_accounts()
+        except Exception:
+            log.warning("[pilot-checks] get_accounts failed", exc_info=True)
+            return []
+        entries: list[tuple[str, str, Any]] = []
+        seen: set[str] = set()
+        if isinstance(raw, dict):
+            items = list(raw.items())
+        elif raw is None:
+            items = []
+        else:
+            items = [("", acct) for acct in raw]
+        for key_hint, auth in items:
+            if auth is None or not getattr(auth, "is_authenticated", False):
+                continue
+            name = _char_name_of(str(key_hint), auth)
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((key, name, auth))
+        return entries
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            stop_ev = threading.Event()
+            self._stop_ev = stop_ev
+            t = threading.Thread(
+                target=self._run_loop,
+                args=(stop_ev,),
+                daemon=True,
+                name="pilot-char-checks",
+            )
+            self._thread = t
+            t.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        with self._lifecycle_lock:
+            stop_ev = self._stop_ev
+            t = self._thread
+            self._stop_ev = None
+            self._thread = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def _run_loop(self, stop_ev: threading.Event) -> None:
+        while not stop_ev.is_set():
+            try:
+                self.poll_once()
+            except Exception:
+                log.exception("[pilot-checks] poll_once failed")
+            stop_ev.wait(self._poll_interval_s)
+
+    # -- pruning / resets / snooze / status ---------------------------------
+
+    def _ozone_prune(self, live_keys: set[str]) -> None:
+        with self._ozone_lock:
+            gone = [k for k in self._ozone_prev if k not in live_keys]
+            state = self._ozone_state
+            for key in gone:
+                self._ozone_prev.pop(key, None)
+                self._ozone_ship.pop(key, None)
+                self._ozone_scope_logged.discard(key)
+                if state is not None:
+                    state.forget(key)
+            # Also drop any ship/cache entries for departed keys even if not in _ozone_prev.
+            stale_ships = [k for k in self._ozone_ship if k not in live_keys]
+            for key in stale_ships:
+                self._ozone_ship.pop(key, None)
+            stale_cache = [ck for ck in self._ozone_asset_cache if ck[0] not in live_keys]
+            for ck in stale_cache:
+                self._ozone_asset_cache.pop(ck, None)
+
+    def reset_implant_logins(self) -> None:
+        with self._implant_lock:
+            rem = self._implant_reminder
+        if rem is not None:
+            rem.reset_logins()
+
+    def reset_ozone_state(self) -> None:
+        with self._ozone_lock:
+            self._ozone_prev.clear()
+            self._ozone_asset_cache.clear()
+            self._ozone_state = None
+            self._ozone_started_at = None
+
+    def clear_status(self, key: str) -> None:
+        """Drop cached status for *key* so re-authorize updates UI immediately."""
+        k = str(key or "").strip().casefold()
+        if not k:
+            return
+        with self._status_lock:
+            self._status.pop(k, None)
+
+    def snooze_implant(self, key: str) -> None:
+        with self._implant_lock:
+            rem = self._implant_reminder
+        if rem is not None:
+            rem.snooze(key)
+
+    def status_snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._status_lock:
+            return {
+                k: {
+                    **v,
+                    "missing_scopes": (
+                        None
+                        if v.get("missing_scopes") is None
+                        else list(v["missing_scopes"])
+                    ),
+                }
+                for k, v in self._status.items()
+            }
+
+    # -- polling ------------------------------------------------------------
+
+    @staticmethod
+    def _read_online(auth: Any) -> bool | None:
+        cid = getattr(auth, "character_id", None)
+        if not cid:
+            return None
+        try:
+            resp = auth.esi_get(f"/characters/{cid}/online/")
+        except Exception:
+            return None
+        if isinstance(resp, dict) and "online" in resp:
+            return bool(resp.get("online"))
+        return None
+
+    @staticmethod
+    def _read_location(auth: Any) -> dict | None:
+        try:
+            loc = auth.get_location()
+        except Exception:
+            return None
+        return loc if isinstance(loc, dict) else None
+
+    @staticmethod
+    def _read_ship(auth: Any) -> dict | None:
+        try:
+            ship = auth.get_ship_type()
+        except Exception:
+            return None
+        return ship if isinstance(ship, dict) else None
+
+    def _ozone_observe(
+        self,
+        key: str,
+        name: str,
+        loc: dict | None,
+        online: bool | None,
+        ship: dict | None,
+        auth: Any,
+        now: float,
+        raw_cfg: Any,
+    ) -> None:
+        """Mirror ``fc_gui.py._ozone_observe`` for one authenticated pilot."""
+        try:
+            if not ozone_watch.is_enabled(raw_cfg):
+                return
+            if not key:
+                return
+            with self._ozone_lock:
+                if self._ozone_started_at is None:
+                    self._ozone_started_at = now
+                first_sighting = key not in self._ozone_prev
+                prev_docked, prev_online = self._ozone_prev.get(key, (None, None))
+
+                if isinstance(ship, dict) and ship.get("ship_type_id"):
+                    self._ozone_ship[key] = (
+                        ship.get("ship_type_id"),
+                        int(ship.get("ship_item_id") or 0),
+                    )
+
+                docked = prev_docked
+                if loc:
+                    docked = bool(loc.get("station_id") or loc.get("structure_id"))
+                self._ozone_prev[key] = (
+                    docked,
+                    prev_online if online is None else bool(online),
+                )
+
+                undocked = prev_docked is True and docked is False
+                logged_in = (
+                    (prev_online is False and online is True)
+                    or (
+                        first_sighting
+                        and (now - self._ozone_started_at) > _OZONE_LOGIN_GRACE_S
+                    )
+                )
+            if not (undocked or logged_in):
+                return
+            edge_kind = "undock" if undocked else "login"
+
+            if not _has_scope(auth, SCOPE_ASSETS):
+                with self._ozone_lock:
+                    if key not in self._ozone_scope_logged:
+                        self._ozone_scope_logged.add(key)
+                        log.warning(
+                            "[ozone] %s has no %s - ozone watch skipped",
+                            key, SCOPE_ASSETS,
+                        )
+                return
+
+            # Re-read hull on edge if this pass did not fetch it.
+            if not (isinstance(ship, dict) and ship.get("ship_type_id")):
+                if _has_scope(auth, SCOPE_SHIP):
+                    fresh = self._read_ship(auth)
+                    if isinstance(fresh, dict) and fresh.get("ship_type_id"):
+                        with self._ozone_lock:
+                            self._ozone_ship[key] = (
+                                fresh.get("ship_type_id"),
+                                int(fresh.get("ship_item_id") or 0),
+                            )
+
+            with self._ozone_lock:
+                ship_type_id, ship_item_id = self._ozone_ship.get(key, (None, 0))
+
+            if not ship_type_id:
+                log.info("[ozone] %s %s edge: no ship known - skipped", key, edge_kind)
+                return
+
+            catalog = self._ensure_catalog()
+            group = catalog.group_of(ship_type_id, offline=True) if catalog is not None else None
+            if not ozone_watch.is_watched_hull(group, ship_type_id):
+                hull = catalog.resolve_name(ship_type_id) if catalog is not None else None
+                log.info(
+                    "[ozone] %s %s edge: hull %s (type %s, group %s) not watched - skipped",
+                    key, edge_kind, hull or "?", ship_type_id, group,
+                )
+                return
+
+            fuel_type = ozone_watch.jump_fuel_type(ship_type_id, group)
+            if not ship_item_id:
+                log.info("[ozone] %s %s edge: no ship_item_id - skipped", key, edge_kind)
+                return
+
+            cfg = ozone_watch.normalize_config(raw_cfg)
+            cache_key = (key, ship_item_id)
+            with self._ozone_lock:
+                entry = self._ozone_asset_cache.get(cache_key)
+                if entry is not None and (now - entry[0]) < cfg["asset_ttl_s"]:
+                    cargo = entry[1]
+                else:
+                    cargo = None
+
+            if cargo is None:
+                try:
+                    assets, complete = auth.get_assets(with_status=True)
+                except Exception:
+                    assets, complete = None, False
+                if not assets or not complete:
+                    log.info(
+                        "[ozone] %s %s edge: assets pull incomplete/empty - no sample",
+                        key, edge_kind,
+                    )
+                    return
+                cargo = ozone_watch.scan_ship_assets(
+                    assets, ship_item_id, fuel_type_id=fuel_type
+                )
+                with self._ozone_lock:
+                    self._ozone_asset_cache[cache_key] = (now, cargo)
+
+            cost = ozone_watch.effective_ozone_cost(
+                cargo.generator_type_id,
+                ship_type_id,
+                cfg["assumed_skill_level"],
+            )
+            fuel_short = ozone_watch.fuel_lines(cargo, fuel_type, cfg)
+            verb = self._ozone_watch_state(cfg).observe_edge(
+                key,
+                ship_item_id,
+                cargo,
+                cost,
+                now,
+                disabled=key.lower() in cfg["disabled_chars"],
+                fuel_short=fuel_short,
+            )
+            hull = catalog.resolve_name(ship_type_id) or "" if catalog is not None else ""
+            log.info("[ozone] %s %s edge: %s (%s)", key, edge_kind, hull or "?", verb)
+            if verb != ozone_watch.FIRE:
+                return
+            title, body = ozone_watch.edge_toast(
+                name, cargo, cost, fuel_short, cfg["min_activations"]
+            )
+            self._post_ui(self._on_ozone_toast, key, name, body, title)
+        except Exception:
+            log.exception("[ozone] pilot watch hook failed for %s", key)
+
+    def poll_once(self, now: float | None = None) -> None:
+        ts = self._clock() if now is None else float(now)
+        cfg = self._safe_config()
+        raw_implant = cfg.get("implant_reminder")
+        raw_ozone = cfg.get("ozone_watch")
+        implant_on = implant_reminder.is_enabled(raw_implant)
+        ozone_on = ozone_watch.is_enabled(raw_ozone)
+
+        accounts = self._snapshot_accounts()
+        live_keys = {key for key, _name, _auth in accounts}
+
+        with self._implant_lock:
+            rem = self._implant_reminder
+        if rem is not None:
+            rem.prune(live_keys)
+        self._ozone_prune(live_keys)
+
+        new_status: dict[str, dict[str, Any]] = {}
+        for key, name, auth in accounts:
+            granted = read_pilot_scopes(auth)
+            missing = missing_pilot_scopes(auth, scopes=granted)
+            if granted is None:
+                has_loc = has_online = has_ship = has_implants = has_assets = False
+            else:
+                has_loc = SCOPE_LOCATION in granted
+                has_online = SCOPE_ONLINE in granted
+                has_ship = SCOPE_SHIP in granted
+                has_implants = SCOPE_IMPLANTS in granted
+                has_assets = SCOPE_ASSETS in granted
+
+            online: bool | None = None
+            docked: bool | None = None
+            system_name = ""
+            ship_name = ""
+
+            need_implant = implant_on and has_implants
+            need_ozone = ozone_on and has_assets
+            if need_implant or need_ozone:
+                loc = self._read_location(auth) if has_loc else None
+                online = self._read_online(auth) if has_online else None
+                ship = self._read_ship(auth) if (has_ship and need_ozone) else None
+
+                if loc:
+                    docked = bool(loc.get("station_id") or loc.get("structure_id"))
+                    sid = loc.get("solar_system_id")
+                    if sid:
+                        try:
+                            system_name = system_coords.get_name(int(sid)) or ""
+                        except (TypeError, ValueError):
+                            system_name = ""
+
+                if ship and ship.get("ship_type_id"):
+                    catalog = self._ensure_catalog()
+                    if catalog is not None:
+                        try:
+                            ship_name = catalog.resolve_name(int(ship["ship_type_id"])) or ""
+                        except (TypeError, ValueError):
+                            ship_name = ""
+
+                if need_implant:
+                    self._ensure_implant_reminder().observe(
+                        key, name, loc, auth, online=online, now=ts
+                    )
+
+                if need_ozone:
+                    self._ozone_observe(
+                        key, name, loc, online, ship, auth, ts, raw_ozone
+                    )
+                    if not ship_name:
+                        with self._ozone_lock:
+                            tid, _iid = self._ozone_ship.get(key, (None, 0))
+                        if tid:
+                            catalog = self._ensure_catalog()
+                            if catalog is not None:
+                                try:
+                                    ship_name = catalog.resolve_name(int(tid)) or ""
+                                except (TypeError, ValueError):
+                                    ship_name = ""
+
+            new_status[key] = {
+                "name": name,
+                "key": key,
+                "missing_scopes": missing,
+                "online": online,
+                "docked": docked,
+                "system_name": system_name,
+                "ship_name": ship_name,
+            }
+
+        changed = False
+        with self._status_lock:
+            if new_status != self._status:
+                self._status = new_status
+                changed = True
+        if changed and callable(self._on_status_change):
+            self._post_ui(self._on_status_change)
+
+    # -- gamelog cyno-lit hint ----------------------------------------------
+
+    def observe_cyno_active(self, ev: Any) -> None:
+        """Accept a ``GamelogMonitor`` cyno-active event and decrement last known ozone.
+
+        Note: gamelog cyno-lit hints fire for characters currently tailed in
+        ``tracked_characters``.
+        """
+        try:
+            cfg_root = self._safe_config()
+            raw_ozone = cfg_root.get("ozone_watch")
+            if not ozone_watch.is_enabled(raw_ozone):
+                return
+            if not ozone_watch.is_generator_name(getattr(ev, "generator_name", "")):
+                return
+            name = str(getattr(ev, "character_name", "") or "").strip()
+            key = name.casefold()
+            if not key:
+                return
+            cfg = ozone_watch.normalize_config(raw_ozone)
+            state = self._ozone_watch_state(cfg)
+            verb = state.observe_cyno_lit(
+                key,
+                self._clock(),
+                disabled=key.lower() in cfg["disabled_chars"],
+            )
+            log.info("[ozone] %s cyno-lit accepted: %s", key, verb)
+            last = state.last(key)
+            if verb != ozone_watch.HOLD and last is not None and last.cargo is not None and last.ship_item_id:
+                with self._ozone_lock:
+                    cache_key = (key, last.ship_item_id)
+                    entry = self._ozone_asset_cache.get(cache_key)
+                    if entry is not None:
+                        self._ozone_asset_cache[cache_key] = (entry[0], last.cargo)
+            if verb != ozone_watch.FIRE:
+                return
+            if last is None or last.cargo is None:
+                return
+            with self._ozone_lock:
+                ship_type_id, _item = self._ozone_ship.get(key, (None, 0))
+            hull = ""
+            if ship_type_id:
+                catalog = self._ensure_catalog()
+                if catalog is not None:
+                    hull = catalog.resolve_name(ship_type_id) or ""
+            body = ozone_watch.toast_body(
+                hull, last.cargo, last.cost, cfg["min_activations"]
+            )
+            self._post_ui(self._on_ozone_toast, key, name, body, None)
+        except Exception:
+            log.exception("[ozone] pilot cyno-lit hook failed")

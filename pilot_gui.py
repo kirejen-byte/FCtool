@@ -7,8 +7,11 @@ Preserves:
   intel_episodes, intel_paste, cyno_check + 1-click & auto Send to FC)
 - Optional Navigation/Map tab (default OFF; strictly lazy-loaded so pygame is
   never imported when OFF)
-- Optional EVE login in the top bar (identity-only, multi-character, zero ESI
-  needed for previews, telemetry, or local OCR scout captures)
+- Optional EVE login in the top bar (multi-character, 5 minimal read-only
+  scopes: location, ship type, online, implants, assets; zero ESI needed for
+  previews, telemetry, or local OCR scout captures)
+- Always-visible Characters tab ("Save my implants" + "Watch my ozone & fuel"
+  with staging system override and per-character scope status)
 - Pilot Fleet Command Line (xup, range, help, fcmap, intel — excludes FC-only
   refit and form)
 - Hub Beacon (POST /v1/ingest, silent while idle, adaptive
@@ -57,16 +60,20 @@ import fcmap_command
 import gamelog_monitor
 import help_command
 import hub_protocol
+import implant_reminder
 import intel_episodes as ie
 import motd_autolink
 import overview_scan_wiring
+import ozone_watch
+import pilot_char_checks
 import range_check
 import role_presets
 import settings_fleet_cmdline
 import single_instance
+import system_coords
 import telemetry_collector
 import xup_counter
-from ui_helpers import attach_tooltip
+from ui_helpers import attach_tooltip, update_tooltip
 from ui_theme import (
     BG_DARK,
     BG_ENTRY,
@@ -293,7 +300,7 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
     import esi_auth
 
     class _PilotEveIdentityAuth(esi_auth.ESIAuth):
-        """PKCE EVE SSO login with EMPTY scope (identity verification only)."""
+        """PKCE EVE SSO login with the 5 minimal read-only pilot scopes."""
 
         @property
         def is_authenticated(self) -> bool:
@@ -451,7 +458,7 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
                 "response_type": "code",
                 "redirect_uri": self.callback_url,
                 "client_id": self.client_id,
-                "scope": "",
+                "scope": " ".join(pilot_char_checks.PILOT_EVE_SCOPES),
                 "state": state,
                 "code_challenge": code_challenge,
                 "code_challenge_method": "S256",
@@ -862,6 +869,8 @@ def default_pilot_config() -> dict[str, Any]:
         "help_command": dict(help_command.DEFAULTS),
         "fcmap_command": dict(fcmap_command.DEFAULTS),
         "optional_modules": pilot_optional_modules_default(),
+        "implant_reminder": implant_reminder.normalize_config(None),
+        "ozone_watch": ozone_watch.normalize_config(None),
         "hub": {
             "enabled": True,
             "url": "",
@@ -940,6 +949,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self.esi_accounts: list = []
         self._standings_cache = None
         self.type_catalog = None
+        self._implant_toasts: dict[str, Any] = {}
+        self._ozone_toasts: dict[str, Any] = {}
+        self._char_row_cache: dict[str, dict[str, Any]] = {}
+        self._char_row_order: list[str] = []
+        self._char_checks = pilot_char_checks.PilotCharChecks(
+            config_provider=lambda: self.config,
+            get_accounts=self._snapshot_eve_accounts,
+            post_ui=self._post_ui,
+            on_implant_toast=self._show_implant_toast,
+            on_ozone_toast=self._show_ozone_toast,
+            on_status_change=self._refresh_chars_tab_rows,
+        )
 
         # Role / links / xup trackers
         self._xup_counter = xup_counter.XUpCounter(
@@ -1070,6 +1091,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             for slot in list(self._pilot_slots.values()):
                 slot.beacon.start()
             self._start_monitors()
+            self._char_checks.start()
             self._refresh_pilot_suggestions_async()
             # P16: start Intel command tail / hotkey ONLY when Intel tab is ON.
             if self.config.get("optional_modules", {}).get("intel", False):
@@ -1593,12 +1615,478 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._nb.add(self._tab_fleet, text="Fleet")
         self._build_fleet_tab(self._tab_fleet)
 
+        self._tab_chars = tk.Frame(self._nb, bg=BG_DARK)
+        self._nb.add(self._tab_chars, text="Characters")
+        self._build_characters_tab(self._tab_chars)
+
         self._tab_intel: tk.Frame | None = None
         self._tab_map: tk.Frame | None = None
 
         self._tab_settings = tk.Frame(self._nb, bg=BG_DARK)
         self._nb.add(self._tab_settings, text="Settings")
         self._build_settings_tab(self._tab_settings)
+
+    def _build_characters_tab(self, parent: tk.Frame) -> None:
+        """Build the always-visible Characters tab (implants, ozone/fuel, signed-in chars)."""
+        implant_frame = tk.Frame(
+            parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        implant_frame.pack(fill=tk.X, padx=10, pady=(10, 6))
+
+        # Row 1: master toggles + tooltips
+        r1 = tk.Frame(implant_frame, bg=BG_PANEL)
+        r1.pack(fill=tk.X, padx=8, pady=(6, 2))
+
+        self._implant_enabled_var = tk.BooleanVar(
+            value=implant_reminder.is_enabled(self.config.get("implant_reminder"))
+        )
+        tk.Checkbutton(
+            r1, text="Save my implants",
+            variable=self._implant_enabled_var,
+            font=("Consolas", 10, "bold"), fg=FG_TEXT, bg=BG_PANEL,
+            selectcolor=BG_ENTRY, activebackground=BG_PANEL,
+            activeforeground=FG_YELLOW,
+            command=self._on_implant_reminder_toggle,
+        ).pack(side=tk.LEFT, padx=(2, 2))
+
+        self._implant_help_icon = tk.Label(
+            r1, text="ⓘ", font=("Consolas", 9, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, cursor="question_arrow",
+        )
+        self._implant_help_icon.pack(side=tk.LEFT, padx=(0, 14))
+        attach_tooltip(self._implant_help_icon, pilot_char_checks.IMPLANT_TOOLTIP_BASE)
+
+        self._ozone_enabled_var = tk.BooleanVar(
+            value=ozone_watch.is_enabled(self.config.get("ozone_watch"))
+        )
+        tk.Checkbutton(
+            r1, text="Watch my ozone & fuel",
+            variable=self._ozone_enabled_var,
+            font=("Consolas", 10, "bold"), fg=FG_TEXT, bg=BG_PANEL,
+            selectcolor=BG_ENTRY, activebackground=BG_PANEL,
+            activeforeground=FG_YELLOW,
+            command=self._on_ozone_watch_toggle,
+        ).pack(side=tk.LEFT, padx=(4, 2))
+
+        self._ozone_help_icon = tk.Label(
+            r1, text="ⓘ", font=("Consolas", 9, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, cursor="question_arrow",
+        )
+        self._ozone_help_icon.pack(side=tk.LEFT, padx=(0, 8))
+        attach_tooltip(self._ozone_help_icon, self._ozone_tooltip_text())
+
+        # Row 2: compact staging system override + live staging status
+        r2 = tk.Frame(implant_frame, bg=BG_PANEL)
+        r2.pack(fill=tk.X, padx=8, pady=(2, 6))
+
+        raw_imp = self.config.get("implant_reminder")
+        cur_staging = str(raw_imp.get("staging_system") or "").strip() if isinstance(raw_imp, dict) else ""
+        tk.Label(
+            r2, text="Staging:", font=("Consolas", 9),
+            fg=FG_TEXT, bg=BG_PANEL,
+        ).pack(side=tk.LEFT, padx=(4, 4))
+        self._implant_staging_var = tk.StringVar(value=cur_staging)
+        self._implant_staging_entry = tk.Entry(
+            r2, textvariable=self._implant_staging_var,
+            font=("Consolas", 9), bg=BG_ENTRY, fg=FG_WHITE,
+            insertbackground=FG_WHITE, width=18, relief=tk.RIDGE, bd=1,
+        )
+        self._implant_staging_entry.pack(side=tk.LEFT, padx=(0, 4))
+        self._implant_staging_entry.bind("<Return>", self._on_implant_staging_apply)
+        self._implant_staging_entry.bind("<FocusOut>", self._on_implant_staging_apply)
+        ttk.Button(
+            r2, text="Set", style="Dark.TButton",
+            command=self._on_implant_staging_apply,
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        self._implant_staging_label = tk.Label(
+            r2, text="", font=("Consolas", 9), fg=FG_DIM,
+            bg=BG_PANEL, anchor=tk.W,
+        )
+        self._implant_staging_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._refresh_implant_staging_label()
+
+        # Signed-in Characters section
+        chars_box = tk.Frame(
+            parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        chars_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        hdr = tk.Frame(chars_box, bg=BG_PANEL)
+        hdr.pack(fill=tk.X, padx=8, pady=(6, 4))
+        tk.Label(
+            hdr, text="Signed-in Characters", font=("Consolas", 10, "bold"),
+            fg=FG_ACCENT, bg=BG_PANEL,
+        ).pack(side=tk.LEFT)
+        ttk.Button(
+            hdr, text="Add character...", style="Dark.TButton",
+            command=self._on_eve_login_clicked,
+        ).pack(side=tk.RIGHT)
+
+        self._chars_rows_frame = tk.Frame(chars_box, bg=BG_PANEL)
+        self._chars_rows_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        self._char_row_cache = {}
+        self._char_row_order = []
+        self._refresh_chars_tab_rows()
+
+    def _snapshot_eve_accounts(self) -> dict[str, Any]:
+        lock = getattr(self, "_eve_auth_lock", None)
+        accts = getattr(self, "_eve_identity_accounts", None)
+        if not isinstance(accts, dict):
+            return {}
+        if lock is not None:
+            with lock:
+                return {
+                    k: a for k, a in accts.items()
+                    if getattr(a, "is_authenticated", False)
+                }
+        return {
+            k: a for k, a in accts.items()
+            if getattr(a, "is_authenticated", False)
+        }
+
+    def _implant_staging_status(self) -> tuple[str, str, str]:
+        try:
+            cfg = implant_reminder.normalize_config(self.config.get("implant_reminder"))
+            target = implant_reminder.resolve_staging(
+                self.config,
+                system_coords.resolve_name,
+                cfg.get("staging_scope", "ladder"),
+            )
+        except Exception:
+            log.exception("[implant] staging resolution failed")
+            target = implant_reminder.StagingTarget()
+        if not target.configured:
+            return (
+                "No staging system set",
+                FG_ORANGE,
+                "No staging system set -- set Staging above.",
+            )
+        where = target.label or f"structure {target.value}"
+        return (
+            f"Fires at login, and when you dock in {where}",
+            FG_DIM,
+            f"Staging resolved from {target.rung}.",
+        )
+
+    def _refresh_implant_staging_label(self) -> None:
+        label = getattr(self, "_implant_staging_label", None)
+        if label is None:
+            return
+        text, colour, detail = self._implant_staging_status()
+        try:
+            label.configure(text=text, fg=colour)
+        except tk.TclError:
+            pass
+        icon = getattr(self, "_implant_help_icon", None)
+        if icon is not None:
+            update_tooltip(icon, f"{pilot_char_checks.IMPLANT_TOOLTIP_BASE} {detail}")
+
+    def _on_implant_reminder_toggle(self) -> None:
+        block = self.config.get("implant_reminder")
+        if not isinstance(block, dict):
+            block = implant_reminder.normalize_config(None)
+            self.config["implant_reminder"] = block
+        enabled = bool(self._implant_enabled_var.get())
+        block["enabled"] = enabled
+        if enabled:
+            cc = getattr(self, "_char_checks", None)
+            if cc is not None:
+                cc.reset_implant_logins()
+        self._save_config()
+        self._refresh_implant_staging_label()
+
+    def _on_implant_staging_apply(self, _event=None) -> None:
+        var = getattr(self, "_implant_staging_var", None)
+        if var is None:
+            return
+        text = str(var.get() or "").strip()
+        block = self.config.get("implant_reminder")
+        if not isinstance(block, dict):
+            block = implant_reminder.normalize_config(None)
+            self.config["implant_reminder"] = block
+        if block.get("staging_system") != text:
+            block["staging_system"] = text
+            self._save_config()
+        self._refresh_implant_staging_label()
+
+    def _ozone_tooltip_text(self) -> str:
+        try:
+            cfg = ozone_watch.normalize_config(self.config.get("ozone_watch"))
+        except Exception:
+            cfg = ozone_watch.normalize_config(None)
+        need = cfg["min_activations"]
+        level = cfg["assumed_skill_level"]
+        rank = {0: "0", 1: "I", 2: "II", 3: "III", 4: "IV", 5: "V"}.get(level, str(level))
+        fuel = []
+        if cfg["min_isotopes"] > 0:
+            fuel.append(
+                f"A jump capital (not Black Ops) also warns below {cfg['min_isotopes']:,} "
+                f"of its racial isotope."
+            )
+        if cfg["min_strontium"] > 0:
+            fuel.append(
+                f"A siege or triage module fitted warns below {cfg['min_strontium']:,} Strontium."
+            )
+        fuel_text = (" " + " ".join(fuel)) if fuel else ""
+        return (
+            f"Warns when a character undocks, logs in, or lights a cyno with fewer than "
+            f"{need} lights of Liquid Ozone aboard. Skills are assumed at Cynosural Field "
+            f"Theory {rank} (ESI skills scope is not requested).{fuel_text}"
+        )
+
+    def _refresh_ozone_tooltip(self) -> None:
+        icon = getattr(self, "_ozone_help_icon", None)
+        if icon is not None:
+            update_tooltip(icon, self._ozone_tooltip_text())
+
+    def _on_ozone_watch_toggle(self) -> None:
+        block = self.config.get("ozone_watch")
+        if not isinstance(block, dict):
+            block = ozone_watch.normalize_config(None)
+            self.config["ozone_watch"] = block
+        enabled = bool(self._ozone_enabled_var.get())
+        block["enabled"] = enabled
+        if enabled:
+            cc = getattr(self, "_char_checks", None)
+            if cc is not None:
+                cc.reset_ozone_state()
+        self._save_config()
+        self._refresh_ozone_tooltip()
+
+    def _refresh_chars_tab_rows(self) -> None:
+        frame = getattr(self, "_chars_rows_frame", None)
+        if frame is None:
+            return
+        try:
+            if not frame.winfo_exists():
+                return
+        except Exception:
+            return
+
+        accts = self._snapshot_eve_accounts()
+        ordered: list[tuple[str, str, Any]] = []
+        for key, auth in accts.items():
+            cname = str(getattr(auth, "character_name", "") or "").strip()
+            if cname:
+                ordered.append((key, cname, auth))
+        ordered.sort(key=lambda t: t[1].casefold())
+
+        row_cache = getattr(self, "_char_row_cache", None)
+        if row_cache is None:
+            row_cache = {}
+            self._char_row_cache = row_cache
+        row_order = getattr(self, "_char_row_order", None)
+        if row_order is None:
+            row_order = []
+            self._char_row_order = row_order
+
+        if not ordered:
+            if row_order != ["__empty__"]:
+                for child in frame.winfo_children():
+                    child.destroy()
+                row_cache.clear()
+                self._char_row_order = ["__empty__"]
+                tk.Label(
+                    frame,
+                    text='No characters signed in. Click "Add character..." or "Log in with EVE" in the top bar.',
+                    font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+                ).pack(anchor="w", pady=12)
+            return
+
+        want_order = [k for k, _n, _a in ordered]
+        if row_order != want_order:
+            for child in frame.winfo_children():
+                child.destroy()
+            row_cache.clear()
+            self._char_row_order = want_order
+            for key, cname, _auth in ordered:
+                row = tk.Frame(
+                    frame, bg=BG_ENTRY, bd=1, relief=tk.RIDGE,
+                    highlightbackground=BORDER_COLOR, highlightthickness=1,
+                )
+                row.pack(fill=tk.X, pady=3)
+                lbl_name = tk.Label(
+                    row, text=cname, font=("Consolas", 9, "bold"),
+                    fg=FG_WHITE, bg=BG_ENTRY, width=22, anchor="w",
+                )
+                lbl_name.pack(side=tk.LEFT, padx=(8, 6), pady=5)
+                lbl_scope = tk.Label(
+                    row, text="", font=("Consolas", 9),
+                    fg=FG_DIM, bg=BG_ENTRY, anchor="w",
+                )
+                lbl_scope.pack(side=tk.LEFT, padx=(0, 8), pady=5)
+                btn_reauth = ttk.Button(
+                    row, text="Re-authorize", style="Dark.TButton",
+                    command=self._on_eve_login_clicked,
+                )
+                lbl_live = tk.Label(
+                    row, text="", font=("Consolas", 8),
+                    fg=FG_DIM, bg=BG_ENTRY, anchor="w",
+                )
+                lbl_live.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 8), pady=5)
+                btn_out = ttk.Button(
+                    row, text="Sign out", style="Dark.TButton",
+                    command=lambda _n=cname: self._on_eve_logout_clicked(_n),
+                )
+                btn_out.pack(side=tk.RIGHT, padx=(4, 8), pady=3)
+                row_cache[key] = {
+                    "row": row,
+                    "lbl_name": lbl_name,
+                    "lbl_scope": lbl_scope,
+                    "btn_reauth": btn_reauth,
+                    "lbl_live": lbl_live,
+                    "btn_out": btn_out,
+                }
+
+        cc = getattr(self, "_char_checks", None)
+        snap = cc.status_snapshot() if cc is not None else {}
+        for key, cname, auth in ordered:
+            widgets = row_cache.get(key)
+            if not widgets:
+                continue
+            info = snap.get(key) or {}
+            if "missing_scopes" in info:
+                missing = info["missing_scopes"]
+            else:
+                missing = pilot_char_checks.missing_pilot_scopes(auth)
+            widgets["lbl_name"].configure(text=cname)
+            btn_reauth = widgets["btn_reauth"]
+            if missing is None:
+                widgets["lbl_scope"].configure(text="Offline (will retry)", fg=FG_DIM)
+                if btn_reauth.winfo_manager():
+                    btn_reauth.pack_forget()
+            elif missing:
+                widgets["lbl_scope"].configure(text="⚠ Missing scopes", fg=FG_ORANGE)
+                if not btn_reauth.winfo_manager():
+                    btn_reauth.pack(side=tk.LEFT, padx=(0, 8), pady=3, after=widgets["lbl_scope"])
+            else:
+                widgets["lbl_scope"].configure(text="Ready", fg=FG_GREEN)
+                if btn_reauth.winfo_manager():
+                    btn_reauth.pack_forget()
+            parts: list[str] = []
+            ship_name = str(info.get("ship_name") or "").strip()
+            sys_name = str(info.get("system_name") or "").strip()
+            if ship_name:
+                parts.append(ship_name)
+            if sys_name:
+                parts.append(sys_name)
+            if info.get("online") is False:
+                parts.append("Offline")
+            widgets["lbl_live"].configure(text=" · ".join(parts))
+
+    def _find_eve_window_rect(self, char_name: str) -> tuple[int, int, int, int] | None:
+        """Physical-px rect ``(l, t, r, b)`` of *char_name*'s on-screen EVE client, or None."""
+        target_key = (char_name or "").strip().casefold()
+        if not target_key:
+            return None
+        try:
+            import eve_client_tracker
+
+            for c in eve_client_tracker.find_clients():
+                if c.key == target_key and not c.is_iconic:
+                    r = tuple(int(v) for v in c.rect)
+                    if len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
+                        return r
+        except Exception:
+            log.debug("[pilot-checks] client window lookup failed", exc_info=True)
+        return None
+
+    def _show_implant_toast(self, key: str, char_name: str, names, login: bool = False) -> None:
+        """Tk-thread: show implant reminder toast over *char_name*'s active client."""
+        try:
+            toasts = getattr(self, "_implant_toasts", None)
+            if toasts is None:
+                toasts = {}
+                self._implant_toasts = toasts
+            prev = toasts.pop(key, None)
+            if prev is not None:
+                prev.dismiss()
+            rect = self._find_eve_window_rect(char_name)
+            if rect is None:
+                log.warning("[implant] no on-screen EVE client for %s - toast skipped", key)
+                return
+            root = getattr(self, "root", None)
+            if root is None:
+                return
+            cfg = implant_reminder.normalize_config(self.config.get("implant_reminder"))
+            raw_body = (
+                implant_reminder.login_toast_body(char_name, names)
+                if login
+                else implant_reminder.toast_body(char_name, names)
+            )
+            lines = textwrap.wrap(raw_body, width=58) or [raw_body]
+            body = "\n".join(lines)
+            cc = getattr(self, "_char_checks", None)
+            toast_ref: list[Any] = []
+
+            def _free_slot() -> None:
+                if toast_ref and toasts.get(key) is toast_ref[0]:
+                    toasts.pop(key, None)
+
+            toast = client_toast.ClientToast(
+                root,
+                implant_reminder.TOAST_TITLE,
+                body,
+                seconds=cfg.get("toast_seconds", 12.0),
+                height=client_toast.height_for(len(lines)),
+                on_dismiss=_free_slot,
+                on_snooze=(lambda: cc.snooze_implant(key)) if cc is not None else None,
+            )
+            toast_ref.append(toast)
+            toasts[key] = toast
+            toast.show(rect)
+        except Exception:
+            log.exception("[implant] toast failed for %s", key)
+
+    def _show_ozone_toast(self, key: str, char_name: str, body: str, title: str | None = None) -> None:
+        """Tk-thread: show ozone/fuel warning toast over *char_name*'s active client."""
+        try:
+            toasts = getattr(self, "_ozone_toasts", None)
+            if toasts is None:
+                toasts = {}
+                self._ozone_toasts = toasts
+            prev = toasts.pop(key, None)
+            if prev is not None:
+                prev.dismiss()
+            rect = self._find_eve_window_rect(char_name)
+            if rect is None:
+                log.warning(
+                    "[ozone] no on-screen EVE client for %s - toast skipped: %s",
+                    char_name or key,
+                    str(body).replace("\n", " | "),
+                )
+                return
+            root = getattr(self, "root", None)
+            if root is None:
+                return
+            cfg = ozone_watch.normalize_config(self.config.get("ozone_watch"))
+            wrapped_lines: list[str] = []
+            for raw_line in str(body or "").splitlines() or [""]:
+                wrapped_lines.extend(textwrap.wrap(raw_line, width=58) or [raw_line])
+            wrapped_body = "\n".join(wrapped_lines)
+            toast_ref: list[Any] = []
+
+            def _free_slot() -> None:
+                if toast_ref and toasts.get(key) is toast_ref[0]:
+                    toasts.pop(key, None)
+
+            toast = client_toast.ClientToast(
+                root,
+                title or ozone_watch.toast_title(char_name),
+                wrapped_body,
+                seconds=cfg["toast_seconds"],
+                height=client_toast.height_for(len(wrapped_lines)),
+                hint="click to dismiss",
+                on_dismiss=_free_slot,
+            )
+            toast_ref.append(toast)
+            toasts[key] = toast
+            toast.show(rect)
+        except Exception:
+            log.exception("[ozone] toast failed for %s", key)
 
     def _build_fleet_tab(self, parent: tk.Frame) -> None:
         # 1. Hub Beacon Strip
@@ -1933,6 +2421,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     def _init_eve_sso_async(self) -> None:
         self._load_eve_sso_store()
         self._post_ui(self._refresh_eve_login_button)
+        self._post_ui(self._refresh_chars_tab_rows)
 
     def _ensure_eve_identity_auth(self):
         try:
@@ -2090,12 +2579,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     notify_fn()
             self._set_eve_login_status("", FG_DIM)
             FCToolPilotGUI._refresh_pilot_pickers(self)
+            cc = getattr(self, "_char_checks", None)
+            if cc is not None and hasattr(cc, "clear_status"):
+                cc.clear_status(cname)
         else:
             short_msg = str(msg or "EVE login failed").strip()
             if len(short_msg) > 48:
                 short_msg = short_msg[:45] + "..."
             self._set_eve_login_status(short_msg, FG_ORANGE)
         self._refresh_eve_login_button()
+        if hasattr(self, "_refresh_chars_tab_rows"):
+            self._refresh_chars_tab_rows()
 
     def _on_eve_logout_clicked(self, char_name: str | None = None) -> None:
         tracked_cf = str(getattr(self, "config", {}).get("tracked_character", "") or "").strip().casefold()
@@ -2125,6 +2619,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 self._eve_identity_auth = None
         self._refresh_eve_login_button()
         self._set_eve_login_status("", FG_DIM)
+        for store_attr in ("_implant_toasts", "_ozone_toasts"):
+            store = getattr(self, store_attr, None)
+            if not isinstance(store, dict):
+                continue
+            drop_keys = [target_cf] if target_cf else list(store.keys())
+            for k in drop_keys:
+                toast = store.pop(k, None)
+                if toast is not None:
+                    try:
+                        toast.dismiss()
+                    except Exception:
+                        pass
+        if hasattr(self, "_refresh_chars_tab_rows"):
+            self._refresh_chars_tab_rows()
 
         def _do_logout() -> None:
             for a in to_logout:
@@ -2137,6 +2645,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             except Exception:
                 log.warning("[pilot] failed to update EVE login store", exc_info=True)
             self._post_ui(self._refresh_eve_login_button)
+            self._post_ui(self._refresh_chars_tab_rows)
 
         threading.Thread(
             target=_do_logout, daemon=True, name="pilot-eve-logout"
@@ -3236,6 +3745,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     # -- monitors & event handlers ------------------------------------------
 
     def _dispatch_gamelog_event(self, ev: Any, method_name: str, logs_path: str = "") -> None:
+        if method_name == "observe_cyno_active":
+            cc = getattr(self, "_char_checks", None)
+            if cc is not None:
+                cc.observe_cyno_active(ev)
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
             slot = self._slot_for_event(ev)
@@ -4381,6 +4894,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     def shutdown(self) -> None:
         self._running = False
+        cc = getattr(self, "_char_checks", None)
+        if cc is not None:
+            try:
+                cc.stop()
+            except Exception:
+                pass
+        for store_attr in ("_implant_toasts", "_ozone_toasts"):
+            store = getattr(self, store_attr, None)
+            if isinstance(store, dict):
+                for toast in list(store.values()):
+                    try:
+                        toast.dismiss()
+                    except Exception:
+                        pass
+                store.clear()
         for toast in list(getattr(self, "_active_fc_msg_toasts", ()) or ()):
             try:
                 toast.dismiss()
