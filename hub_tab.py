@@ -479,6 +479,8 @@ class HubTabHost:
         self._last_message: tuple[str, str] = ("", FG_DIM)
         self._last_own_fleet = False
         self._last_draft: dict[str, Any] = {}
+        self._last_fit_compliance: dict[str, Any] | None = None
+        self._last_fit_compliance_click: Callable[[], Any] | None = None
 
     # -- properties ---------------------------------------------------------
 
@@ -629,6 +631,11 @@ class HubTabHost:
                 panel.set_message(self._last_message[0], self._last_message[1])
         if self._last_draft:
             panel.restore_draft_state(self._last_draft)
+        if self._last_fit_compliance is not None:
+            panel.set_fit_compliance(
+                self._last_fit_compliance,
+                on_click=self._last_fit_compliance_click,
+            )
 
     def _build_embedded_panel(self) -> HubTelemetryPanel:
         self._clear_placeholder()
@@ -956,6 +963,7 @@ class HubTabHost:
             self._pending_snapshot_dirty = False
             self._last_own_fleet = False
             self._last_draft = {}
+            self._last_fit_compliance = None
         if self._setup_dlg is not None and self._setup_dlg.exists():
             self._setup_dlg.update_room_meta(self._last_room_meta)
         p = self.active_panel
@@ -1075,3 +1083,16 @@ class HubTabHost:
         p = self.active_panel
         if p is not None:
             p.clear_calls_after_send()
+
+    def set_fit_compliance(
+        self,
+        agg: dict[str, Any] | None,
+        *,
+        on_click: Callable[[], Any] | None = None,
+    ) -> None:
+        self._last_fit_compliance = agg
+        if on_click is not None:
+            self._last_fit_compliance_click = on_click
+        p = self.active_panel
+        if p is not None:
+            p.set_fit_compliance(agg, on_click=self._last_fit_compliance_click)

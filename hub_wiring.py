@@ -32,6 +32,7 @@ import intel_episodes as ie
 import intel_stream
 import role_presets
 import role_signup
+import ui_helpers
 from ui_theme import (
     BG_DARK,
     BG_ENTRY,
@@ -2005,6 +2006,9 @@ class HubWiringMixin:
         if buf:
             for ev_line in list(buf):
                 panel.append_event_line(ev_line)
+        last_fc = getattr(self, "_hub_last_fit_compliance", None)
+        if last_fc is not None:
+            panel.set_fit_compliance(last_fc, on_click=self._hub_show_fit_mismatches)
 
     def _hub_set_enabled(self, enabled: bool) -> bool:
         """Enable or disable the Hub tab, watcher, and badge. Returns False if cancelled."""
@@ -4221,11 +4225,14 @@ class HubWiringMixin:
         self._hub_toasts.evaluate(snap)
 
     def _hub_schedule_doctrine_fits_push(self, delay_ms: int = 2000, *, rev_key: tuple[int, str] | None = None) -> None:
-        """AP6/AQ4: Debounce doctrine/refit/library edits into one upload per 2 s.
+        """AP6/AQ4/AR4: Debounce doctrine/refit/library edits into one upload per 2 s.
 
-        Never cancels an already-pending timer for the SAME ``(revision, doc_id)``
-        so 1 Hz snapshots do not starve the upload indefinitely.
+        No-ops immediately when no hub room is active. Never cancels an
+        already-pending timer for the SAME ``(revision, doc_id)`` so 1 Hz
+        snapshots do not starve the upload indefinitely.
         """
+        if not getattr(self, "_hub_room", None):
+            return
         root = getattr(self, "root", None)
         if root is None:
             self._hub_push_doctrine_fits()
@@ -4317,10 +4324,22 @@ class HubWiringMixin:
             self._hub_doc_fits_last_rev = cur_rev
             self._hub_doc_fits_last_doc_id = cur_doc_id
             return
+        if (
+            not force
+            and digest == getattr(self, "_hub_doc_fits_pending_hash", "")
+            and digest != getattr(self, "_hub_doc_fits_last_hash", "")
+            and rid == getattr(self, "_hub_doc_fits_pending_room", "")
+            and last_try > 0.0
+            and (now_m - last_try) < 30.0
+        ):
+            return
         if force and last_try > 0.0 and (now_m - last_try) < 30.0:
             return
         self._hub_doc_fits_last_try_mono = now_m
         self._hub_doc_fits_pending_hash = digest
+        self._hub_doc_fits_pending_rev = cur_rev
+        self._hub_doc_fits_pending_doc_id = cur_doc_id
+        self._hub_doc_fits_pending_room = rid
         self._hub_doctrine_fits_payload = payload if doc is not None else None
 
         def _upload() -> None:
@@ -4347,12 +4366,15 @@ class HubWiringMixin:
         def _hide_fits() -> None:
             self._hub_last_fit_compliance = None
             panel = getattr(self, "_hub_panel", None)
-            if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
+            if panel is not None:
                 panel.set_fit_compliance(None)
             flbl = getattr(self, "_lbl_fleet_fits", None)
             if flbl is not None:
                 try:
                     flbl.configure(text="")
+                    ui_helpers.update_tooltip(flbl, "")
+                    if callable(getattr(flbl, "winfo_manager", None)) and flbl.winfo_manager():
+                        flbl.pack_forget()
                 except Exception:
                     pass
 
@@ -4373,13 +4395,24 @@ class HubWiringMixin:
             last_try = float(getattr(self, "_hub_doc_fits_last_try_mono", 0.0) or 0.0)
             pending_hash = getattr(self, "_hub_doc_fits_pending_hash", "")
             last_hash = getattr(self, "_hub_doc_fits_last_hash", "")
+            rid = str((room or {}).get("room_id") or "")
+            same_pending = (
+                bool(pending_hash)
+                and pending_hash != last_hash
+                and rid == getattr(self, "_hub_doc_fits_pending_room", "")
+                and (cur_rev, cur_doc_id) == (
+                    getattr(self, "_hub_doc_fits_pending_rev", None),
+                    getattr(self, "_hub_doc_fits_pending_doc_id", None),
+                )
+            )
             # AP5: Hub restarted (d_ver == 0) -> re-upload after 30 s cooldown.
             if d_ver == 0 and doc is not None:
                 if last_try == 0.0 or (now_m - last_try) >= 30.0:
                     self._hub_push_doctrine_fits(force=True)
-            # AQ6: Previous upload failed (pending_hash != last_hash) -> retry after 30 s.
-            elif pending_hash and pending_hash != last_hash and (now_m - last_try) >= 30.0:
-                self._hub_push_doctrine_fits(force=True)
+            # AQ6/AR4: Previous upload failed -> retry strictly after 30 s, never every 2-3 s.
+            elif same_pending:
+                if (now_m - last_try) >= 30.0:
+                    self._hub_push_doctrine_fits(force=True)
             # AP6/AQ4: Doctrine/refit/library changed -> debounced upload (keeps existing timer!).
             elif (cur_rev, cur_doc_id) != (
                 getattr(self, "_hub_doc_fits_last_rev", None),
@@ -4417,7 +4450,7 @@ class HubWiringMixin:
         )
         self._hub_last_fit_compliance = agg
         panel = getattr(self, "_hub_panel", None)
-        if panel is not None and callable(getattr(panel, "set_fit_compliance", None)):
+        if panel is not None:
             panel.set_fit_compliance(agg, on_click=self._hub_show_fit_mismatches)
         flbl = getattr(self, "_lbl_fleet_fits", None)
         if flbl is not None:
@@ -4427,7 +4460,10 @@ class HubWiringMixin:
                     "yellow": FG_YELLOW,
                     "red": FG_RED,
                 }.get(agg["light"], FG_DIM)
-                flbl.configure(text=agg["summary"], fg=col)
+                flbl.configure(text=agg["short_summary"], fg=col)
+                ui_helpers.update_tooltip(flbl, f"{agg['summary']}\nClick for details")
+                if callable(getattr(flbl, "winfo_manager", None)) and not flbl.winfo_manager():
+                    flbl.pack(side="right", padx=(8, 0))
             except Exception:
                 pass
 
@@ -4455,10 +4491,19 @@ class HubWiringMixin:
         win.configure(bg=BG_DARK)
         win.geometry("620x380")
         self._hub_fit_mismatch_win = win
-        tk.Label(
+        hdr_lbl = tk.Label(
             win, text=str(agg.get("summary") or "Fit Compliance"),
-            font=("Consolas", 9, "bold"), fg=FG_ACCENT, bg=BG_DARK, anchor="w",
-        ).pack(fill=tk.X, padx=10, pady=(8, 4))
+            font=("Consolas", 9, "bold"), fg=FG_ACCENT, bg=BG_DARK,
+            anchor="w", justify=tk.LEFT, wraplength=590,
+        )
+        hdr_lbl.pack(fill=tk.X, padx=10, pady=(8, 4))
+        win.bind(
+            "<Configure>",
+            lambda e, _w=win, _lbl=hdr_lbl: (
+                _lbl.configure(wraplength=max(200, e.width - 24))
+                if e.widget is _w else None
+            ),
+        )
         body = tk.Frame(win, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
         txt = tk.Text(

@@ -799,6 +799,7 @@ class BeaconClient:
         self._role_rev = 0
         self._pending_role_ops.clear()
         self._accepted_role_ops.clear()
+        self._role_state = None
 
     def _clear_doctrine_state_locked(self) -> bool:
         had = (self._hub_doctrine_version > 0 or self._doctrine_fits_version > 0)
@@ -815,7 +816,6 @@ class BeaconClient:
                 cb_dv(0)
             except Exception:
                 log.warning("[beacon] on_doctrine_version(0) callback raised", exc_info=True)
-        self._role_state = None
 
     def set_accept_messages(self, enabled: bool) -> None:
         """Enable or disable accepting FC messages on ingest responses."""

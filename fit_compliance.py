@@ -448,6 +448,7 @@ def compare_ship_to_doctrine(
             "hull_type_id": tid,
             "hull_name": str(hull_name or ""),
             "status": "unknown",
+            "unknown_reason": "ship_not_in_assets",
             "missing_modules": [],
             "data_age_s": round(age, 1),
             "matched_fit_name": "",
@@ -534,7 +535,7 @@ def compare_ship_to_doctrine(
 
     assert best_tuple is not None
     _r0, _r1, status, fit_name, missing_out = best_tuple
-    return {
+    out: dict[str, Any] = {
         "doctrine_version": d_ver,
         "hull_type_id": tid,
         "hull_name": str(hull_name or ""),
@@ -543,6 +544,9 @@ def compare_ship_to_doctrine(
         "data_age_s": round(age, 1),
         "matched_fit_name": fit_name,
     }
+    if status == "unknown":
+        out["unknown_reason"] = "unknown_module"
+    return out
 
 
 def compliance_light(checked: int, matching: int, doctrine_fleet_total: int) -> tuple[str, float | None]:
@@ -657,6 +661,10 @@ def aggregate_fleet_compliance(
         )
     if off_doctrine_count:
         summary += f"  · {off_doctrine_count} not in doctrine"
+    if checked > 0:
+        short_summary = f"FITS \u25cf {int(round(pct or 0.0))}%  {matching}/{checked}"
+    else:
+        short_summary = f"FITS \u25cf --  0/{total_label}"
 
     return {
         "light": light,
@@ -668,6 +676,7 @@ def aggregate_fleet_compliance(
         "oldest_age_s": oldest_age_s,
         "mismatches": mismatches,
         "summary": summary,
+        "short_summary": short_summary,
     }
 
 
@@ -682,6 +691,8 @@ def format_pilot_self_status(result: dict[str, Any] | None) -> str:
     if st == "off_doctrine":
         return f"Your {hull}: not in active doctrine"
     if st == "unknown":
+        if result.get("unknown_reason") == "ship_not_in_assets":
+            return f"Your {hull}: not checked yet, EVE's data can be up to an hour old"
         return f"Your {hull}: could not verify (unknown module)"
     if st == "no_match":
         missing = list(result.get("missing_modules") or ())

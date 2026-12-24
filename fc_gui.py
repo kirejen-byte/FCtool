@@ -4935,16 +4935,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # made a refit never sees the button on any refresh path.
         self._fleet_refits_btn = doctrine_refits.make_refits_button(
             doc_row, self._post_fleet_refits_menu)
-        # Step 5: compact clickable FITS compliance readout next to the doctrine selector.
-        self._lbl_fleet_fits = tk.Label(
-            doc_row, text="", font=("Consolas", 8, "bold"),
-            fg=FG_DIM, bg=BG_PANEL, cursor="hand2", anchor="w",
-        )
-        self._lbl_fleet_fits.pack(side=tk.LEFT, padx=(8, 0))
-        self._lbl_fleet_fits.bind(
-            "<Button-1>",
-            lambda _e: getattr(self, "_hub_show_fit_mismatches", lambda: None)(),
-        )
         self._refresh_fleet_doctrine_combo()
         self._refits_update_buttons()
 
@@ -4952,6 +4942,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         comp_header.pack(fill=tk.X, padx=8)
         tk.Label(comp_header, text="Ship Type", font=("Consolas", 8),
                  fg=FG_DIM, bg=BG_PANEL, bd=0, pady=0).pack(side=tk.LEFT)
+        # Step 5 / AR1: compact clickable FITS compliance readout on the right of
+        # comp_header (unpacked until populated so it never widens comp_left).
+        self._lbl_fleet_fits = tk.Label(
+            comp_header, text="", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, cursor="hand2", anchor="e", bd=0, pady=0,
+        )
+        self._lbl_fleet_fits.bind(
+            "<Button-1>",
+            lambda _e: getattr(self, "_hub_show_fit_mismatches", lambda: None)(),
+        )
+        attach_tooltip(self._lbl_fleet_fits, "")
 
         # Scrollable container for fleet composition rows (up to 10 ship rows
         # can exceed the panel's height at the app's minsize — mirrors the
