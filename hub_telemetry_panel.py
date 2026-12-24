@@ -257,22 +257,45 @@ def _safe_readout_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _format_cadence_ms(ms: Any) -> str:
+    """Format an update cadence in milliseconds as friendly seconds."""
+    if ms is None or isinstance(ms, bool):
+        return "Updates every --"
+    try:
+        v = float(ms)
+        if not math.isfinite(v) or v <= 0:
+            return "Updates every --"
+        secs = v / 1000.0
+        txt = f"{secs:.0f}" if abs(secs - round(secs)) < 1e-6 else f"{secs:g}"
+        return f"Updates every {txt} s"
+    except (TypeError, ValueError, OverflowError):
+        return "Updates every --"
+
+
+def _format_role_display(role: Any) -> str:
+    """Format wire role strings like ``squad_member`` for display only."""
+    raw = str(role or "").strip()
+    if not raw:
+        return ""
+    return raw.replace("_", " ").capitalize()
+
+
 def _format_light_label(data: Any) -> tuple[str, str, str]:
     """Return ``(light_key, display_text, fg_color)`` for application/mitigation."""
     if not isinstance(data, dict):
-        return "grey", "GREY --", FG_DIM
+        return "grey", "no data yet", FG_DIM
     light = str(data.get("light") or "grey").strip().lower()
     if light not in _LIGHT_COLORS:
         light = "grey"
-    word, color = _LIGHT_COLORS[light]
+    _word, color = _LIGHT_COLORS[light]
     score = data.get("score_pct")
     if light == "grey" or score is None or isinstance(score, bool):
-        return "grey", "GREY --", FG_DIM
+        return "grey", "no data yet", FG_DIM
     try:
         pct = max(0, int(round(float(score))))
     except (TypeError, ValueError, OverflowError):
-        return "grey", "GREY --", FG_DIM
-    return light, f"{word} {pct}%", color
+        return "grey", "no data yet", FG_DIM
+    return light, f"{pct}%", color
 
 
 def _format_readout_tooltip(kind: str, data: Any) -> str:
@@ -282,12 +305,14 @@ def _format_readout_tooltip(kind: str, data: Any) -> str:
     if not isinstance(data, dict):
         return f"{title}: no data yet\n{_DPS_LAG_NOTE}\n{disclaimer}"
     light, text, _color = _format_light_label(data)
+    word = _LIGHT_COLORS.get(light, ("GREY", FG_DIM))[0]
+    tip_val = f"{word} {text}" if light != "grey" else "GREY --"
     shots = _safe_readout_int(data.get("shots"))
     pilots = _safe_readout_int(data.get("pilots"))
     misses = _safe_readout_int(data.get("misses"))
     q = data.get("quality") if isinstance(data.get("quality"), dict) else {}
     lines = [
-        f"{title}: {text} ({shots} shots, {pilots} pilots)",
+        f"{title}: {tip_val} ({shots} shots, {pilots} pilots)",
         (
             f"Graze {_safe_readout_int(q.get('graze'))} · "
             f"Glance {_safe_readout_int(q.get('glance'))} · "
@@ -375,6 +400,8 @@ class HubTelemetryPanel:
         self._using_fast_calls: bool = False
         self._legacy_msg_frame: tk.Frame | None = None
         self._calls_strip: Any = None
+        self._fleet_ended: bool = False
+        self._last_conn_state: str = ""
 
         if container is None:
             win = tk.Toplevel(parent)
@@ -760,7 +787,7 @@ class HubTelemetryPanel:
         )
         self._lbl_app_dot.pack(side=tk.LEFT, padx=(0, 2))
         self._lbl_app_val = tk.Label(
-            self._app_frame, text="GREY --", font=("Consolas", 8, "bold"),
+            self._app_frame, text="no data yet", font=("Consolas", 8, "bold"),
             fg=FG_DIM, bg=BG_PANEL, bd=0, padx=0, pady=0,
         )
         self._lbl_app_val.pack(side=tk.LEFT)
@@ -778,7 +805,7 @@ class HubTelemetryPanel:
         )
         self._lbl_mit_dot.pack(side=tk.LEFT, padx=(0, 2))
         self._lbl_mit_val = tk.Label(
-            self._mit_frame, text="GREY --", font=("Consolas", 8, "bold"),
+            self._mit_frame, text="no data yet", font=("Consolas", 8, "bold"),
             fg=FG_DIM, bg=BG_PANEL, bd=0, padx=0, pady=0,
         )
         self._lbl_mit_val.pack(side=tk.LEFT)
@@ -806,7 +833,7 @@ class HubTelemetryPanel:
         )
         self._lbl_fcs.pack(side=tk.LEFT, padx=(0, 10))
         self._lbl_interval = tk.Label(
-            meta_row, text="Cadence: --", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
+            meta_row, text="Updates every --", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
         )
         self._lbl_interval.pack(side=tk.LEFT)
 
@@ -1525,6 +1552,11 @@ class HubTelemetryPanel:
         self._lbl_msg_delivery.configure(text=f"Shown to {shown} of {total}", fg=color)
 
     def _build_tabs(self) -> None:
+        # AF4: Create cyno banner above the inner notebook so it shows on EVERY tab.
+        self._cyno_frame = tk.Frame(
+            self._root_frame, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=FG_ORANGE, highlightthickness=1,
+        )
         nb = ttk.Notebook(self._root_frame, style="Dark.TNotebook")
         self._notebook = nb
         nb.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 4))
@@ -1535,7 +1567,7 @@ class HubTelemetryPanel:
         t_combat.columnconfigure(0, weight=1)
         t_combat.rowconfigure(1, weight=1, uniform="combat_tbl")
         t_combat.rowconfigure(3, weight=1, uniform="combat_tbl")
-        tk.Label(t_combat, text="Top Friendly Targets (Applied DPS)", font=("Consolas", 8, "bold"),
+        tk.Label(t_combat, text="Our targets (our DPS)", font=("Consolas", 8, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK, anchor="w").grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_targets = self._make_tree(
             t_combat,
@@ -1550,7 +1582,7 @@ class HubTelemetryPanel:
         self._tree_targets.tag_configure("app_yellow", foreground=FG_YELLOW)
         self._tree_targets.tag_configure("app_red", foreground=FG_RED)
         self._tree_targets.tag_configure("app_grey", foreground=FG_TEXT)
-        tk.Label(t_combat, text="Top Friendly Incoming Damage", font=("Consolas", 8, "bold"),
+        tk.Label(t_combat, text="Our pilots under fire", font=("Consolas", 8, "bold"),
                  fg=FG_ORANGE, bg=BG_DARK, anchor="w").grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_incoming = self._make_tree(
             t_combat,
@@ -1601,7 +1633,7 @@ class HubTelemetryPanel:
         t_beacons.columnconfigure(0, weight=1)
         t_beacons.rowconfigure(1, weight=1, uniform="pilots_tbl")
         t_beacons.rowconfigure(3, weight=2, uniform="pilots_tbl")
-        tk.Label(t_beacons, text="Weapon / Ammo Conformity Flags", font=("Consolas", 8, "bold"),
+        tk.Label(t_beacons, text="Wrong weapon or ammo", font=("Consolas", 8, "bold"),
                  fg=FG_YELLOW, bg=BG_DARK, anchor="w").grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_conf = self._make_tree(
             t_beacons,
@@ -1611,9 +1643,9 @@ class HubTelemetryPanel:
         )
         b_head = tk.Frame(t_beacons, bg=BG_DARK)
         b_head.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
-        tk.Label(b_head, text="Connected Pilot Beacons", font=("Consolas", 8, "bold"),
+        tk.Label(b_head, text="Connected pilots", font=("Consolas", 8, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
-        ttk.Button(b_head, text="Toggle Mute Selected", style="HubCompact.TButton",
+        ttk.Button(b_head, text="Mute / unmute pilot", style="HubCompact.TButton",
                    command=self._on_toggle_mute).pack(side=tk.RIGHT)
         self._tree_beacons = self._make_tree(
             t_beacons,
@@ -1627,10 +1659,6 @@ class HubTelemetryPanel:
         # 4. Events
         t_events = tk.Frame(nb, bg=BG_DARK)
         nb.add(t_events, text="Events")
-        self._cyno_frame = tk.Frame(
-            t_events, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
-            highlightbackground=FG_ORANGE, highlightthickness=1,
-        )
         self._txt_events = tk.Text(
             t_events, bg=BG_ENTRY, fg=FG_TEXT, font=_FONT, wrap=tk.WORD,
             state=tk.DISABLED, relief=tk.RIDGE, bd=1,
@@ -1994,7 +2022,8 @@ class HubTelemetryPanel:
                 pass
         self._lbl_beacons.configure(text="0 pilots")
         self._lbl_fcs.configure(text="FCs: 0")
-        self._lbl_interval.configure(text="Cadence: --")
+        self._lbl_interval.configure(text="Updates every --")
+        self._fleet_ended = False
         self._update_conflict_bar([])
         if not clear_room_state:
             return
@@ -2083,7 +2112,7 @@ class HubTelemetryPanel:
                 font=_FONT_BOLD, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
             ).pack(fill=tk.X, padx=8, pady=2)
         if not self._cyno_frame.winfo_manager():
-            self._cyno_frame.pack(fill=tk.X, padx=8, pady=(8, 0), before=self._txt_events)
+            self._cyno_frame.pack(fill=tk.X, padx=6, pady=(0, 3), before=self._notebook)
         if self._cyno_tick_after is None:
             self._cyno_tick_after = self.win.after(1000, self._on_cyno_tick)
 
@@ -2111,14 +2140,20 @@ class HubTelemetryPanel:
         self._apply_room_action_buttons(self._room_meta)
         room_changed = bool(old_rid and new_rid != old_rid)
         if state:
-            color = FG_GREEN if state == "connected" else (
-                FG_RED if state in ("auth_error", "error") else (
-                    FG_DIM if state == "idle" else FG_YELLOW
+            self._last_conn_state = state
+            if state == "connected" and self._fleet_ended:
+                self._lbl_state_dot.configure(fg=FG_ORANGE)
+                self._lbl_state.configure(text="Fleet ended", fg=FG_ORANGE)
+            else:
+                color = FG_GREEN if state == "connected" else (
+                    FG_RED if state in ("auth_error", "error") else (
+                        FG_DIM if state == "idle" else FG_YELLOW
+                    )
                 )
-            )
-            self._lbl_state_dot.configure(fg=color)
-            self._lbl_state.configure(text=state.capitalize(), fg=color)
+                self._lbl_state_dot.configure(fg=color)
+                self._lbl_state.configure(text=state.capitalize(), fg=color)
             if room_changed:
+                self._fleet_ended = False
                 self._clear_telemetry_rows(
                     _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret")))
                     if state in _CLEAR_STATES else "Connecting to room...",
@@ -2130,6 +2165,7 @@ class HubTelemetryPanel:
                     clear_room_state=(state in _ROOM_RESET_STATES),
                 )
         elif room_changed:
+            self._fleet_ended = False
             self._clear_telemetry_rows("Connecting to room...", clear_room_state=True)
 
     def append_event_line(self, line: str) -> None:
@@ -2143,9 +2179,9 @@ class HubTelemetryPanel:
 
     def _reset_readout_lights(self) -> None:
         self._lbl_app_dot.configure(fg=FG_DIM)
-        self._lbl_app_val.configure(text="GREY --", fg=FG_DIM)
+        self._lbl_app_val.configure(text="no data yet", fg=FG_DIM)
         self._lbl_mit_dot.configure(fg=FG_DIM)
-        self._lbl_mit_val.configure(text="GREY --", fg=FG_DIM)
+        self._lbl_mit_val.configure(text="no data yet", fg=FG_DIM)
         self._lbl_measured_pilots.configure(text="")
         app_tip = _format_readout_tooltip("app", None)
         mit_tip = _format_readout_tooltip("mit", None)
@@ -2234,7 +2270,23 @@ class HubTelemetryPanel:
             text=_format_pilots_label(snap.get("active_beacons", 0), snap.get("total_beacons", 0))
         )
         self._lbl_fcs.configure(text=f"FCs: {snap.get('connected_fcs', 0)}")
-        self._lbl_interval.configure(text=f"Cadence: {snap.get('adaptive_interval_ms', '--')} ms")
+        fleet_ended = bool(snap.get("fleet_ended") is True)
+        prev_ended = bool(self._fleet_ended)
+        self._fleet_ended = fleet_ended
+        if fleet_ended:
+            self._lbl_state_dot.configure(fg=FG_ORANGE)
+            self._lbl_state.configure(text="Fleet ended", fg=FG_ORANGE)
+        elif prev_ended and self._last_conn_state:
+            st = self._last_conn_state
+            color = FG_GREEN if st == "connected" else (
+                FG_RED if st in ("auth_error", "error") else (
+                    FG_DIM if st == "idle" else FG_YELLOW
+                )
+            )
+            self._lbl_state_dot.configure(fg=color)
+            self._lbl_state.configure(text=st.capitalize(), fg=color)
+
+        self._lbl_interval.configure(text=_format_cadence_ms(snap.get("adaptive_interval_ms")))
         if snap.get("tidi") is not None and self._setup_dlg is not None and self._setup_dlg.exists():
             self._setup_dlg.set_tidi(snap["tidi"])
 
@@ -2324,7 +2376,7 @@ class HubTelemetryPanel:
             self._replace_rows(self._tree_targets, target_rows)
 
         inc_rows = [
-            (v.get("pilot", ""), v.get("ship", ""), v.get("role", ""),
+            (v.get("pilot", ""), v.get("ship", ""), _format_role_display(v.get("role", "")),
              f"{v.get('dps_10s', 0):.0f}", f"{v.get('dps_30s', 0):.0f}",
              v.get("attackers", 0))
             for v in (combat.get("top_incoming") or ())
@@ -2347,7 +2399,7 @@ class HubTelemetryPanel:
         for r in ewar.get("incoming_by_friendly") or ():
             ef = r.get("effects") or {}
             ei_rows.append((
-                r.get("pilot", ""), r.get("ship", ""), r.get("role", ""),
+                r.get("pilot", ""), r.get("ship", ""), _format_role_display(r.get("role", "")),
                 ef.get("jam", 0), ef.get("scramble", 0), ef.get("disruption", 0),
                 ef.get("neut", 0), ef.get("nos", 0),
                 f"{r.get('neut_gjs', 0):.0f}",
@@ -2369,7 +2421,7 @@ class HubTelemetryPanel:
             beacon_rows.append((
                 iid,
                 (
-                    pilot, b.get("ship", ""), b.get("role", ""),
+                    pilot, b.get("ship", ""), _format_role_display(b.get("role", "")),
                     "yes" if b.get("in_fleet") else "quarantine",
                     state_str, f"{age:.0f}" if age is not None else "--",
                     b.get("packets", 0),

@@ -237,7 +237,6 @@ class HubSetupDialog:
         for txt, var in (
             ("Auto-create room on fleet", self._auto_room_var),
             ("Auto-embed code in MOTD", self._auto_motd_var),
-            (f"Toast plumbing ({self._cb.get_toast_rule_count()} rules)", self._toasts_var),
         ):
             tk.Checkbutton(
                 row3, text=txt, variable=var, command=self._save_settings,

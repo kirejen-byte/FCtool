@@ -28201,13 +28201,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     @staticmethod
     def _compact_preset_label(label: str, role_key: str) -> str:
-        """AE7: Compact button text for the 3 new built-ins so all 8 fit 1 row."""
+        """AE7/AF2: Shorten the 3 new built-ins only while still at shipped label."""
         short_map = {
-            "bridge_titan": "BT",
-            "conduit_carrier": "CA",
-            "conduit_command_carrier": "CC",
+            "bridge_titan": ("BT-Bridge titan", "BT"),
+            "conduit_carrier": ("CA-Conduit carrier", "CA"),
+            "conduit_command_carrier": ("CC-Conduit CC", "CC"),
         }
-        return short_map.get(str(role_key or "").strip().casefold(), label)
+        entry = short_map.get(str(role_key or "").strip().casefold())
+        if entry is not None and str(label or "") == entry[0]:
+            return entry[1]
+        return label
 
     def _format_preset_btn_text(self, base_label: str, role_key: str, count: int) -> str:
         short = self._compact_preset_label(base_label, role_key)

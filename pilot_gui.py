@@ -32,6 +32,7 @@ if __name__ == "__main__":
 
 import json
 import logging
+import math
 import queue
 import textwrap
 import threading
@@ -41,7 +42,7 @@ from collections import OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from tkinter import filedialog, ttk
+from tkinter import filedialog, font as tkfont, ttk
 from typing import Any
 
 # Match FCTool's GIL switch interval before heavy imports.
@@ -898,6 +899,8 @@ class _PilotChipPicker(tk.Frame):
         self._chips_text.pack(fill=tk.X, pady=(0, 3))
         self._chips_text.configure(state=tk.DISABLED)
         self._chips_frame = self._chips_text  # keep attribute alias for callers/tests
+        self._chips_last_width = 0
+        self._chips_text.bind("<Configure>", self._on_chips_configure)
 
         entry_row = tk.Frame(self, bg=bg)
         entry_row.pack(fill=tk.X)
@@ -985,6 +988,51 @@ class _PilotChipPicker(tk.Frame):
         self._on_change(updated)
         self.refresh()
 
+    def _on_chips_configure(self, event=None) -> None:
+        w = int(getattr(event, "width", 0) or 0)
+        if w > 1 and abs(w - int(getattr(self, "_chips_last_width", 0) or 0)) >= 2:
+            self._chips_last_width = w
+            self._update_chips_height()
+
+    def _update_chips_height(self) -> None:
+        tw = self._chips_text
+        chips = [c for c in tw.winfo_children() if isinstance(c, tk.Frame)]
+        if not chips:
+            tw.configure(height=1)
+            return
+        try:
+            fnt = tkfont.Font(root=tw, font=tw.cget("font"))
+            line_h = max(1, int(fnt.metrics("linespace")))
+            space_w = max(2, int(fnt.measure(" ")))
+            tw.update_idletasks()
+            tw_w = int(tw.winfo_width() or 0)
+            if tw_w <= 1:
+                tw_w = int(self.winfo_width() or 0)
+            if tw_w <= 1:
+                tw_w = 480
+            usable_w = max(40, tw_w - 6)
+            rows = 1
+            cur_x = 0
+            row_h = 0
+            total_px = 0
+            for c in chips:
+                cw = max(1, int(c.winfo_reqwidth()) + 4)
+                ch = max(line_h, int(c.winfo_reqheight()) + 2)
+                if cur_x > 0 and (cur_x + cw) > usable_w:
+                    total_px += row_h
+                    rows += 1
+                    cur_x = cw + space_w
+                    row_h = ch
+                else:
+                    cur_x += cw + space_w
+                    row_h = max(row_h, ch)
+            total_px += row_h
+            # Add small vertical cushion so wrapped rows never clip bottom borders.
+            want_lines = max(2, int(math.ceil((total_px + 2) / line_h)))
+        except Exception:
+            want_lines = max(2, len(chips) * 2)
+        tw.configure(height=min(8, want_lines))
+
     def _refresh_chips(self) -> None:
         tw = self._chips_text
         tw.configure(state=tk.NORMAL)
@@ -1013,8 +1061,10 @@ class _PilotChipPicker(tk.Frame):
             rm.bind("<Button-1>", lambda _e, _k=key: self._remove_pilot_key(_k))
             tw.window_create(tk.END, window=chip, padx=2, pady=1)
             tw.insert(tk.END, " ")
-        # Grow up to 3 lines cleanly when many pilots are selected.
-        tw.configure(height=min(3, max(1, (len(selected) + 2) // 3)), state=tk.DISABLED)
+        # AF6: Measure actual wrapped chip rows against widget width so chips
+        # are never sliced at minsize(780, 560) for scaling 1.0 or 1.5.
+        self._update_chips_height()
+        tw.configure(state=tk.DISABLED)
 
     def _refresh_suggestions(self) -> None:
         query = self.var.get().strip().casefold()
@@ -2345,7 +2395,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         )
         self._lbl_beacon_status.pack(side=tk.LEFT, padx=(12, 0))
         self._lbl_beacon_stats = tk.Label(
-            r1, text="Sent: 0 | Cadence: 1500 ms", font=("Consolas", 9),
+            r1, text="Sent: 0 | Updates every 1.5 s", font=("Consolas", 9),
             fg=FG_DIM, bg=BG_PANEL,
         )
         self._lbl_beacon_stats.pack(side=tk.RIGHT)
@@ -2423,7 +2473,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         msg_sb.pack(side=tk.RIGHT, fill=tk.Y)
         self._refresh_fc_messages_ui()
 
-        # 3. Role Tracking summary + Sign up for a role strip
+        # 3. Role Tracking summary + Sign up for a role side-by-side (AF1)
         role_box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         role_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 6))
         rh = tk.Frame(role_box, bg=BG_PANEL)
@@ -2433,22 +2483,28 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         ttk.Button(rh, text="Clear", style="Dark.TButton",
                    command=self._clear_roles).pack(side=tk.RIGHT)
 
+        role_body = tk.Frame(role_box, bg=BG_PANEL)
+        role_body.pack(fill=tk.BOTH, expand=True, padx=8, pady=(2, 8))
+        role_body.columnconfigure(0, weight=62)
+        role_body.columnconfigure(1, weight=38, minsize=240)
+        role_body.rowconfigure(0, weight=1)
+
         signup_box = tk.LabelFrame(
-            role_box, text="Sign up for a role", font=("Consolas", 8, "bold"),
+            role_body, text="Sign up for a role", font=("Consolas", 8, "bold"),
             fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=BORDER_COLOR, highlightthickness=1,
         )
-        signup_box.pack(fill=tk.X, padx=8, pady=(2, 4))
+        signup_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self._lbl_role_signup_hint = tk.Label(
             signup_box, text="Join a fleet with a code first",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
         )
         self._lbl_role_signup_hint.pack(fill=tk.X, padx=6, pady=(2, 0))
-        # AE9: Bounded scrollable canvas so multi-character sign-ups never
-        # squeeze _role_tree below 3 visible rows at 1000x700 scaling 1.5.
+        # AF1/AE9: Scrollable sign-up area alongside _role_tree so the role table
+        # gets full vertical height even at 1000x700 scaling 1.5.
         signup_scroll_wrap = tk.Frame(signup_box, bg=BG_PANEL)
-        signup_scroll_wrap.pack(fill=tk.X, padx=6, pady=(2, 4))
-        self._role_signup_max_height = 104
+        signup_scroll_wrap.pack(fill=tk.BOTH, expand=True, padx=6, pady=(2, 4))
+        self._role_signup_max_height = 160
         self._role_signup_canvas = tk.Canvas(
             signup_scroll_wrap,
             bg=BG_PANEL,
@@ -2470,12 +2526,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         def _sync_signup_scroll(_event: Any = None) -> None:
             try:
                 req_h = max(24, int(self._role_signup_rows_frame.winfo_reqheight()))
-                max_h = int(getattr(self, "_role_signup_max_height", 104))
+                vis_h = int(self._role_signup_canvas.winfo_height() or 0)
+                if vis_h <= 1:
+                    vis_h = int(getattr(self, "_role_signup_max_height", 160))
                 self._role_signup_canvas.configure(
-                    height=min(max_h, req_h),
                     scrollregion=self._role_signup_canvas.bbox("all"),
                 )
-                if req_h > max_h:
+                if req_h > vis_h:
                     if not self._role_signup_scrollbar.winfo_manager():
                         self._role_signup_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
                 else:
@@ -2487,11 +2544,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._role_signup_rows_frame.bind("<Configure>", _sync_signup_scroll)
         self._role_signup_canvas.bind(
             "<Configure>",
-            lambda e: self._role_signup_canvas.itemconfig(
-                self._role_signup_canvas_window, width=e.width
+            lambda e: (
+                self._role_signup_canvas.itemconfig(
+                    self._role_signup_canvas_window, width=e.width
+                ),
+                _sync_signup_scroll(),
             ),
         )
-        self._role_signup_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._role_signup_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         def _on_signup_wheel(event: Any) -> None:
             delta = getattr(event, "delta", 0)
@@ -2504,15 +2564,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._sync_role_signup_scroll = _sync_signup_scroll
         self._refresh_role_signup_ui()
 
+        role_tree_wrap = tk.Frame(role_body, bg=BG_PANEL)
+        role_tree_wrap.grid(row=0, column=1, sticky="nsew")
         self._role_tree = ttk.Treeview(
-            role_box, columns=("role", "pilot", "note"), show="headings",
+            role_tree_wrap, columns=("role", "pilot", "note"), show="headings",
             height=8, style="Dark.Treeview",
         )
-        for cid, label, width in (("role", "Role", 140), ("pilot", "Pilot", 220),
-                                  ("note", "Message", 400)):
+        for cid, label, width in (("role", "Role", 85), ("pilot", "Pilot", 110),
+                                  ("note", "Message", 110)):
             self._role_tree.heading(cid, text=label)
-            self._role_tree.column(cid, width=width, anchor="w")
-        self._role_tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+            self._role_tree.column(cid, width=width, minwidth=40, anchor="w")
+        role_sb = ttk.Scrollbar(role_tree_wrap, orient=tk.VERTICAL, command=self._role_tree.yview)
+        self._role_tree.configure(yscrollcommand=role_sb.set)
+        self._role_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        role_sb.pack(side=tk.RIGHT, fill=tk.Y)
 
     def _build_intel_tab(self, parent: tk.Frame) -> None:
         # Overview Scan (reuses v7.9.0 IntelFlowMixin panel!)
@@ -3208,7 +3273,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         row_opt.pack(fill=tk.X, padx=8, pady=(0, 6))
         for txt, var in (
             ("Intelligence tab (OCR + Scout)", self._opt_intel_var),
-            ("Navigation & Star Map (lazy pygame)", self._opt_map_var),
+            ("Navigation & star map", self._opt_map_var),
         ):
             tk.Checkbutton(
                 row_opt, text=txt, variable=var, command=self._on_optional_toggle,
@@ -3241,7 +3306,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._priv_ewar_var = tk.BooleanVar(value=bool(hcfg.get("send_ewar", True)))
         self._priv_events_var = tk.BooleanVar(value=bool(hcfg.get("send_events", True)))
         for txt, var in (
-            ("Beacon ON", self._hub_enabled_var),
+            ("Send fleet data", self._hub_enabled_var),
             ("Auto-link Fleet MOTD", self._hub_autolink_var),
             ("Combat/Tracking", self._priv_combat_var),
             ("EWAR", self._priv_ewar_var),
@@ -4040,9 +4105,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         elif state == "linked" and code:
             if last_err or (last_status is not None and last_status not in (204, 200)):
                 detail = last_err or f"Temporary issue ({last_status})"
-                self._lbl_hub_badge.configure(text="HUB: ERR", fg=FG_ORANGE)
+                link_lbl = "Linked" if src == "motd" else f"Linked ({src})"
+                self._lbl_hub_badge.configure(text="HUB: offline", fg=FG_ORANGE)
                 self._lbl_beacon_status.configure(
-                    text=f"Linked ({src}): {code} - {detail}",
+                    text=f"{link_lbl}: {code} - {detail}",
                     fg=FG_ORANGE if (last_status in (429, 403) or last_status is None or last_status >= 500) else FG_RED,
                 )
             elif st.get("in_fleet") is None:
@@ -4058,8 +4124,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     fg=FG_ORANGE,
                 )
             else:
+                link_lbl = "Linked" if src == "motd" else f"Linked ({src})"
                 self._lbl_hub_badge.configure(text=f"HUB: {code}", fg=FG_GREEN)
-                self._lbl_beacon_status.configure(text=f"Linked ({src}): {code}", fg=FG_GREEN)
+                self._lbl_beacon_status.configure(text=f"{link_lbl}: {code}", fg=FG_GREEN)
         elif state == "insecure_url":
             self._lbl_hub_badge.configure(text="HUB: INSECURE", fg=FG_RED)
             self._lbl_beacon_status.configure(
@@ -4086,7 +4153,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._lbl_hub_badge.configure(text="HUB: OFF", fg=FG_DIM)
             self._lbl_beacon_status.configure(text="Beacon disabled", fg=FG_DIM)
         elif state == "no_url":
-            self._lbl_hub_badge.configure(text="HUB: NO URL", fg=FG_ORANGE)
+            self._lbl_hub_badge.configure(text="HUB: no address", fg=FG_ORANGE)
             self._lbl_beacon_status.configure(text="Set Hub URL in Settings", fg=FG_ORANGE)
         elif state == "no_pilot":
             self._lbl_hub_badge.configure(text="HUB: NO PILOT", fg=FG_ORANGE)
@@ -4094,10 +4161,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         else:
             self._lbl_hub_badge.configure(text="HUB: WAIT", fg=FG_YELLOW)
             self._lbl_beacon_status.configure(text="Waiting for Fleet MOTD", fg=FG_YELLOW)
+        iv_ms = st.get("adaptive_interval_ms", 1500)
+        try:
+            iv_s = float(iv_ms) / 1000.0
+            iv_txt = f"{iv_s:.0f}" if abs(iv_s - round(iv_s)) < 1e-6 else f"{iv_s:g}"
+            cad_txt = f"Updates every {iv_txt} s"
+        except (TypeError, ValueError):
+            cad_txt = "Updates every --"
         self._lbl_beacon_stats.configure(
             text=f"Sent: {st.get('packets_sent', 0)} | "
                  f"Fail: {st.get('packets_failed', 0)} | "
-                 f"Cadence: {st.get('adaptive_interval_ms', 1500)} ms"
+                 f"{cad_txt}"
         )
         FCToolPilotGUI._refresh_scout_send_status(self, st)
 
@@ -4634,6 +4708,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         s_prev_fp, s_prev_size, s_last_probe = prev_by_slot.get(slot.key, (slot.linked_fleet_file, -1, 0.0))
                         if fp and fp != slot.linked_fleet_file:
                             old_fp = slot.linked_fleet_file
+                            old_ch = str(slot.current_fleet_channel_id or "").strip()
                             slot.linked_fleet_file = fp
                             new_ch = str(ch_id or "").strip()
                             slot.current_fleet_channel_id = new_ch
@@ -4641,6 +4716,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             slot.fleet_log_is_old = fp_is_old
                             slot.last_chat_mono = 0.0
                             if new_ch.lower().startswith("fleet_") and not fp_is_old:
+                                active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+                                others_on_old = any(
+                                    s is not slot
+                                    and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == old_ch
+                                    for s in slots.values()
+                                )
+                                is_active_rollover = (
+                                    (len(slots) <= 1 and not active_ch)
+                                    or (bool(active_ch) and old_ch == active_ch)
+                                )
+                                if is_active_rollover and not others_on_old and new_ch != active_ch:
+                                    self._note_fleet_channel_transition(old_ch, new_ch, is_old_log=fp_is_old)
                                 self._sync_active_chat_channel(trigger_slot=slot, from_backfill=False)
                             if not fp_is_old:
                                 slot.fleet_seen_mono = time.monotonic()
@@ -4716,15 +4803,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             cur_size = -1
                     if fp and fp != self._linked_fleet_file:
                         old_fp = self._linked_fleet_file
+                        old_ch = str(self._current_fleet_channel_id or "").strip()
                         self._linked_fleet_file = fp
                         prev_fp = fp
                         prev_size = cur_size
                         last_motd_probe_at = 0.0
-                        self._current_fleet_channel_id = str(ch_id or "").strip()
+                        new_ch = str(ch_id or "").strip()
+                        self._current_fleet_channel_id = new_ch
+                        fp_is_old = _is_old_fleet_log(fp)
+                        self._note_fleet_channel_transition(old_ch, new_ch, is_old_log=fp_is_old)
                         if ch_id and ch_id.startswith("fleet_"):
                             latest = chat_monitor.read_latest_motd(fp)
                             if latest is not None:
-                                fp_is_old = _is_old_fleet_log(fp)
                                 if gen is None:
                                     self._on_fleet_motd(latest, filepath=fp, from_old_log=fp_is_old)
                                 else:
@@ -4850,14 +4940,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 prev_slot_ch = slot.current_fleet_channel_id
                 if motd_ch_id and prev_slot_ch and motd_ch_id != prev_slot_ch:
                     active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+                    others_on_prev = any(
+                        s is not slot
+                        and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == prev_slot_ch
+                        for s in slots.values()
+                    )
+                    is_active_rollover = (
+                        (len(slots) <= 1 and not active_ch)
+                        or (bool(active_ch) and prev_slot_ch == active_ch)
+                    )
+                    if is_active_rollover and not others_on_prev and motd_ch_id != active_ch:
+                        self._note_fleet_channel_transition(
+                            prev_slot_ch, motd_ch_id, is_old_log=bool(from_old_log)
+                        )
                     if (
                         active_ch
                         and active_ch == prev_slot_ch
-                        and not any(
-                            s is not slot
-                            and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == active_ch
-                            for s in slots.values()
-                        )
+                        and not others_on_prev
                     ):
                         self._active_chat_channel_id = ""
                         self._active_chat_listener = ""
@@ -4900,6 +4999,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             log.info("[pilot] ignoring refused Fleet MOTD code %s", extracted)
             return
         action, code = self.motd_linker.observe_motd(motd)
+        prev_ch = str(getattr(self, "_current_fleet_channel_id", "") or "").strip()
+        if motd_ch_id and prev_ch and motd_ch_id != prev_ch:
+            self._note_fleet_channel_transition(prev_ch, motd_ch_id, is_old_log=bool(from_old_log))
         if action in ("linked", "changed"):
             self._last_linked_from_old_log = bool(from_old_log)
             self._current_fleet_channel_id = motd_ch_id
@@ -4909,6 +5011,36 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._last_linked_from_old_log = False
             log.info("[pilot] MOTD auto-unlink")
             self.beacon.unlink()
+
+    def _reset_fleet_chat_state(self) -> None:
+        """AF7: Clear X-ups, boosters, and roles when a new fleet log starts."""
+        xup = getattr(self, "_xup_counter", None)
+        if xup is not None:
+            xup.reset()
+            self._post_ui(self._refresh_xup_ui, xup.state)
+        ct = getattr(self, "_charge_tracker", None)
+        if ct is not None:
+            ct.clear()
+            self._post_ui(self._refresh_links_ui)
+        self._post_ui(self._clear_roles)
+
+    def _note_fleet_channel_transition(
+        self, old_ch: str, new_ch: str, *, is_old_log: bool = False
+    ) -> bool:
+        """Clear previous fleet's X-ups, boosters, and roles only on a NEW fleet channel."""
+        if is_old_log:
+            return False
+        old_c = str(old_ch or "").strip()
+        new_c = str(new_ch or "").strip()
+        if not old_c.lower().startswith("fleet_") or not new_c.lower().startswith("fleet_"):
+            return False
+        if old_c == new_c:
+            return False
+        if str(getattr(self, "_last_fleet_reset_ch", "") or "") == new_c:
+            return False
+        self._last_fleet_reset_ch = new_c
+        self._reset_fleet_chat_state()
+        return True
 
     def _slot_fleet_is_quiet(self, slot: _PilotSlot, now_mono: float | None = None) -> bool:
         ch = str(getattr(slot, "current_fleet_channel_id", "") or "").strip()
@@ -5186,10 +5318,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     def _on_role_ops_accepted(
         self, pilot_key: str, ops: list[tuple[str, int]]
     ) -> None:
-        """AE11: Mark ops accepted by the Hub so UI shows 'Sent, waiting for the FC'."""
+        """AE11/AF3: Mark accepted joins as 'Sent, waiting for the FC', and finish accepted leaves when absent."""
         pending = getattr(self, "_role_pending_clicks", None)
         if not isinstance(pending, dict) or not ops:
             return
+        all_states = getattr(self, "_role_statuses_by_pilot", None) or {}
+        p_map = all_states.get(pilot_key) or {}
         changed = False
         for raw_rk, raw_op_id in ops:
             rk = str(raw_rk or "").strip().casefold()
@@ -5203,9 +5337,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 pend_op = int(pinfo.get("op_id") or 0)
             except (TypeError, ValueError):
                 continue
-            if acc_op >= pend_op and not pinfo.get("hub_accepted"):
-                pinfo["hub_accepted"] = True
-                changed = True
+            if acc_op >= pend_op:
+                cur = p_map.get(rk)
+                cur_state = str(cur.get("state") or "") if isinstance(cur, dict) else ""
+                if pinfo.get("action") == "leave" and cur_state not in ("waiting", "placed"):
+                    pending.pop((pilot_key, rk), None)
+                    changed = True
+                elif not pinfo.get("hub_accepted"):
+                    pinfo["hub_accepted"] = True
+                    changed = True
         if changed:
             self._refresh_role_signup_ui()
 
@@ -5455,45 +5595,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
         for pk, pname, linked, supports in per_pilot_state:
             p_block = tk.Frame(frame, bg=BG_PANEL)
-            p_block.pack(fill=tk.X, pady=(1, 2))
-            btn_rows_wrap = tk.Frame(p_block, bg=BG_PANEL)
-            btn_rows_wrap.pack(fill=tk.X)
+            p_block.pack(fill=tk.X, pady=(1, 3))
+            header_row = tk.Frame(p_block, bg=BG_PANEL)
+            header_row.pack(fill=tk.X, pady=(0, 1))
             tk.Label(
-                btn_rows_wrap, text=pname, font=("Consolas", 8, "bold"),
-                fg=FG_TEXT, bg=BG_PANEL, width=18, anchor="w",
-            ).pack(side=tk.LEFT, anchor="n", padx=(0, 4))
-            btn_grid = tk.Frame(btn_rows_wrap, bg=BG_PANEL)
-            btn_grid.pack(side=tk.LEFT, fill=tk.X, expand=True)
+                header_row, text=pname, font=("Consolas", 8, "bold"),
+                fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+            ).pack(side=tk.LEFT)
 
             p_map = all_states.get(pk) or {}
-            enabled = bool(linked and supports)
-            cur_row: tk.Frame | None = None
-            for p_idx, p in enumerate(presets):
-                if p_idx % 5 == 0:
-                    cur_row = tk.Frame(btn_grid, bg=BG_PANEL)
-                    cur_row.pack(fill=tk.X, pady=(0, 1))
-                rk = p["key"]
-                title = p["title"]
-                st_item = p_map.get(rk)
-                is_pending = (pk, rk) in pending
-                btn_text = title
-                if is_pending:
-                    btn_text = f"{title} ..."
-                elif isinstance(st_item, dict):
-                    st_val = str(st_item.get("state") or "")
-                    if st_val == "waiting":
-                        btn_text = f"{title} *"
-                    elif st_val == "placed":
-                        btn_text = f"{title} \u2713"
-                b = ttk.Button(
-                    cur_row,
-                    text=btn_text,
-                    style="RoleSignup.TButton",
-                    state=(tk.NORMAL if enabled else tk.DISABLED),
-                    command=lambda _pk=pk, _rk=rk: self._on_role_signup_click(_pk, _rk),
-                )
-                b.pack(side=tk.LEFT, padx=1)
-
             status_parts: list[str] = []
             for p in presets:
                 rk = p["key"]
@@ -5515,13 +5625,49 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     status_parts.append(role_signup.format_pilot_role_status(item, rk))
             if status_parts:
                 tk.Label(
-                    p_block,
+                    header_row,
                     text="   ".join(status_parts),
                     font=("Consolas", 8),
                     fg=FG_GREEN if any(": you are up" in s for s in status_parts) else FG_ACCENT,
                     bg=BG_PANEL,
                     anchor="w",
-                ).pack(fill=tk.X, padx=(18, 0))
+                ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+
+            btn_grid = tk.Frame(p_block, bg=BG_PANEL)
+            btn_grid.pack(fill=tk.X)
+
+            enabled = bool(linked and supports)
+            cur_row: tk.Frame | None = None
+            for p_idx, p in enumerate(presets):
+                if p_idx % 4 == 0:
+                    cur_row = tk.Frame(btn_grid, bg=BG_PANEL)
+                    cur_row.pack(fill=tk.X, pady=(0, 1))
+                rk = p["key"]
+                title = p["title"]
+                disp_title = (
+                    "Conduit CC"
+                    if title.strip().casefold() == "conduit command carrier"
+                    else title
+                )
+                st_item = p_map.get(rk)
+                is_pending = (pk, rk) in pending
+                btn_text = disp_title
+                if is_pending:
+                    btn_text = f"{disp_title} ..."
+                elif isinstance(st_item, dict):
+                    st_val = str(st_item.get("state") or "")
+                    if st_val == "waiting":
+                        btn_text = f"{disp_title} *"
+                    elif st_val == "placed":
+                        btn_text = f"{disp_title} \u2713"
+                b = ttk.Button(
+                    cur_row,
+                    text=btn_text,
+                    style="RoleSignup.TButton",
+                    state=(tk.NORMAL if enabled else tk.DISABLED),
+                    command=lambda _pk=pk, _rk=rk: self._on_role_signup_click(_pk, _rk),
+                )
+                b.pack(side=tk.LEFT, padx=1)
         sync_scroll = getattr(self, "_sync_role_signup_scroll", None)
         if callable(sync_scroll):
             try:
@@ -5932,9 +6078,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
         raw_ts = msg.get("ts")
         try:
-            stamp = datetime.fromtimestamp(float(raw_ts)).strftime("%H:%M:%S")
+            stamp = datetime.fromtimestamp(float(raw_ts), tz=timezone.utc).strftime("%H:%M:%S")
         except (TypeError, ValueError, OSError, OverflowError):
-            stamp = datetime.now().strftime("%H:%M:%S")
+            stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
 
         history = getattr(self, "_fc_messages_history", None)
         if history is None:
