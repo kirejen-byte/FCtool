@@ -85,7 +85,12 @@ import x11_thumbs
 import system_coords
 import telemetry_collector
 import xup_counter
-from ui_helpers import attach_tooltip, update_tooltip
+from ui_helpers import (
+    attach_tooltip,
+    make_color_swatch,
+    normalize_hex_color,
+    update_tooltip,
+)
 from ui_theme import (
     BG_DARK,
     BG_ENTRY,
@@ -1263,6 +1268,9 @@ def _merge_defaults(base: dict[str, Any], loaded: dict[str, Any]) -> dict[str, A
     return out
 
 
+_GAMELOG_SCOPE_UNSET = object()
+
+
 class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.PreviewWiringMixin):
     """Lightweight standalone Tk client for fleet members and scouts."""
 
@@ -1783,12 +1791,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 self._active_chat_channel_id = ""
                 self._active_chat_listener = ""
                 self._active_chat_from_backfill = False
-                self._detach_and_stop_monitors_async()
+                self._detach_and_stop_monitors_async(
+                    keep_gamelog=bool(getattr(self, "_preview_wants_gamelog", False))
+                )
+                self._sync_gamelog_monitor()
             else:
-                if self.gamelog_monitor is not None:
-                    self.gamelog_monitor.set_tracked_characters(new_names)
-                elif gamelogs_path and os.path.isdir(gamelogs_path):
-                    self._start_gamelog_monitor(gamelogs_path, logs_path, new_names)
+                self._sync_gamelog_monitor()
 
                 if self.chat_monitor is None and logs_path and os.path.isdir(logs_path):
                     self._start_chat_monitor(logs_path, channel)
@@ -2057,6 +2065,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._preview_ewar_since = {}
         self._preview_gamelog = None
         self._preview_gamelog_scope_last = None
+        self._preview_wants_gamelog = False
+        self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
+        self._gamelog_dir_active = ""
         self._preview_layer_hp = {}
         self._preview_decloak_until = {}
         self._preview_decloak_since = {}
@@ -2123,15 +2134,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _ozone_on_cyno_active(self, *_a, **_kw) -> None:
         return None
 
-    # Part 1 scope: gamelog damage/EWAR arrives in Part 2; hotkeys in Part 3.
+    # Part 2 scope: single shared GamelogMonitor drives previews + tracked hub telemetry.
+    # Hotkeys & cycle groups arrive in Part 3.
     def _preview_start_gamelog(self) -> None:
-        return None
+        self._preview_wants_gamelog = True
+        self._sync_gamelog_monitor()
 
     def _preview_stop_gamelog(self) -> None:
-        return None
+        self._preview_wants_gamelog = False
+        self._sync_gamelog_monitor()
 
     def _preview_sync_gamelog_scope(self) -> None:
-        return None
+        self._sync_gamelog_monitor()
 
     def _preview_restart_hotkeys(self) -> None:
         return None
@@ -2335,6 +2349,78 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                            fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
                            activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 10))
 
+        # Alerts (damage flash & EWAR icons — Step 6b Part 2)
+        alerts = tk.LabelFrame(body, text="Alerts (damage flash & EWAR icons)",
+                               font=("Consolas", 9, "bold"),
+                               fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        alerts.pack(fill=tk.X, padx=10, pady=(0, 6))
+        ar1 = tk.Frame(alerts, bg=BG_PANEL)
+        ar1.pack(fill=tk.X, padx=8, pady=(6, 2))
+        ar2 = tk.Frame(alerts, bg=BG_PANEL)
+        ar2.pack(fill=tk.X, padx=8, pady=(0, 6))
+
+        self._preview_damage_flash_var = tk.BooleanVar(
+            value=bool(cfg.get("damage_flash", True)))
+        self._preview_dmg_npc_var = tk.BooleanVar(
+            value=bool(cfg.get("damage_flash_npc", True)))
+        self._preview_ewar_icons_var = tk.BooleanVar(
+            value=preview_wiring.PreviewWiringMixin._preview_ewar_on(cfg))
+        self._preview_decloak_flash_var = tk.BooleanVar(
+            value=bool(cfg.get("decloak_flash", True)))
+        for label, var in (
+            ("Damage flash", self._preview_damage_flash_var),
+            ("NPC damage", self._preview_dmg_npc_var),
+            ("EWAR icons", self._preview_ewar_icons_var),
+            ("Decloak alert", self._preview_decloak_flash_var),
+        ):
+            tk.Checkbutton(ar1, text=label, variable=var,
+                           command=self._preview_apply_native_state, font=("Consolas", 9),
+                           fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                           activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 10))
+
+        self._preview_dmg_color_var = tk.StringVar(
+            value=normalize_hex_color(cfg.get("damage_flash_color"),
+                                      damage_flash.PLAYER_COLOR_DEFAULT))
+        self._preview_dmg_npc_color_var = tk.StringVar(
+            value=normalize_hex_color(cfg.get("damage_flash_npc_color"),
+                                      damage_flash.NPC_COLOR_DEFAULT))
+        self._preview_dmg_window_var = tk.IntVar(
+            value=max(1, int(damage_flash.coerce_window_s(cfg))))
+        self._preview_dmg_cooldown_var = tk.IntVar(
+            value=int(damage_flash.coerce_cooldown_s(cfg)))
+
+        tk.Label(ar2, text="Player color:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        sw_p = make_color_swatch(ar2, self._preview_dmg_color_var,
+                                 damage_flash.PLAYER_COLOR_DEFAULT,
+                                 title="Player damage color",
+                                 on_change=self._preview_apply_native_state)
+        sw_p.pack(side=tk.LEFT, padx=(4, 12))
+        attach_tooltip(sw_p, "Click to pick player damage color. Right-click to reset.")
+
+        tk.Label(ar2, text="NPC color:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        sw_n = make_color_swatch(ar2, self._preview_dmg_npc_color_var,
+                                 damage_flash.NPC_COLOR_DEFAULT,
+                                 title="NPC damage color",
+                                 on_change=self._preview_apply_native_state)
+        sw_n.pack(side=tk.LEFT, padx=(4, 12))
+        attach_tooltip(sw_n, "Click to pick NPC damage color. Right-click to reset.")
+
+        tk.Label(ar2, text="Window (s):", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        sp_win = tk.Spinbox(ar2, from_=1, to=60, width=4,
+                            textvariable=self._preview_dmg_window_var, font=("Consolas", 9),
+                            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+                            command=self._preview_apply_native_state)
+        sp_win.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state())
+        sp_win.pack(side=tk.LEFT, padx=(4, 12))
+
+        tk.Label(ar2, text="Cooldown (s):", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        sp_cd = tk.Spinbox(ar2, from_=0, to=60, width=4,
+                           textvariable=self._preview_dmg_cooldown_var, font=("Consolas", 9),
+                           bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+                           command=self._preview_apply_native_state)
+        sp_cd.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state())
+        sp_cd.pack(side=tk.LEFT, padx=(4, 0))
+
         # Characters to show
         ch = tk.LabelFrame(body, text="Characters", font=("Consolas", 9, "bold"),
                            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
@@ -2344,17 +2430,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ttk.Button(cr, text="Characters to show...", style="Dark.TButton",
                    command=self._open_preview_previews_dialog).pack(side=tk.LEFT, padx=(0, 10))
         self._preview_shown_summary_lbl = tk.Label(
-            cr, text="Showing all characters", font=("Consolas", 9),
+            cr, text="", font=("Consolas", 9),
             fg=FG_DIM, bg=BG_PANEL, anchor="w",
         )
         self._preview_shown_summary_lbl.pack(side=tk.LEFT)
         self._preview_update_shown_summary()
 
-        # Note about Part 2/3
+        # Note about Part 3 & privacy
         tk.Label(
             body,
-            text="Damage flash, EWAR icons, hotkeys and cycle groups are added next. "
-                 "Only one of FCTool / FCPilot shows previews at a time.",
+            text="Hotkeys and cycle groups are added next. Only one of FCTool / FCPilot "
+                 "shows previews at a time. Damage flash and EWAR icons stay local to this PC "
+                 "and never send non-tracked characters to the hub.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor="w", justify=tk.LEFT,
             wraplength=680,
         ).pack(fill=tk.X, padx=12, pady=(2, 10))
@@ -4921,11 +5008,96 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     # -- monitors & event handlers ------------------------------------------
 
+    def _resolve_gamelogs_path(self) -> tuple[str, str]:
+        logs_path = str(self.config.get("eve_logs_path", "") or "")
+        gamelogs_path = str(self.config.get("gamelogs_path", "") or "")
+        if not gamelogs_path and logs_path:
+            try:
+                gamelogs_path = eve_paths.gamelogs_dir_for(logs_path) or ""
+            except Exception:
+                gamelogs_path = ""
+        return gamelogs_path, logs_path
+
+    def _sync_gamelog_monitor(self) -> None:
+        """Own the single shared GamelogMonitor for previews and tracked hub telemetry.
+
+        When previews are ON, tails ALL live characters on this PC (scope=None) so
+        damage flash & EWAR icons work for every client even with zero tracked pilots.
+        When previews are OFF, narrows strictly to tracked_characters (and stops the
+        monitor completely when no pilots are tracked).
+        """
+        wants_preview = bool(getattr(self, "_preview_wants_gamelog", False))
+        tracked_names = self._configured_pilots() if getattr(self, "_monitors_started", False) else []
+        gamelogs_path, logs_path = self._resolve_gamelogs_path()
+
+        if (not tracked_names and not wants_preview) or not gamelogs_path or not os.path.isdir(gamelogs_path):
+            old = self.gamelog_monitor
+            self.gamelog_monitor = None
+            self._preview_gamelog = None
+            self._gamelog_dir_active = ""
+            self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
+            if old is not None:
+                try:
+                    old.stop()
+                except Exception:
+                    pass
+            return
+
+        desired_scope: list[str] | None = None if wants_preview else list(tracked_names)
+        scope_key = None if desired_scope is None else frozenset(n.casefold() for n in desired_scope)
+
+        cur_mon = self.gamelog_monitor
+        if cur_mon is not None and getattr(self, "_gamelog_dir_active", "") != gamelogs_path:
+            self.gamelog_monitor = None
+            self._preview_gamelog = None
+            self._gamelog_dir_active = ""
+            self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
+            try:
+                cur_mon.stop()
+            except Exception:
+                pass
+            cur_mon = None
+
+        if cur_mon is None:
+            factory = getattr(self, "_preview_gamelog_factory", gamelog_monitor.GamelogMonitor)
+            mon = factory(
+                on_event=lambda ev: self._dispatch_gamelog_event(ev, "observe_damage_in"),
+                logs_dir=gamelogs_path,
+                state_path=os.path.join(app_path.app_dir(), "pilot_gamelog_state.json"),
+                on_decloak=lambda ev: self._dispatch_gamelog_event(ev, "observe_decloak"),
+                on_cyno_active=lambda ev, _lp=logs_path: self._dispatch_gamelog_event(ev, "observe_cyno_active", _lp),
+                on_ewar=lambda ev: self._dispatch_gamelog_event(ev, "observe_ewar_in"),
+                on_damage_out=lambda ev: self._dispatch_gamelog_event(ev, "observe_damage_out"),
+                on_miss=lambda ev: self._dispatch_gamelog_event(ev, "observe_miss"),
+                on_ewar_out=lambda ev: self._dispatch_gamelog_event(ev, "observe_ewar_out"),
+                live_only_all=True,
+            )
+            mon.set_tracked_characters(desired_scope)
+            mon.start()
+            self.gamelog_monitor = mon
+            self._preview_gamelog = mon
+            self._gamelog_dir_active = gamelogs_path
+            self._gamelog_scope_last = scope_key
+        else:
+            if scope_key != getattr(self, "_gamelog_scope_last", _GAMELOG_SCOPE_UNSET):
+                cur_mon.set_tracked_characters(desired_scope)
+                self._gamelog_scope_last = scope_key
+            self._preview_gamelog = cur_mon
+
     def _dispatch_gamelog_event(self, ev: Any, method_name: str, logs_path: str = "") -> None:
-        if method_name == "observe_cyno_active":
-            cc = getattr(self, "_char_checks", None)
-            if cc is not None:
-                cc.observe_cyno_active(ev)
+        # 1. Local-only preview alerts (damage flash, EWAR icons, decloak) run for
+        #    ALL EVE clients on this PC when previews are ON, never touching any
+        #    TelemetryCollector, beacon, or hub payload.
+        if getattr(self, "_preview_wants_gamelog", False):
+            if method_name == "observe_damage_in":
+                self._post_ui(self._preview_on_damage, ev)
+            elif method_name == "observe_ewar_in":
+                self._post_ui(self._preview_on_ewar, ev)
+            elif method_name == "observe_decloak":
+                self._post_ui(self._preview_on_decloak, ev)
+
+        # 2. Strict privacy gate: ONLY explicitly tracked pilots may reach hub
+        #    telemetry collectors or ozone cyno-lit notices.
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
             slot = self._slot_for_event(ev)
@@ -4934,40 +5106,32 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             col = slot.collector
             pilot_name = slot.name
         else:
+            tracked = str(self.config.get("tracked_character", "") or "").strip()
+            ev_name = str(getattr(ev, "character_name", "") or "").strip()
+            if not tracked or not ev_name or ev_name.casefold() != tracked.casefold():
+                return
             col = self.collector
-            pilot_name = str(getattr(ev, "character_name", "") or self.config.get("tracked_character", "") or "")
-        if method_name == "observe_decloak":
-            col.observe_decloak(ev, "")
-        elif method_name == "observe_cyno_active":
+            pilot_name = tracked
+
+        if method_name == "observe_cyno_active":
+            cc = getattr(self, "_char_checks", None)
+            if cc is not None:
+                cc.observe_cyno_active(ev)
             if col.observe_cyno_active(ev, _detect_pilot_system(logs_path, pilot_name)):
                 if slots is not None:
                     self._post_ui(self._mark_cyno_up_from_gamelog, slot.key)
                 else:
                     self._post_ui(self._mark_cyno_up_single_from_gamelog)
+        elif method_name == "observe_decloak":
+            col.observe_decloak(ev, "")
         else:
             getattr(col, method_name)(ev)
 
     def _start_gamelog_monitor(self, gamelogs_path: str, logs_path: str, tracked_names: list[str]) -> None:
-        if not tracked_names:
+        if not tracked_names and not getattr(self, "_preview_wants_gamelog", False):
             log.info("[pilot] tracked_characters is blank; gamelog monitor not started")
             return
-        if not gamelogs_path or not os.path.isdir(gamelogs_path):
-            return
-        mon = gamelog_monitor.GamelogMonitor(
-            on_event=lambda ev: self._dispatch_gamelog_event(ev, "observe_damage_in"),
-            logs_dir=gamelogs_path,
-            state_path=os.path.join(app_path.app_dir(), "pilot_gamelog_state.json"),
-            on_decloak=lambda ev: self._dispatch_gamelog_event(ev, "observe_decloak"),
-            on_cyno_active=lambda ev, _lp=logs_path: self._dispatch_gamelog_event(ev, "observe_cyno_active", _lp),
-            on_ewar=lambda ev: self._dispatch_gamelog_event(ev, "observe_ewar_in"),
-            on_damage_out=lambda ev: self._dispatch_gamelog_event(ev, "observe_damage_out"),
-            on_miss=lambda ev: self._dispatch_gamelog_event(ev, "observe_miss"),
-            on_ewar_out=lambda ev: self._dispatch_gamelog_event(ev, "observe_ewar_out"),
-            live_only_all=True,
-        )
-        mon.set_tracked_characters(tracked_names)
-        mon.start()
-        self.gamelog_monitor = mon
+        self._sync_gamelog_monitor()
 
     def _start_chat_monitor(self, logs_path: str, channel: str) -> None:
         if not logs_path or not os.path.isdir(logs_path):
@@ -4998,22 +5162,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._chat_thread.start()
 
     def _start_monitors(self) -> None:
-        logs_path = self.config.get("eve_logs_path", "") or ""
-        gamelogs_path = self.config.get("gamelogs_path", "") or ""
-        if not gamelogs_path and logs_path:
-            try:
-                gamelogs_path = eve_paths.gamelogs_dir_for(logs_path) or ""
-            except Exception:
-                gamelogs_path = ""
+        _gamelogs_path, logs_path = self._resolve_gamelogs_path()
         tracked_names = self._configured_pilots()
         channel = str(self.config.get("xup", {}).get("channel_name", "Fleet") or "Fleet")
 
-        # 1. Shared GamelogMonitor feeding per-pilot TelemetryCollectors (P4: NEVER start
-        # when tracked_characters is blank; P12: live_only_all=True).
+        # 1. Shared GamelogMonitor feeding previews (when ON) + per-pilot TelemetryCollectors
+        #    (P4: NEVER start when both tracked_characters is blank and previews are OFF;
+        #    P12: live_only_all=True).
+        self._sync_gamelog_monitor()
         if not tracked_names:
-            log.info("[pilot] tracked_characters is blank; monitors not started")
+            log.info("[pilot] tracked_characters is blank; chat monitor not started")
             return
-        self._start_gamelog_monitor(gamelogs_path, logs_path, tracked_names)
         # 2. Shared Fleet ChatMonitor (listener_filter=None for multi-pilot MOTD routing).
         self._start_chat_monitor(logs_path, channel)
 
@@ -6992,16 +7151,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             except Exception:
                 pass
 
-    def _detach_and_stop_monitors_async(self, on_done=None) -> None:
+    def _detach_and_stop_monitors_async(self, on_done=None, *, keep_gamelog: bool = False) -> None:
         """Detach current monitors on Tk thread and stop them in background (R24, S27)."""
         stop_ev = self._chat_stop
         thread = self._chat_thread
         chat_mon = self.chat_monitor
-        game_mon = self.gamelog_monitor
         self._chat_stop = None
         self._chat_thread = None
         self.chat_monitor = None
-        self.gamelog_monitor = None
+        if keep_gamelog:
+            game_mon = None
+        else:
+            game_mon = self.gamelog_monitor
+            self.gamelog_monitor = None
+            self._preview_gamelog = None
+            self._gamelog_dir_active = ""
+            self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
 
         stopping = getattr(self, "_stopping_threads", None)
         if stopping is None:
@@ -7040,6 +7205,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._chat_thread = None
         self.chat_monitor = None
         self.gamelog_monitor = None
+        self._preview_gamelog = None
+        self._gamelog_dir_active = ""
+        self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
         self._stop_monitor_bundle(stop_ev, thread, chat_mon, game_mon)
 
     # -- shutdown -----------------------------------------------------------
