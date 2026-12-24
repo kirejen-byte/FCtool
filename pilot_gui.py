@@ -2439,9 +2439,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         # Note about Part 3 & privacy
         tk.Label(
             body,
-            text="Hotkeys and cycle groups are added next. Only one of FCTool / FCPilot "
-                 "shows previews at a time. Damage flash and EWAR icons stay local to this PC "
-                 "and never send non-tracked characters to the hub.",
+            text="Flash and icons stay on this PC. Only your tracked pilots' data goes "
+                 "to the fleet hub. Only one of FCTool / FCPilot shows previews at a time.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor="w", justify=tk.LEFT,
             wraplength=680,
         ).pack(fill=tk.X, padx=12, pady=(2, 10))
@@ -5018,6 +5017,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 gamelogs_path = ""
         return gamelogs_path, logs_path
 
+    def _stop_gamelog_async(self, mon: Any) -> None:
+        if mon is None:
+            return
+        stopping = getattr(self, "_stopping_threads", None)
+        if stopping is None:
+            stopping = []
+            self._stopping_threads = stopping
+        stopping[:] = [t for t in stopping if t.is_alive()]
+
+        def _worker(target=mon) -> None:
+            try:
+                target.stop()
+            except Exception:
+                log.debug("[pilot] async gamelog stop failed", exc_info=True)
+
+        t = threading.Thread(target=_worker, daemon=True, name="pilot-gamelog-stop")
+        stopping.append(t)
+        t.start()
+
     def _sync_gamelog_monitor(self) -> None:
         """Own the single shared GamelogMonitor for previews and tracked hub telemetry.
 
@@ -5037,10 +5055,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._gamelog_dir_active = ""
             self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
             if old is not None:
-                try:
-                    old.stop()
-                except Exception:
-                    pass
+                self._stop_gamelog_async(old)
             return
 
         desired_scope: list[str] | None = None if wants_preview else list(tracked_names)
@@ -5052,10 +5067,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._preview_gamelog = None
             self._gamelog_dir_active = ""
             self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
-            try:
-                cur_mon.stop()
-            except Exception:
-                pass
+            self._stop_gamelog_async(cur_mon)
             cur_mon = None
 
         if cur_mon is None:
