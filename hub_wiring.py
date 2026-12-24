@@ -143,6 +143,39 @@ def embed_hub_code_in_motd(existing_motd: str, code: str, prefix: str = "MC") ->
         idx = m_close.start()
         return (f"{raw[:idx]}<br> {target} {raw[idx:]}", True)
     return (f"{raw}<br> {target} ", True)
+
+
+def strip_hub_code_from_motd(motd: str, prefix: str = "MC") -> str:
+    """Remove standalone Hub member code lines (and one adjacent break) from *motd*."""
+    raw = str(motd or "")
+    if not raw:
+        return ""
+    parts = _MOTD_BR_SPLIT_RE.split(raw)
+    tokens: list[tuple[str, str]] = []  # ("br"|"nl"|"txt", value)
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            tokens.append(("br", part))
+            continue
+        subs = re.split(r"(\r?\n)", part)
+        for j, sub in enumerate(subs):
+            if j % 2 == 1:
+                tokens.append(("nl", sub))
+            else:
+                tokens.append(("txt", sub))
+
+    keep = [True] * len(tokens)
+    for idx, (kind, val) in enumerate(tokens):
+        if kind != "txt":
+            continue
+        plain_line = _MOTD_TAG_RE.sub("", val).strip()
+        if not _is_standalone_member_code(plain_line, prefix=prefix):
+            continue
+        tokens[idx] = ("txt", "".join(_MOTD_TAG_RE.findall(val)))
+        if idx > 0 and tokens[idx - 1][0] in ("br", "nl") and keep[idx - 1]:
+            keep[idx - 1] = False
+        elif idx + 1 < len(tokens) and tokens[idx + 1][0] in ("br", "nl") and keep[idx + 1]:
+            keep[idx + 1] = False
+    return "".join(val for flag, (_kind, val) in zip(keep, tokens) if flag)
 _HUB_INIT_LOCK = threading.Lock()
 DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
     "Cap up",
@@ -494,6 +527,7 @@ class HubWiringMixin:
         self._hub_motd_embed_inflight: bool = False
         self._hub_motd_embed_next_at: float = 0.0
         self._hub_motd_embed_last_code: str = ""
+        self._hub_motd_embed_stuck_counts: dict[tuple[str, str], int] = {}
         self._hub_boss_auth: Any = None
         self._hub_pending_own_fleet: tuple[int | None, list[dict[str, Any]], Any] | None = None
         self._hub_auto_retry_after_id: Any = None
@@ -546,10 +580,6 @@ class HubWiringMixin:
         stored = getattr(self, "_hub_boss_auth", None)
         if stored is not None and getattr(stored, "is_authenticated", False):
             return stored
-        sel_fn = getattr(self, "_motd_selected_fc_auth", None)
-        sel = sel_fn() if callable(sel_fn) else None
-        if sel is not None and getattr(sel, "is_authenticated", False):
-            return sel
         return getattr(self, "esi_auth", None)
 
     def _hub_get_fleet_log_lock(self) -> threading.Lock:
@@ -1418,6 +1448,14 @@ class HubWiringMixin:
 
         rid = str(room.get("room_id") or "")
         prefix = str(cfg.get("motd_prefix") or "MC")
+        budget_fn = getattr(self, "_motd_budget", None)
+        try:
+            budget = int(budget_fn()) if callable(budget_fn) else 3000
+        except (TypeError, ValueError):
+            budget = 3000
+        if budget <= 0:
+            budget = 3000
+        stuck_snap = dict(getattr(self, "_hub_motd_embed_stuck_counts", None) or {})
         self._hub_motd_embed_inflight = True
         self._hub_motd_embed_next_at = now + _MOTD_EMBED_INTERVAL_S
         self._hub_motd_embed_last_code = code
@@ -1428,6 +1466,24 @@ class HubWiringMixin:
             panel = getattr(self, "_hub_panel", None)
             if panel is not None and panel.exists():
                 panel.set_message(msg, FG_ORANGE)
+
+        def _inc_stuck(_rid: str, key: tuple[str, str]) -> None:
+            if not self._hub_matches_room(_rid):
+                return
+            counts = getattr(self, "_hub_motd_embed_stuck_counts", None)
+            if counts is None:
+                counts = {}
+                self._hub_motd_embed_stuck_counts = counts
+            counts[key] = int(counts.get(key, 0) or 0) + 1
+
+        def _clear_stuck_for_code(_rid: str, target_code: str) -> None:
+            if not self._hub_matches_room(_rid):
+                return
+            counts = getattr(self, "_hub_motd_embed_stuck_counts", None)
+            if not counts:
+                return
+            for k in [k for k in counts if len(k) == 2 and k[1] == target_code]:
+                counts.pop(k, None)
 
         def _work() -> None:
             try:
@@ -1463,6 +1519,15 @@ class HubWiringMixin:
                     return
                 updated, changed = embed_hub_code_in_motd(raw_motd, code, prefix=prefix)
                 if not changed:
+                    self._post_ui(_clear_stuck_for_code, rid, code)
+                    return
+                motd_hash = hashlib.sha256(raw_motd.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                stuck_key = (motd_hash, code)
+                if len(updated) > budget:
+                    self._post_ui(_report_err, rid, "MOTD too long for the code")
+                    return
+                if int(stuck_snap.get(stuck_key, 0) or 0) >= 2:
+                    self._post_ui(_report_err, rid, "MOTD too long for the code")
                     return
                 if self._hub_motd_embed_busy(include_self=False):
                     return
@@ -1480,6 +1545,8 @@ class HubWiringMixin:
                         rid,
                         "Could not add room code to fleet MOTD (check boss / length). Retrying in 60s.",
                     )
+                else:
+                    self._post_ui(_inc_stuck, rid, stuck_key)
             except Exception as exc:
                 log.warning("[hub] auto-embed MOTD check failed: %s", exc)
                 self._post_ui(
@@ -2180,6 +2247,7 @@ class HubWiringMixin:
                 return
         self._hub_motd_embed_next_at = 0.0
         self._hub_motd_embed_last_code = ""
+        self._hub_motd_embed_stuck_counts = {}
         self._hub_active_cynos = {}
         self._hub_room = None
         self._hub_room_token_override = ""
@@ -2954,6 +3022,9 @@ class HubWiringMixin:
             self._hub_start_or_join_room(eve_fleet_id=fleet_id, _auto_created=was_auto)
 
     def _hub_on_fleet_ended(self) -> None:
+        # Y5: An alt boss room has its own fleet check (_hub_on_alt_fleet_ended).
+        if getattr(self, "_hub_boss_auth", None) is not None:
+            return
         # T20 / U17 / V1: Keep unbound manual rooms and co-FC rooms open.
         room = getattr(self, "_hub_room", None)
         if room is not None and (

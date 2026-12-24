@@ -37,6 +37,9 @@ _FONT_TITLE = ("Consolas", 11, "bold")
 _CLEAR_STATES = frozenset({
     "disconnected", "reconnecting", "auth_error", "not_found", "error", "closed", "left", "idle",
 })
+_ROOM_RESET_STATES = frozenset({
+    "closed", "left", "not_found", "auth_error", "idle",
+})
 
 
 def _fmt_age(age_s: Any) -> str:
@@ -1314,7 +1317,7 @@ class HubTelemetryPanel:
         except tk.TclError:
             pass
 
-    def _clear_telemetry_rows(self, banner: str) -> None:
+    def _clear_telemetry_rows(self, banner: str, *, clear_room_state: bool = True) -> None:
         self._latest_snap = None
         for tree in (
             self._tree_targets,
@@ -1330,6 +1333,8 @@ class HubTelemetryPanel:
         self._lbl_fcs.configure(text="FCs: 0")
         self._lbl_interval.configure(text="Cadence: --")
         self._update_conflict_bar([])
+        if not clear_room_state:
+            return
         for var in self._msg_group_vars.values():
             try:
                 var.set(False)
@@ -1439,19 +1444,25 @@ class HubTelemetryPanel:
         self._lbl_room.configure(text=f"Room: {rid}")
         self._lbl_code.configure(text=f"Code: {code}")
         self._apply_room_action_buttons(self._room_meta)
+        room_changed = bool(old_rid and new_rid != old_rid)
         if state:
             color = FG_GREEN if state == "connected" else (
                 FG_RED if state in ("auth_error", "error") else FG_YELLOW
             )
             self._lbl_state.configure(text=state, fg=color)
-            if state in _CLEAR_STATES:
+            if room_changed:
                 self._clear_telemetry_rows(
                     _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret")))
+                    if state in _CLEAR_STATES else "Connecting to room...",
+                    clear_room_state=True,
                 )
-            elif old_rid and new_rid != old_rid:
-                self._clear_telemetry_rows("Connecting to room...")
-        elif old_rid and new_rid != old_rid:
-            self._clear_telemetry_rows("Connecting to room...")
+            elif state in _CLEAR_STATES:
+                self._clear_telemetry_rows(
+                    _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret"))),
+                    clear_room_state=(state in _ROOM_RESET_STATES),
+                )
+        elif room_changed:
+            self._clear_telemetry_rows("Connecting to room...", clear_room_state=True)
 
     def append_event_line(self, line: str) -> None:
         if not self.exists():

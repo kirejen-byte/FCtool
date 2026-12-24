@@ -17891,7 +17891,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._motd_link_state = "overbudget"
             self._motd_update_link_indicator()
             return
-        unchanged = (markup == self._motd_last_pushed_markup)
+        last_pushed = self._motd_last_pushed_markup
+        unchanged = (markup == last_pushed)
+        if not unchanged and last_pushed is not None:
+            hub_cfg = (self.config.get("hub") if isinstance(getattr(self, "config", None), dict) else None) or {}
+            hub_prefix = str(hub_cfg.get("motd_prefix") or "MC")
+            if (
+                hub_wiring.strip_hub_code_from_motd(markup, prefix=hub_prefix)
+                == hub_wiring.strip_hub_code_from_motd(last_pushed, prefix=hub_prefix)
+            ):
+                self._motd_last_pushed_markup = markup
+                unchanged = True
         if unchanged and not guard_active:
             return  # unchanged and no staging guard → no redundant ESI write
         # One worker at a time: a slow PUT overlapped by the next tick would read

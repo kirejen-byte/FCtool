@@ -115,8 +115,8 @@ def _read_fleet_channel_id_header(filepath: str) -> str:
     """Read the ``Channel ID:`` header line via ``chat_monitor._header_meta``."""
     try:
         meta = chat_monitor._header_meta(filepath)
-        if isinstance(meta, dict):
-            ch_id = str(meta.get("channel_id") or "").strip()
+        if isinstance(meta, (tuple, list)) and len(meta) >= 3:
+            ch_id = str(meta[2] or "").strip()
             if ch_id:
                 return ch_id
     except Exception:
@@ -133,7 +133,7 @@ def _read_fleet_channel_id_header(filepath: str) -> str:
     else:
         text = raw.decode("utf-8", errors="ignore")
     for line in text.splitlines():
-        if line.lower().startswith("channel id:"):
+        if line.strip().lower().startswith("channel id:"):
             return line.split(":", 1)[1].strip()
     return ""
 
@@ -905,6 +905,10 @@ def default_pilot_config() -> dict[str, Any]:
             "client_secret": "",
             "callback_url": "http://localhost:8834/callback",
         },
+        "map": {
+            "friendly_stagings": [],
+            "hostile_stagings": [],
+        },
     }
 
 
@@ -981,6 +985,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._manual_code_active: str = ""
         self._active_chat_channel_id: str = ""
         self._active_chat_listener: str = ""
+        self._active_chat_from_backfill: bool = False
         self._pilot_suggestions: list[str] = []
         self._discovery_running: bool = False
         self._settings_picker: _PilotChipPicker | None = None
@@ -1382,6 +1387,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 if str(getattr(self, "_active_chat_listener", "") or "").casefold() == k:
                     self._active_chat_listener = ""
                     self._active_chat_channel_id = ""
+                    self._active_chat_from_backfill = False
 
         added_slots: list[_PilotSlot] = []
         reordered: OrderedDict[str, _PilotSlot] = OrderedDict()
@@ -1432,6 +1438,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             if not new_names:
                 self._active_chat_channel_id = ""
                 self._active_chat_listener = ""
+                self._active_chat_from_backfill = False
                 self._detach_and_stop_monitors_async()
             else:
                 if self.gamelog_monitor is not None:
@@ -2158,9 +2165,30 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._links_pilots_frame.pack(fill=tk.X, padx=8, pady=(2, 6))
         self._refresh_links_ui()
 
+        # 4. Recent FC Messages (last 10) — packed BEFORE role_box with side=BOTTOM
+        # so it stays visible at 780x560 and with multiple tracked pilots.
+        msg_box = tk.LabelFrame(
+            parent, text="FC Messages", font=("Consolas", 9, "bold"),
+            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        msg_box.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 10))
+        msg_wrap = tk.Frame(msg_box, bg=BG_PANEL)
+        msg_wrap.pack(fill=tk.X, padx=6, pady=4)
+        self._fc_messages_list = tk.Listbox(
+            msg_wrap, height=4, bg=BG_ENTRY, fg=FG_TEXT,
+            font=("Consolas", 8), relief=tk.FLAT, bd=0,
+            activestyle="none", highlightthickness=0,
+        )
+        msg_sb = ttk.Scrollbar(msg_wrap, orient=tk.VERTICAL, command=self._fc_messages_list.yview)
+        self._fc_messages_list.configure(yscrollcommand=msg_sb.set)
+        self._fc_messages_list.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        msg_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._refresh_fc_messages_ui()
+
         # 3. Role Tracking summary
         role_box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
-        role_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 10))
+        role_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 6))
         rh = tk.Frame(role_box, bg=BG_PANEL)
         rh.pack(fill=tk.X, padx=8, pady=(6, 2))
         tk.Label(rh, text="Role Tracker", font=("Consolas", 10, "bold"),
@@ -2176,26 +2204,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._role_tree.heading(cid, text=label)
             self._role_tree.column(cid, width=width, anchor="w")
         self._role_tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
-
-        # 4. Recent FC Messages (last 10)
-        msg_box = tk.LabelFrame(
-            parent, text="FC Messages", font=("Consolas", 9, "bold"),
-            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
-            highlightbackground=BORDER_COLOR, highlightthickness=1,
-        )
-        msg_box.pack(fill=tk.X, padx=10, pady=(0, 10))
-        msg_wrap = tk.Frame(msg_box, bg=BG_PANEL)
-        msg_wrap.pack(fill=tk.X, padx=6, pady=4)
-        self._fc_messages_list = tk.Listbox(
-            msg_wrap, height=4, bg=BG_ENTRY, fg=FG_TEXT,
-            font=("Consolas", 8), relief=tk.FLAT, bd=0,
-            activestyle="none", highlightthickness=0,
-        )
-        msg_sb = ttk.Scrollbar(msg_wrap, orient=tk.VERTICAL, command=self._fc_messages_list.yview)
-        self._fc_messages_list.configure(yscrollcommand=msg_sb.set)
-        self._fc_messages_list.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        msg_sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self._refresh_fc_messages_ui()
 
     def _build_intel_tab(self, parent: tk.Frame) -> None:
         # Overview Scan (reuses v7.9.0 IntelFlowMixin panel!)
@@ -2250,15 +2258,92 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         ttk.Button(pb, text="Send Paste Summary to FC", style="Dark.TButton",
                    command=self._send_paste_intel).pack(side=tk.LEFT)
 
+    def _push_staging_to_map(self) -> None:
+        tab = getattr(self, "_map_tab_obj", None)
+        if tab is None:
+            return
+        try:
+            import map_overlays as mo
+
+            mcfg = self.config.get("map", {}) if isinstance(self.config, dict) else {}
+            fr = mo.resolve_staging(mcfg.get("friendly_stagings", []))
+            ho = mo.resolve_staging(mcfg.get("hostile_stagings", []))
+            tab.set_staging(set(fr), set(ho))
+        except Exception as exc:
+            log.warning("[pilot] map staging push failed: %s", exc)
+
+    def _mutate_map_staging(self, name: str, target: str, action: str) -> None:
+        clean = (name or "").strip()
+        if not clean:
+            return
+        import staging_lists
+
+        mcfg = self.config.setdefault("map", {})
+        cur_friendly = list(mcfg.get("friendly_stagings", []) or [])
+        cur_hostile = list(mcfg.get("hostile_stagings", []) or [])
+        new_friendly, new_hostile = staging_lists.mutate_staging_lists(
+            cur_friendly, cur_hostile, action, clean, target,
+        )
+        mcfg["friendly_stagings"] = new_friendly
+        mcfg["hostile_stagings"] = new_hostile
+        tab = getattr(self, "_map_tab_obj", None)
+        if tab is not None and isinstance(getattr(tab, "cfg", None), dict) and tab.cfg is not mcfg:
+            tab.cfg["friendly_stagings"] = list(new_friendly)
+            tab.cfg["hostile_stagings"] = list(new_hostile)
+        self._save_config()
+        self._push_staging_to_map()
+
+    def _open_map_dotlan(self, name: str) -> None:
+        import webbrowser
+
+        clean = (name or "").strip()
+        if not clean:
+            return
+        webbrowser.open(f"https://evemaps.dotlan.net/system/{clean.replace(' ', '_')}")
+
+    def _copy_map_system_name(self, name: str) -> None:
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        root.clipboard_clear()
+        root.clipboard_append(name)
+
     def _build_map_tab(self, parent: tk.Frame) -> None:
         """Strictly lazy-loaded: ``pygame`` and ``map_tab`` import ONLY here."""
         try:
             import map_tab as _map_tab_mod
+
+            mcfg = self.config.setdefault("map", {})
+            mcfg.setdefault("friendly_stagings", [])
+            mcfg.setdefault("hostile_stagings", [])
+
+            def _save_map_cfg(updated: dict) -> None:
+                if isinstance(updated, dict):
+                    self.config["map"] = updated
+                self._save_config()
+
+            callbacks = {
+                "open_dotlan": self._open_map_dotlan,
+                "copy": self._copy_map_system_name,
+                "add_friendly_staging": lambda name: self._mutate_map_staging(
+                    name, "friendly", "add"
+                ),
+                "add_hostile_staging": lambda name: self._mutate_map_staging(
+                    name, "hostile", "add"
+                ),
+                "remove_friendly_staging": lambda name: self._mutate_map_staging(
+                    name, "friendly", "remove"
+                ),
+                "remove_hostile_staging": lambda name: self._mutate_map_staging(
+                    name, "hostile", "remove"
+                ),
+            }
             self._map_tab_obj = _map_tab_mod.MapTab(
                 parent,
-                cfg=self.config.setdefault("map", {}),
-                save_cfg=lambda d: self._save_config(),
-                callbacks={},
+                cfg=mcfg,
+                save_cfg=_save_map_cfg,
+                callbacks=callbacks,
+                available_overlays={"sov", "staging", "threat"},
                 theme={
                     "bg": BG_DARK,
                     "panel": BG_PANEL,
@@ -2269,6 +2354,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 },
             )
             self._map_tab_obj.frame.pack(fill="both", expand=True)
+            self._push_staging_to_map()
         except Exception as exc:
             log.warning("[pilot] Star Map failed to load: %s: %s", type(exc).__name__, exc)
             tk.Label(
@@ -2658,8 +2744,34 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._refresh_eve_login_button()
 
     def _build_settings_tab(self, parent: tk.Frame) -> None:
+        # Bottom action bar packed FIRST with side=BOTTOM so "Save & Apply Settings"
+        # stays visible at 780x560 and at elevated tk scaling (e.g. 1.51).
+        btn_bar = tk.Frame(parent, bg=BG_DARK)
+        btn_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(4, 8))
+        ttk.Button(btn_bar, text="Save & Apply Settings", style="Dark.TButton",
+                   command=self._save_and_apply_settings).pack(anchor="w", padx=2)
+
+        # Scrollable body so all settings remain reachable at small sizes / high DPI.
+        scroll_wrap = tk.Frame(parent, bg=BG_DARK)
+        scroll_wrap.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(scroll_wrap, bg=BG_DARK, highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(scroll_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        body = tk.Frame(canvas, bg=BG_DARK)
+        win_id = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(win_id, width=e.width),
+        )
+
         # 1. Paths & Character
-        pbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        pbox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         pbox.pack(fill=tk.X, padx=10, pady=(10, 6))
         tk.Label(pbox, text="EVE Logs & Character", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=(6, 4))
@@ -2698,7 +2810,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         ).grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 6))
 
         # 2. Optional Modules
-        mbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        mbox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         mbox.pack(fill=tk.X, padx=10, pady=6)
         tk.Label(mbox, text="Optional Tabs", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
@@ -2718,7 +2830,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             ).pack(side=tk.LEFT, padx=(0, 14))
 
         # 3. Hub Connection & Privacy
-        hbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        hbox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         hbox.pack(fill=tk.X, padx=10, pady=6)
         tk.Label(hbox, text="Hub Connection & Privacy", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
@@ -2767,7 +2879,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         ).pack(side=tk.LEFT)
 
         # 4. Pilot Fleet Command Line (excludes FC-only refit & form)
-        cbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        cbox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         cbox.pack(fill=tk.X, padx=10, pady=6)
         tk.Label(cbox, text="Fleet Command Line (Pilot Commands)", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
@@ -2784,9 +2896,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 self._pilot_cmd_pills.panels[key], text=desc,
                 font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
             ).pack(fill=tk.X, padx=8, pady=6)
-
-        ttk.Button(parent, text="Save & Apply Settings", style="Dark.TButton",
-                   command=self._save_and_apply_settings).pack(anchor="w", padx=12, pady=8)
 
     def _browse_dir(self, var: tk.StringVar) -> None:
         chosen = filedialog.askdirectory(parent=self.root)
@@ -2960,6 +3069,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._monitor_gen = gen
             self._active_chat_channel_id = ""
             self._active_chat_listener = ""
+            self._active_chat_from_backfill = False
             self._on_privacy_toggle()
             self._save_config()
             self._refresh_pilot_suggestions_async()
@@ -3069,6 +3179,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._current_fleet_channel_id = ""
         self._active_chat_channel_id = ""
         self._active_chat_listener = ""
+        self._active_chat_from_backfill = False
         self._last_linked_from_old_log = False
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
@@ -3854,6 +3965,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return
         slots = getattr(self, "_pilot_slots", None)
         slot = slots.get(str(tracked or "").strip().casefold()) if (slots and tracked) else None
+        fp_is_old = False
         try:
             fp = chat_monitor.find_current_session_file(
                 logs_path,
@@ -3866,6 +3978,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             if _stale():
                 return
             if fp:
+                try:
+                    fp_is_old = (time.time() - os.path.getmtime(fp)) > _OLD_LOG_AGE_S
+                except OSError:
+                    fp_is_old = False
                 if slot is not None:
                     slot.linked_fleet_file = fp
                     if slot.fleet_seen_mono is None:
@@ -3886,16 +4002,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         slot.current_fleet_channel_id = ch_id
                     else:
                         self._current_fleet_channel_id = ch_id
-                    try:
-                        is_old = (time.time() - os.path.getmtime(fp)) > _OLD_LOG_AGE_S
-                    except OSError:
-                        is_old = False
                     if _stale():
                         return
                     if gen is None:
-                        self._on_fleet_motd(motd, filepath=fp, from_old_log=is_old)
+                        self._on_fleet_motd(motd, filepath=fp, from_old_log=fp_is_old)
                     else:
-                        self._on_fleet_motd(motd, filepath=fp, from_old_log=is_old, gen=gen)
+                        self._on_fleet_motd(motd, filepath=fp, from_old_log=fp_is_old, gen=gen)
         except Exception:
             log.warning("[pilot] MOTD backfill failed", exc_info=True)
         if _stale():
@@ -3913,10 +4025,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         should_backfill_links = False
                 elif active_ln and tracked_cf and tracked_cf != active_ln:
                     should_backfill_links = False
-            elif tracked_cf and slot is not None:
+            elif tracked_cf and slot is not None and not fp_is_old:
                 self._active_chat_listener = tracked_cf
                 if slot.current_fleet_channel_id:
                     self._active_chat_channel_id = slot.current_fleet_channel_id
+                    self._active_chat_from_backfill = True
             if should_backfill_links:
                 chat_monitor.backfill_current_session(
                     logs_path, channel, tracked,
@@ -3975,7 +4088,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         if fp and fp != slot.linked_fleet_file:
                             old_fp = slot.linked_fleet_file
                             slot.linked_fleet_file = fp
-                            slot.current_fleet_channel_id = str(ch_id or "").strip()
+                            new_ch = str(ch_id or "").strip()
+                            slot.current_fleet_channel_id = new_ch
+                            active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+                            if (
+                                new_ch
+                                and new_ch.lower().startswith("fleet_")
+                                and active_ch
+                                and active_ch != new_ch
+                                and not any(
+                                    str(getattr(s, "current_fleet_channel_id", "") or "").strip() == active_ch
+                                    for s in slots.values()
+                                )
+                            ):
+                                self._active_chat_channel_id = new_ch
+                                self._active_chat_listener = slot.key
+                                self._active_chat_from_backfill = False
                             slot.fleet_seen_mono = time.monotonic()
                             slot.motd_state = "none"
                             prev_by_slot[slot.key] = (fp, cur_size, 0.0)
@@ -4033,6 +4161,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                                     else:
                                         self._on_fleet_motd(latest, filepath=fp, gen=gen)
                                 prev_by_slot[slot.key] = (fp, cur_size, time.monotonic())
+                    stop.wait(1.0)
                     continue
                 # P5/S17: detect rollover or resumed chat growth on a quiet Fleet session file.
                 pinned = cm.pinned_session_file(channel, tracked)
@@ -4174,9 +4303,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 action, code = slot.motd_linker.observe_motd(motd)
                 prev_slot_ch = slot.current_fleet_channel_id
                 if motd_ch_id and prev_slot_ch and motd_ch_id != prev_slot_ch:
-                    if str(getattr(self, "_active_chat_listener", "") or "").casefold() == slot.key:
+                    active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+                    if (
+                        active_ch
+                        and active_ch == prev_slot_ch
+                        and not any(
+                            s is not slot
+                            and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == active_ch
+                            for s in slots.values()
+                        )
+                    ):
                         self._active_chat_channel_id = ""
                         self._active_chat_listener = ""
+                        self._active_chat_from_backfill = False
                 if action in ("linked", "changed"):
                     slot.last_linked_from_old_log = bool(from_old_log)
                     slot.current_fleet_channel_id = motd_ch_id
@@ -4190,6 +4329,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     if str(getattr(self, "_active_chat_listener", "") or "").casefold() == slot.key:
                         self._active_chat_channel_id = ""
                         self._active_chat_listener = ""
+                        self._active_chat_from_backfill = False
                     log.info("[pilot] MOTD auto-unlink (%s)", slot.name)
                     slot.beacon.unlink()
                     changed_any = True
@@ -4239,17 +4379,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return
         if ch_id:
             active_ch = str(getattr(self, "_active_chat_channel_id", "") or "")
-            active_ln = str(getattr(self, "_active_chat_listener", "") or "").casefold()
-            if not active_ch:
+            from_backfill = bool(getattr(self, "_active_chat_from_backfill", False))
+            if not active_ch or from_backfill:
                 self._active_chat_channel_id = ch_id
                 self._active_chat_listener = listener_cf
+                self._active_chat_from_backfill = False
             elif ch_id != active_ch:
                 return
-            elif listener_cf:
-                if not active_ln or (slots is not None and active_ln not in slots):
-                    self._active_chat_listener = listener_cf
-                elif listener_cf != active_ln:
-                    return
         self._xup_counter.process_message(msg)
         if self._charge_tracker.record(msg.sender, msg.message):
             self._post_ui(self._refresh_links_ui)
@@ -4578,6 +4714,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 text = str(entry.get("text") or "")
                 who = f"{sender} -> {pilot}" if pilot else sender
                 lb.insert(tk.END, f"[{stamp}] {who}: {text}")
+            lb.see(tk.END)
         except Exception:
             pass
 
