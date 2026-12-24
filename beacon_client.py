@@ -38,6 +38,7 @@ _BACKOFF_STEPS_S = (2.0, 4.0, 8.0, 10.0)
 _CONFLICT_BACKOFF_S = 5.0
 _CONFLICT_MSG = "Another client is already sending for this pilot. Your FC can switch it."
 _MAX_ERROR_BODY_BYTES = 65_536
+_MAX_INGEST_REPLY_BYTES = 65_536
 _MAX_SEEN_MSG_IDS = 256
 _MAX_FC_MESSAGES_PER_RESP = 20
 _IDLE_INTERVAL_MIN_MS = 5_000
@@ -218,32 +219,41 @@ def _parse_fc_messages_body(resp: Any) -> tuple[list[dict[str, Any]], int | None
 
     Never raises; returns ``([], None)`` on oversized or malformed bodies.
     """
+    msgs, idle_ms, _role_state = _parse_ingest_json_body(resp)
+    return msgs, idle_ms
+
+
+def _parse_ingest_json_body(
+    resp: Any,
+) -> tuple[list[dict[str, Any]], int | None, dict[str, Any] | None]:
+    """Parse a 200 OK ingest JSON reply containing messages and/or ``role_state``."""
     try:
-        raw, exceeded = _read_bounded_response_bytes(resp, hp.MAX_FC_MESSAGE_BODY_BYTES)
+        raw, exceeded = _read_bounded_response_bytes(resp, _MAX_INGEST_REPLY_BYTES)
         if exceeded:
             log.warning(
-                "[beacon] ignored oversized FC message body (> %d bytes)",
-                hp.MAX_FC_MESSAGE_BODY_BYTES,
+                "[beacon] ignored oversized ingest reply (> %d bytes)",
+                _MAX_INGEST_REPLY_BYTES,
             )
-            return [], None
+            return [], None, None
         if not raw:
-            return [], None
+            return [], None, None
         data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(data, dict):
-            return [], None
+            return [], None, None
         idle_ms = _clamp_idle_interval_ms(data.get("idle_interval_ms"))
         raw_msgs = data.get("messages")
-        if not isinstance(raw_msgs, list):
-            return [], idle_ms
         out: list[dict[str, Any]] = []
-        for item in raw_msgs[:_MAX_FC_MESSAGES_PER_RESP]:
-            clean = _validate_fc_message(item)
-            if clean is not None:
-                out.append(clean)
-        return out, idle_ms
+        if isinstance(raw_msgs, list):
+            for item in raw_msgs[:_MAX_FC_MESSAGES_PER_RESP]:
+                clean = _validate_fc_message(item)
+                if clean is not None:
+                    out.append(clean)
+        raw_rs = data.get("role_state")
+        role_state = raw_rs if isinstance(raw_rs, dict) else None
+        return out, idle_ms, role_state
     except Exception:
-        log.warning("[beacon] ignored malformed FC message body")
-        return [], None
+        log.warning("[beacon] ignored malformed ingest reply body")
+        return [], None, None
 
 
 def _extract_error_detail(resp: Any) -> str:
@@ -445,6 +455,8 @@ class BeaconClient:
         on_room_closed: Callable[[str], None] | None = None,
         on_invalid_code: Callable[[str], None] | None = None,
         on_fc_message: Callable[[dict[str, Any]], None] | None = None,
+        on_role_state: Callable[[dict[str, Any]], None] | None = None,
+        on_role_ops_accepted: Callable[[list[tuple[str, int]]], None] | None = None,
         accept_messages: bool = True,
         token_store_path: str | None = None,
         token_store_lock: threading.Lock | None = None,
@@ -460,6 +472,8 @@ class BeaconClient:
         self._on_room_closed = on_room_closed
         self._on_invalid_code = on_invalid_code
         self._on_fc_message = on_fc_message
+        self._on_role_state = on_role_state
+        self._on_role_ops_accepted = on_role_ops_accepted
         self._accept_messages = bool(accept_messages)
         self._token_store_path = str(token_store_path) if token_store_path else None
         self._token_store_lock = (
@@ -506,6 +520,11 @@ class BeaconClient:
         self._pending_ack_ids: OrderedDict[int, float] = OrderedDict()
         self._idle_interval_override_s: float | None = None
         self._hub_features: frozenset[str] = frozenset()
+        self._role_rev: int = 0
+        self._role_op_seq: int = 0
+        self._pending_role_ops: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._accepted_role_ops: dict[str, int] = {}
+        self._role_state: dict[str, Any] | None = None
 
         self.adaptive_interval_ms: int = 1500
         self.packets_sent: int = 0
@@ -650,6 +669,57 @@ class BeaconClient:
         with self._lock:
             return self._hub_features
 
+    @property
+    def role_rev(self) -> int:
+        with self._lock:
+            return self._role_rev
+
+    @property
+    def role_state(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._role_state) if isinstance(self._role_state, dict) else None
+
+    @property
+    def pending_role_ops(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._pending_role_ops.items()}
+
+    @property
+    def accepted_role_ops(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._accepted_role_ops)
+
+    def enqueue_role_signup(self, role_key: str, action: str) -> int:
+        """Queue a ``join`` or ``leave`` role sign-up op for the next ingest POST.
+
+        Returns the strictly monotonic ``op_id``.
+        """
+        rk = hp.sanitize_text(role_key, hp.MAX_ROLE_KEY_LEN)
+        act = str(action or "").strip().lower()
+        if not rk:
+            raise ValueError("role_key must not be blank")
+        if act not in ("join", "leave"):
+            raise ValueError(f"invalid role action: {action!r}")
+        with self._lock:
+            now_ms = int(time.time() * 1000)
+            op_id = max(self._role_op_seq + 1, now_ms)
+            self._role_op_seq = op_id
+            self._pending_role_ops[rk] = {
+                "role_key": rk,
+                "action": act,
+                "op_id": op_id,
+            }
+            self._pending_role_ops.move_to_end(rk)
+            self._next_send_at = 0.0
+        self._wake.set()
+        return op_id
+
+    def _clear_role_state_locked(self) -> None:
+        self._role_rev = 0
+        self._pending_role_ops.clear()
+        self._accepted_role_ops.clear()
+        self._role_state = None
+
     def set_accept_messages(self, enabled: bool) -> None:
         """Enable or disable accepting FC messages on ingest responses."""
         with self._lock:
@@ -708,8 +778,10 @@ class BeaconClient:
                 self._idle_interval_override_s = None
                 if clean_url != old_url:
                     self._hub_features = frozenset()
+                    self._clear_role_state_locked()
                 if changed_identity:
                     self._in_fleet = None
+                    self._clear_role_state_locked()
 
             changed = (
                 clean_url != old_url
@@ -758,6 +830,7 @@ class BeaconClient:
                 self._conflict = False
                 self._in_fleet = None
                 self._hub_features = frozenset()
+                self._clear_role_state_locked()
             self._sync_collector_active(False, clear_now=True)
             cb_invalid = self._on_invalid_code
             if cb_invalid is not None:
@@ -811,6 +884,7 @@ class BeaconClient:
                 self._pending_ack_ids.clear()
                 self._idle_interval_override_s = None
                 self._hub_features = frozenset()
+                self._clear_role_state_locked()
                 self._fleet_channel_id = ch_id
                 self._last_closed_channel_id = ""
             else:
@@ -852,6 +926,7 @@ class BeaconClient:
             self._pending_ack_ids.clear()
             self._idle_interval_override_s = None
             self._hub_features = frozenset()
+            self._clear_role_state_locked()
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
             self._backoff_idx = 0
@@ -1025,6 +1100,12 @@ class BeaconClient:
                 if accept_messages and self._pending_ack_ids
                 else []
             )
+            role_rev_to_send = self._role_rev
+            role_ops_to_send = (
+                [dict(v) for v in list(self._pending_role_ops.values())[:hp.MAX_ROLE_SIGNUP_OPS]]
+                if beacon_token and self._pending_role_ops
+                else []
+            )
         if not (enabled and hub_url and room_code and pilot) or terminal:
             return None
 
@@ -1039,6 +1120,7 @@ class BeaconClient:
                 self._conflict = False
                 self._in_fleet = None
                 self._hub_features = frozenset()
+                self._clear_role_state_locked()
             self._sync_collector_active(False, clear_now=True)
             self._emit_status()
             return 401
@@ -1092,9 +1174,12 @@ class BeaconClient:
             attempt_created_mono = time.monotonic()
 
         wire_payload = send_payload
-        if accept_messages and ack_ids_to_send:
+        if (accept_messages and ack_ids_to_send) or role_ops_to_send:
             wire_payload = dict(send_payload)
-            wire_payload["ack_msg_ids"] = ack_ids_to_send
+            if accept_messages and ack_ids_to_send:
+                wire_payload["ack_msg_ids"] = ack_ids_to_send
+            if role_ops_to_send:
+                wire_payload["role_signups"] = role_ops_to_send
 
         body = hp.encode_ingest_gzip(wire_payload)
         if len(body) > hp.MAX_INGEST_BYTES:
@@ -1119,6 +1204,8 @@ class BeaconClient:
             headers["X-FCT-Beacon-Token"] = beacon_token
         if accept_messages:
             headers[hp.ACCEPT_MESSAGES_HEADER] = "1"
+        headers[hp.ACCEPT_ROLES_HEADER] = "1"
+        headers[hp.ROLE_REV_HEADER] = str(role_rev_to_send)
         if (not beacon_token or is_conflict_state) and claim_nonce:
             headers["X-FCT-Claim-Nonce"] = claim_nonce
         if jwt_provider is not None and (not beacon_token or is_conflict_state or force_jwt):
@@ -1148,6 +1235,7 @@ class BeaconClient:
         parsed_idle_ms: int | None = None
         parsed_features: frozenset[str] = frozenset()
         received_messages: list[dict[str, Any]] = []
+        received_role_state: dict[str, Any] | None = None
         transient = False
         is_conflict = False
         in_fleet: bool | None = None
@@ -1172,8 +1260,7 @@ class BeaconClient:
                     or any(str(k).lower() == "x-fct-proto" for k in resp_headers.keys())
                 )
                 is_valid_200 = (
-                    accept_messages
-                    and status == 200
+                    status == 200
                     and ("application/json" in ct_low)
                     and has_proto
                 )
@@ -1202,8 +1289,10 @@ class BeaconClient:
                             new_token = cand
                         else:
                             log.warning("[beacon] ignored malformed client header from hub")
-                    if status == 200 and accept_messages:
-                        received_messages, body_idle_ms = _parse_fc_messages_body(resp)
+                    if status == 200:
+                        received_messages, body_idle_ms, received_role_state = _parse_ingest_json_body(resp)
+                        if not accept_messages:
+                            received_messages = []
                         if parsed_idle_ms is None and body_idle_ms is not None:
                             parsed_idle_ms = body_idle_ms
                 elif status == 200:
@@ -1285,6 +1374,7 @@ class BeaconClient:
             emit_off_target = False
             had_retry_scout_on_401 = False
             new_fc_messages: list[dict[str, Any]] = []
+            accepted_role_ops: list[tuple[str, int]] = []
             with self._lock:
                 self._inspector.append({
                     "utc": _utc_stamp(),
@@ -1339,6 +1429,22 @@ class BeaconClient:
                             self.adaptive_interval_ms = parsed_interval_ms
                         if parsed_idle_ms is not None:
                             self._idle_interval_override_s = parsed_idle_ms / 1000.0
+                        if role_ops_to_send and (in_fleet is True) and ("role_signup" in parsed_features):
+                            for op in role_ops_to_send:
+                                rk = op["role_key"]
+                                op_id = int(op["op_id"])
+                                cur_op = self._pending_role_ops.get(rk)
+                                if cur_op is not None and int(cur_op.get("op_id") or 0) == op_id:
+                                    self._pending_role_ops.pop(rk, None)
+                                prev_acc = self._accepted_role_ops.get(rk, 0)
+                                if op_id >= prev_acc:
+                                    self._accepted_role_ops[rk] = op_id
+                                accepted_role_ops.append((rk, op_id))
+                        if isinstance(received_role_state, dict):
+                            self._role_state = received_role_state
+                            raw_rev = received_role_state.get("rev")
+                            if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0:
+                                self._role_rev = raw_rev
                         for ack_id in ack_ids_to_send:
                             self._pending_ack_ids.pop(ack_id, None)
                         if received_messages:
@@ -1400,6 +1506,7 @@ class BeaconClient:
                         self._pending_ack_ids.clear()
                         self._idle_interval_override_s = None
                         self._hub_features = frozenset()
+                        self._clear_role_state_locked()
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
                         if has_scout_in_flight:
                             requeue_scout = _extract_scout_only(send_payload)
@@ -1417,6 +1524,7 @@ class BeaconClient:
                         self._pending_ack_ids.clear()
                         self._idle_interval_override_s = None
                         self._hub_features = frozenset()
+                        self._clear_role_state_locked()
                     elif is_conflict:
                         was_conflict = self._conflict
                         sent_nonce = "X-FCT-Claim-Nonce" in headers
@@ -1522,6 +1630,22 @@ class BeaconClient:
                     except Exception:
                         log.warning("[beacon] on_fc_message callback raised", exc_info=True)
 
+        if accepted_role_ops and not off_target and is_success:
+            cb_acc = self._on_role_ops_accepted
+            if cb_acc is not None:
+                try:
+                    cb_acc(list(accepted_role_ops))
+                except Exception:
+                    log.warning("[beacon] on_role_ops_accepted callback raised", exc_info=True)
+
+        if isinstance(received_role_state, dict) and not off_target and is_success:
+            cb_rs = self._on_role_state
+            if cb_rs is not None:
+                try:
+                    cb_rs(dict(received_role_state))
+                except Exception:
+                    log.warning("[beacon] on_role_state callback raised", exc_info=True)
+
         if should_emit:
             self._emit_status()
         return status
@@ -1537,6 +1661,7 @@ class BeaconClient:
             in_fleet_state = self._in_fleet
             force_jwt = self._force_send_eve_jwt
             has_pending_acks = bool(self._accept_messages and self._pending_ack_ids)
+            has_pending_roles = bool(self._pending_role_ops)
             effective_heartbeat_s = (
                 self._idle_interval_override_s
                 if (self._accept_messages and self._idle_interval_override_s is not None)
@@ -1559,6 +1684,7 @@ class BeaconClient:
         due_heartbeat = (
             force_jwt
             or has_pending_acks
+            or has_pending_roles
             or (last_at <= 0.0)
             or ((now - last_at) >= effective_heartbeat_s)
         )

@@ -23,7 +23,103 @@ BUILTIN_PRESETS = (
     ("F-Fax 3", "f", "FAX", 3),
     ("Z-Defenders-8", "z", "Defenders", 8),
     ("1-Dreads-10", "1", "Dreads", 10),
+    ("BT-Bridge titan", "bt", "Bridge titan", None),
+    ("CA-Conduit carrier", "ca", "Conduit carrier", None),
+    ("CC-Conduit CC", "cc", "Conduit command carrier", None),
 )
+
+# Stable role keys matching BUILTIN_PRESETS in exact index order.
+BUILTIN_ROLE_KEYS: tuple[str, ...] = (
+    "cyno",
+    "dictor",
+    "fax",
+    "defender",
+    "dread",
+    "bridge_titan",
+    "conduit_carrier",
+    "conduit_command_carrier",
+)
+
+# Pre-Part-6 built-in count kept so legacy 5-entry edited preset lists migrate
+# cleanly by appending the 3 new built-ins instead of wiping the FC's edits.
+_LEGACY_BUILTIN_COUNT = 5
+
+ROLE_KEY_MAX = 48
+
+_TITLE_TO_ROLE_KEY = {
+    "cyno": "cyno",
+    "dictor": "dictor",
+    "dictors": "dictor",
+    "interdictor": "dictor",
+    "interdictors": "dictor",
+    "fax": "fax",
+    "force auxiliary": "fax",
+    "dread": "dread",
+    "dreads": "dread",
+    "dreadnought": "dread",
+    "dreadnoughts": "dread",
+    "defender": "defender",
+    "defenders": "defender",
+    "bridge titan": "bridge_titan",
+    "bridge_titan": "bridge_titan",
+    "conduit carrier": "conduit_carrier",
+    "conduit_carrier": "conduit_carrier",
+    "conduit cc": "conduit_command_carrier",
+    "conduit command carrier": "conduit_command_carrier",
+    "conduit_command_carrier": "conduit_command_carrier",
+}
+
+
+def _clean_role_key(raw) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    return s[:ROLE_KEY_MAX]
+
+
+def preset_role_key(entry_or_title, *, index: int | None = None) -> str:
+    """Return a stable role key for a built-in or custom preset.
+
+    Accepts a preset dict (preserving explicit ``"key"`` when present), a
+    4-tuple ``(label, letter, title, cap)``, or a title string. When ``index``
+    identifies a built-in slot, the corresponding entry of
+    ``BUILTIN_ROLE_KEYS`` is returned directly so edited letters/names keep
+    their original identity.
+    """
+    if isinstance(entry_or_title, dict):
+        explicit = _clean_role_key(entry_or_title.get("key"))
+        if explicit:
+            return explicit
+        title = str(entry_or_title.get("title") or "").strip()
+    elif isinstance(entry_or_title, (tuple, list)) and len(entry_or_title) >= 3:
+        title = str(entry_or_title[2] or "").strip()
+    else:
+        title = str(entry_or_title or "").strip()
+
+    if index is not None and 0 <= index < len(BUILTIN_ROLE_KEYS):
+        return BUILTIN_ROLE_KEYS[index]
+
+    # Strip trailing auto-number suffix like "FAX 2" -> "FAX".
+    base = title.rstrip("0123456789 ").strip().lower()
+    if base in _TITLE_TO_ROLE_KEY:
+        return _TITLE_TO_ROLE_KEY[base]
+
+    # Deterministic slug for custom presets.
+    slug_chars = []
+    prev_us = False
+    for ch in base:
+        if ch.isascii() and ch.isalnum():
+            slug_chars.append(ch)
+            prev_us = False
+        elif not prev_us and slug_chars:
+            slug_chars.append("_")
+            prev_us = True
+    slug = "".join(slug_chars).strip("_")
+    if not slug:
+        slug = "role"
+    return f"custom_{slug}"[:ROLE_KEY_MAX]
 
 # Mirrors the role slot's key Entry (``width=2``): a preset key is 1-2 chars.
 LETTER_MAX = 2
@@ -83,15 +179,27 @@ def default_presets(config, builtin=BUILTIN_PRESETS) -> list:
     a built-in preset: a list of ``{label, letter, title, cap}`` dicts in the
     built-in order) when it is WELL-FORMED — a list of exactly ``len(builtin)``
     dicts, each with a non-blank string ``letter`` and ``title`` and a ``cap``
-    that is None or a positive int. Anything else (missing key, non-list,
-    wrong length, one bad entry) falls back to ``builtin`` WHOLESALE — never a
-    half-merge. A blank/missing label is rebuilt from the other fields. Never
-    raises: a damaged config must not stop the Fleet tab from building."""
+    that is None or a positive int.
+
+    Legacy migration (Part 6): when ``len(builtin) == 8`` and the stored list
+    is a valid 5-entry pre-Part-6 list, all 5 of the FC's edited entries are
+    KEPT and the 3 new built-ins (``bt``, ``ca``, ``cc``) are appended.
+
+    Anything else (missing key, non-list, wrong length, one bad entry) falls
+    back to ``builtin`` WHOLESALE — never a half-merge. A blank/missing label
+    is rebuilt from the other fields. Never raises: a damaged config must not
+    stop the Fleet tab from building."""
     fallback = [tuple(p) for p in builtin]
     try:
         stored = config.get("default_role_presets") if isinstance(
             config, dict) else None
-        if not isinstance(stored, list) or len(stored) != len(fallback):
+        if not isinstance(stored, list):
+            return fallback
+        is_legacy_5 = (
+            len(stored) == _LEGACY_BUILTIN_COUNT
+            and len(fallback) == len(BUILTIN_PRESETS)
+        )
+        if len(stored) != len(fallback) and not is_legacy_5:
             return fallback
         out = []
         for p in stored:
@@ -109,6 +217,8 @@ def default_presets(config, builtin=BUILTIN_PRESETS) -> list:
             if not isinstance(label, str) or not label.strip():
                 label = preset_label(letter, title, cap)
             out.append((label, letter, title, cap))
+        if is_legacy_5:
+            out.extend(fallback[_LEGACY_BUILTIN_COUNT:])
         return out
     except Exception:
         return fallback
@@ -122,9 +232,11 @@ def clean_preset(raw):
     (``parse_preset_fields``, the cap handed over as the text the dialog would
     hold - so a missing or ``None`` cap is "no cap", and a bool, a float or
     anything else that is not a positive whole number is refused). The result
-    is a NEW dict with exactly those four keys: the fields stripped, the cap
-    ``None`` or a positive ``int``, and a blank, missing or non-text ``label``
-    rebuilt by ``preset_label``. Total: never raises, never edits ``raw``."""
+    is a NEW dict with those four keys (plus ``"key"`` when ``raw`` contains a
+    valid non-empty string ``"key"``, stripped and clipped to 48 chars): the
+    fields stripped, the cap ``None`` or a positive ``int``, and a blank,
+    missing or non-text ``label`` rebuilt by ``preset_label``. Total: never
+    raises, never edits ``raw``."""
     try:
         if not isinstance(raw, dict):
             return None
@@ -140,7 +252,11 @@ def clean_preset(raw):
         label = label.strip() if isinstance(label, str) else ""
         if not label:
             label = preset_label(letter, title, cap)
-        return {"label": label, "letter": letter, "title": title, "cap": cap}
+        out = {"label": label, "letter": letter, "title": title, "cap": cap}
+        key = _clean_role_key(raw.get("key"))
+        if key:
+            out["key"] = key
+        return out
     except Exception:
         return None
 

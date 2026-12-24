@@ -90,6 +90,7 @@ docs/superpowers/
 docs/eve_reference/
 docs/agents/
 gamelog_monitor_state.json
+role_signup_state.json
 
 # Test suite: kept on disk for local TDD, not committed/published (owner preference)
 tests/

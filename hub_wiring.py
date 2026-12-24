@@ -29,6 +29,8 @@ import hub_protocol
 import hub_toasts
 import intel_episodes as ie
 import intel_stream
+import role_presets
+import role_signup
 from ui_theme import FG_ACCENT, FG_DIM, FG_GREEN, FG_ORANGE, FG_RED, FG_YELLOW
 
 log = logging.getLogger(__name__)
@@ -572,6 +574,20 @@ class HubWiringMixin:
         self._hub_calls_editor_dlg: Any = None
         self._hub_call_popup_dlg: Any = None
         self._hub_last_call_desc: str = ""
+        self._hub_role_publish_after_id: Any = None
+        self._hub_role_publish_inflight: bool = False
+        self._hub_role_publish_dirty: bool = False
+        self._hub_role_last_published_json: str = ""
+        self._hub_role_slots_restored: bool = False
+        wl = getattr(self, "_role_waiting", None)
+        if wl is None:
+            wl = role_signup.RoleWaitingList()
+            self._role_waiting = wl
+        self._hub_role_waiting = wl
+        try:
+            wl.load_from_file(self._hub_role_state_path())
+        except Exception:
+            log.debug("[hub] failed to load role_signup_state.json", exc_info=True)
         if isinstance(getattr(self, "config", None), dict):
             self._hub_ensure_key_encrypted()
 
@@ -2290,6 +2306,42 @@ class HubWiringMixin:
                 if not cq.has_pending():
                     self._hub_cancel_call_queue_drain()
                     self._hub_set_calls_waiting(False)
+            self._hub_cancel_role_publish()
+            self._hub_role_last_published_json = ""
+            self._hub_role_publish_dirty = False
+            self._hub_cofc_role_state = None
+            wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
+            if wl is not None:
+                persisted_rid = getattr(wl, "room_id", "")
+                switching_room = bool(
+                    (old_rid and old_rid != rid)
+                    or (not old_rid and persisted_rid and persisted_rid != rid)
+                )
+                if switching_room:
+                    wl.reset_all()
+                    self._hub_role_slots_restored = True
+                else:
+                    # AE4: Same room rejoined after FCTool restart (or fresh room) —
+                    # preserve waiting list and restore saved slots if currently empty.
+                    saved_slots = getattr(wl, "saved_slots", None)
+                    if saved_slots and not getattr(self, "_role_slots", None):
+                        restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                        if callable(restore_fn):
+                            try:
+                                restore_fn(saved_slots)
+                            except Exception:
+                                log.debug("[hub] failed to restore role slots", exc_info=True)
+                    self._hub_role_slots_restored = True
+                set_rid = getattr(wl, "set_room_id", None)
+                if callable(set_rid):
+                    set_rid(rid)
+                self._hub_save_role_waiting_state()
+            ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
+            if callable(ref_fn):
+                try:
+                    ref_fn()
+                except Exception:
+                    pass
         self._hub_room_token_override = token if is_cofc else ""
         self._hub_auto_fleet_id = meta.get("eve_fleet_id")
         self._hub_pending_bind_fleet_id = None
@@ -2696,6 +2748,24 @@ class HubWiringMixin:
         self._hub_last_error_msg = ""
         self._hub_last_error_color = FG_DIM
         self._hub_last_call_desc = ""
+        self._hub_cancel_role_publish()
+        self._hub_role_last_published_json = ""
+        self._hub_role_publish_dirty = False
+        self._hub_role_slots_restored = False
+        self._hub_cofc_role_state = None
+        wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
+        if wl is not None:
+            wl.reset_all()
+            try:
+                wl.save_to_file(self._hub_role_state_path())
+            except Exception:
+                pass
+        ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
+        if callable(ref_fn):
+            try:
+                ref_fn()
+            except Exception:
+                pass
         self._hub_cancel_call_queue_drain()
         cq = getattr(self, "_hub_call_queue", None)
         if cq is not None:
@@ -2968,6 +3038,247 @@ class HubWiringMixin:
             isinstance(feats, (list, tuple, set, frozenset))
             and "fast_calls" in feats
         )
+
+    def _hub_supports_role_signup(self) -> bool:
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if not isinstance(snap, dict):
+            return False
+        feats = snap.get("features")
+        return (
+            isinstance(feats, (list, tuple, set, frozenset))
+            and "role_signup" in feats
+        )
+
+    def _hub_role_state_path(self) -> str:
+        return os.path.join(app_path.app_dir(), role_signup.ROLE_STATE_FILE)
+
+    def _hub_is_role_owner(self) -> bool:
+        room = getattr(self, "_hub_room", None)
+        if not room:
+            return True
+        if room.get("is_cofc_secret"):
+            return False
+        return room.get("is_owner") is True
+
+    def _hub_role_ship_map(self) -> tuple[set[str], dict[str, str]]:
+        in_fleet: set[str] = set()
+        ships: dict[str, str] = {}
+        for m in getattr(self, "_hub_last_enriched_members", None) or ():
+            if not isinstance(m, dict):
+                continue
+            # AE3: Enriched roster rows store pilot names under character_name.
+            nm = str(m.get("character_name") or m.get("name") or "").strip()
+            if not nm:
+                continue
+            in_fleet.add(nm)
+            ship = str(m.get("ship_name") or m.get("ship") or "").strip()
+            if ship:
+                ships[nm] = ship
+        return in_fleet, ships
+
+    def _hub_save_role_waiting_state(self) -> None:
+        wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
+        if wl is None:
+            return
+        try:
+            room = getattr(self, "_hub_room", None)
+            rid = (
+                str(room.get("room_id") or "").strip()
+                if isinstance(room, dict)
+                else ""
+            ) or str(getattr(wl, "room_id", "") or "")
+            export_fn = getattr(self, "_export_role_slots_for_save", None)
+            if (
+                not getattr(self, "_hub_role_slots_restored", False)
+                and not getattr(self, "_role_slots", None)
+                and getattr(wl, "saved_slots", None)
+            ):
+                # AE4: Never overwrite persisted slots with [] before _hub_room_ready restores them.
+                slots_data = None
+            else:
+                slots_data = export_fn() if callable(export_fn) else None
+            wl.save_to_file(
+                self._hub_role_state_path(),
+                room_id=rid,
+                slots=slots_data,
+            )
+        except Exception:
+            log.debug("[hub] failed to save role_signup_state.json", exc_info=True)
+
+    def _hub_cancel_role_publish(self) -> None:
+        aid = getattr(self, "_hub_role_publish_after_id", None)
+        self._hub_role_publish_after_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _hub_schedule_role_state_publish(self, *, immediate: bool = False) -> None:
+        if not self._hub_is_role_owner():
+            return
+        room = getattr(self, "_hub_room", None)
+        if not room or not self._hub_supports_role_signup():
+            return
+        self._hub_role_publish_dirty = True
+        if getattr(self, "_hub_role_publish_inflight", False):
+            return
+        root = getattr(self, "root", None)
+        if root is None or immediate:
+            self._hub_publish_role_state_now()
+            return
+        if getattr(self, "_hub_role_publish_after_id", None) is not None:
+            return
+        try:
+            self._hub_role_publish_after_id = root.after(
+                400, self._hub_publish_role_state_now
+            )
+        except Exception:
+            self._hub_publish_role_state_now()
+
+    def _hub_build_role_state_payload(self) -> dict[str, Any]:
+        wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
+        if wl is None:
+            return {"presets": [], "statuses_by_pilot": {}, "slot_summary": [], "removed_ops": []}
+        slots_fn = getattr(self, "_role_slots_data", None)
+        presets_fn = getattr(self, "_role_presets_payload", None)
+        slots_data = slots_fn() if callable(slots_fn) else []
+        if callable(presets_fn):
+            presets_data = presets_fn()
+        else:
+            presets_data = [
+                {
+                    "key": role_presets.preset_role_key(p, index=i),
+                    "label": p[0],
+                    "letter": p[1],
+                    "title": p[2],
+                    "cap": p[3],
+                }
+                for i, p in enumerate(role_presets.default_presets(getattr(self, "config", None)))
+            ]
+        return wl.build_published_state(slots_data, presets_data)
+
+    def _hub_publish_role_state_now(self, *, force: bool = False) -> None:
+        self._hub_role_publish_after_id = None
+        if not self._hub_is_role_owner():
+            return
+        room = getattr(self, "_hub_room", None)
+        if not room or not self._hub_supports_role_signup():
+            return
+        rid = str(room.get("room_id") or "").strip()
+        if not rid:
+            return
+        payload = self._hub_build_role_state_payload()
+        import json as _json
+
+        canon = _json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        if not force and canon == getattr(self, "_hub_role_last_published_json", ""):
+            self._hub_role_publish_dirty = False
+            return
+        self._hub_role_publish_dirty = False
+        self._hub_role_publish_inflight = True
+        tok_override = getattr(self, "_hub_room_token_override", "")
+
+        def _work() -> None:
+            ok = False
+            try:
+                res = self._hub_client.publish_role_state(
+                    rid, payload, token_override=tok_override
+                )
+                ok = res is not False
+            except Exception as exc:
+                log.warning("[hub] publish_role_state failed: %s", exc)
+            finally:
+                def _done() -> None:
+                    self._hub_role_publish_inflight = False
+                    if self._hub_matches_room(rid):
+                        if ok:
+                            self._hub_role_last_published_json = canon
+                            if getattr(self, "_hub_role_publish_dirty", False):
+                                self._hub_schedule_role_state_publish()
+                        else:
+                            # AE5: Keep dirty and clear hash so next snapshot retries.
+                            self._hub_role_publish_dirty = True
+                            self._hub_role_last_published_json = ""
+                post = getattr(self, "_post_ui", None)
+                if callable(post):
+                    post(_done)
+                else:
+                    _done()
+
+        threading.Thread(target=_work, daemon=True, name="hub-role-state").start()
+
+    def _hub_sync_roles_from_snapshot(self, snap: dict[str, Any]) -> None:
+        wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
+        if wl is None or not isinstance(snap, dict):
+            return
+        is_owner = self._hub_is_role_owner()
+        if not is_owner:
+            raw_rs = snap.get("role_state")
+            if isinstance(raw_rs, dict):
+                self._hub_cofc_role_state = dict(raw_rs)
+                ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
+                if callable(ref_fn):
+                    ref_fn()
+                if isinstance(raw_rs.get("statuses_by_pilot"), dict):
+                    return
+        else:
+            self._hub_cofc_role_state = None
+        raw_signups = snap.get("role_signups")
+        raw_leaves = snap.get("role_leaves")
+        has_role_data = ("role_signups" in snap) or ("role_leaves" in snap)
+        dirty_retry = bool(
+            is_owner
+            and self._hub_supports_role_signup()
+            and getattr(self, "_hub_role_publish_dirty", False)
+        )
+        if not has_role_data and not dirty_retry:
+            return
+        in_fleet, ships = self._hub_role_ship_map()
+        now_wall = time.time()
+        changed = False
+        if isinstance(raw_leaves, list) and hasattr(wl, "sync_hub_leaves"):
+            left_pairs = wl.sync_hub_leaves(raw_leaves)
+            if left_pairs:
+                changed = True
+                if is_owner:
+                    leave_fn = getattr(self, "_remove_pilots_from_role_slots_for_leave", None)
+                    if callable(leave_fn):
+                        leave_fn(left_pairs)
+        if isinstance(raw_signups, list):
+            if wl.sync_hub_signups(
+                raw_signups, now_wall=now_wall, ship_by_pilot=ships
+            ):
+                changed = True
+        if in_fleet:
+            if wl.update_fleet_presence(in_fleet, ships, now_wall=now_wall):
+                changed = True
+        if wl.expire_stale(now_wall=now_wall):
+            changed = True
+        # AE2: Auto-fill open slots from waiting list on every Hub sync.
+        if is_owner:
+            fill_fn = getattr(self, "_fill_open_role_slots_from_waiting", None)
+            if callable(fill_fn):
+                if fill_fn(notify=False):
+                    changed = True
+        if changed:
+            if is_owner:
+                self._hub_save_role_waiting_state()
+                self._hub_schedule_role_state_publish()
+            ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
+            if callable(ref_fn):
+                ref_fn()
+        elif (
+            is_owner
+            and self._hub_supports_role_signup()
+            and (
+                getattr(self, "_hub_role_publish_dirty", False)
+                or not getattr(self, "_hub_role_last_published_json", "")
+            )
+        ):
+            self._hub_schedule_role_state_publish(immediate=True)
 
     def _hub_toggle_calls_tile(self) -> None:
         if not self._hub_is_enabled():
@@ -3703,6 +4014,7 @@ class HubWiringMixin:
             self._hub_restore_normal_badge()
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.update_snapshot(snap)
+        self._hub_sync_roles_from_snapshot(snap)
         # Toast plumbing ONLY (empty rule registry by default).
         self._hub_toasts.evaluate(snap)
 
@@ -4483,6 +4795,7 @@ class HubWiringMixin:
     def _hub_shutdown(self) -> None:
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
+        self._hub_cancel_role_publish()
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()

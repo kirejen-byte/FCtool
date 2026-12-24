@@ -433,17 +433,44 @@ class _RolePresetsItem(Item):
         return result
 
 
+def _write_default_presets(state, rows8) -> None:
+    """Persist all 8 built-in presets, or delete the key when back to shipped defaults."""
+    shipped = [tuple(row) for row in role_presets.BUILTIN_PRESETS]
+    if [tuple(row) for row in rows8] == shipped:
+        del_path(_writable(state), _BUILTIN_PATH)
+    else:
+        set_path(
+            _writable(state),
+            _BUILTIN_PATH,
+            [dict(zip(_PRESET_KEYS, row)) for row in rows8],
+        )
+
+
+def _clean_preset_slice(label: str, payload, wanted: int):
+    """-> ``(wanted clean presets | None, problems)``. Total."""
+    if not isinstance(payload, list) or len(payload) != wanted:
+        return None, [f"{label}: not a list of exactly {wanted} presets"]
+    presets = [_preset_from(raw) for raw in payload]
+    bad = sum(1 for preset in presets if preset is None)
+    if bad:
+        odd = _count(bad, "entry is not a usable preset", "entries are not usable presets")
+        return None, [f"{label}: {odd}"]
+    seen = set()
+    for preset in presets:
+        key = role_presets.label_key(preset["label"])
+        if key in seen:
+            return None, [f"built-in presets: two share the name {preset['label']}"]
+        seen.add(key)
+    return presets, []
+
+
 class _BuiltinPresetsItem(Item):
-    """The five built-in preset buttons, as one value: all five or nothing.
+    """The first five built-in preset buttons (v7.9.0 compatible), as one value.
 
-    The payload is compared with the five buttons IN EFFECT (``role_presets.default_presets``
-    - a damaged or missing key reads as the shipped five), so an import that would change
-    nothing writes nothing. Otherwise a payload equal to the shipped five removes the key
-    and any other payload is stored whole.
-
-    Five that share a label among themselves are no payload at all (the Fleet tab cannot
-    produce them). A label of theirs that my CUSTOM row already uses does not stop them: the
-    five land, my custom preset stays as it is, and a warning names the label.
+    Strictly handles indices ``0..4`` of ``config["default_role_presets"]`` so
+    exported group files remain 100% compatible with v7.9.0. Indices ``5..7``
+    (BT, CA, CC) travel separately under ``fleet.extra_role_presets`` and are
+    preserved untouched when this item applies.
     """
 
     id = "fleet.builtin_role_presets"
@@ -451,33 +478,21 @@ class _BuiltinPresetsItem(Item):
     kind = "value"
     files = ("config",)
     paths = (("config", _BUILTIN_PATH),)
-    order = 10                                  # before the custom row (order 20)
+    order = 10                                  # before extra (15) and custom (20)
 
     ROW = "buttons"                             # the one tickable row
 
     def _clean(self, payload):
         """-> ``(five clean presets | None, problems)``. Total."""
-        wanted = len(role_presets.BUILTIN_PRESETS)
-        if not isinstance(payload, list) or len(payload) != wanted:
-            return None, [f"{self.label}: not a list of exactly {wanted} presets"]
-        presets = [_preset_from(raw) for raw in payload]
-        bad = sum(1 for preset in presets if preset is None)
-        if bad:
-            odd = _count(bad, "entry is not a usable preset", "entries are not usable presets")
-            return None, [f"{self.label}: {odd}"]
-        seen = set()
-        for preset in presets:
-            key = role_presets.label_key(preset["label"])
-            if key in seen:
-                return None, [f"built-in presets: two share the name {preset['label']}"]
-            seen.add(key)
-        return presets, []
+        return _clean_preset_slice(
+            self.label, payload, len(role_presets.BUILTIN_PRESETS[:5])
+        )
 
     def export(self, state, ctx):
         config = getattr(state, "config", None)
         if config is not None and not isinstance(config, dict):
             return ABSENT                       # unreadable: the buttons in effect are unknown
-        rows = role_presets.default_presets(config)
+        rows = role_presets.default_presets(config)[:5]
         presets, _ = self._clean([dict(zip(_PRESET_KEYS, row)) for row in rows])
         return presets if presets is not None else ABSENT
 
@@ -516,21 +531,106 @@ class _BuiltinPresetsItem(Item):
             result.skipped.append(self.ROW)
             result.warnings.extend(problems)
             return result
-        new = [tuple(preset[key] for key in _PRESET_KEYS) for preset in presets]
-        current = role_presets.default_presets(_view(state))
-        if new == current:
+        new_5 = [tuple(preset[key] for key in _PRESET_KEYS) for preset in presets]
+        current_all = role_presets.default_presets(_view(state))
+        current_5 = current_all[:5]
+        if new_5 == current_5:
             result.unchanged.append(self.ROW)
             return result
-        if new == [tuple(row) for row in role_presets.BUILTIN_PRESETS]:
-            del_path(_writable(state), _BUILTIN_PATH)
-        else:
-            set_path(_writable(state), _BUILTIN_PATH, [dict(preset) for preset in presets])
+        merged_8 = list(new_5) + list(current_all[5:])
+        _write_default_presets(state, merged_8)
         result.updated.append(self.ROW)
-        for old, fresh in zip(current, new):
+        for old, fresh in zip(current_5, new_5):
             if old != fresh:
                 result.notes.append(f"{old[0]} -> {fresh[0]}" if old[0] != fresh[0]
                                     else f"{fresh[0]}: key, role name or cap changed")
         mine = _custom_label_keys(state)        # never deleted, never renamed: reported
+        result.warnings.extend(
+            f"{preset['label']} is now on both preset rows - rename or delete your custom one"
+            for preset in presets if role_presets.label_key(preset["label"]) in mine)
+        return result.settle()
+
+
+class _ExtraBuiltinPresetsItem(Item):
+    """The three extra built-in preset buttons (BT, CA, CC) added in Part 6.
+
+    Reads and writes indices ``5..7`` of ``config["default_role_presets"]``,
+    leaving the FC's first five built-in presets untouched. Older v7.9.0
+    releases safely skip this unknown item ID.
+    """
+
+    id = "fleet.extra_role_presets"
+    label = "Extra built-in role presets"
+    kind = "value"
+    files = ("config",)
+    paths = (("config", _BUILTIN_PATH),)
+    order = 15                                  # after first five (10), before custom (20)
+
+    ROW = "buttons"                             # the one tickable row
+
+    def _clean(self, payload):
+        """-> ``(three clean presets | None, problems)``. Total."""
+        return _clean_preset_slice(
+            self.label, payload, len(role_presets.BUILTIN_PRESETS[5:])
+        )
+
+    def export(self, state, ctx):
+        config = getattr(state, "config", None)
+        if config is not None and not isinstance(config, dict):
+            return ABSENT
+        rows = role_presets.default_presets(config)[5:]
+        presets, _ = self._clean([dict(zip(_PRESET_KEYS, row)) for row in rows])
+        return presets if presets is not None else ABSENT
+
+    def validate(self, payload, ctx):
+        presets, problems = self._clean(payload)
+        return (presets if presets is not None else ABSENT), problems
+
+    def records(self, payload) -> list:
+        presets, _ = self._clean(payload)
+        if presets is None:
+            return []
+        return [Record(self.ROW, "The three extra built-in buttons",
+                       ", ".join(preset["label"] for preset in presets))]
+
+    def summary(self, payload) -> str:
+        presets, _ = self._clean(payload)
+        if presets is None:
+            return ""
+        return value_text([preset["label"] for preset in presets], 80)
+
+    def lines(self, payload) -> list:
+        presets, _ = self._clean(payload)
+        return [(preset["label"], _preset_detail(preset)) for preset in presets or ()]
+
+    def subset(self, payload, keys):
+        presets, _ = self._clean(payload)
+        if presets is None or self.ROW not in _key_set(keys):
+            return ABSENT
+        return presets
+
+    def apply(self, state, payload, mode, conflict, ctx) -> ItemResult:
+        result = ItemResult(self.id)
+        presets, problems = self._clean(payload)
+        if presets is None:
+            result.status = "skipped"
+            result.skipped.append(self.ROW)
+            result.warnings.extend(problems)
+            return result
+        new_3 = [tuple(preset[key] for key in _PRESET_KEYS) for preset in presets]
+        current_all = role_presets.default_presets(_view(state))
+        current_3 = current_all[5:]
+        if new_3 == current_3:
+            result.unchanged.append(self.ROW)
+            return result
+        merged_8 = list(current_all[:5]) + list(new_3)
+        _write_default_presets(state, merged_8)
+        result.updated.append(self.ROW)
+        for old, fresh in zip(current_3, new_3):
+            if old != fresh:
+                result.notes.append(f"{old[0]} -> {fresh[0]}" if old[0] != fresh[0]
+                                    else f"{fresh[0]}: key, role name or cap changed")
+        mine = _custom_label_keys(state)
         result.warnings.extend(
             f"{preset['label']} is now on both preset rows - rename or delete your custom one"
             for preset in presets if role_presets.label_key(preset["label"]) in mine)
@@ -1300,5 +1400,5 @@ class _SpecRolesItem(Item):
         return result
 
 
-ITEMS = (_BuiltinPresetsItem(), _RolePresetsItem(), _TemplatesItem(),
-         _SpecRolesItem())                      # in ``order``
+ITEMS = (_BuiltinPresetsItem(), _ExtraBuiltinPresetsItem(), _RolePresetsItem(),
+         _TemplatesItem(), _SpecRolesItem())    # in ``order``

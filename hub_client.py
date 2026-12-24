@@ -532,6 +532,22 @@ class HubClient:
             "POST", f"/fc/v1/rooms/{rid}/rotate-secret", token_override=token_override
         )
 
+    def publish_role_state(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        *,
+        token_override: str = "",
+    ) -> dict[str, Any]:
+        """Publish authoritative role waiting list, statuses, and slot summary."""
+        rid = _validate_room_id(room_id)
+        return self._request_json(
+            "POST",
+            f"/fc/v1/rooms/{rid}/role-state",
+            body=dict(payload or {}),
+            token_override=token_override,
+        )
+
     def send_fc_message(
         self,
         room_id: str,
