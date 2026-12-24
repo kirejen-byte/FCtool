@@ -278,8 +278,15 @@ class HubClient:
 
     @property
     def is_streaming(self) -> bool:
-        t = self._stream_thread
-        return bool(t is not None and t.is_alive())
+        with self._lock:
+            t = self._stream_thread
+            stop = self._stream_stop
+        return bool(
+            t is not None
+            and t.is_alive()
+            and stop is not None
+            and not stop.is_set()
+        )
 
     @property
     def stream_room_id(self) -> str:

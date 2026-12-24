@@ -16,7 +16,7 @@ import queue
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -205,6 +205,9 @@ DEFAULTS: dict[str, Any] = {
     "auto_embed_motd": True,
     "toasts_enabled": False,
     "quick_texts": list(DEFAULT_QUICK_TEXTS),
+    "enabled": None,
+    "popped_out": False,
+    "popout_geometry": "",
 }
 
 
@@ -420,6 +423,8 @@ class HubWiringMixin:
     _fleet_log_startup_once_chars: set[str] | None = None
     _fleet_nudge_until: float = 0.0
     _fleet_log_watch_after_id: Any = None
+    _hub_tab_host: Any = None
+    _hub_event_buffer: deque[str] | None = None
 
     def _hub_get_ep_lock(self) -> threading.Lock:
         lock = getattr(self, "_hub_ep_lock", None)
@@ -553,6 +558,8 @@ class HubWiringMixin:
         self._fleet_log_startup_once_chars: set[str] = set()
         self._fleet_nudge_until: float = 0.0
         self._fleet_log_watch_after_id: Any = None
+        self._hub_tab_host: Any = None
+        self._hub_event_buffer: deque[str] = deque(maxlen=200)
         if isinstance(getattr(self, "config", None), dict):
             self._hub_ensure_key_encrypted()
 
@@ -618,8 +625,23 @@ class HubWiringMixin:
             self._fleet_log_startup_once_chars = s
         return s
 
+    def _hub_is_enabled(self) -> bool:
+        """Tri-state enablement: explicit bool wins; else True iff Hub URL is saved."""
+        try:
+            cfg = self._hub_cfg(create=False, side_effects=False)
+        except Exception:
+            return False
+        if not isinstance(cfg, dict):
+            return False
+        explicit = cfg.get("enabled")
+        if isinstance(explicit, bool):
+            return explicit
+        return bool(str(cfg.get("url") or "").strip())
+
     def _hub_auto_watch_enabled(self) -> bool:
-        """True when Hub URL and FC key are configured."""
+        """True when Hub is enabled and both URL and FC key are configured."""
+        if not self._hub_is_enabled():
+            return False
         try:
             cfg = self._hub_cfg(create=False, side_effects=False)
         except Exception:
@@ -629,6 +651,37 @@ class HubWiringMixin:
         url = str(cfg.get("url") or "").strip()
         key = str(cfg.get("fc_api_key") or "").strip()
         return bool(url and key)
+
+    def _hub_get_event_buffer(self) -> deque[str]:
+        buf = getattr(self, "_hub_event_buffer", None)
+        if buf is None:
+            buf = deque(maxlen=200)
+            self._hub_event_buffer = buf
+        return buf
+
+    def _hub_record_event_line(self, line: str) -> None:
+        text = str(line or "")
+        self._hub_get_event_buffer().append(text)
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists():
+            panel.append_event_line(text)
+
+    def _hub_save_popout_cfg(self, popped_out: bool, geometry: str) -> None:
+        cfg = self._hub_cfg(create=True)
+        changed = False
+        pop_b = bool(popped_out)
+        if cfg.get("popped_out") != pop_b:
+            cfg["popped_out"] = pop_b
+            changed = True
+        geom = str(geometry or "").strip()
+        if geom and cfg.get("popout_geometry") != geom:
+            cfg["popout_geometry"] = geom
+            changed = True
+        if changed:
+            try:
+                self._save_config()
+            except Exception:
+                log.warning("[hub] failed to save pop-out state", exc_info=True)
 
     def _hub_apply_fleet_log_nudge(self) -> None:
         self._fleet_refresh_asap = True
@@ -843,6 +896,8 @@ class HubWiringMixin:
     def _hub_start_fleet_log_watch(self) -> None:
         """Start the lightweight periodic Fleet*.txt log watcher."""
         self._hub_cancel_fleet_log_watch()
+        if not self._hub_is_enabled():
+            return
         try:
             self._hub_scan_fleet_logs_async()
         except Exception as exc:
@@ -858,6 +913,8 @@ class HubWiringMixin:
 
     def _hub_fleet_log_watch_tick(self) -> None:
         self._fleet_log_watch_after_id = None
+        if not self._hub_is_enabled():
+            return
         try:
             self._hub_scan_fleet_logs_async()
         except Exception as exc:
@@ -1076,6 +1133,8 @@ class HubWiringMixin:
 
     def _hub_auto_retry_tick(self) -> None:
         self._hub_auto_retry_after_id = None
+        if not self._hub_is_enabled():
+            return
         if getattr(self, "_hub_room", None) or getattr(self, "_hub_auto_inflight", False):
             return
         cfg = self._hub_cfg()
@@ -1160,6 +1219,8 @@ class HubWiringMixin:
         self, pending: tuple[int | None, list[dict[str, Any]], Any] | None
     ) -> bool:
         """If the other room closed while FC has their own fleet, open it automatically."""
+        if not self._hub_is_enabled():
+            return False
         if not pending or getattr(self, "_hub_room", None):
             return False
         own_fid, own_members, own_boss_auth = pending
@@ -1197,9 +1258,13 @@ class HubWiringMixin:
 
     def _hub_notify_key_unreadable(self) -> None:
         self._hub_set_badge("HUB: KEY", FG_ORANGE)
+        msg = "Enter your hub key again on this PC."
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None:
+            tab_host.set_message(msg, FG_ORANGE)
         panel = getattr(self, "_hub_panel", None)
         if panel is not None and panel.exists():
-            panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
+            panel.set_message(msg, FG_ORANGE)
 
     def _hub_ensure_key_encrypted(self) -> None:
         raw_cfg = getattr(self, "config", None)
@@ -1275,6 +1340,15 @@ class HubWiringMixin:
         return cfg
 
     def _hub_restore_normal_badge(self) -> None:
+        if not self._hub_is_enabled():
+            lbl = getattr(self, "_hub_status", None)
+            if lbl is not None:
+                try:
+                    if lbl.winfo_manager():
+                        lbl.pack_forget()
+                except Exception:
+                    pass
+            return
         if getattr(self, "_hub_key_unreadable", False):
             self._hub_set_badge("HUB: KEY", FG_ORANGE)
         elif getattr(self, "_hub_auth_failed", False):
@@ -1304,6 +1378,9 @@ class HubWiringMixin:
 
     def _hub_save_cfg(self, values: dict[str, Any]) -> None:
         cfg = self._hub_cfg(create=True)
+        # Preserve effective enabled state before overwriting url (e.g. clearing URL in Setup).
+        if "enabled" not in values and not isinstance(cfg.get("enabled"), bool):
+            cfg["enabled"] = bool(self._hub_is_enabled())
         old_url = str(cfg.get("url") or "").strip()
         old_stored = str(cfg.get("fc_api_key") or "").strip()
         old_key, old_ok = dpapi_helper.unprotect_secret_checked(old_stored)
@@ -1427,6 +1504,8 @@ class HubWiringMixin:
         require an exact match with the primary's ``_last_polled_fleet_id`` so
         the alt's room code is never leaked into the primary's fleet MOTD (Y24).
         """
+        if not self._hub_is_enabled():
+            return ""
         if getattr(self, "_hub_auth_failed", False):
             return ""
         if getattr(self, "_hub_state", "") in ("not_found", "auth_error"):
@@ -1475,20 +1554,18 @@ class HubWiringMixin:
         if lbl is None:
             return
         try:
-            cfg = self._hub_cfg(create=False)
-            should_show = bool(self._hub_room) or bool(str(cfg.get("url") or "").strip())
-            if should_show:
-                lbl.configure(text=text, fg=color)
-                if not lbl.winfo_manager():
-                    import tkinter as tk
-                    clock = getattr(self, "_eve_clock", None)
-                    if clock is not None and clock.master == lbl.master and clock.winfo_manager() == "pack":
-                        lbl.pack(side=tk.RIGHT, padx=(8, 4), after=clock)
-                    else:
-                        lbl.pack(side=tk.RIGHT, padx=(8, 4))
-            else:
+            if not self._hub_is_enabled():
                 if lbl.winfo_manager():
                     lbl.pack_forget()
+                return
+            lbl.configure(text=text, fg=color)
+            if not lbl.winfo_manager():
+                import tkinter as tk
+                clock = getattr(self, "_eve_clock", None)
+                if clock is not None and clock.master == lbl.master and clock.winfo_manager() == "pack":
+                    lbl.pack(side=tk.RIGHT, padx=(8, 4), after=clock)
+                else:
+                    lbl.pack(side=tk.RIGHT, padx=(8, 4))
         except Exception:
             pass
 
@@ -1510,6 +1587,8 @@ class HubWiringMixin:
 
     def _hub_maybe_embed_motd_async(self, fleet_id: int | None, *, force: bool = False) -> None:
         """Boss-only background check: ensure the room code is in the in-game fleet MOTD."""
+        if not self._hub_is_enabled():
+            return
         cfg = self._hub_cfg(create=False)
         if not cfg.get("auto_embed_motd", True):
             return
@@ -1721,12 +1800,8 @@ class HubWiringMixin:
             except Exception:
                 pass
 
-    def _hub_open_panel(self) -> None:
-        from hub_telemetry_panel import HubPanelCallbacks, HubTelemetryPanel
-        panel = getattr(self, "_hub_panel", None)
-        if panel is not None and panel.exists():
-            panel.bring_to_front()
-            return
+    def _hub_build_callbacks(self, *, on_close=None):
+        from hub_telemetry_panel import HubPanelCallbacks
 
         def _copy(text: str) -> None:
             try:
@@ -1736,7 +1811,27 @@ class HubWiringMixin:
             except Exception:
                 pass
 
-        cbs = HubPanelCallbacks(
+        tab_host = getattr(self, "_hub_tab_host", None)
+
+        def _open_setup() -> None:
+            host = getattr(self, "_hub_tab_host", None)
+            if host is not None:
+                host.open_setup()
+
+        def _toggle_popout() -> None:
+            host = getattr(self, "_hub_tab_host", None)
+            if host is None:
+                return
+            if host.is_popped_out:
+                host.bring_back()
+            else:
+                host.pop_out()
+
+        def _is_popped_out() -> bool:
+            host = getattr(self, "_hub_tab_host", None)
+            return bool(host.is_popped_out) if host is not None else False
+
+        return HubPanelCallbacks(
             get_cfg=lambda: dict(self._hub_cfg()),
             save_cfg=self._hub_save_cfg,
             start_room=lambda rid, tok: self._hub_start_or_join_room(
@@ -1749,7 +1844,7 @@ class HubWiringMixin:
             set_tidi=self._hub_set_tidi,
             toggle_mute=self._hub_toggle_mute,
             copy_text=_copy,
-            on_close=lambda: setattr(self, "_hub_panel", None),
+            on_close=(on_close if on_close is not None else (lambda: setattr(self, "_hub_panel", None))),
             get_toast_rule_count=lambda: len(self._hub_toasts.list_rules()),
             release_conflicts=self._hub_release_conflicts,
             release_single_pilot=self._hub_release_single_pilot,
@@ -1759,12 +1854,16 @@ class HubWiringMixin:
             send_fc_message=self._hub_send_fc_message,
             get_quick_texts=self._hub_get_quick_texts,
             save_quick_texts=self._hub_save_quick_texts,
+            open_setup=(_open_setup if tab_host is not None else None),
+            toggle_popout=(_toggle_popout if tab_host is not None else None),
+            is_popped_out=(_is_popped_out if tab_host is not None else None),
         )
-        self._hub_panel = HubTelemetryPanel(self.root, cbs)
+
+    def _hub_hydrate_panel(self, panel) -> None:
         if self._hub_room:
-            self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
+            panel.update_room_meta(self._hub_room, self._hub_state)
         if getattr(self, "_hub_pending_own_fleet", None) is not None:
-            fn = getattr(self._hub_panel, "set_own_fleet_banner", None)
+            fn = getattr(panel, "set_own_fleet_banner", None)
             if callable(fn):
                 fn(True)
         cynos = getattr(self, "_hub_active_cynos", None)
@@ -1774,7 +1873,7 @@ class HubWiringMixin:
                 if (now_m - float(info["lit_mono"])) >= 600.0:
                     del cynos[key]
                 else:
-                    self._hub_panel.set_cyno_active(
+                    panel.set_cyno_active(
                         info["pilot"],
                         system=info.get("system", ""),
                         generator=info.get("generator", ""),
@@ -1787,20 +1886,143 @@ class HubWiringMixin:
             and snap_at is not None
             and (time.monotonic() - snap_at) <= 30.0
         ):
-            self._hub_panel.update_snapshot(self._hub_latest_snapshot)
+            panel.update_snapshot(self._hub_latest_snapshot)
         if getattr(self, "_hub_key_unreadable", False):
-            self._hub_panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
+            panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
         elif getattr(self, "_hub_roster_sync_pending_motd", False):
-            self._hub_panel.set_message(self._hub_pending_roster_message(), FG_ORANGE)
+            panel.set_message(self._hub_pending_roster_message(), FG_ORANGE)
         elif not self._hub_room and getattr(self, "_hub_closed_notice", ""):
-            self._hub_panel.set_message(self._hub_closed_notice, FG_ORANGE)
+            panel.set_message(self._hub_closed_notice, FG_ORANGE)
         elif not self._hub_room and getattr(self, "_hub_last_error_msg", ""):
-            self._hub_panel.set_message(
+            panel.set_message(
                 self._hub_last_error_msg,
                 getattr(self, "_hub_last_error_color", FG_RED) or FG_RED,
             )
         elif not self._hub_room and getattr(self, "_hub_auth_failed", False):
-            self._hub_panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
+            panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
+        buf = getattr(self, "_hub_event_buffer", None)
+        if buf:
+            for ev_line in list(buf):
+                panel.append_event_line(ev_line)
+
+    def _hub_set_enabled(self, enabled: bool) -> bool:
+        """Enable or disable the Hub tab, watcher, and badge. Returns False if cancelled."""
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if enabled:
+            cfg = self._hub_cfg(create=True)
+            cfg["enabled"] = True
+            try:
+                self._save_config()
+            except Exception:
+                log.warning("[hub] failed to save hub enabled state", exc_info=True)
+            if tab_host is not None:
+                has_url = bool(str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip())
+                tab_host.set_enabled(True, prefer_embedded=(not has_url))
+            self._hub_restore_normal_badge()
+            self._hub_start_fleet_log_watch()
+            if tab_host is not None:
+                tab_host.bring_to_front()
+                if not str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip():
+                    tab_host.open_setup()
+            room = getattr(self, "_hub_room", None)
+            if room and not bool(self._hub_client.is_streaming):
+                rid = str(room.get("room_id") or "").strip()
+                if rid:
+                    if room.get("is_cofc_secret"):
+                        tok = str(getattr(self, "_hub_room_token_override", "") or "").strip()
+                        if not tok:
+                            self._hub_detach_room(mark_ended=False)
+                            self._hub_set_badge("HUB: KEY", FG_ORANGE)
+                            msg = "Co-FC session secret missing. Paste the co-FC invite to rejoin."
+                            if tab_host is not None:
+                                tab_host.set_message(msg, FG_ORANGE)
+                            panel = getattr(self, "_hub_panel", None)
+                            if panel is not None and panel.exists():
+                                panel.set_message(msg, FG_ORANGE)
+                            return True
+                    else:
+                        raw_stored = str(
+                            self._hub_cfg(create=True).get("fc_api_key") or ""
+                        ).strip()
+                        tok, key_ok = dpapi_helper.unprotect_secret_checked(raw_stored)
+                        tok = tok.strip()
+                        if not key_ok and raw_stored.startswith("dpapi:"):
+                            self._hub_key_unreadable = True
+                            self._hub_notify_key_unreadable()
+                            return True
+                        if not tok:
+                            self._hub_state = "unconfigured"
+                            self._hub_set_badge("HUB: NO CFG", FG_DIM)
+                            if tab_host is not None:
+                                tab_host.update_room_meta(room, "unconfigured")
+                            return True
+                    self._hub_state = "connecting"
+                    self._hub_set_badge("HUB: ...", FG_YELLOW)
+                    if tab_host is not None:
+                        tab_host.update_room_meta(room, "connecting")
+                    self._hub_start_room_stream(rid, tok)
+            return True
+
+        room = getattr(self, "_hub_room", None)
+        if room:
+            from tkinter import messagebox
+            parent = getattr(self, "root", None)
+            is_owner = bool(room.get("is_owner", False))
+            if is_owner:
+                ans = messagebox.askyesnocancel(
+                    "Turn off fleet hub",
+                    "A hub room is currently open.\n\n"
+                    "Close the room for everyone?\n\n"
+                    "Yes: Close the room for everyone and turn off the hub\n"
+                    "No: Keep the room open on the hub (disconnect locally)\n"
+                    "Cancel: Keep the hub on",
+                    parent=parent,
+                )
+                if ans is None:
+                    return False
+                if ans is True:
+                    self._hub_client.stop_stream()
+                    self._hub_close_room()
+                else:
+                    self._hub_leave_room()
+            else:
+                ans = messagebox.askyesno(
+                    "Turn off fleet hub",
+                    "Leave the hub room and turn off the hub?",
+                    parent=parent,
+                )
+                if not ans:
+                    return False
+                self._hub_leave_room()
+
+        cfg = self._hub_cfg(create=True)
+        cfg["enabled"] = False
+        try:
+            self._save_config()
+        except Exception:
+            log.warning("[hub] failed to save hub disabled state", exc_info=True)
+        self._hub_cancel_fleet_log_watch()
+        self._hub_cancel_auto_retry()
+        if tab_host is not None:
+            tab_host.set_enabled(False)
+        self._hub_restore_normal_badge()
+        return True
+
+    def _hub_open_panel(self) -> None:
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None:
+            if not self._hub_is_enabled():
+                return
+            tab_host.bring_to_front()
+            return
+        from hub_telemetry_panel import HubTelemetryPanel
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists():
+            panel.bring_to_front()
+            return
+        cbs = self._hub_build_callbacks(on_close=lambda: setattr(self, "_hub_panel", None))
+        self._hub_panel = HubTelemetryPanel(self.root, cbs)
+        self._hub_hydrate_panel(self._hub_panel)
 
     # -- room lifecycle -----------------------------------------------------
 
@@ -1812,6 +2034,9 @@ class HubWiringMixin:
         _auto_created: bool = False,
         boss_auth: Any = None,
     ) -> None:
+        if _auto_created and not self._hub_is_enabled():
+            self._hub_auto_inflight = False
+            return
         if not _auto_created and not room_id:
             if getattr(self, "_hub_manual_open_inflight", False):
                 return
@@ -1949,6 +2174,25 @@ class HubWiringMixin:
         self._hub_auto_retry_after = 0.0
         self._hub_auto_retry_fleet_id = None
 
+        if not self._hub_is_enabled():
+            rid = str(meta.get("room_id") or "").strip()
+            if meta.get("_created") and rid and not meta.get("is_cofc_secret"):
+                tok_override = str(token or "").strip()
+
+                def _close_aborted() -> None:
+                    try:
+                        self._hub_client.close_room(
+                            rid, disband=False, token_override=tok_override
+                        )
+                    except Exception:
+                        log.debug("[hub] best-effort close of aborted room %s failed", rid, exc_info=True)
+
+                threading.Thread(
+                    target=_close_aborted, daemon=True, name="hub-close-aborted"
+                ).start()
+            self._hub_detach_room(mark_ended=False)
+            return
+
         # R6: If an auto-created room returns after the fleet changed or ended,
         # detach cleanly instead of attaching the stale room.
         if meta.get("_auto_created") and meta.get("eve_fleet_id") is not None:
@@ -1972,7 +2216,8 @@ class HubWiringMixin:
                 cfg = self._hub_cfg()
                 closed, _disbanded, _suppressed = self._hub_fleet_id_sets()
                 if (
-                    cur_fleet is not None
+                    self._hub_is_enabled()
+                    and cur_fleet is not None
                     and cfg.get("auto_create_room", True)
                     and int(cur_fleet) not in closed
                 ):
@@ -2290,6 +2535,10 @@ class HubWiringMixin:
             except (TypeError, ValueError):
                 fid_int = None
         self._hub_cancel_auto_retry()
+        cur = getattr(self, "_hub_room", None)
+        if cur is not None and str(cur.get("room_id") or "") != str(rid):
+            # User re-enabled and opened a different room while the slow close ran.
+            return
         self._hub_client.stop_stream()
         self._hub_auto_fleet_id = None
         self._hub_boss_auth = None
@@ -2302,6 +2551,17 @@ class HubWiringMixin:
 
     def _hub_close_failed(self, rid: str, message: str) -> None:
         if not self._hub_matches_room(rid):
+            return
+        if not self._hub_is_enabled():
+            try:
+                from tkinter import messagebox
+                messagebox.showwarning(
+                    "Could not close hub room",
+                    str(message or "Could not close the hub room."),
+                    parent=getattr(self, "root", None),
+                )
+            except Exception:
+                log.warning("[hub] failed to show close-failed dialog: %s", message)
             return
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.set_message(message, FG_ORANGE)
@@ -2407,7 +2667,17 @@ class HubWiringMixin:
         self._hub_last_error_msg = ""
         self._hub_last_error_color = FG_DIM
         self._hub_set_badge("HUB: --", FG_DIM)
-        if self._hub_panel and self._hub_panel.exists():
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None:
+            fn = getattr(tab_host, "set_own_fleet_banner", None)
+            if callable(fn):
+                fn(False)
+            cs = getattr(tab_host, "clear_snapshot", None)
+            if callable(cs):
+                cs()
+            tab_host.update_room_meta({}, reason_state)
+            tab_host.set_message("", FG_DIM)
+        elif self._hub_panel and self._hub_panel.exists():
             fn = getattr(self._hub_panel, "set_own_fleet_banner", None)
             if callable(fn):
                 fn(False)
@@ -2442,7 +2712,7 @@ class HubWiringMixin:
         ).start()
 
     def _hub_get_quick_texts(self) -> list[str]:
-        cfg = self._hub_cfg(create=False)
+        cfg = self._hub_cfg(create=False, side_effects=False)
         raw = cfg.get("quick_texts")
         if not isinstance(raw, (list, tuple)):
             return list(DEFAULT_QUICK_TEXTS)
@@ -2603,6 +2873,7 @@ class HubWiringMixin:
                 fleet_closed = False
             if (
                 not is_other_room
+                and self._hub_is_enabled()
                 and cfg.get("auto_create_room", True)
                 and not fleet_closed
                 and time.monotonic() >= self._hub_recreate_after
@@ -2731,12 +3002,15 @@ class HubWiringMixin:
             cynos.pop(pkey, None)
             if self._hub_panel and self._hub_panel.exists():
                 self._hub_panel.clear_cyno(pilot)
-        if self._hub_panel and self._hub_panel.exists():
-            line = f"[{kind}] {pilot}"
-            if sys_name:
-                line += f" ({sys_name})"
-            if detail:
-                line += f" - {detail}"
+        line = f"[{kind}] {pilot}"
+        if sys_name:
+            line += f" ({sys_name})"
+        if detail:
+            line += f" - {detail}"
+        rec = getattr(self, "_hub_record_event_line", None)
+        if callable(rec):
+            rec(line)
+        elif self._hub_panel and self._hub_panel.exists():
             self._hub_panel.append_event_line(line)
         self._hub_toasts.evaluate(self._hub_latest_snapshot, ev)
 
@@ -2912,6 +3186,8 @@ class HubWiringMixin:
         enriched_members: list[dict[str, Any]],
         boss_auth: Any = None,
     ) -> None:
+        if not self._hub_is_enabled():
+            return
         if fleet_id is not None:
             with self._hub_get_fleet_log_lock():
                 self._fleet_nudge_until = 0.0
@@ -3169,6 +3445,8 @@ class HubWiringMixin:
                     name="hub-orphan-close",
                 ).start()
             self._hub_detach_room(mark_ended=False)
+            if was_auto and not self._hub_is_enabled():
+                return
             self._hub_start_or_join_room(eve_fleet_id=fleet_id, _auto_created=was_auto)
 
     def _hub_on_fleet_ended(self) -> None:
@@ -3392,11 +3670,14 @@ class HubWiringMixin:
         set_st = getattr(self, "_intelflow_set_status", None)
         if callable(set_st):
             set_st(f"Scout capture received: {len(ep.hostiles())} hostile(s).", FG_ACCENT)
-        if self._hub_panel and self._hub_panel.exists():
-            ev_line = f"[scout_episode] {ep.source} -> {len(ep.hostiles())} hostile(s)"
-            age_suffix = _fmt_intel_age(max(0.0, time.time() - float(ep.created)))
-            if age_suffix:
-                ev_line += age_suffix
+        ev_line = f"[scout_episode] {ep.source} -> {len(ep.hostiles())} hostile(s)"
+        age_suffix = _fmt_intel_age(max(0.0, time.time() - float(ep.created)))
+        if age_suffix:
+            ev_line += age_suffix
+        rec = getattr(self, "_hub_record_event_line", None)
+        if callable(rec):
+            rec(ev_line)
+        elif self._hub_panel and self._hub_panel.exists():
             self._hub_panel.append_event_line(ev_line)
 
     def _hub_on_scout_intel(
@@ -3416,7 +3697,10 @@ class HubWiringMixin:
         age_s = _parse_age_s(item.get("age_s")) or 0.0
         age_suffix = _fmt_intel_age(age_s)
         intel_text = text
-        if self._hub_panel and self._hub_panel.exists():
+        rec = getattr(self, "_hub_record_event_line", None)
+        if callable(rec):
+            rec(f"[scout_intel] {scout}: {text}{age_suffix}")
+        elif self._hub_panel and self._hub_panel.exists():
             self._hub_panel.append_event_line(f"[scout_intel] {scout}: {text}{age_suffix}")
         ingest = getattr(self, "_intel_stream_ingest", None)
         if not callable(ingest):
@@ -3460,6 +3744,12 @@ class HubWiringMixin:
     def _hub_shutdown(self) -> None:
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None:
+            try:
+                tab_host.shutdown()
+            except Exception:
+                pass
         try:
             self._hub_client.close()
         except Exception:
