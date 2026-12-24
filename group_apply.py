@@ -132,7 +132,7 @@ names matching ``esi_tokens*.json`` (``is_fresh``); those files are never opened
 The group tag is cleaned by ``group_bundle.clean_tag`` - here as everywhere - never by
 ``clean_text``.
 
-Pure: stdlib, ``group_bundle``, ``group_items`` and ``group_state`` only. No Tk, no
+Pure: stdlib, ``doctrine_source``, ``group_bundle``, ``group_items`` and ``group_state`` only. No Tk, no
 ``ui_theme``, no ``fc_gui``, no network.
 """
 
@@ -143,6 +143,7 @@ import re
 import time
 import uuid
 
+import doctrine_source
 import group_bundle
 import group_items
 import group_state
@@ -878,7 +879,23 @@ def plan_import(app_dir, bundle, options, *, ctx=None):
     busy = []
     state = group_state.load_state(app_dir, busy_out=busy)
     payloads, problems = group_items.validate_bundle(bundle, ctx)
-    results = group_items.preview(state, payloads, options, ctx)
+    if DOCTRINES_ITEM in payloads and DOCTRINES_ITEM in options.selected:
+        try:
+            twin = state.copy()
+        except Exception:
+            twin = None
+        if twin is not None:
+            new_preview, results = group_items.apply_bundle(twin, payloads, options, ctx)
+            stamp = _text(_quiet(ctx.now_iso)) if ctx is not None else ""
+            if not stamp:
+                stamp = _text(_quiet(group_state.utc_now_iso))
+            meta = _meta_dict(getattr(bundle, "meta", None))
+            stamped_count = _stamp_doctrine_sources(new_preview, results, meta, stamp)
+            _note_stamped_doctrines(results, stamped_count)
+        else:
+            results = group_items.preview(state, payloads, options, ctx)
+    else:
+        results = group_items.preview(state, payloads, options, ctx)
     tag_result = _tag_result(getattr(getattr(bundle, "meta", None), "tag", ""), options,
                              get_tag(app_dir))
     if tag_result is not None:
@@ -1758,6 +1775,65 @@ def _restore(app_dir, protocol, txn, side) -> dict:
     return report
 
 
+def _stamp_doctrine_sources(state, results, meta, stamp) -> int:
+    """Stamp ``group_source`` onto doctrines touched by a successful
+    ``fittings.doctrines`` apply. Returns the count of doctrine dicts updated.
+
+    A changing merge (``kind == "merged"``) intentionally writes the new
+    ``merged=True`` provenance (clearing ``modified`` because it just merged
+    the group's latest fits). A no-op merge (``kind == "merged_unchanged"``)
+    leaves any existing provenance from the same ``group_id`` untouched so it
+    does not flip ``"From the group file"`` to ``"Contains fits..."`` or erase
+    ``"You changed it since."``."""
+    result = next((r for r in results
+                   if getattr(r, "item_id", None) == DOCTRINES_ITEM), None)
+    if result is None or result.status in ("failed", "skipped"):
+        return 0
+    touched = getattr(state, "imported_doctrines", None)
+    if not isinstance(touched, dict) or not touched:
+        return 0
+    fittings = getattr(state, "fittings", None)
+    doctrines = fittings.get("doctrines") if isinstance(fittings, dict) else None
+    if not isinstance(doctrines, dict):
+        return 0
+    stamped = 0
+    for local_id, kind in touched.items():
+        raw_doc = doctrines.get(local_id)
+        if not isinstance(raw_doc, dict):
+            continue
+        if kind == "merged_unchanged":
+            existing = doctrine_source.normalize_group_source(raw_doc.get("group_source"))
+            if existing is not None and meta["id"] and existing.get("group_id") == meta["id"]:
+                continue
+        target = doctrine_source.make_group_source(
+            meta["id"], meta["name"], meta["revision"], stamp,
+            merged=(kind in ("merged", "merged_unchanged")))
+        if target is None:
+            continue
+        if doctrine_source.same_group_source(raw_doc.get("group_source"), target):
+            continue
+        raw_doc["group_source"] = target
+        stamped += 1
+    return stamped
+
+
+def _note_stamped_doctrines(results, stamped_count: int) -> None:
+    """When stamping ``group_source`` changed doctrine dicts, reflect that in
+    the ``fittings.doctrines`` result without touching ``updated`` or
+    ``motd_disarm``."""
+    if stamped_count <= 0:
+        return
+    result = next((r for r in results
+                   if getattr(r, "item_id", None) == DOCTRINES_ITEM), None)
+    if result is None or result.status in ("failed", "skipped"):
+        return
+    if result.status == "unchanged":
+        result.status = "applied"
+    suffix = "" if stamped_count == 1 else "s"
+    result.notes.append(f"recorded group-file origin for {stamped_count} doctrine{suffix}")
+    result.bound()
+
+
 def _import(app_dir, claimed, ctx, txn, side, old=None) -> dict:
     """Steps 6 to 11. ``side`` is the side file and ``old`` the five state files, both as
     read before the claim (none of the files this import needs was in use then)."""
@@ -1788,6 +1864,11 @@ def _import(app_dir, claimed, ctx, txn, side, old=None) -> dict:
 
     payloads, problems = group_items.validate_bundle(bundle, ctx)       # step 7
     new, results = group_items.apply_bundle(old.copy(), payloads, options, ctx)
+    stamp = _text(_quiet(ctx.now_iso)) if ctx is not None else ""
+    if not stamp:
+        stamp = _text(_quiet(group_state.utc_now_iso))
+    stamped_count = _stamp_doctrine_sources(new, results, meta, stamp)
+    _note_stamped_doctrines(results, stamped_count)
     tag_before = _side_tag(side)
     file_tag = _tag(bundle.meta.tag)
     tag_result = _tag_result(file_tag, options, tag_before)
