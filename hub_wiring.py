@@ -250,6 +250,11 @@ class HubWiringMixin:
         return "Waiting for fleet list before posting code..."
 
     def _hub_on_fleet_non_boss(self, fleet_id: int | None) -> None:
+        if fleet_id is not None:
+            try:
+                self._hub_left_fleet_id_set().discard(int(fleet_id))
+            except (TypeError, ValueError):
+                pass
         room = getattr(self, "_hub_room", None)
         if not room or room.get("is_cofc_secret", False):
             return
@@ -1043,6 +1048,11 @@ class HubWiringMixin:
             except (TypeError, ValueError):
                 pass
         self._hub_detach_room(mark_ended=False, reason_state="left")
+        if self._hub_panel and self._hub_panel.exists():
+            self._hub_panel.set_message(
+                "You left this room. Click Start / Join Room to return.",
+                FG_ORANGE,
+            )
 
     def _hub_close_room(self, *, from_disband: bool = False) -> None:
         room = self._hub_room

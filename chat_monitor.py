@@ -74,6 +74,33 @@ HEADER_CHANNEL_ID_PATTERN = re.compile(r"Channel ID:\s+(.+)")
 HEADER_CHANNEL_PATTERN = re.compile(r"Channel Name:\s+(.+)")
 HEADER_LISTENER_PATTERN = re.compile(r"Listener:\s+(.+)")
 
+_HEADER_META_PREFIXES = (
+    "Channel ID:",
+    "Channel Name:",
+    "Listener:",
+    "Session started:",
+)
+
+
+def _has_complete_header(header_text: str) -> bool:
+    """Return True if a chat log header is closed or messages have started."""
+    saw_meta = False
+    dash_count = 0
+    for raw_line in header_text.split("\n"):
+        s = raw_line.replace("\r", "").strip(" \t\ufeff")
+        if not s:
+            continue
+        if MESSAGE_PATTERN.match(s):
+            return True
+        if len(s) >= 10 and set(s) <= {"-"}:
+            dash_count += 1
+            if saw_meta or dash_count >= 2:
+                return True
+            continue
+        if s.startswith(_HEADER_META_PREFIXES):
+            saw_meta = True
+    return False
+
 
 # Sidecar state file, kept in the app's writable data dir (see app_path.app_dir).
 from app_path import app_dir
@@ -1377,6 +1404,7 @@ class ChatMonitor:
                         and not log_file.listener
                         and (now_wall - st_mtime) < 120.0
                         and st_size < 4096
+                        and not _has_complete_header(header)
                     ):
                         header_ok = False
             except OSError:

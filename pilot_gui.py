@@ -1263,6 +1263,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         )
         # R15: changing tracked pilot clears the old fleet link so the new pilot
         # never appears in the previous pilot's room.
+        gen = getattr(self, "_monitor_gen", 0) + 1
+        self._monitor_gen = gen
         if new_tracked.casefold() != old_tracked.casefold():
             self.motd_linker.reset()
             clear_jwt_fn = getattr(getattr(self, "beacon", None), "clear_eve_login_flag", None)
@@ -1279,8 +1281,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 refresh_chars()
         self._on_privacy_toggle()
         self._save_config()
-        gen = getattr(self, "_monitor_gen", 0) + 1
-        self._monitor_gen = gen
 
         def _start_if_current() -> None:
             if getattr(self, "_running", True) and getattr(self, "_monitor_gen", 0) == gen:
@@ -1532,7 +1532,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             except Exception:
                 cur_text = ""
             if cur_text and (
-                state in ("disabled", "waiting")
+                (state == "linked" and "Not linked" in cur_text)
                 or any(marker in cur_text for marker in (
                     "Retrying",
                     "Sending",
@@ -1540,7 +1540,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     "Room closed",
                     "Conflict",
                     "Scout queue is full",
-                    "Not linked",
                     "waiting)",
                 ))
             ):
