@@ -98,7 +98,7 @@ PILOT_BEACON_TOKENS_NAME = "pilot_beacon_tokens.json"
 PILOT_EVE_SSO_NAME = "pilot_eve_sso.json"
 _FLEET_LOG_MAX_IDLE_S = 2 * 3600
 _OLD_LOG_AGE_S = 12.0 * 3600.0
-_QUIET_FLEET_LOG_S = 300.0
+_QUIET_FLEET_LOG_S = 1800.0
 
 
 def _is_old_fleet_log(fp: str | None) -> bool:

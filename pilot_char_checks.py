@@ -498,7 +498,7 @@ class PilotCharChecks:
                     (prev_online is False and online is True)
                     or (
                         first_sighting
-                        and online is True
+                        and online is not False
                         and (now - self._ozone_started_at) > _OZONE_LOGIN_GRACE_S
                     )
                 )
