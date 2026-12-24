@@ -473,15 +473,16 @@ _SETTINGS_TOC_PADY = 10             # panel/ribbon vertical padding (matches pac
 # ── Notebook tab indices ────────────────────────────────────────────────────────
 # Order of self.notebook.add() calls in _build_ui:
 #   0 Fleet Management, 1 Intelligence, 2 Jump Range, 3 Navigation,
-#   4 Map, 5 Characters, 6 Fittings, [7 Overview], Settings.
+#   4 Map, 5 Characters, 6 Fittings, [7 Overview], Hub, Settings.
 # Map is inserted at index 4 (after Navigation), so Characters=5 and Fittings=6
 # follow it. Overview is gated on config overview.tab_enabled (default False —
 # see default_config.py): when True it is inserted at index 7 (after Fittings,
-# before Settings) and Settings shifts 7->8; when False (shipped default)
-# Overview is never added and Settings stays at 7 — the pre-v3.6.0 layout.
-# _on_tab_changed keys ONLY off indices 0/1/5 (both cases unaffected) and
-# matches the Map tab by widget identity, so none of its checks change;
-# FITTINGS_TAB_INDEX stays 6 either way and nothing references the Settings
+# before Hub/Settings); when False (shipped default) Overview is never added.
+# Hub is inserted right before Settings (addressed by widget identity, hidden
+# when no hub URL is saved and config["hub"]["enabled"] is not True).
+# _on_tab_changed keys ONLY off indices 0/1/5 (all cases unaffected) and
+# matches the Map and Hub tabs by widget identity, so none of its checks change;
+# FITTINGS_TAB_INDEX stays 6 either way and nothing references Hub or Settings
 # tab by a hardcoded index.
 FITTINGS_TAB_INDEX = 6
 # Sub-tabs of the Fittings notebook, in _build_fitting_tab's add() order:
@@ -3513,6 +3514,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # when off. See default_config.py DEFAULT_CONFIG["overview"]["tab_enabled"].
         if self.config.get("overview", {}).get("tab_enabled", False):
             self._build_overview_tab()
+        self._build_hub_tab()
         self._build_settings_tab()
 
         # Track zkill alert notifications
@@ -8479,6 +8481,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # longer SILENT: a failing on_shown here is exactly the class that
                 # would leave the map's overlays/polls unstarted with no trace.
                 log.exception("[MAP] tab-change show/hide failed")
+        hub_host = getattr(self, "_hub_tab_host", None)
+        if hub_host is not None:
+            try:
+                selected = self.notebook.nametowidget(self.notebook.select())
+                if selected is hub_host.tab_frame:
+                    hub_host.on_tab_shown()
+                else:
+                    hub_host.on_tab_hidden()
+            except Exception:
+                log.exception("[HUB] tab-change show/hide failed")
 
     def _notify_zkill_tab(self):
         """Flash the zKill tab to indicate a new alert if not currently viewing it."""
@@ -20494,6 +20506,28 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     # ── Settings Tab ──────────────────────────────────────────────────────────
 
+    def _build_hub_tab(self):
+        from hub_tab import HubTabHost
+        host = HubTabHost(
+            self.notebook,
+            self.root,
+            callbacks_factory=self._hub_build_callbacks,
+            get_cfg=lambda: dict(self._hub_cfg(create=False, side_effects=False)),
+            save_popout_cfg=self._hub_save_popout_cfg,
+            is_enabled=self._hub_is_enabled,
+            hydrate_panel=self._hub_hydrate_panel,
+        )
+        self._hub_tab_host = host
+        self._hub_panel = host
+        host.initialize()
+        self._hub_restore_normal_badge()
+
+    def _on_hub_enabled_toggle(self):
+        want = bool(self._hub_enabled_var.get())
+        ok = self._hub_set_enabled(want)
+        if not ok:
+            self._hub_enabled_var.set(self._hub_is_enabled())
+
     def _build_settings_tab(self):
         tab = tk.Frame(self.notebook, bg=BG_DARK)
         self.notebook.add(tab, text="  Settings  ")
@@ -20638,10 +20672,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hud_button = info_tiles.build_hud_button(
             self._hud_button_frame, self._open_hud_settings)
         self._hud_button.pack(side=tk.LEFT)
-        self._hub_settings_button = ttk.Button(
-            self._hud_button_frame, text="Hub Telemetry...",
-            style="Dark.TButton", command=self._hub_open_panel)
-        self._hub_settings_button.pack(side=tk.LEFT, padx=(8, 0))
+        self._hub_enabled_var = tk.BooleanVar(value=self._hub_is_enabled())
+        self._hub_enabled_check = tk.Checkbutton(
+            self._hud_button_frame, text="Use a fleet hub",
+            variable=self._hub_enabled_var,
+            command=self._on_hub_enabled_toggle,
+            font=("Consolas", 10), fg=FG_TEXT, bg=BG_DARK,
+            selectcolor=BG_ENTRY, activebackground=BG_DARK,
+            activeforeground=FG_TEXT,
+        )
+        self._hub_enabled_check.pack(side=tk.LEFT, padx=(12, 0))
 
         # ── Autostart ────────────────────────────────────────────────────
         # Seeded from the ACTUAL Startup shortcut, not config["autostart"]'s

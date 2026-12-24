@@ -162,6 +162,9 @@ def _extract_msg_status_pair(entry: Any) -> tuple[int, int] | None:
         return None
 
 
+_TWO_COL_BREAKPOINT = 860
+
+
 @dataclass
 class HubPanelCallbacks:
     get_cfg: Callable[[], dict[str, Any]]
@@ -181,18 +184,54 @@ class HubPanelCallbacks:
     send_fc_message: Callable[[str, list[str], list[str]], None] | None = None
     get_quick_texts: Callable[[], list[str]] | None = None
     save_quick_texts: Callable[[list[str]], None] | None = None
+    open_setup: Callable[[], None] | None = None
+    toggle_popout: Callable[[], None] | None = None
+    is_popped_out: Callable[[], bool] | None = None
 
 
 _MAX_CONFLICT_ROWS = 8
 
 
-class HubTelemetryPanel:
-    """Singleton non-grabbing Toplevel displaying Hub controls + live feeds."""
+def _fmt_dps(value: Any) -> str:
+    try:
+        v = float(value or 0.0)
+    except (TypeError, ValueError):
+        return "0"
+    if not math.isfinite(v) or v <= 0:
+        return "0"
+    if v >= 1000.0:
+        return f"{v / 1000.0:.1f}k"
+    return f"{v:.0f}"
 
-    def __init__(self, parent: tk.Misc, callbacks: HubPanelCallbacks) -> None:
+
+def _format_pilots_label(active: Any, total: Any) -> str:
+    try:
+        a = max(0, int(active or 0))
+    except (TypeError, ValueError):
+        a = 0
+    try:
+        t = max(0, int(total or 0))
+    except (TypeError, ValueError):
+        t = 0
+    if t > 0:
+        return f"{a} of {t} pilots"
+    return f"{a} pilots"
+
+
+class HubTelemetryPanel:
+    """Compact live telemetry panel for the Hub tab, pop-out, or standalone window."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        callbacks: HubPanelCallbacks,
+        *,
+        container: tk.Misc | None = None,
+        mode: str = "standalone",
+    ) -> None:
         self._cb = callbacks
-        self._show_token = False
-        self._show_cofc_secret = False
+        self._mode = mode if mode in ("standalone", "tab", "popout") else "standalone"
+        self._owns_window = container is None
         self._room_meta: dict[str, Any] = {}
         self._latest_snap: dict[str, Any] | None = None
         self._conflict_pilots: list[str] = []
@@ -221,30 +260,45 @@ class HubTelemetryPanel:
         self._last_sent_msg_total: int = 0
         self._quick_texts: list[str] = []
         self._quick_edit_win: tk.Toplevel | None = None
+        self._setup_dlg: Any = None
+        self._middle_two_col: bool | None = None
+        self._middle_resize_after: str | None = None
+        self._btn_popout: ttk.Button | None = None
 
-        win = tk.Toplevel(parent)
-        self.win = win
-        win.title("FCTool Hub - Live Fleet Telemetry")
-        win.geometry("920x740")
-        win.minsize(760, 560)
-        win.configure(bg=BG_DARK)
-        win.protocol("WM_DELETE_WINDOW", self.close)
-        win.bind("<Escape>", lambda e: self.close())
+        if container is None:
+            win = tk.Toplevel(parent)
+            self.win: tk.Misc = win
+            win.title("FCTool Hub - Live Fleet Telemetry")
+            win.geometry("1000x700")
+            win.minsize(760, 560)
+            win.configure(bg=BG_DARK)
+            win.protocol("WM_DELETE_WINDOW", self.close)
+            win.bind("<Escape>", lambda e: self.close())
+        else:
+            self.win = container
 
-        cfg = callbacks.get_cfg()
-        self._build_header(cfg)
-        self._build_status_strip()
+        self._root_frame = tk.Frame(self.win, bg=BG_DARK)
+        self._root_frame.pack(fill=tk.BOTH, expand=True)
+
+        self._ensure_compact_styles()
+        self._build_top_bar()
+        self._build_message_status_row()
         self._build_own_fleet_bar()
         self._build_conflict_bar()
-        self._build_message_bar()
+        self._build_middle_section()
         self._build_tabs()
-        self._apply_cfg_vars(cfg)
         self._apply_room_action_buttons(self._room_meta)
-        ui_helpers.center_over(self.win, parent)
+        self._apply_middle_layout(two_col=False)
+        self._root_frame.bind("<Configure>", self._on_root_configure)
+
+        if self._owns_window:
+            ui_helpers.center_over(self.win, parent)  # type: ignore[arg-type]
 
     def exists(self) -> bool:
         try:
-            return bool(self.win.winfo_exists())
+            if self._owns_window:
+                return bool(self.win.winfo_exists())
+            return bool(self._root_frame.winfo_exists())
         except tk.TclError:
             return False
 
@@ -252,9 +306,10 @@ class HubTelemetryPanel:
         if not self.exists():
             return
         try:
-            self.win.deiconify()
-            self.win.lift()
-            self.win.focus_force()
+            if self._owns_window or self._mode == "popout":
+                self.win.deiconify()  # type: ignore[attr-defined]
+                self.win.lift()       # type: ignore[attr-defined]
+                self.win.focus_force()
         except tk.TclError:
             pass
 
@@ -271,6 +326,12 @@ class HubTelemetryPanel:
             except tk.TclError:
                 pass
             self._conflict_hover_after = None
+        if self._middle_resize_after is not None:
+            try:
+                self.win.after_cancel(self._middle_resize_after)
+            except tk.TclError:
+                pass
+            self._middle_resize_after = None
         if self._quick_edit_win is not None:
             try:
                 if self._quick_edit_win.winfo_exists():
@@ -278,160 +339,203 @@ class HubTelemetryPanel:
             except tk.TclError:
                 pass
             self._quick_edit_win = None
+        if self._setup_dlg is not None:
+            try:
+                self._setup_dlg.close()
+            except Exception:
+                pass
+            self._setup_dlg = None
+        if self._owns_window:
+            try:
+                if self.win.winfo_exists():
+                    self.win.destroy()
+            except tk.TclError:
+                pass
+            try:
+                self._cb.on_close()
+            except Exception:
+                pass
+        else:
+            try:
+                if self._root_frame.winfo_exists():
+                    self._root_frame.destroy()
+            except tk.TclError:
+                pass
+
+    def capture_draft_state(self) -> dict[str, Any]:
+        """Snapshot unsent message drafts, selections, collapse flag, and subtab."""
+        groups, hulls = self._selected_msg_targets()
         try:
-            if self.exists():
-                self.win.destroy()
-        except tk.TclError:
-            pass
-        try:
-            self._cb.on_close()
+            subtab = int(self._notebook.index(self._notebook.select()))
         except Exception:
-            pass
+            subtab = 0
+        try:
+            msg_text = str(self._msg_text_var.get() or "")
+        except Exception:
+            msg_text = ""
+        return {
+            "msg_text": msg_text,
+            "msg_groups": list(groups),
+            "msg_hulls": list(hulls),
+            "msg_collapsed": bool(self._msg_collapsed),
+            "active_subtab": subtab,
+        }
+
+    def restore_draft_state(self, state: dict[str, Any] | None) -> None:
+        """Restore draft state captured before a tab <-> pop-out rebuild."""
+        if not isinstance(state, dict) or not self.exists():
+            return
+        groups = set(str(g) for g in (state.get("msg_groups") or ()))
+        for gkey, var in self._msg_group_vars.items():
+            try:
+                var.set(gkey in groups)
+            except tk.TclError:
+                pass
+        saved_hulls = [str(h) for h in (state.get("msg_hulls") or ()) if str(h).strip()]
+        if saved_hulls:
+            self._msg_selected_hulls.update(saved_hulls)
+            for hull in saved_hulls:
+                var = self._msg_hull_vars.get(hull)
+                if var is not None:
+                    try:
+                        var.set(True)
+                    except tk.TclError:
+                        pass
+            self._update_msg_hull_summary()
+        self._update_msg_reach_label()
+        if "msg_text" in state:
+            try:
+                self._msg_text_var.set(str(state.get("msg_text") or ""))
+            except tk.TclError:
+                pass
+        if "msg_collapsed" in state:
+            self._toggle_message_bar(bool(state.get("msg_collapsed")))
+        if "active_subtab" in state:
+            try:
+                idx = int(state["active_subtab"])
+                tabs = self._notebook.tabs()
+                if 0 <= idx < len(tabs):
+                    self._notebook.select(idx)
+            except Exception:
+                pass
 
     # -- UI construction ----------------------------------------------------
 
-    def _build_header(self, cfg: dict[str, Any]) -> None:
-        box = tk.Frame(self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
-                       highlightbackground=BORDER_COLOR, highlightthickness=1)
-        box.pack(fill=tk.X, padx=10, pady=(10, 6))
+    def _ensure_compact_styles(self) -> None:
+        try:
+            style = ttk.Style(self.win)
+            style.configure(
+                "HubCompact.TButton",
+                background=BG_ENTRY,
+                foreground=FG_TEXT,
+                font=("Consolas", 8),
+                borderwidth=1,
+                padding=(3, 1),
+            )
+            style.map(
+                "HubCompact.TButton",
+                background=[("active", BORDER_COLOR)],
+                foreground=[("active", FG_WHITE)],
+            )
+        except tk.TclError:
+            pass
 
-        row1 = tk.Frame(box, bg=BG_PANEL)
-        row1.pack(fill=tk.X, padx=8, pady=(6, 3))
-        tk.Label(row1, text="Hub URL:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
-                 width=10, anchor="w").pack(side=tk.LEFT)
-        self._url_var = tk.StringVar()
-        tk.Entry(row1, textvariable=self._url_var, font=_FONT, bg=BG_ENTRY,
-                 fg=FG_WHITE, insertbackground=FG_WHITE, width=38,
-                 relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(0, 12))
-
-        tk.Label(row1, text="Prefix:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
-        self._prefix_var = tk.StringVar()
-        tk.Entry(row1, textvariable=self._prefix_var, font=_FONT, bg=BG_ENTRY,
-                 fg=FG_WHITE, insertbackground=FG_WHITE, width=6,
-                 relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 12))
-
-        tk.Label(row1, text="TiDi:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
-        self._tidi_var = tk.StringVar(value="1.0")
-        tidi_cb = ttk.Combobox(
-            row1, textvariable=self._tidi_var, state="readonly", width=5,
-            values=("1.0", "0.9", "0.8", "0.7", "0.6", "0.5", "0.4", "0.3", "0.2", "0.1"),
+    def _build_top_bar(self) -> None:
+        bar = tk.Frame(
+            self._root_frame, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
         )
-        tidi_cb.pack(side=tk.LEFT, padx=(4, 0))
-        tidi_cb.bind("<<ComboboxSelected>>", self._on_tidi_change)
+        self._top_bar = bar
+        bar.pack(fill=tk.X, padx=6, pady=(4, 1))
 
-        row2 = tk.Frame(box, bg=BG_PANEL)
-        row2.pack(fill=tk.X, padx=8, pady=3)
-        tk.Label(row2, text="Org FC Key:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
-                 width=12, anchor="w").pack(side=tk.LEFT)
-        self._token_var = tk.StringVar()
-        self._token_entry = tk.Entry(
-            row2, textvariable=self._token_var, font=_FONT, bg=BG_ENTRY,
-            fg=FG_WHITE, insertbackground=FG_WHITE, width=32, show="*",
-            relief=tk.RIDGE, bd=1,
+        # Right-aligned controls packed first so they NEVER clip at 760px / high DPI.
+        right = tk.Frame(bar, bg=BG_PANEL)
+        right.pack(side=tk.RIGHT, padx=(6, 6), pady=2)
+        self._top_right = right
+
+        if self._mode == "tab":
+            self._btn_popout = ttk.Button(
+                right, text="Pop out", style="HubCompact.TButton",
+                command=self._on_toggle_popout,
+            )
+            self._btn_popout.pack(side=tk.RIGHT, padx=(4, 0))
+        elif self._mode == "popout":
+            self._btn_popout = ttk.Button(
+                right, text="Bring back", style="HubCompact.TButton",
+                command=self._on_toggle_popout,
+            )
+            self._btn_popout.pack(side=tk.RIGHT, padx=(4, 0))
+
+        self._btn_setup = ttk.Button(
+            right, text="Setup", style="HubCompact.TButton",
+            command=self._on_open_setup,
         )
-        self._token_entry.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(row2, text="Show", style="Dark.TButton",
-                   command=self._toggle_token_vis).pack(side=tk.LEFT, padx=(0, 12))
+        self._btn_setup.pack(side=tk.RIGHT, padx=(4, 0))
 
-        row2b = tk.Frame(box, bg=BG_PANEL)
-        row2b.pack(fill=tk.X, padx=8, pady=3)
-        tk.Label(row2b, text="Join Room:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
-                 width=12, anchor="w").pack(side=tk.LEFT)
-        self._join_room_var = tk.StringVar()
-        tk.Entry(row2b, textvariable=self._join_room_var, font=_FONT, bg=BG_ENTRY,
-                 fg=FG_WHITE, insertbackground=FG_WHITE, width=16,
-                 relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(0, 12))
-
-        tk.Label(row2b, text="Co-FC Secret:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
-        self._cofc_secret_var = tk.StringVar()
-        self._cofc_secret_entry = tk.Entry(
-            row2b, textvariable=self._cofc_secret_var, font=_FONT, bg=BG_ENTRY,
-            fg=FG_WHITE, insertbackground=FG_WHITE, width=22, show="*",
-            relief=tk.RIDGE, bd=1,
+        self._btn_start_join = ttk.Button(
+            right, text="Start / Join", style="HubCompact.TButton",
+            command=self._on_quick_start_join,
         )
-        self._cofc_secret_entry.pack(side=tk.LEFT, padx=(4, 6))
-        ttk.Button(row2b, text="Show", style="Dark.TButton",
-                   command=self._toggle_cofc_vis).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Label(row2b, text="(unsaved, join only)", font=_FONT, fg=FG_DIM,
-                 bg=BG_PANEL).pack(side=tk.LEFT)
-
-        row3 = tk.Frame(box, bg=BG_PANEL)
-        row3.pack(fill=tk.X, padx=8, pady=3)
-        self._auto_room_var = tk.BooleanVar()
-        self._auto_motd_var = tk.BooleanVar()
-        self._toasts_var = tk.BooleanVar()
-        for txt, var in (
-            ("Auto-create room on fleet", self._auto_room_var),
-            ("Auto-embed code in MOTD", self._auto_motd_var),
-            (f"Toast plumbing ({self._cb.get_toast_rule_count()} rules)", self._toasts_var),
-        ):
-            tk.Checkbutton(
-                row3, text=txt, variable=var, command=self._save_settings,
-                font=_FONT, fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
-                activebackground=BG_PANEL, activeforeground=FG_TEXT,
-            ).pack(side=tk.LEFT, padx=(0, 12))
-
-        row4 = tk.Frame(box, bg=BG_PANEL)
-        row4.pack(fill=tk.X, padx=8, pady=(3, 2))
-        ttk.Button(row4, text="Save", style="Dark.TButton",
-                   command=self._save_settings).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(row4, text="Start / Join Room", style="Dark.TButton",
-                   command=self._on_start_join).pack(side=tk.LEFT, padx=(0, 6))
         self._btn_close_leave = ttk.Button(
-            row4, text="Leave", style="Dark.TButton",
+            right, text="Leave", style="HubCompact.TButton",
             command=self._on_close_or_leave,
         )
-        self._btn_close_leave.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(row4, text="Copy Member Code", style="Dark.TButton",
-                   command=self._on_copy_member).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(row4, text="Copy FC Secret", style="Dark.TButton",
-                   command=self._on_copy_fc_code).pack(side=tk.LEFT, padx=(0, 6))
-        self._btn_rotate_secret = ttk.Button(
-            row4, text="New co-FC code", style="Dark.TButton",
-            command=self._on_rotate_secret,
-        )
-        self._btn_rotate_secret.pack(side=tk.LEFT, padx=(0, 6))
 
-        row5 = tk.Frame(box, bg=BG_PANEL)
-        row5.pack(fill=tk.X, padx=8, pady=(0, 6))
+        # Left-aligned status / code / pilots summary.
+        left = tk.Frame(bar, bg=BG_PANEL)
+        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 4), pady=2)
+
+        self._lbl_state_dot = tk.Label(
+            left, text="\u25cf", font=("Consolas", 10, "bold"),
+            fg=FG_DIM, bg=BG_PANEL,
+        )
+        self._lbl_state_dot.pack(side=tk.LEFT, padx=(0, 3))
+        self._lbl_state = tk.Label(
+            left, text="Idle", font=_FONT_BOLD, fg=FG_DIM, bg=BG_PANEL,
+        )
+        self._lbl_state.pack(side=tk.LEFT, padx=(0, 10))
+
+        self._lbl_code = tk.Label(
+            left, text="No room", font=_FONT_TITLE, fg=FG_ACCENT, bg=BG_PANEL,
+        )
+        self._lbl_code.pack(side=tk.LEFT, padx=(0, 5))
+        self._btn_copy_code = ttk.Button(
+            left, text="Copy", style="HubCompact.TButton", width=5,
+            command=self._on_copy_member,
+        )
+        self._btn_copy_code.pack(side=tk.LEFT, padx=(0, 10))
+
+        self._lbl_beacons = tk.Label(
+            left, text="0 pilots", font=_FONT, fg=FG_DIM, bg=BG_PANEL,
+        )
+        self._lbl_beacons.pack(side=tk.LEFT, padx=(0, 4))
+
+    def _build_message_status_row(self) -> None:
+        row = tk.Frame(self._root_frame, bg=BG_DARK)
+        self._msg_status_row = row
+        row.pack(fill=tk.X, padx=8, pady=(0, 1))
         self._msg_lbl = tk.Label(
-            row5, text="", font=_FONT, fg=FG_DIM, bg=BG_PANEL,
-            anchor="w", justify="left", wraplength=860,
+            row, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK,
+            anchor="w", justify="left", wraplength=920,
         )
         self._msg_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-    def _build_status_strip(self) -> None:
-        strip = tk.Frame(self.win, bg=BG_DARK)
-        strip.pack(fill=tk.X, padx=12, pady=(0, 6))
-        self._lbl_room = tk.Label(strip, text="Room: --", font=_FONT_BOLD, fg=FG_TEXT, bg=BG_DARK)
-        self._lbl_room.pack(side=tk.LEFT, padx=(0, 16))
-        self._lbl_code = tk.Label(strip, text="Code: --", font=_FONT_TITLE, fg=FG_ACCENT, bg=BG_DARK)
-        self._lbl_code.pack(side=tk.LEFT, padx=(0, 16))
-        self._lbl_beacons = tk.Label(strip, text="Beacons: 0/0", font=_FONT, fg=FG_DIM, bg=BG_DARK)
-        self._lbl_beacons.pack(side=tk.LEFT, padx=(0, 14))
-        self._lbl_fcs = tk.Label(strip, text="FCs: 0", font=_FONT, fg=FG_DIM, bg=BG_DARK)
-        self._lbl_fcs.pack(side=tk.LEFT, padx=(0, 14))
-        self._lbl_interval = tk.Label(strip, text="Cadence: --", font=_FONT, fg=FG_DIM, bg=BG_DARK)
-        self._lbl_interval.pack(side=tk.LEFT, padx=(0, 14))
-        self._lbl_state = tk.Label(strip, text="Idle", font=_FONT_BOLD, fg=FG_DIM, bg=BG_DARK)
-        self._lbl_state.pack(side=tk.RIGHT)
-
     def _build_own_fleet_bar(self) -> None:
         self._own_fleet_bar = tk.Frame(
-            self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            self._root_frame, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=FG_ACCENT, highlightthickness=1,
         )
         tk.Label(
             self._own_fleet_bar,
             text="You have your own fleet now",
             font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL, anchor="w",
-        ).pack(side=tk.LEFT, padx=(8, 12), pady=4)
+        ).pack(side=tk.LEFT, padx=(8, 12), pady=3)
         ttk.Button(
             self._own_fleet_bar,
             text="Start room",
             style="Dark.TButton",
             command=self._on_start_own_fleet,
-        ).pack(side=tk.RIGHT, padx=(0, 8), pady=3)
+        ).pack(side=tk.RIGHT, padx=(0, 8), pady=2)
 
     def _on_start_own_fleet(self) -> None:
         if self._cb.start_own_fleet is not None:
@@ -446,10 +550,10 @@ class HubTelemetryPanel:
                     target = (
                         self._conflict_bar
                         if self._conflict_bar.winfo_manager()
-                        else self._msg_bar
+                        else self._middle_frame
                     )
                     self._own_fleet_bar.pack(
-                        fill=tk.X, padx=10, pady=(0, 6), before=target
+                        fill=tk.X, padx=8, pady=(0, 3), before=target
                     )
             else:
                 if self._own_fleet_bar.winfo_manager():
@@ -459,29 +563,78 @@ class HubTelemetryPanel:
 
     def _build_conflict_bar(self) -> None:
         self._conflict_bar = tk.Frame(
-            self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            self._root_frame, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=FG_ORANGE, highlightthickness=1,
         )
         self._conflict_bar.bind("<Enter>", lambda _e: None)
         self._conflict_bar.bind("<Leave>", self._on_conflict_bar_leave)
 
-    def _build_message_bar(self) -> None:
-        box = tk.Frame(
-            self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+    def _build_middle_section(self) -> None:
+        mid = tk.Frame(self._root_frame, bg=BG_DARK)
+        self._middle_frame = mid
+        mid.pack(fill=tk.X, padx=6, pady=(0, 3))
+
+        self._summary_box = tk.Frame(
+            mid, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=BORDER_COLOR, highlightthickness=1,
         )
-        self._msg_bar = box
-        box.pack(fill=tk.X, padx=10, pady=(0, 6))
+        self._build_summary_card(self._summary_box)
 
+        self._msg_bar = tk.Frame(
+            mid, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        self._build_message_bar_contents(self._msg_bar)
+
+    def _build_summary_card(self, box: tk.Frame) -> None:
+        dps_row = tk.Frame(box, bg=BG_PANEL)
+        dps_row.pack(fill=tk.X, padx=6, pady=(3, 1))
+        self._lbl_out_dps = tk.Label(
+            dps_row, text="OUT  --", font=("Consolas", 10, "bold"),
+            fg=FG_GREEN, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_out_dps.pack(side=tk.LEFT, padx=(0, 10))
+        self._lbl_in_dps = tk.Label(
+            dps_row, text="IN  --", font=("Consolas", 10, "bold"),
+            fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_in_dps.pack(side=tk.LEFT, padx=(0, 10))
+        self._lbl_focus_pct = tk.Label(
+            dps_row, text="Focus --", font=_FONT_BOLD,
+            fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_focus_pct.pack(side=tk.LEFT)
+
+        self._lbl_combat_head = tk.Label(
+            box, text="Waiting for room snapshot...", font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=340,
+        )
+        self._lbl_combat_head.pack(fill=tk.X, padx=6, pady=(0, 1))
+
+        meta_row = tk.Frame(box, bg=BG_PANEL)
+        meta_row.pack(fill=tk.X, padx=6, pady=(0, 2))
+        self._lbl_fcs = tk.Label(
+            meta_row, text="FCs: 0", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
+        )
+        self._lbl_fcs.pack(side=tk.LEFT, padx=(0, 10))
+        self._lbl_interval = tk.Label(
+            meta_row, text="Cadence: --", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
+        )
+        self._lbl_interval.pack(side=tk.LEFT)
+
+        # Reserved container for Step 1b status lights (empty in Step 1a).
+        self._summary_lights_slot = tk.Frame(box, bg=BG_PANEL)
+
+    def _build_message_bar_contents(self, box: tk.Frame) -> None:
         # Collapsible header row
         hdr = tk.Frame(box, bg=BG_PANEL)
-        hdr.pack(fill=tk.X, padx=6, pady=(3, 2))
+        hdr.pack(fill=tk.X, padx=5, pady=(2, 0))
         tk.Label(
             hdr, text="Message pilots", font=_FONT_BOLD,
             fg=FG_ACCENT, bg=BG_PANEL, anchor="w",
         ).pack(side=tk.LEFT)
         self._btn_msg_toggle = ttk.Button(
-            hdr, text="Hide", style="Dark.TButton",
+            hdr, text="Hide", style="HubCompact.TButton",
             command=self._toggle_message_bar,
         )
         self._btn_msg_toggle.pack(side=tk.RIGHT)
@@ -492,9 +645,9 @@ class HubTelemetryPanel:
 
         # Group checkboxes (two compact rows)
         g_row1 = tk.Frame(body, bg=BG_PANEL)
-        g_row1.pack(fill=tk.X, padx=6, pady=(2, 0))
+        g_row1.pack(fill=tk.X, padx=5, pady=(0, 0))
         g_row2 = tk.Frame(body, bg=BG_PANEL)
-        g_row2.pack(fill=tk.X, padx=6, pady=(0, 2))
+        g_row2.pack(fill=tk.X, padx=5, pady=(0, 0))
         groups = hub_protocol.SHIP_MESSAGE_GROUPS
         split = (len(groups) + 1) // 2
         for idx, gkey in enumerate(groups):
@@ -507,17 +660,17 @@ class HubTelemetryPanel:
                 command=self._on_msg_target_changed,
                 font=("Consolas", 8), fg=FG_TEXT, bg=BG_PANEL,
                 selectcolor=BG_ENTRY, activebackground=BG_PANEL,
-                activeforeground=FG_TEXT,
-            ).pack(side=tk.LEFT, padx=(0, 8))
+                activeforeground=FG_TEXT, pady=0, padx=2,
+            ).pack(side=tk.LEFT, padx=(0, 3))
 
         # Dynamic hulls row (dropdown menu with checkbuttons + selected summary)
         h_row = tk.Frame(body, bg=BG_PANEL)
-        h_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        h_row.pack(fill=tk.X, padx=5, pady=(0, 1))
         self._msg_hull_mb = tk.Menubutton(
             h_row, text="Hulls (0)", font=("Consolas", 8),
             fg=FG_TEXT, bg=BG_ENTRY, activebackground=BG_PANEL,
             activeforeground=FG_ACCENT, relief=tk.RIDGE, bd=1,
-            indicatoron=True,
+            indicatoron=True, pady=0,
         )
         self._msg_hull_menu = tk.Menu(
             self._msg_hull_mb, tearoff=False, bg=BG_ENTRY, fg=FG_TEXT,
@@ -530,11 +683,11 @@ class HubTelemetryPanel:
             h_row, text="No hulls in fleet yet", font=("Consolas", 8),
             fg=FG_DIM, bg=BG_PANEL, anchor="w",
         )
-        self._lbl_msg_hulls.pack(side=tk.LEFT, padx=(8, 0), fill=tk.X, expand=True)
+        self._lbl_msg_hulls.pack(side=tk.LEFT, padx=(5, 0), fill=tk.X, expand=True)
 
         # Quick texts row (wraps onto multiple lines so buttons never clip at 760px / high DPI)
         self._msg_quick_row = tk.Frame(body, bg=BG_PANEL)
-        self._msg_quick_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        self._msg_quick_row.pack(fill=tk.X, padx=5, pady=(0, 1))
         self._msg_quick_row.bind("<Configure>", self._on_quick_row_configure)
         initial_qt = (
             self._cb.get_quick_texts()
@@ -545,7 +698,7 @@ class HubTelemetryPanel:
 
         # Message input + Send button
         in_row = tk.Frame(body, bg=BG_PANEL)
-        in_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        in_row.pack(fill=tk.X, padx=5, pady=(0, 1))
         self._msg_text_var = tk.StringVar()
         self._msg_text_var.trace_add("write", self._clamp_msg_text_len)
         self._msg_entry = tk.Entry(
@@ -553,17 +706,17 @@ class HubTelemetryPanel:
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
             relief=tk.RIDGE, bd=1,
         )
-        self._msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         self._msg_entry.bind("<Return>", lambda _e: self._on_send_fc_message())
         self._btn_msg_send = ttk.Button(
-            in_row, text="Send", style="Dark.TButton",
+            in_row, text="Send", style="HubCompact.TButton",
             command=self._on_send_fc_message,
         )
         self._btn_msg_send.pack(side=tk.RIGHT)
 
         # Pre-send reach + post-send delivery status row
         st_row = tk.Frame(body, bg=BG_PANEL)
-        st_row.pack(fill=tk.X, padx=6, pady=(0, 4))
+        st_row.pack(fill=tk.X, padx=5, pady=(0, 2))
         self._lbl_msg_reach = tk.Label(
             st_row, text="Select recipients above", font=("Consolas", 8),
             fg=FG_DIM, bg=BG_PANEL, anchor="w",
@@ -574,6 +727,55 @@ class HubTelemetryPanel:
             fg=FG_DIM, bg=BG_PANEL, anchor="e",
         )
         self._lbl_msg_delivery.pack(side=tk.RIGHT)
+
+    def _on_root_configure(self, event: Any = None) -> None:
+        if event is not None and event.widget is not self._root_frame:
+            return
+        if self._middle_resize_after is not None:
+            return
+        try:
+            self._middle_resize_after = self.win.after_idle(self._sync_middle_layout)
+        except tk.TclError:
+            self._middle_resize_after = None
+
+    def _sync_middle_layout(self) -> None:
+        self._middle_resize_after = None
+        if not self.exists():
+            return
+        try:
+            w = int(self._root_frame.winfo_width())
+        except tk.TclError:
+            return
+        if w <= 1:
+            return
+        self._apply_middle_layout(two_col=(w >= _TWO_COL_BREAKPOINT))
+        try:
+            self._msg_lbl.configure(wraplength=max(280, w - 24))
+        except tk.TclError:
+            pass
+
+    def _apply_middle_layout(self, *, two_col: bool) -> None:
+        if self._middle_two_col is two_col:
+            return
+        self._middle_two_col = two_col
+        try:
+            self._summary_box.grid_forget()
+            self._msg_bar.grid_forget()
+            if two_col:
+                self._middle_frame.columnconfigure(0, weight=7, uniform="hubmid")
+                self._middle_frame.columnconfigure(1, weight=13, uniform="hubmid")
+                self._summary_box.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=0)
+                self._msg_bar.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=0)
+                self._lbl_combat_head.configure(wraplength=310)
+            else:
+                self._middle_frame.columnconfigure(0, weight=1, uniform="")
+                self._middle_frame.columnconfigure(1, weight=0, uniform="")
+                self._summary_box.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 4))
+                self._msg_bar.grid(row=1, column=0, sticky="ew", padx=0, pady=0)
+                self._lbl_combat_head.configure(wraplength=700)
+        except tk.TclError:
+            pass
+        self._reflow_quick_texts()
 
     def _toggle_message_bar(self, collapsed: bool | None = None) -> None:
         if collapsed is None:
@@ -615,9 +817,9 @@ class HubTelemetryPanel:
             inner_w = 560
         rows: list[list[ttk.Button]] = [[]]
         cur_w = 0
-        for btn in btns:
+        for idx, btn in enumerate(btns):
             try:
-                bw = int(btn.winfo_reqwidth()) + 3
+                bw = int(btn.winfo_reqwidth()) + 2
             except tk.TclError:
                 bw = 80
             if rows[-1] and (cur_w + bw) > inner_w:
@@ -634,7 +836,7 @@ class HubTelemetryPanel:
             child.grid_forget()
         for r_idx, row_btns in enumerate(rows):
             for c_idx, btn in enumerate(row_btns):
-                btn.grid(row=r_idx, column=c_idx, padx=(0, 3), pady=(0, 2), sticky="w")
+                btn.grid(row=r_idx, column=c_idx, padx=(0, 2), pady=(0, 1), sticky="w")
 
     def _render_quick_texts(self, texts: list[str]) -> None:
         clean_list = []
@@ -652,7 +854,7 @@ class HubTelemetryPanel:
         self._msg_quick_label.pack(side=tk.LEFT, anchor="n", padx=(0, 4), pady=(2, 0))
         # Pack Edit... before quick-text buttons so it never clips at minsize 760.
         self._msg_quick_edit_btn = ttk.Button(
-            self._msg_quick_row, text="Edit...", style="Dark.TButton",
+            self._msg_quick_row, text="Edit...", style="HubCompact.TButton",
             command=self._open_quick_text_editor,
         )
         self._msg_quick_edit_btn.pack(side=tk.RIGHT, anchor="n", padx=(4, 0))
@@ -663,7 +865,7 @@ class HubTelemetryPanel:
         self._msg_quick_layout_key = ()
         for txt in self._quick_texts:
             btn = ttk.Button(
-                btns_frame, text=txt, style="Dark.TButton",
+                btns_frame, text=txt, style="HubCompact.TButton",
                 command=lambda _t=txt: self._fill_quick_text(_t),
             )
             self._msg_quick_buttons.append(btn)
@@ -980,94 +1182,104 @@ class HubTelemetryPanel:
         self._lbl_msg_delivery.configure(text=f"Shown to {shown} of {total}", fg=color)
 
     def _build_tabs(self) -> None:
-        nb = ttk.Notebook(self.win)
+        nb = ttk.Notebook(self._root_frame)
         self._notebook = nb
-        nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        nb.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 4))
 
-        # 1. Combat & Tracking
+        # 1. Combat — balanced 2-row grid so neither table collapses to h=1.
         t_combat = tk.Frame(nb, bg=BG_DARK)
-        nb.add(t_combat, text="Combat & Tracking")
-        self._lbl_combat_head = tk.Label(
-            t_combat, text="Waiting for room snapshot...", font=_FONT_BOLD,
-            fg=FG_TEXT, bg=BG_DARK, anchor="w", justify="left",
-        )
-        self._lbl_combat_head.pack(fill=tk.X, padx=8, pady=(6, 4))
-        tk.Label(t_combat, text="Top Friendly Targets (Applied DPS)", font=_FONT,
-                 fg=FG_ACCENT, bg=BG_DARK, anchor="w").pack(fill=tk.X, padx=8)
+        nb.add(t_combat, text="Combat")
+        t_combat.columnconfigure(0, weight=1)
+        t_combat.rowconfigure(1, weight=1, uniform="combat_tbl")
+        t_combat.rowconfigure(3, weight=1, uniform="combat_tbl")
+        tk.Label(t_combat, text="Top Friendly Targets (Applied DPS)", font=("Consolas", 8, "bold"),
+                 fg=FG_ACCENT, bg=BG_DARK, anchor="w").grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_targets = self._make_tree(
             t_combat,
             (("target", "Target", 180), ("ship", "Ship", 120),
              ("dps10", "DPS 10s", 80), ("dps30", "DPS 30s", 80),
              ("share", "Focus %", 70), ("miss", "Miss %", 70),
              ("qual", "G / H / W", 130)),
-            height=7,
+            height=4,
+            grid_row=1,
         )
-        tk.Label(t_combat, text="Top Friendly Incoming Damage", font=_FONT,
-                 fg=FG_ORANGE, bg=BG_DARK, anchor="w").pack(fill=tk.X, padx=8, pady=(8, 0))
+        tk.Label(t_combat, text="Top Friendly Incoming Damage", font=("Consolas", 8, "bold"),
+                 fg=FG_ORANGE, bg=BG_DARK, anchor="w").grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_incoming = self._make_tree(
             t_combat,
             (("pilot", "Pilot", 180), ("ship", "Ship", 120), ("role", "Role", 100),
              ("dps10", "DPS 10s", 80), ("dps30", "DPS 30s", 80),
              ("att", "Attackers", 80)),
-            height=6,
+            height=4,
+            grid_row=3,
         )
 
-        # 2. EWAR Spread
+        # 2. EWAR — balanced 2-row grid so neither table collapses to h=1.
         t_ewar = tk.Frame(nb, bg=BG_DARK)
-        nb.add(t_ewar, text="EWAR Spread")
-        tk.Label(t_ewar, text="Outgoing EWAR by Hostile Target", font=_FONT,
-                 fg=FG_ACCENT, bg=BG_DARK, anchor="w").pack(fill=tk.X, padx=8, pady=(6, 0))
+        nb.add(t_ewar, text="EWAR")
+        t_ewar.columnconfigure(0, weight=1)
+        t_ewar.rowconfigure(1, weight=1, uniform="ewar_tbl")
+        t_ewar.rowconfigure(3, weight=1, uniform="ewar_tbl")
+        tk.Label(t_ewar, text="Outgoing EWAR by Hostile Target", font=("Consolas", 8, "bold"),
+                 fg=FG_ACCENT, bg=BG_DARK, anchor="w").grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_ewar_out = self._make_tree(
             t_ewar,
             (("target", "Target", 180), ("ship", "Ship", 110),
              ("jam", "Jam", 55), ("scram", "Scram", 55), ("dis", "Point", 55),
              ("neut", "Neut", 55), ("nos", "Nos", 55), ("gjs", "GJ/s", 70),
              ("pilots", "Pilots", 60)),
-            height=7,
+            height=4,
+            grid_row=1,
         )
-        tk.Label(t_ewar, text="Incoming EWAR on Friendlies", font=_FONT,
-                 fg=FG_RED, bg=BG_DARK, anchor="w").pack(fill=tk.X, padx=8, pady=(8, 0))
+        tk.Label(t_ewar, text="Incoming EWAR on Friendlies", font=("Consolas", 8, "bold"),
+                 fg=FG_RED, bg=BG_DARK, anchor="w").grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_ewar_in = self._make_tree(
             t_ewar,
             (("pilot", "Pilot", 180), ("ship", "Ship", 110), ("role", "Role", 90),
              ("jam", "Jam", 55), ("scram", "Scram", 55), ("dis", "Point", 55),
              ("neut", "Neut", 55), ("nos", "Nos", 55), ("gjs", "GJ/s", 70)),
-            height=7,
+            height=4,
+            grid_row=3,
         )
         self._lbl_ewar_note = tk.Label(
             t_ewar,
             text="EVE does not log webs, painters, damps or disruptors, so they are not shown.",
-            font=_FONT, fg=FG_DIM, bg=BG_DARK, anchor="w",
+            font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor="w",
         )
-        self._lbl_ewar_note.pack(fill=tk.X, padx=8, pady=(4, 6))
+        self._lbl_ewar_note.grid(row=4, column=0, sticky="ew", padx=6, pady=(1, 2))
 
-        # 3. Beacons & Conformity
+        # 3. Pilots — weighted 1:2 grid so conformity and beacons both stay usable.
         t_beacons = tk.Frame(nb, bg=BG_DARK)
-        nb.add(t_beacons, text="Beacons & Conformity")
-        tk.Label(t_beacons, text="Weapon / Ammo Conformity Flags", font=_FONT,
-                 fg=FG_YELLOW, bg=BG_DARK, anchor="w").pack(fill=tk.X, padx=8, pady=(6, 0))
+        nb.add(t_beacons, text="Pilots")
+        t_beacons.columnconfigure(0, weight=1)
+        t_beacons.rowconfigure(1, weight=1, uniform="pilots_tbl")
+        t_beacons.rowconfigure(3, weight=2, uniform="pilots_tbl")
+        tk.Label(t_beacons, text="Weapon / Ammo Conformity Flags", font=("Consolas", 8, "bold"),
+                 fg=FG_YELLOW, bg=BG_DARK, anchor="w").grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_conf = self._make_tree(
             t_beacons,
             (("pilot", "Pilot", 200), ("ship", "Ship", 140), ("issue", "Mismatch", 340)),
-            height=4,
+            height=2,
+            grid_row=1,
         )
         b_head = tk.Frame(t_beacons, bg=BG_DARK)
-        b_head.pack(fill=tk.X, padx=8, pady=(8, 0))
-        tk.Label(b_head, text="Connected Pilot Beacons", font=_FONT,
+        b_head.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
+        tk.Label(b_head, text="Connected Pilot Beacons", font=("Consolas", 8, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
-        ttk.Button(b_head, text="Toggle Mute Selected", style="Dark.TButton",
+        ttk.Button(b_head, text="Toggle Mute Selected", style="HubCompact.TButton",
                    command=self._on_toggle_mute).pack(side=tk.RIGHT)
         self._tree_beacons = self._make_tree(
             t_beacons,
             (("pilot", "Pilot", 180), ("ship", "Ship", 120), ("role", "Role", 100),
              ("fleet", "In Fleet", 70), ("state", "State", 90),
              ("age", "Age s", 70), ("pkts", "Packets", 70)),
-            height=8,
+            height=5,
+            grid_row=3,
         )
 
-        # 4. Scout & Events
+        # 4. Events
         t_events = tk.Frame(nb, bg=BG_DARK)
-        nb.add(t_events, text="Scout & Events")
+        nb.add(t_events, text="Events")
         self._cyno_frame = tk.Frame(
             t_events, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=FG_ORANGE, highlightthickness=1,
@@ -1076,13 +1288,21 @@ class HubTelemetryPanel:
             t_events, bg=BG_ENTRY, fg=FG_TEXT, font=_FONT, wrap=tk.WORD,
             state=tk.DISABLED, relief=tk.RIDGE, bd=1,
         )
-        self._txt_events.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        self._txt_events.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
 
     def _make_tree(
-        self, parent: tk.Misc, cols: tuple[tuple[str, str, int], ...], *, height: int
+        self,
+        parent: tk.Misc,
+        cols: tuple[tuple[str, str, int], ...],
+        *,
+        height: int,
+        grid_row: int | None = None,
     ) -> ttk.Treeview:
         wrap = tk.Frame(parent, bg=BG_DARK)
-        wrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=2)
+        if grid_row is not None:
+            wrap.grid(row=grid_row, column=0, sticky="nsew", padx=6, pady=1)
+        else:
+            wrap.pack(fill=tk.BOTH, expand=True, padx=6, pady=1)
         tree = ttk.Treeview(
             wrap, columns=[c[0] for c in cols], show="headings",
             height=height, style="Dark.Treeview", selectmode="browse",
@@ -1098,47 +1318,35 @@ class HubTelemetryPanel:
 
     # -- actions ------------------------------------------------------------
 
-    def _apply_cfg_vars(self, cfg: dict[str, Any]) -> None:
-        self._url_var.set(str(cfg.get("url") or ""))
-        self._token_var.set(str(cfg.get("fc_api_key") or ""))
-        self._prefix_var.set(str(cfg.get("motd_prefix") or "MC"))
-        self._auto_room_var.set(bool(cfg.get("auto_create_room", True)))
-        self._auto_motd_var.set(bool(cfg.get("auto_embed_motd", True)))
-        self._toasts_var.set(bool(cfg.get("toasts_enabled", False)))
+    def _on_toggle_popout(self) -> None:
+        if self._cb.toggle_popout is not None:
+            self._cb.toggle_popout()
 
-    def _toggle_token_vis(self) -> None:
-        self._show_token = not self._show_token
-        self._token_entry.configure(show="" if self._show_token else "*")
+    def _on_open_setup(self) -> None:
+        if self._cb.open_setup is not None:
+            self._cb.open_setup()
+            return
+        # Standalone fallback: open a singleton HubSetupDialog directly.
+        from hub_tab import HubSetupDialog
+        dlg = self._setup_dlg
+        if dlg is not None and dlg.exists():
+            dlg.refresh_from_cfg()
+            dlg.update_room_meta(self._room_meta)
+            dlg.bring_to_front()
+            return
+        self._setup_dlg = HubSetupDialog(
+            self.win,
+            self._cb,
+            room_meta=self._room_meta,
+            on_close=lambda: setattr(self, "_setup_dlg", None),
+        )
 
-    def _toggle_cofc_vis(self) -> None:
-        self._show_cofc_secret = not self._show_cofc_secret
-        self._cofc_secret_entry.configure(show="" if self._show_cofc_secret else "*")
-
-    def _save_settings(self) -> None:
-        raw_prefix = "".join(ch for ch in self._prefix_var.get().strip().upper() if ch.isalnum())[:8]
-        self.set_message("", FG_DIM)
-        self._cb.save_cfg({
-            "url": self._url_var.get().strip(),
-            "fc_api_key": self._token_var.get().strip(),
-            "motd_prefix": (raw_prefix or "MC"),
-            "auto_create_room": bool(self._auto_room_var.get()),
-            "auto_embed_motd": bool(self._auto_motd_var.get()),
-            "toasts_enabled": bool(self._toasts_var.get()),
-        })
-        if not self._msg_lbl.cget("text"):
-            self.set_message("Saved.", FG_GREEN)
-
-    def _on_start_join(self) -> None:
-        self._save_settings()
-        rid = self._join_room_var.get().strip()
-        cofc_secret = self._cofc_secret_var.get().strip() if rid else ""
-        self._cb.start_room(rid, cofc_secret)
-
-    def _on_tidi_change(self, _event: Any = None) -> None:
-        try:
-            self._cb.set_tidi(float(self._tidi_var.get()))
-        except ValueError:
-            pass
+    def _on_quick_start_join(self) -> None:
+        cfg = dict(self._cb.get_cfg() or {})
+        if not str(cfg.get("url") or "").strip():
+            self._on_open_setup()
+            return
+        self._cb.start_room("", "")
 
     def _on_copy_member(self) -> None:
         code = str(self._room_meta.get("member_code") or "")
@@ -1147,14 +1355,6 @@ class HubTelemetryPanel:
             self.set_message(f"Copied member code {code}.", FG_GREEN)
         else:
             self.set_message("No active room code.", FG_ORANGE)
-
-    def _on_copy_fc_code(self) -> None:
-        code = str(self._room_meta.get("fc_code") or "")
-        if code:
-            self._cb.copy_text(code)
-            self.set_message("Copied per-room Co-FC secret.", FG_GREEN)
-        else:
-            self.set_message("No Co-FC secret (only shown to room creator).", FG_ORANGE)
 
     def _on_toggle_mute(self) -> None:
         sel = self._tree_beacons.selection()
@@ -1189,16 +1389,23 @@ class HubTelemetryPanel:
             self._cb.release_conflicts([name])
 
     def _apply_room_action_buttons(self, meta: dict[str, Any]) -> None:
-        if bool(meta.get("is_owner")):
-            self._btn_close_leave.configure(text="Close for everyone")
+        has_room = bool(meta.get("room_id"))
+        if has_room:
+            if bool(meta.get("is_owner")):
+                self._btn_close_leave.configure(text="Close for everyone")
+            else:
+                self._btn_close_leave.configure(text="Leave")
+            if self._btn_start_join.winfo_manager():
+                self._btn_start_join.pack_forget()
+            if not self._btn_close_leave.winfo_manager():
+                self._btn_close_leave.pack(side=tk.RIGHT, padx=(4, 0))
         else:
-            self._btn_close_leave.configure(text="Leave")
-        can_rotate = (
-            bool(meta.get("room_id"))
-            and bool(meta.get("is_owner"))
-            and not bool(meta.get("is_cofc_secret"))
-        )
-        self._btn_rotate_secret.configure(state=(tk.NORMAL if can_rotate else tk.DISABLED))
+            if self._btn_close_leave.winfo_manager():
+                self._btn_close_leave.pack_forget()
+            if not self._btn_start_join.winfo_manager():
+                self._btn_start_join.pack(side=tk.RIGHT, padx=(4, 0))
+        if self._setup_dlg is not None and self._setup_dlg.exists():
+            self._setup_dlg.update_room_meta(meta)
 
     def _is_pointer_over_conflict_bar(self) -> bool:
         if self._conflict_hover_override is not None:
@@ -1349,7 +1556,7 @@ class HubTelemetryPanel:
                     lbl.pack(side=tk.LEFT, padx=(0, 12), fill=tk.X, expand=True)
                     ref = [""]
                     btn = ttk.Button(
-                        row, text="Use the other one", style="Dark.TButton",
+                        row, text="Use the other one", style="HubCompact.TButton",
                         command=lambda r=ref: self._on_conflict_invoke(r),
                     )
                     btn.bind(
@@ -1403,7 +1610,7 @@ class HubTelemetryPanel:
         try:
             if not self._conflict_bar.winfo_manager():
                 self._conflict_bar.pack(
-                    fill=tk.X, padx=10, pady=(0, 6), before=self._msg_bar
+                    fill=tk.X, padx=8, pady=(0, 3), before=self._middle_frame
                 )
         except tk.TclError:
             pass
@@ -1419,8 +1626,11 @@ class HubTelemetryPanel:
             self._tree_beacons,
         ):
             tree.delete(*tree.get_children())
+        self._lbl_out_dps.configure(text="OUT  --")
+        self._lbl_in_dps.configure(text="IN  --")
+        self._lbl_focus_pct.configure(text="Focus --")
         self._lbl_combat_head.configure(text=banner)
-        self._lbl_beacons.configure(text="Beacons: 0/0")
+        self._lbl_beacons.configure(text="0 pilots")
         self._lbl_fcs.configure(text="FCs: 0")
         self._lbl_interval.configure(text="Cadence: --")
         self._update_conflict_bar([])
@@ -1530,17 +1740,18 @@ class HubTelemetryPanel:
         old_rid = self._room_meta.get("room_id")
         self._room_meta = dict(meta or {})
         new_rid = self._room_meta.get("room_id")
-        rid = new_rid or "--"
-        code = self._room_meta.get("member_code") or "--"
-        self._lbl_room.configure(text=f"Room: {rid}")
-        self._lbl_code.configure(text=f"Code: {code}")
+        code = str(self._room_meta.get("member_code") or "").strip()
+        self._lbl_code.configure(text=(f"Code {code}" if code else ("In room" if new_rid else "No room")))
         self._apply_room_action_buttons(self._room_meta)
         room_changed = bool(old_rid and new_rid != old_rid)
         if state:
             color = FG_GREEN if state == "connected" else (
-                FG_RED if state in ("auth_error", "error") else FG_YELLOW
+                FG_RED if state in ("auth_error", "error") else (
+                    FG_DIM if state == "idle" else FG_YELLOW
+                )
             )
-            self._lbl_state.configure(text=state, fg=color)
+            self._lbl_state_dot.configure(fg=color)
+            self._lbl_state.configure(text=state.capitalize(), fg=color)
             if room_changed:
                 self._clear_telemetry_rows(
                     _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret")))
@@ -1606,18 +1817,30 @@ class HubTelemetryPanel:
             self._refresh_message_reach(snap.get("message_reach"))
         self._refresh_message_delivery_from_snapshot(snap)
 
-        self._lbl_room.configure(text=f"Room: {snap.get('room_id', '--')}")
-        self._lbl_code.configure(text=f"Code: {snap.get('member_code', '--')}")
+        code = str(snap.get("member_code") or "").strip()
+        if code:
+            self._lbl_code.configure(text=f"Code {code}")
+        elif snap.get("room_id"):
+            self._lbl_code.configure(text="In room")
         self._lbl_beacons.configure(
-            text=f"Beacons: {snap.get('active_beacons', 0)}/{snap.get('total_beacons', 0)}"
+            text=_format_pilots_label(snap.get("active_beacons", 0), snap.get("total_beacons", 0))
         )
         self._lbl_fcs.configure(text=f"FCs: {snap.get('connected_fcs', 0)}")
         self._lbl_interval.configure(text=f"Cadence: {snap.get('adaptive_interval_ms', '--')} ms")
-        if snap.get("tidi") is not None:
-            self._tidi_var.set(f"{float(snap['tidi']):.1f}")
+        if snap.get("tidi") is not None and self._setup_dlg is not None and self._setup_dlg.exists():
+            self._setup_dlg.set_tidi(snap["tidi"])
 
         combat = snap.get("combat") or {}
         track = combat.get("fleet_tracking") or {}
+        self._lbl_out_dps.configure(
+            text=f"OUT  {_fmt_dps(combat.get('applied_dps_10s', 0))}"
+        )
+        self._lbl_in_dps.configure(
+            text=f"IN  {_fmt_dps(combat.get('incoming_dps_10s', 0))}"
+        )
+        self._lbl_focus_pct.configure(
+            text=f"Focus {combat.get('primary_focus_pct', 0):.0f}%"
+        )
         self._lbl_combat_head.configure(
             text=(
                 f"Applied DPS: {combat.get('applied_dps_10s', 0):.0f} (10s) / "
