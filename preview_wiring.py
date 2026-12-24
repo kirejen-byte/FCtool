@@ -3287,8 +3287,40 @@ class PreviewWiringMixin:
         else:
             tile.set_border(highlight)
 
+    def _preview_app_name(self) -> str:
+        return "FCTool"
+
+    def _preview_acquire_owner_lock(self) -> tuple[bool, str]:
+        lock = getattr(self, "_preview_owner_lock", None)
+        if lock is False:
+            return (True, "")
+        if lock is None:
+            import preview_lock
+            lock = preview_lock.PreviewOwnerLock(self._preview_app_name())
+            self._preview_owner_lock = lock
+        return lock.try_acquire()
+
+    def _preview_release_owner_lock(self) -> None:
+        lock = getattr(self, "_preview_owner_lock", None)
+        if lock is not None and lock is not False:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
     def _preview_native_tick_body(self):
         cfg = self._preview_cfg()
+        if getattr(self, "_preview_blocked_by", ""):
+            ok, holder = self._preview_acquire_owner_lock()
+            if not ok:
+                self._preview_blocked_by = holder
+                return (
+                    f"○ Previews are currently shown by {holder} — "
+                    "will start automatically when it stops"
+                )
+            self._preview_blocked_by = ""
+            self._preview_enable_native()
+            return "● native previews"
         # ONE desktop window sweep for the whole tick (uptime perf, 2026-09-17).
         # The EVE-O gate and the client lookup each used to run their own full
         # EnumWindows pass — a Python ctypes callback per top-level window,
@@ -3830,6 +3862,24 @@ class PreviewWiringMixin:
             self._preview_gamelog_scope_last = None
 
     def _preview_enable_native(self):
+        # Cross-app exclusivity: only one of FCTool / FCPilot shows previews at once.
+        ok, holder = self._preview_acquire_owner_lock()
+        if not ok:
+            self._preview_blocked_by = holder
+            self._preview_status = (
+                f"○ Previews are currently shown by {holder} — "
+                "will start automatically when it stops"
+            )
+            lbl = getattr(self, "_preview_status_label", None)
+            if lbl is not None:
+                try:
+                    lbl.config(text=self._preview_status_text())
+                except tk.TclError:
+                    pass
+            if getattr(self, "_preview_after_id", None) is None:
+                self._preview_tick()
+            return
+        self._preview_blocked_by = ""
         # An explicit "enable native previews" click deserves a fresh probe,
         # not a stale ≤5 s cached answer — a user who just closed EVE-O
         # Preview and immediately re-enables would otherwise still get its
@@ -3974,6 +4024,8 @@ class PreviewWiringMixin:
             "until you switch it back on. See the log for what failed.")
 
     def _preview_teardown(self):
+        self._preview_blocked_by = ""
+        self._preview_release_owner_lock()
         if self._preview_after_id is not None:
             try:
                 self.root.after_cancel(self._preview_after_id)
@@ -5684,6 +5736,12 @@ class PreviewWiringMixin:
             return "⏸ off"
         if mode == "eveo_labels":
             return "◐ labelling EVE-O thumbnails"
+        blocked_by = getattr(self, "_preview_blocked_by", "")
+        if blocked_by:
+            return (
+                f"○ Previews are currently shown by {blocked_by} — "
+                "will start automatically when it stops"
+            )
         if preview_running():
             return "○ EVE-O Preview detected — close it to enable native tiles"
         text = getattr(self, "_preview_status", "") or "● native previews"

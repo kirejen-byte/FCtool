@@ -58,10 +58,14 @@ import charge_tracker
 import chat_monitor
 import client_toast
 import command_bursts
+import damage_flash
+import eve_client_tracker
 import eve_paths
+import ewar_state
 import fcmap_command
 import gamelog_monitor
 import help_command
+import hotkey_service
 import hub_protocol
 import implant_reminder
 import intel_episodes as ie
@@ -69,11 +73,13 @@ import motd_autolink
 import overview_scan_wiring
 import ozone_watch
 import pilot_char_checks
+import preview_wiring
 import range_check
 import role_presets
 import role_signup
 import settings_fleet_cmdline
 import single_instance
+import x11_thumbs
 import system_coords
 import telemetry_collector
 import xup_counter
@@ -1158,10 +1164,20 @@ def default_pilot_config() -> dict[str, Any]:
             "show_fc_messages": True,
         },
         "preview": {
-            "enabled": False,
+            "mode": "off",
             "tile_w": 320,
             "tile_body_h": 180,
-            "opacity": 0.92,
+            "opacity_inactive": 0.92,
+            "captions": True,
+            "highlight_active": True,
+            "snap_enabled": True,
+            "lock_layout": False,
+            "uniform_size": True,
+            "fit_height": True,
+            "intel_flash": False,
+            "show_role_chip": False,
+            "show_location": False,
+            "implant_icon": False,
             "damage_flash": True,
             "ewar_icons": True,
         },
@@ -1187,14 +1203,54 @@ def default_pilot_config() -> dict[str, Any]:
     }
 
 
+def migrate_pilot_preview_config(cfg: dict[str, Any]) -> bool:
+    """Migrate legacy FCPilot ``preview.enabled`` / ``preview.opacity`` keys.
+
+    Ensures only ONE canonical key name exists per setting (``mode``,
+    ``opacity_inactive``), matching ``PreviewWiringMixin``. Returns True if
+    anything changed.
+    """
+    if not isinstance(cfg, dict):
+        return False
+    prev = cfg.get("preview")
+    if not isinstance(prev, dict):
+        return False
+    changed = False
+    if "enabled" in prev:
+        legacy_en = bool(prev.pop("enabled"))
+        if "mode" not in prev:
+            prev["mode"] = "native" if legacy_en else "off"
+        changed = True
+    if "opacity" in prev:
+        raw_op = prev.pop("opacity")
+        if "opacity_inactive" not in prev:
+            try:
+                val = float(raw_op)
+                if math.isfinite(val):
+                    prev["opacity_inactive"] = max(0.2, min(1.0, val))
+            except (TypeError, ValueError):
+                pass
+        changed = True
+    return changed
+
+
 def _merge_defaults(base: dict[str, Any], loaded: dict[str, Any]) -> dict[str, Any]:
     out = deepcopy(base)
     loaded_dict = loaded or {}
+    # Capture legacy preview keys before deep-merging defaults so a legacy
+    # enabled=True / opacity=0.75 wins over default mode="off" / 0.92.
+    raw_prev = loaded_dict.get("preview") if isinstance(loaded_dict.get("preview"), dict) else None
     for k, v in loaded_dict.items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge_defaults(out[k], v)
         else:
             out[k] = v
+    if raw_prev is not None and isinstance(out.get("preview"), dict):
+        if "enabled" in raw_prev and "mode" not in raw_prev:
+            out["preview"].pop("mode", None)
+        if "opacity" in raw_prev and "opacity_inactive" not in raw_prev:
+            out["preview"].pop("opacity_inactive", None)
+    migrate_pilot_preview_config(out)
     raw_list = _normalize_pilot_list(loaded_dict.get("tracked_characters"))
     if not raw_list:
         legacy = str(loaded_dict.get("tracked_character") or "").strip()
@@ -1205,7 +1261,7 @@ def _merge_defaults(base: dict[str, Any], loaded: dict[str, Any]) -> dict[str, A
     return out
 
 
-class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
+class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.PreviewWiringMixin):
     """Lightweight standalone Tk client for fleet members and scouts."""
 
     def __init__(self, *, start_monitors: bool = True, config_path: str | None = None) -> None:
@@ -1335,6 +1391,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
         # Overview scan mixin init (reuses v7.9.0 local PP-OCRv6 pipeline)
         self._ovscan_init()
+        # Shared FCPreview mixin state (Part 1: OFF by default -> zero tiles/timers/lock)
+        self._preview_init_pilot_state()
 
         # Root window
         self.root = tk.Tk()
@@ -1368,6 +1426,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
         if start_monitors:
             self._monitors_started = True
+            if str(self._preview_cfg().get("mode") or "off") == "native":
+                self.root.after(200, lambda: self._preview_set_mode("native"))
             for slot in list(self._pilot_slots.values()):
                 slot.beacon.start()
             self._start_monitors()
@@ -1398,6 +1458,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         return base
 
     def _save_config(self) -> None:
+        self._config_rev = int(getattr(self, "_config_rev", 0)) + 1
         with self._config_lock:
             try:
                 app_io.atomic_write_json(self._config_path, self.config, indent=2)
@@ -1919,12 +1980,346 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._nb.add(self._tab_chars, text="Characters")
         self._build_characters_tab(self._tab_chars)
 
+        self._tab_previews = tk.Frame(self._nb, bg=BG_DARK)
+        self._nb.add(self._tab_previews, text="Previews")
+        self._build_previews_tab(self._tab_previews)
+
         self._tab_intel: tk.Frame | None = None
         self._tab_map: tk.Frame | None = None
 
         self._tab_settings = tk.Frame(self._nb, bg=BG_DARK)
         self._nb.add(self._tab_settings, text="Settings")
         self._build_settings_tab(self._tab_settings)
+
+    # -- Previews tab & PreviewWiringMixin host hooks (Step 6b Part 1) ------
+
+    def _preview_app_name(self) -> str:
+        return "FCPilot"
+
+    def _preview_init_pilot_state(self) -> None:
+        self._config_rev = 0
+        self._overlay = None
+        self._overlay_states = {}
+        self._overlay_state_ts = {}
+        self._overlay_fleet_retry_at = {}
+        self._overlay_thumbs_fn = lambda: []
+        self._info_tiles = None
+        self.fleet_templates = None
+        self._account_map = None
+        self._account_hint_cache = None
+        self._preview_owner_lock = None
+        self._preview_blocked_by = ""
+        self._preview_excluded = set()
+        self._preview_last_external_hwnd = None
+        self._preview_tiles = {}
+        self._preview_video_labels = {}
+        self._preview_tile_rects = {}
+        self._preview_hwnd_account = {}
+        self._preview_login_acct = {}
+        self._preview_clients = {}
+        self._preview_hotkeys = None
+        self._preview_hotkey_map = {}
+        self._preview_hotkey_status = ""
+        self._preview_hotkey_status_lbl = None
+        self._preview_hotkeys_gated = False
+        self._preview_gate_miss = 0
+        self._preview_retop_until = 0.0
+        self._preview_last_retop_mono = 0.0
+        self._preview_last_fg_hwnd = None
+        self._preview_last_hidden = frozenset()
+        self._preview_after_id = None
+        self._preview_fast_drain_after_id = None
+        self._preview_pending_switch = None
+        self._preview_fresh_switch = None
+        self._preview_fast_drain_logged_at = None
+        self._preview_spawn_retry = {}
+        self._preview_eveo_resume = False
+        self._preview_diff_stale = False
+        self._preview_intel = {}
+        self._preview_intel_reach = {}
+        self._preview_implant_labels = {}
+        self._preview_implant_ts = {}
+        self._preview_implant_table = None
+        self._preview_implant_logged_at = None
+        self._preview_disabled_session = False
+        self._preview_tick_count = 0
+        self._preview_tick_fails = 0
+        self._preview_last_key = ""
+        self._preview_active_hwnd = None
+        self._preview_caption_memo = None
+        self._preview_find_clients = eve_client_tracker.find_clients
+        self._preview_snapshot_windows = eve_client_tracker.snapshot_windows
+        self._preview_hotkey_factory = hotkey_service.HotkeyService
+        self._preview_damage = damage_flash.DamageFlashTracker()
+        self._preview_ewar = ewar_state.EwarTracker()
+        self._preview_ewar_since = {}
+        self._preview_gamelog = None
+        self._preview_gamelog_scope_last = None
+        self._preview_layer_hp = {}
+        self._preview_decloak_until = {}
+        self._preview_decloak_since = {}
+        self._preview_decloak_audio_at = 0.0
+        self._preview_gamelog_factory = gamelog_monitor.GamelogMonitor
+        self._preview_lost_focus_since = None
+        self._preview_win32 = None
+        self._preview_thumb_backend = None
+        self._preview_backend_factory = x11_thumbs.make_backend
+        self._preview_monitor_win32 = None
+        self._preview_move_win32 = None
+        self._preview_pin_retries = set()
+        self._preview_account_heal_rev = None
+        self._preview_status = ""
+        self._preview_status_label = None
+        self._preview_shown_summary_lbl = None
+        self._btn_preview_toggle = None
+        self._preview_var_shadow = {}
+
+    def _virtual_screen_bounds(self) -> tuple[int, int, int, int]:
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                x = int(root.winfo_vrootx())
+                y = int(root.winfo_vrooty())
+                w = int(root.winfo_vrootwidth())
+                h = int(root.winfo_vrootheight())
+                if w > 0 and h > 0:
+                    return (x, y, w, h)
+            except Exception:
+                pass
+        return (0, 0, 1920, 1080)
+
+    def _overlay_cfg(self) -> dict[str, Any]:
+        return {}
+
+    def _overlay_seed_rules_if_empty(self) -> None:
+        return None
+
+    def _overlay_start_poller(self) -> None:
+        return None
+
+    def _overlay_stop_poller(self) -> None:
+        return None
+
+    def _overlay_enable(self) -> None:
+        return None
+
+    def _overlay_disable(self) -> None:
+        return None
+
+    def _open_overlay_rules_dialog(self, *_a, **_kw) -> None:
+        return None
+
+    def _ozone_on_cyno_active(self, *_a, **_kw) -> None:
+        return None
+
+    # Part 1 scope: gamelog damage/EWAR arrives in Part 2; hotkeys in Part 3.
+    def _preview_start_gamelog(self) -> None:
+        return None
+
+    def _preview_stop_gamelog(self) -> None:
+        return None
+
+    def _preview_sync_gamelog_scope(self) -> None:
+        return None
+
+    def _preview_restart_hotkeys(self) -> None:
+        return None
+
+    def _preview_arm_fast_drain(self) -> None:
+        return None
+
+    def _preview_cancel_fast_drain(self) -> None:
+        return None
+
+    def _preview_set_mode(self, new_mode: str):
+        super()._preview_set_mode(new_mode)
+        self._refresh_preview_toggle_button()
+
+    def _refresh_preview_toggle_button(self) -> None:
+        btn = getattr(self, "_btn_preview_toggle", None)
+        if btn is not None:
+            is_on = str(self._preview_cfg().get("mode") or "off") == "native"
+            try:
+                btn.configure(
+                    text="Previews: ON  (click to turn off)" if is_on else "Previews: OFF  (click to turn on)",
+                    bg=FG_GREEN if is_on else BG_ENTRY,
+                    fg=BG_DARK if is_on else FG_TEXT,
+                )
+            except tk.TclError:
+                pass
+        lbl = getattr(self, "_preview_status_label", None)
+        if lbl is not None:
+            try:
+                lbl.configure(text=self._preview_status_text())
+            except tk.TclError:
+                pass
+
+    def _on_preview_toggle_click(self) -> None:
+        cur = str(self._preview_cfg().get("mode") or "off")
+        self._preview_set_mode("off" if cur == "native" else "native")
+
+    def _build_previews_tab(self, parent: tk.Frame) -> None:
+        """Always-visible Previews tab (Step 6b Part 1: tiles, layout, display, chars)."""
+        cfg = self._preview_cfg()
+        wrap = tk.Frame(parent, bg=BG_DARK)
+        wrap.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(wrap, bg=BG_DARK, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=canvas.yview)
+        body = tk.Frame(canvas, bg=BG_DARK)
+        cw = canvas.create_window((0, 0), window=body, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def _sync_scroll(_e=None):
+            try:
+                canvas.configure(scrollregion=canvas.bbox("all"))
+                if body.winfo_reqheight() > max(1, canvas.winfo_height()):
+                    if not sb.winfo_manager():
+                        sb.pack(side=tk.RIGHT, fill=tk.Y, before=canvas)
+                else:
+                    if sb.winfo_manager():
+                        sb.pack_forget()
+            except tk.TclError:
+                pass
+
+        body.bind("<Configure>", _sync_scroll)
+        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(cw, width=e.width), _sync_scroll()))
+
+        # Top control bar: single clear On/Off button + live status
+        top = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+                       highlightbackground=BORDER_COLOR, highlightthickness=1)
+        top.pack(fill=tk.X, padx=10, pady=(10, 6))
+        tr = tk.Frame(top, bg=BG_PANEL)
+        tr.pack(fill=tk.X, padx=10, pady=8)
+        self._btn_preview_toggle = tk.Button(
+            tr,
+            text="Previews: OFF  (click to turn on)",
+            font=("Consolas", 10, "bold"),
+            relief=tk.RIDGE, bd=1, padx=12, pady=4,
+            cursor="hand2",
+            command=self._on_preview_toggle_click,
+        )
+        self._btn_preview_toggle.pack(side=tk.LEFT)
+        self._preview_status_label = tk.Label(
+            tr, text=self._preview_status_text(),
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w", justify=tk.LEFT,
+        )
+        self._preview_status_label.pack(side=tk.LEFT, padx=(12, 0), fill=tk.X, expand=True)
+        self._refresh_preview_toggle_button()
+
+        # Size & Opacity
+        sz = tk.LabelFrame(body, text="Tile size & opacity", font=("Consolas", 9, "bold"),
+                           fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        sz.pack(fill=tk.X, padx=10, pady=(0, 6))
+        sr1 = tk.Frame(sz, bg=BG_PANEL)
+        sr1.pack(fill=tk.X, padx=8, pady=(6, 4))
+        self._preview_tilew_var = tk.IntVar(value=int(cfg.get("tile_w", 320)))
+        self._preview_tileh_var = tk.IntVar(value=int(cfg.get("tile_body_h", 180)))
+        self._preview_uniform_var = tk.BooleanVar(value=bool(cfg.get("uniform_size", True)))
+        self._preview_fit_height_var = tk.BooleanVar(value=bool(cfg.get("fit_height", True)))
+        self._preview_opacity_var = tk.DoubleVar(value=float(cfg.get("opacity_inactive", 0.92)))
+
+        tk.Label(sr1, text="Width:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        tk.Spinbox(sr1, from_=120, to=960, increment=10, width=5,
+                   textvariable=self._preview_tilew_var, font=("Consolas", 9),
+                   bg=BG_ENTRY, fg=FG_WHITE, command=self._preview_apply_native_state).pack(side=tk.LEFT, padx=(4, 12))
+        tk.Label(sr1, text="Height:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._preview_tileh_spin = tk.Spinbox(
+            sr1, from_=80, to=640, increment=10, width=5,
+            textvariable=self._preview_tileh_var, font=("Consolas", 9),
+            bg=BG_ENTRY, fg=FG_WHITE, command=self._preview_apply_native_state,
+        )
+        self._preview_tileh_spin.pack(side=tk.LEFT, padx=(4, 12))
+        tk.Checkbutton(sr1, text="Same size for all", variable=self._preview_uniform_var,
+                       command=self._preview_apply_native_state, font=("Consolas", 9),
+                       fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                       activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Checkbutton(sr1, text="Fit height", variable=self._preview_fit_height_var,
+                       command=self._preview_toggle_fit_height, font=("Consolas", 9),
+                       fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                       activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT)
+
+        sr2 = tk.Frame(sz, bg=BG_PANEL)
+        sr2.pack(fill=tk.X, padx=8, pady=(0, 6))
+        tk.Label(sr2, text="Opacity:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        tk.Scale(sr2, from_=0.20, to=1.00, resolution=0.05, orient=tk.HORIZONTAL,
+                 variable=self._preview_opacity_var, length=200,
+                 bg=BG_PANEL, fg=FG_TEXT, highlightthickness=0, troughcolor=BG_ENTRY,
+                 command=lambda _v: self._preview_apply_native_state()).pack(side=tk.LEFT, padx=(6, 0))
+
+        # Layout
+        lay = tk.LabelFrame(body, text="Layout", font=("Consolas", 9, "bold"),
+                            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        lay.pack(fill=tk.X, padx=10, pady=(0, 6))
+        lr = tk.Frame(lay, bg=BG_PANEL)
+        lr.pack(fill=tk.X, padx=8, pady=6)
+        self._preview_lock_var = tk.BooleanVar(value=bool(cfg.get("lock_layout", False)))
+        self._preview_snap_var = tk.BooleanVar(value=bool(cfg.get("snap_enabled", True)))
+        tk.Checkbutton(lr, text="Lock layout", variable=self._preview_lock_var,
+                       command=self._preview_apply_native_state, font=("Consolas", 9),
+                       fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                       activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Checkbutton(lr, text="Snap to edges", variable=self._preview_snap_var,
+                       command=self._preview_apply_native_state, font=("Consolas", 9),
+                       fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                       activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(lr, text="Arrange grid", style="Dark.TButton",
+                   command=self._preview_arrange_grid).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(lr, text="Reset layout", style="Dark.TButton",
+                   command=self._preview_reset_layout).pack(side=tk.LEFT)
+
+        # Display & borders
+        disp = tk.LabelFrame(body, text="Display & borders", font=("Consolas", 9, "bold"),
+                             fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        disp.pack(fill=tk.X, padx=10, pady=(0, 6))
+        dr1 = tk.Frame(disp, bg=BG_PANEL)
+        dr1.pack(fill=tk.X, padx=8, pady=(6, 2))
+        dr2 = tk.Frame(disp, bg=BG_PANEL)
+        dr2.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._preview_captions_var = tk.BooleanVar(value=bool(cfg.get("captions", True)))
+        self._preview_highlight_var = tk.BooleanVar(value=bool(cfg.get("highlight_active", True)))
+        self._preview_hide_active_var = tk.BooleanVar(value=bool(cfg.get("hide_active", False)))
+        self._preview_hide_login_var = tk.BooleanVar(value=bool(cfg.get("hide_login", False)))
+        self._preview_hide_lost_focus_var = tk.BooleanVar(value=bool(cfg.get("hide_on_lost_focus", False)))
+        self._preview_minimize_inactive_var = tk.BooleanVar(value=bool(cfg.get("minimize_inactive", False)))
+        for row_f, label, var in (
+            (dr1, "Show character names", self._preview_captions_var),
+            (dr1, "Highlight active border", self._preview_highlight_var),
+            (dr1, "Hide active tile", self._preview_hide_active_var),
+            (dr2, "Hide login windows", self._preview_hide_login_var),
+            (dr2, "Hide when EVE loses focus", self._preview_hide_lost_focus_var),
+            (dr2, "Minimize inactive clients", self._preview_minimize_inactive_var),
+        ):
+            tk.Checkbutton(row_f, text=label, variable=var,
+                           command=self._preview_apply_native_state, font=("Consolas", 9),
+                           fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                           activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 10))
+
+        # Characters to show
+        ch = tk.LabelFrame(body, text="Characters", font=("Consolas", 9, "bold"),
+                           fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        ch.pack(fill=tk.X, padx=10, pady=(0, 6))
+        cr = tk.Frame(ch, bg=BG_PANEL)
+        cr.pack(fill=tk.X, padx=8, pady=6)
+        ttk.Button(cr, text="Characters to show...", style="Dark.TButton",
+                   command=self._open_preview_previews_dialog).pack(side=tk.LEFT, padx=(0, 10))
+        self._preview_shown_summary_lbl = tk.Label(
+            cr, text="Showing all characters", font=("Consolas", 9),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        )
+        self._preview_shown_summary_lbl.pack(side=tk.LEFT)
+        self._preview_update_shown_summary()
+
+        # Note about Part 2/3
+        tk.Label(
+            body,
+            text="Damage flash, EWAR icons, hotkeys and cycle groups are added next. "
+                 "Only one of FCTool / FCPilot shows previews at a time.",
+            font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor="w", justify=tk.LEFT,
+            wraplength=680,
+        ).pack(fill=tk.X, padx=12, pady=(2, 10))
+
+        self._preview_snapshot_native_vars()
 
     def _build_characters_tab(self, parent: tk.Frame) -> None:
         """Build the always-visible Characters tab (implants, ozone/fuel, signed-in chars)."""
@@ -5964,9 +6359,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         color = FG_GREEN if getattr(state, "ready", False) else FG_TEXT
         self._lbl_xup.configure(text=f"{cnt} / {thr}", fg=color)
 
-    def _preview_cfg(self) -> dict[str, Any]:
-        return self.config.setdefault("preview", {})
-
     def _cancel_cyno_timer(self, pilot_key: str) -> None:
         timers = getattr(self, "_cyno_reset_afters", None)
         root = getattr(self, "root", None)
@@ -6643,6 +7035,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 self._cancel_cyno_timer(k)
         try:
             self._ovscan_shutdown()
+        except Exception:
+            pass
+        try:
+            self._preview_teardown()
         except Exception:
             pass
         self._stop_monitors()
