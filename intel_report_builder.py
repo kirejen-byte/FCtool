@@ -14,6 +14,7 @@ from typing import Any
 
 import hub_protocol as hp
 import intel_paste
+import type_catalog
 
 MIN_LOCAL_NAMES = 3
 _STARGATE_SYS_RE = re.compile(r"\(([^()]{2,24})\)")
@@ -97,28 +98,24 @@ def parse_clipboard_intel(
         ship_counts: Counter[tuple[str, int, bool]] = Counter()
         omitted = 0
         for row in parsed.rows:
-            entry = None
-            if catalog is not None:
-                get_entry = getattr(catalog, "get_entry", None)
-                if callable(get_entry):
-                    entry = get_entry(row.type_id)
-                elif hasattr(catalog, "_entries"):
-                    entry = catalog._entries.get(int(row.type_id))
-            if entry is not None:
-                cat = entry.get("c") if isinstance(entry, dict) else getattr(entry, "category_id", None)
-                grp = entry.get("g") if isinstance(entry, dict) else getattr(entry, "group_id", None)
-                is_ship = (cat == 6 or str(cat).lower() == "ship")
+            gid = (
+                catalog.group_of(row.type_id, offline=True)
+                if catalog is not None and hasattr(catalog, "group_of")
+                else None
+            )
+            if gid is not None:
+                is_ship = gid in type_catalog.SHIP_GROUP_NAMES
                 if not is_ship:
                     omitted += 1
                     continue
-                is_cap = (grp == 29 or row.type_name.strip().casefold() == "capsule")
+                is_cap = (gid == 29 or row.type_name.strip().casefold() == "capsule")
                 ship_name = hp.sanitize_text(row.type_name, hp.MAX_NAME_LEN, allow_newline=False)
                 if not ship_name:
                     omitted += 1
                     continue
                 ship_counts[(ship_name, int(row.type_id or 0), is_cap)] += 1
             else:
-                # Without a catalog entry, only accept explicit capsules safely; count unknown as omitted.
+                # Offline-only fallback: accept explicit capsules; count unknown as omitted.
                 if row.type_name.strip().casefold() == "capsule":
                     ship_counts[("Capsule", int(row.type_id or 0), True)] += 1
                 else:
@@ -256,22 +253,36 @@ class IntelReportDraft:
             return [part]
 
         out: list[dict[str, Any]] = []
+        # AM7: Send D-scan / capture in its OWN part BEFORE Local chunks so large
+        # reports never overflow a single packet.
+        if self.dscan is not None or self.capture is not None:
+            ds_part: dict[str, Any] = {
+                "report_id": rid,
+                "system": clean_sys,
+                "system_from": sys_from,
+                "age_s": 0.0,
+                "note": clean_note,
+                "local": [],
+                "local_part": 1,
+                "local_parts": total_parts,
+            }
+            if self.dscan is not None:
+                ds_part["dscan"] = self.dscan
+            if self.capture is not None:
+                ds_part["capture"] = self.capture
+            out.append(ds_part)
+
         for idx, chunk in enumerate(chunks, start=1):
             part = {
                 "report_id": rid,
                 "system": clean_sys,
                 "system_from": sys_from,
                 "age_s": 0.0,
-                "note": clean_note if idx == 1 else "",
+                "note": clean_note if (idx == 1 and not out) else "",
                 "local": chunk,
                 "local_part": idx,
                 "local_parts": total_parts,
             }
-            if idx == 1:
-                if self.dscan is not None:
-                    part["dscan"] = self.dscan
-                if self.capture is not None:
-                    part["capture"] = self.capture
             out.append(part)
         return out
 

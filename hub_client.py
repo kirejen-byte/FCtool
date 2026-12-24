@@ -309,7 +309,10 @@ class HubClient:
             raise HubClientError(0, "Hub URL is not configured")
         if not is_https_or_loopback(url):
             raise HubClientError(0, _BAD_URL_MSG)
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
+        }
         if tok:
             if _has_bad_token_chars(tok):
                 raise HubClientError(401, "Your hub key was refused. Check Settings.")
@@ -663,6 +666,7 @@ class HubClient:
             headers = {
                 "Authorization": f"Bearer {tok}",
                 "Accept": "text/event-stream",
+                hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
             }
             # Dedicated Session on this worker thread avoids cross-thread pool races.
             sse_session = requests.Session()

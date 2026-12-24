@@ -24,6 +24,7 @@ from tkinter import ttk
 from typing import Any, Callable
 
 import app_io
+import type_catalog
 
 from ui_theme import (
     BG_DARK,
@@ -137,32 +138,56 @@ class FleetIntelReportStore:
         self._ttl_s = max(1.0, float(ttl_s))
         self._by_key: dict[tuple[Any, ...], FleetIntelReport] = {}
         self._seen_keys: set[tuple[Any, ...]] = set()
+        self._affiliations: dict[str, dict[str, Any]] = {}
         self._room_id: str = ""
+        self._rev: int = 0
+        self._merged_cache_key: Any = None
+        self._merged_cache_val: list[dict[str, Any]] | None = None
+        self._save_lock = threading.Lock()
+        self._save_timer: threading.Timer | None = None
+        self._save_path: str = ""
 
     def set_room_id(self, room_id: str) -> None:
-        """Reset seen-key memory when switching to a different room."""
+        """Reset legacy room-scoped reports on room switch, preserving 24h structured reports."""
         rid = str(room_id or "").strip()
         with self._lock:
             if rid and rid != self._room_id:
                 self._room_id = rid
-                self._seen_keys.clear()
-                self._by_key.clear()
+                legacy_keys = [k for k, r in self._by_key.items() if r.kind != "intel_report"]
+                for k in legacy_keys:
+                    del self._by_key[k]
+                self._seen_keys = {k for k in self._seen_keys if k and k[0] == "intel_report"}
+                self._rev += 1
 
     def _prune_locked(self, now: float) -> bool:
-        cutoff = now - self._ttl_s
-        stale = [k for k, r in self._by_key.items() if r.ts < cutoff]
+        legacy_cutoff = now - self._ttl_s
+        struct_cutoff = now - PERSIST_TTL_SECONDS
+        stale = [
+            k for k, r in self._by_key.items()
+            if r.ts < (struct_cutoff if r.kind == "intel_report" else legacy_cutoff)
+        ]
         for k in stale:
             del self._by_key[k]
+        if stale:
+            self._rev += 1
         return bool(stale)
 
     def _trim_locked(self) -> None:
-        if len(self._by_key) <= self._max_reports:
-            return
-        ordered = sorted(self._by_key.values(), key=lambda r: r.ts, reverse=True)
-        keep_keys = {r.key for r in ordered[: self._max_reports]}
-        for k in list(self._by_key.keys()):
-            if k not in keep_keys:
-                del self._by_key[k]
+        legacy = [r for r in self._by_key.values() if r.kind != "intel_report"]
+        struct = [r for r in self._by_key.values() if r.kind == "intel_report"]
+        removed = False
+        if len(legacy) > self._max_reports:
+            legacy.sort(key=lambda r: r.ts, reverse=True)
+            for r in legacy[self._max_reports :]:
+                self._by_key.pop(r.key, None)
+                removed = True
+        if len(struct) > MAX_PERSISTED_REPORTS:
+            struct.sort(key=lambda r: r.ts, reverse=True)
+            for r in struct[MAX_PERSISTED_REPORTS :]:
+                self._by_key.pop(r.key, None)
+                removed = True
+        if removed:
+            self._rev += 1
 
     def add_scout_intel(
         self, item: dict[str, Any], *, now: float | None = None
@@ -384,54 +409,63 @@ class FleetIntelReportStore:
                 "local_names": local_names,
                 "dscan": dscan_clean,
                 "capture": raw_cap,
-                "affiliations": dict(item.get("affiliations") or {}),
             },
         )
+        inline_aff = item.get("affiliations")
         with self._lock:
             self._prune_locked(now_ts)
+            if isinstance(inline_aff, dict):
+                for k, v in inline_aff.items():
+                    if k and isinstance(v, dict):
+                        self._affiliations[str(k).strip().casefold()] = dict(v)
             if key in self._by_key:
                 existing = self._by_key[key]
-                # Preserve resolved affiliations on in-place upgrade.
-                prev_aff = existing.extra.get("affiliations")
-                if isinstance(prev_aff, dict) and prev_aff:
-                    merged_aff = dict(prev_aff)
-                    merged_aff.update(rec.extra.get("affiliations") or {})
-                    rec.extra["affiliations"] = merged_aff
                 # Only overwrite incomplete -> complete or keep richer payload.
                 if existing.extra.get("incomplete") and not incomplete:
                     self._by_key[key] = rec
+                    self._rev += 1
                 return (self._by_key[key], False)
             if key in self._seen_keys:
                 return (None, False)
             self._seen_keys.add(key)
             self._by_key[key] = rec
+            self._rev += 1
             self._trim_locked()
             return (rec, True)
 
     def update_affiliations(self, aff_map: dict[str, dict[str, Any]]) -> int:
-        """Merge resolved ``name_cf -> affiliation dict`` into stored intel reports."""
+        """Merge resolved ``name_cf -> affiliation dict`` into the shared store table."""
         if not aff_map:
             return 0
-        norm_map = {str(k).strip().casefold(): dict(v) for k, v in aff_map.items() if k and isinstance(v, dict)}
         updated = 0
         with self._lock:
+            for k, v in aff_map.items():
+                if not k or not isinstance(v, dict):
+                    continue
+                cf = str(k).strip().casefold()
+                if self._affiliations.get(cf) != v:
+                    self._affiliations[cf] = dict(v)
+                    updated += 1
+            if updated:
+                self._rev += 1
+        return updated
+
+    def unresolved_local_names(self, now: float | None = None) -> list[str]:
+        """Return unique Local pilot names in active reports lacking resolved affiliations."""
+        now_ts = time.time() if now is None else float(now)
+        out: list[str] = []
+        seen: set[str] = set()
+        with self._lock:
+            self._prune_locked(now_ts)
             for rec in self._by_key.values():
                 if rec.kind != "intel_report":
                     continue
-                names = rec.extra.get("local_names") or ()
-                if not names:
-                    continue
-                cur = rec.extra.setdefault("affiliations", {})
-                touched = False
-                for nm in names:
+                for nm in rec.extra.get("local_names") or ():
                     cf = nm.casefold()
-                    info = norm_map.get(cf)
-                    if info is not None:
-                        cur[cf] = info
-                        touched = True
-                if touched:
-                    updated += 1
-        return updated
+                    if cf not in seen and cf not in self._affiliations:
+                        seen.add(cf)
+                        out.append(nm)
+        return out
 
     def merged_systems(
         self,
@@ -443,24 +477,44 @@ class FleetIntelReportStore:
         fleet_system: str = "",
         fleet_ship_counts: dict[str, int] | None = None,
         catalog: Any = None,
+        max_age_s: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Merge structured ``intel_report`` entries per system.
+        """Merge structured ``intel_report`` entries per system (memoized by store rev).
 
         - Newest Local and newest D-scan each count (NEVER sums two scouts!).
         - Distinct scouts reporting within 180 s count toward ``confirmed_scouts``.
         - Friendly pilots (own fleet / own alliance / blue standings) are separated
           from hostile top 3; unresolved names are counted as ``unknown``, never hostile.
         - When FC's fleet is in the same system, subtracts ``fleet_ship_counts`` from D-scan.
+        - ``max_age_s`` optionally restricts reports (e.g. 1800 s for the map layer).
         """
         now_ts = time.time() if now is None else float(now)
-        f_ids = {int(x) for x in (friendly_ids or ())}
-        fleet_cf = {str(n).strip().casefold() for n in (fleet_pilot_names or ()) if str(n).strip()}
+        f_ids = frozenset(int(x) for x in (friendly_ids or ()))
+        fleet_cf = frozenset(str(n).strip().casefold() for n in (fleet_pilot_names or ()) if str(n).strip())
         fleet_sys_cf = str(fleet_system or "").strip().casefold()
-        fleet_ships_cf = {str(k).strip().casefold(): max(0, int(v)) for k, v in (fleet_ship_counts or {}).items()}
+        fleet_ships_cf = tuple(sorted(
+            (str(k).strip().casefold(), max(0, int(v))) for k, v in (fleet_ship_counts or {}).items()
+        ))
+        cache_key = (f_ids, own_alliance_id, fleet_cf, fleet_sys_cf, fleet_ships_cf, id(catalog), max_age_s)
 
         with self._lock:
             self._prune_locked(now_ts)
+            if (
+                self._merged_cache_val is not None
+                and self._merged_cache_key == (self._rev, cache_key)
+                and max_age_s is None
+            ):
+                # Refresh only age_s in shallow copies so callers always see current age.
+                return [
+                    {**m, "age_s": max(0.0, now_ts - float(m["ts"]))}
+                    for m in self._merged_cache_val
+                ]
             structured = [r for r in self._by_key.values() if r.kind == "intel_report"]
+            if max_age_s is not None:
+                cutoff = now_ts - max(0.0, float(max_age_s))
+                structured = [r for r in structured if r.ts >= cutoff]
+            aff_snapshot = dict(self._affiliations)
+            rev_snapshot = self._rev
 
         by_sys: dict[str, list[FleetIntelReport]] = defaultdict(list)
         for rec in structured:
@@ -495,10 +549,10 @@ class FleetIntelReportStore:
             if newest_local is not None:
                 local_breakdown = _summarize_local(
                     newest_local.extra["local_names"],
-                    newest_local.extra.get("affiliations") or {},
-                    friendly_ids=f_ids,
+                    aff_snapshot,
+                    friendly_ids=set(f_ids),
                     own_alliance_id=own_alliance_id,
-                    fleet_pilot_names=fleet_cf,
+                    fleet_pilot_names=set(fleet_cf),
                 )
                 for prev_r in local_reps[1:]:
                     if abs(newest_local.ts - prev_r.ts) > CONFIRM_WINDOW_S:
@@ -508,7 +562,7 @@ class FleetIntelReportStore:
 
             dscan_breakdown: dict[str, Any] | None = None
             if newest_dscan is not None:
-                sub = fleet_ships_cf if (fleet_sys_cf and newest.system.casefold() == fleet_sys_cf) else {}
+                sub = dict(fleet_ships_cf) if (fleet_sys_cf and newest.system.casefold() == fleet_sys_cf) else {}
                 dscan_breakdown = _summarize_dscan(
                     newest_dscan.extra["dscan"],
                     subtract_ships_cf=sub,
@@ -532,11 +586,14 @@ class FleetIntelReportStore:
             })
 
         merged.sort(key=lambda m: m["ts"], reverse=True)
+        if max_age_s is None:
+            with self._lock:
+                if self._rev == rev_snapshot:
+                    self._merged_cache_key = (rev_snapshot, cache_key)
+                    self._merged_cache_val = merged
         return merged
 
-    def save_state(self, path: str, *, now: float | None = None) -> bool:
-        """Persist up to 200 structured reports (<24h old) atomically."""
-        now_ts = time.time() if now is None else float(now)
+    def _build_state_snapshot(self, now_ts: float) -> dict[str, Any]:
         cutoff = now_ts - PERSIST_TTL_SECONDS
         with self._lock:
             candidates = [
@@ -545,7 +602,11 @@ class FleetIntelReportStore:
             ]
             candidates.sort(key=lambda r: r.ts, reverse=True)
             entries = []
+            used_names: set[str] = set()
             for r in candidates[:MAX_PERSISTED_REPORTS]:
+                lnames = list(r.extra.get("local_names") or ())
+                for nm in lnames:
+                    used_names.add(nm.casefold())
                 entries.append({
                     "report_id": r.extra.get("report_id", ""),
                     "ts": r.ts,
@@ -554,19 +615,60 @@ class FleetIntelReportStore:
                     "system_from": r.extra.get("system_from", ""),
                     "note": r.extra.get("note", ""),
                     "incomplete": bool(r.extra.get("incomplete", False)),
-                    "local": list(r.extra.get("local_names") or ()),
+                    "local": lnames,
                     "dscan": r.extra.get("dscan"),
                     "capture": r.extra.get("capture"),
-                    "affiliations": dict(r.extra.get("affiliations") or {}),
                 })
+            shared_aff = {
+                cf: dict(info)
+                for cf, info in self._affiliations.items()
+                if cf in used_names
+            }
+        return {"v": 2, "affiliations": shared_aff, "reports": entries}
+
+    def save_state(self, path: str, *, now: float | None = None) -> bool:
+        """Persist up to 200 structured reports (<24h old) atomically (v2 shared affiliations)."""
+        now_ts = time.time() if now is None else float(now)
+        payload = self._build_state_snapshot(now_ts)
         try:
-            app_io.atomic_write_json(path, {"v": 1, "reports": entries})
+            with self._save_lock:
+                app_io.atomic_write_json(path, payload)
             return True
         except Exception:
             return False
 
+    def schedule_save(self, path: str, *, delay_s: float = 3.0) -> None:
+        """Debounced off-thread persistence so Tk thread never blocks on disk writes."""
+        if not path:
+            return
+        with self._save_lock:
+            self._save_path = path
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+
+            def _run_save(target_path=path) -> None:
+                with self._save_lock:
+                    self._save_timer = None
+                self.save_state(target_path)
+
+            t = threading.Timer(max(0.05, float(delay_s)), _run_save)
+            t.daemon = True
+            self._save_timer = t
+            t.start()
+
+    def flush_save(self, path: str | None = None) -> bool:
+        """Cancel any pending timer and persist immediately (called on shutdown)."""
+        with self._save_lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            target = path or self._save_path
+        if not target:
+            return False
+        return self.save_state(target)
+
     def load_state(self, path: str, *, now: float | None = None) -> int:
-        """Load persisted structured reports, dropping entries >24h old."""
+        """Load persisted structured reports (v1 or v2), dropping entries >24h old."""
         if not path or not os.path.isfile(path):
             return 0
         now_ts = time.time() if now is None else float(now)
@@ -575,7 +677,12 @@ class FleetIntelReportStore:
                 data = json.load(fh)
         except (OSError, ValueError):
             return 0
-        raw_reports = data.get("reports") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return 0
+        shared_aff = data.get("affiliations")
+        if isinstance(shared_aff, dict):
+            self.update_affiliations(shared_aff)
+        raw_reports = data.get("reports")
         if not isinstance(raw_reports, list):
             return 0
         loaded = 0
@@ -587,9 +694,7 @@ class FleetIntelReportStore:
                 ts = float(raw_ts) if raw_ts is not None else now_ts
             except (TypeError, ValueError):
                 continue
-            age_s = now_ts - ts
-            if age_s < 0.0:
-                age_s = 0.0
+            age_s = max(0.0, now_ts - ts)
             if age_s > PERSIST_TTL_SECONDS:
                 continue
             item = dict(raw)
@@ -712,11 +817,12 @@ def _summarize_dscan(
             continue
         ships_out[name] += cnt
         cls_name = "Other"
-        if catalog is not None:
+        if catalog is not None and hasattr(catalog, "group_of"):
             tid = int(entry.get("type_id", 0) or 0)
-            get_grp = getattr(catalog, "ship_group_name", None)
-            if callable(get_grp) and tid:
-                cls_name = str(get_grp(tid) or "Other")
+            if tid:
+                gid = catalog.group_of(tid, offline=True)
+                if gid is not None:
+                    cls_name = type_catalog.SHIP_GROUP_NAMES.get(gid, "Other")
         classes_out[cls_name] += cnt
     total_ships = sum(ships_out.values())
     return {
@@ -820,6 +926,9 @@ class BoundedAffiliationResolver:
         self._breaker_cooldown_s = max(1.0, float(breaker_cooldown_s))
         self._clock = clock
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._negative_cache: dict[str, float] = {}
+        self._pending_retry: set[str] = set()
+        self._retry_timer: threading.Timer | None = None
         self._lock = threading.Lock()
         self._failures = 0
         self._open_until = 0.0
@@ -830,14 +939,36 @@ class BoundedAffiliationResolver:
         with self._lock:
             return self._clock() < self._open_until
 
+    def _schedule_retry_locked(self) -> None:
+        if self._retry_timer is not None or not self._pending_retry:
+            return
+        delay = max(1.0, self._open_until - self._clock())
+
+        def _fire() -> None:
+            with self._lock:
+                self._retry_timer = None
+            self.retry_pending()
+
+        t = threading.Timer(delay, _fire)
+        t.daemon = True
+        self._retry_timer = t
+        t.start()
+
+    def retry_pending(self) -> bool:
+        """Re-enqueue names skipped during a circuit break once cooldown passes."""
+        with self._lock:
+            if not self._pending_retry or self._clock() < self._open_until:
+                return False
+            batch = sorted(self._pending_retry)
+            self._pending_retry.clear()
+        return self.enqueue(batch)
+
     def enqueue(self, names: list[str]) -> bool:
         """Queue unresolved names for background resolution; returns False if skipped."""
         if not names or self._resolve_batch_fn is None:
             return False
         now = self._clock()
         with self._lock:
-            if now < self._open_until:
-                return False
             cached_hits: dict[str, dict[str, Any]] = {}
             missing: list[str] = []
             seen: set[str] = set()
@@ -852,8 +983,15 @@ class BoundedAffiliationResolver:
                 hit = self._cache.get(cf)
                 if hit is not None and (now - hit[0]) < self._cache_ttl_s:
                     cached_hits[cf] = dict(hit[1])
+                elif (now - self._negative_cache.get(cf, -1e18)) < self._cache_ttl_s:
+                    continue
                 else:
                     missing.append(nm)
+            if now < self._open_until:
+                if missing:
+                    self._pending_retry.update(missing)
+                    self._schedule_retry_locked()
+                return False
         if cached_hits and self._on_resolved is not None:
             self._on_resolved(cached_hits)
         if not missing:
@@ -863,6 +1001,8 @@ class BoundedAffiliationResolver:
             self._q.put_nowait(missing)
             return True
         except queue.Full:
+            with self._lock:
+                self._pending_retry.update(missing)
             return False
 
     def resolve_sync(self, names: list[str]) -> dict[str, dict[str, Any]]:
@@ -874,8 +1014,6 @@ class BoundedAffiliationResolver:
         missing: list[str] = []
         seen: set[str] = set()
         with self._lock:
-            if now < self._open_until:
-                return {}
             for raw in names:
                 nm = sanitize_single_line(raw, 80)
                 if not nm:
@@ -887,31 +1025,48 @@ class BoundedAffiliationResolver:
                 hit = self._cache.get(cf)
                 if hit is not None and (now - hit[0]) < self._cache_ttl_s:
                     out[cf] = dict(hit[1])
+                elif (now - self._negative_cache.get(cf, -1e18)) < self._cache_ttl_s:
+                    continue
                 else:
                     missing.append(nm)
+            if now < self._open_until:
+                if missing:
+                    self._pending_retry.update(missing)
+                return out
 
         for start in range(0, len(missing), AFF_BATCH_SIZE):
             with self._lock:
                 if self._clock() < self._open_until:
+                    self._pending_retry.update(missing[start:])
+                    self._schedule_retry_locked()
                     break
             chunk = missing[start : start + AFF_BATCH_SIZE]
             try:
                 res = self._resolve_batch_fn(chunk) or {}
             except Exception:
                 with self._lock:
+                    self._pending_retry.update(chunk)
                     self._failures += 1
                     if self._failures >= self._breaker_threshold:
                         self._open_until = self._clock() + self._breaker_cooldown_s
                         self._failures = 0
+                        self._schedule_retry_locked()
                 continue
             ts_done = self._clock()
             with self._lock:
                 self._failures = 0
+                found_cf: set[str] = set()
                 for k, v in res.items():
                     if k and isinstance(v, dict):
                         cf = str(k).strip().casefold()
+                        found_cf.add(cf)
                         self._cache[cf] = (ts_done, dict(v))
+                        self._negative_cache.pop(cf, None)
                         out[cf] = dict(v)
+                for raw in chunk:
+                    cf = raw.casefold()
+                    if cf not in found_cf:
+                        self._negative_cache[cf] = ts_done
         return out
 
     def _ensure_worker(self) -> None:
@@ -936,8 +1091,12 @@ class BoundedAffiliationResolver:
 
     def stop(self) -> None:
         with self._lock:
+            rt = self._retry_timer
+            self._retry_timer = None
             w = self._worker
             self._worker = None
+        if rt is not None:
+            rt.cancel()
         if w is not None and w.is_alive():
             try:
                 self._q.put_nowait(None)

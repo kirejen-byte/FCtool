@@ -3314,6 +3314,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         sibox.pack(fill=tk.X, padx=10, pady=(0, 6))
         self._intel_draft = intel_report_builder.IntelReportDraft()
         self._intel_report_status_by_id: dict[str, str] = {}
+        self._intel_sys_typed = False
+        self._pending_intel_report_id = ""
+        self._intel_send_timeout_after: str | None = None
+        self._intel_capture_for_draft = False
 
         sir_btns = tk.Frame(sibox, bg=BG_PANEL)
         sir_btns.pack(fill=tk.X, padx=8, pady=(6, 4))
@@ -3336,11 +3340,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._intel_rep_sys_entry = autocomplete.AutocompleteEntry(
             sir_sys,
             completions=sys_names,
+            on_select=lambda _s: self._on_intel_sys_edited(),
             textvariable=self._intel_rep_sys_var,
             font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
             width=16, relief=tk.RIDGE, bd=1,
         )
+        self._intel_rep_sys_entry.bind("<KeyRelease>", lambda _e: self._on_intel_sys_edited())
         self._intel_rep_sys_entry.pack(side=tk.LEFT, padx=(4, 8))
         self._lbl_intel_sys_src = tk.Label(
             sir_sys, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL
@@ -5076,13 +5082,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 status=ep.status,
                 note=ep.note,
             )
+        slot = FCToolPilotGUI._primary_scout_slot(self)
         sys_detected = _detect_pilot_system(
             str(self.config.get("eve_logs_path", "") or ""),
             getattr(slot, "name", None),
         )
         payload = hub_protocol.serialize_episode(ep_to_send, system=sys_detected)
         lbl = getattr(self, "_lbl_intel_send", None)
-        slot = FCToolPilotGUI._primary_scout_slot(self)
         col = slot.collector if slot is not None else self.collector
         bcn = slot.beacon if slot is not None else self.beacon
         if not col.queue_scout_episode(payload):
@@ -5232,12 +5238,42 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             text = ""
         self._ingest_intel_paste_text(text)
 
+    def _on_intel_sys_edited(self) -> None:
+        self._intel_sys_typed = True
+        src_w = getattr(self, "_lbl_intel_sys_src", None)
+        if src_w is not None:
+            try:
+                src_w.configure(text="")
+            except tk.TclError:
+                pass
+        draft = getattr(self, "_intel_draft", None)
+        if draft is not None:
+            draft.system_from = "typed"
+
+    def _cancel_intel_send_timeout(self) -> None:
+        after_id = getattr(self, "_intel_send_timeout_after", None)
+        if after_id is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        self._intel_send_timeout_after = None
+
+    def _on_intel_send_timeout(self, report_id: str) -> None:
+        self._intel_send_timeout_after = None
+        if getattr(self, "_pending_intel_report_id", "") != report_id:
+            return
+        self._pending_intel_report_id = ""
+        lbl = getattr(self, "_lbl_intel_report_status", None)
+        if lbl is not None:
+            lbl.configure(text="Not sent, try again", fg=FG_ORANGE)
+
     def _ingest_intel_paste_text(self, text: str) -> bool:
         _names, canon = self._pilot_system_names()
         catalog = None
         try:
             import type_catalog
-            catalog = getattr(self, "_type_catalog", None) or type_catalog.TypeCatalog()
+            catalog = getattr(self, "_type_catalog", None) or type_catalog.TypeCatalog(esi=None)
             self._type_catalog = catalog
         except Exception:
             catalog = None
@@ -5253,21 +5289,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if draft is None:
             draft = intel_report_builder.IntelReportDraft()
             self._intel_draft = draft
+        # AM3: On every new report (draft was empty), re-detect the system unless typed.
+        was_empty = not draft.has_content()
         draft.apply_paste(parsed)
-        if not str(self._intel_rep_sys_var.get() or "").strip():
+        if was_empty and not getattr(self, "_intel_sys_typed", False):
             sys_name, src_lbl = intel_report_builder.detect_best_system(
                 str(self.config.get("eve_logs_path", "") or ""),
                 self._configured_pilots(),
                 _detect_pilot_system,
                 last_focused_char=str(getattr(self, "_preview_last_key", "") or ""),
             )
-            if sys_name:
-                self._intel_rep_sys_var.set(sys_name)
-                draft.system = sys_name
-                draft.system_from = "log"
-                src_w = getattr(self, "_lbl_intel_sys_src", None)
-                if src_w is not None:
-                    src_w.configure(text=src_lbl)
+            self._intel_rep_sys_var.set(sys_name)
+            draft.system = sys_name
+            draft.system_from = "log" if sys_name else ""
+            src_w = getattr(self, "_lbl_intel_sys_src", None)
+            if src_w is not None:
+                src_w.configure(text=src_lbl)
         if lbl is not None:
             lbl.configure(text=f"Added {parsed.kind}", fg=FG_DIM)
         self._refresh_intel_draft_ui()
@@ -5283,11 +5320,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         slot = FCToolPilotGUI._primary_scout_slot(self)
         col = slot.collector if slot is not None else self.collector
         bcn = slot.beacon if slot is not None else self.beacon
-        snap = bcn.status_snapshot()
-        feats = snap.get("hub_features") or ()
-        if feats and "intel_reports" not in feats:
+        # AM4: Read real BeaconClient.hub_features() method; unknown or missing blocks send!
+        hub_feats_fn = getattr(bcn, "hub_features", None)
+        feats = hub_feats_fn() if callable(hub_feats_fn) else frozenset()
+        if "intel_reports" not in feats:
             if lbl is not None:
-                lbl.configure(text="Hub does not support intel reports yet", fg=FG_ORANGE)
+                msg = (
+                    "Hub does not support intel reports yet"
+                    if feats
+                    else "Waiting for Hub connection — try again in a moment"
+                )
+                lbl.configure(text=msg, fg=FG_ORANGE)
             return
         raw_sys = str(self._intel_rep_sys_var.get() or "").strip()
         canon_sys = self._canonicalize_system_name(raw_sys)
@@ -5302,29 +5345,58 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             if lbl is not None:
                 lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
             return
+        # AM8: KEEP the draft until the hub confirms receipt via intel_acks!
         rid = parts[0]["report_id"]
         self._intel_report_status_by_id[rid] = "sending"
-        draft.clear()
-        self._intel_rep_note_var.set("")
-        self._refresh_intel_draft_ui()
+        self._pending_intel_report_id = rid
+        self._cancel_intel_send_timeout()
+        root = getattr(self, "root", None)
+        if root is not None and callable(getattr(root, "after", None)):
+            self._intel_send_timeout_after = root.after(
+                15_000, lambda _r=rid: self._on_intel_send_timeout(_r)
+            )
         if lbl is not None:
             lbl.configure(text="Sending...", fg=FG_DIM)
         bcn.trigger_flush()
 
     def _on_intel_acks_received(self, _pilot_key: str, acks: list[dict[str, str]]) -> None:
         lbl = getattr(self, "_lbl_intel_report_status", None)
+        pending_rid = getattr(self, "_pending_intel_report_id", "")
         for ack in acks or ():
             rid = str(ack.get("report_id") or "")
             st = str(ack.get("status") or "")
             if not rid or not st:
                 continue
             self._intel_report_status_by_id[rid] = st
-            if lbl is not None:
-                if st == "fc":
-                    lbl.configure(text="The FC has it", fg=FG_GREEN)
-                elif st == "hub":
-                    lbl.configure(text="Sent", fg=FG_ACCENT)
-                elif st == "rate_limited":
+            if st in ("hub", "fc"):
+                if rid == pending_rid:
+                    self._cancel_intel_send_timeout()
+                    self._pending_intel_report_id = ""
+                    pending_rid = ""
+                    draft = getattr(self, "_intel_draft", None)
+                    if draft is not None:
+                        draft.clear()
+                    # AM3: Clear system & source label so next report re-detects!
+                    self._intel_sys_typed = False
+                    if hasattr(self, "_intel_rep_note_var"):
+                        self._intel_rep_note_var.set("")
+                    if hasattr(self, "_intel_rep_sys_var"):
+                        self._intel_rep_sys_var.set("")
+                    src_w = getattr(self, "_lbl_intel_sys_src", None)
+                    if src_w is not None:
+                        src_w.configure(text="")
+                    self._refresh_intel_draft_ui()
+                if lbl is not None:
+                    if st == "fc":
+                        lbl.configure(text="The FC has it", fg=FG_GREEN)
+                    else:
+                        lbl.configure(text="Sent", fg=FG_ACCENT)
+            elif st == "rate_limited":
+                if rid == pending_rid:
+                    self._cancel_intel_send_timeout()
+                    self._pending_intel_report_id = ""
+                    pending_rid = ""
+                if lbl is not None:
                     lbl.configure(text="Wait a moment", fg=FG_ORANGE)
 
     # -- monitors & event handlers ------------------------------------------
@@ -7548,6 +7620,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def shutdown(self) -> None:
         self._running = False
+        self._cancel_intel_send_timeout()
         self._close_autocomplete_dropdowns()
         cc = getattr(self, "_char_checks", None)
         if cc is not None:

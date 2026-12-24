@@ -2095,6 +2095,18 @@ class HubWiringMixin:
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()
+        resolver = getattr(self, "_hub_intel_aff_resolver", None)
+        if resolver is not None:
+            try:
+                resolver.stop()
+            except Exception:
+                pass
+        store = getattr(self, "_hub_intel_reports_store", None)
+        if store is not None:
+            try:
+                store.flush_save(self._hub_intel_state_path())
+            except Exception:
+                pass
         if tab_host is not None:
             tab_host.set_enabled(False)
         self._hub_restore_normal_badge()
@@ -5055,7 +5067,7 @@ class HubWiringMixin:
             def _apply() -> None:
                 store = self._hub_get_intel_reports_store()
                 if store.update_affiliations(aff_map):
-                    store.save_state(self._hub_intel_state_path())
+                    store.schedule_save(self._hub_intel_state_path())
                     panel = getattr(self, "_hub_intel_reports_panel", None)
                     if panel is not None:
                         panel.schedule_refresh()
@@ -5087,7 +5099,7 @@ class HubWiringMixin:
                     self._hub_ensure_intel_aff_resolver().enqueue(local_names)
                 except Exception as exc:
                     log.debug("[hub] affiliation enqueue skipped: %s", exc)
-            store.save_state(self._hub_intel_state_path())
+            store.schedule_save(self._hub_intel_state_path())
             self._hub_after_intel_report(is_new)
 
     def _hub_ingest_snapshot_intel(self, snap: dict[str, Any]) -> None:
@@ -5132,7 +5144,7 @@ class HubWiringMixin:
                             except Exception:
                                 pass
         if added_any:
-            store.save_state(self._hub_intel_state_path())
+            store.schedule_save(self._hub_intel_state_path())
             if panel is not None:
                 try:
                     panel.schedule_refresh()
@@ -5215,6 +5227,18 @@ class HubWiringMixin:
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()
+        resolver = getattr(self, "_hub_intel_aff_resolver", None)
+        if resolver is not None:
+            try:
+                resolver.stop()
+            except Exception:
+                pass
+        store = getattr(self, "_hub_intel_reports_store", None)
+        if store is not None:
+            try:
+                store.flush_save(self._hub_intel_state_path())
+            except Exception:
+                pass
         tab_host = getattr(self, "_hub_tab_host", None)
         if tab_host is not None:
             try:

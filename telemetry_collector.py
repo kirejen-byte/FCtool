@@ -1118,6 +1118,25 @@ class TelemetryCollector:
                     self._scout_episodes.popleft()
                     added_any = True
 
+            # AM7: Drain at most one structured intel_report part FIRST so combat data
+            # cannot crowd it out. Only drop it if it exceeds budget completely alone.
+            if allow_scout_intel and self._intel_report_parts:
+                raw_ir = self._intel_report_parts[0]
+                ir_mono = float(raw_ir.get("_mono", now_mono))
+                ir_wire = _strip_mono(raw_ir)
+                ir_wire["age_s"] = round(max(0.0, now_mono - ir_mono), 3)
+                base["intel_report"] = ir_wire
+                if _json_len(base) <= _MAX_UNCOMPRESSED_BYTES:
+                    self._intel_report_parts.popleft()
+                    added_any = True
+                elif not added_any:
+                    # Exceeds budget even alone in an empty packet — drop to avoid wedging queue.
+                    base.pop("intel_report", None)
+                    self._intel_report_parts.popleft()
+                else:
+                    # Defer to the next packet so it sends alone instead of being dropped.
+                    base.pop("intel_report", None)
+
             # Drain combat_out
             combat_ages: list[float] = []
             for key in list(self._combat_out.keys()):
@@ -1183,21 +1202,6 @@ class TelemetryCollector:
 
             if event_ages:
                 base["events_age_s"] = round(max(event_ages), 3)
-
-            # Drain at most one structured intel_report part per packet.
-            if allow_scout_intel and self._intel_report_parts:
-                raw_ir = self._intel_report_parts[0]
-                ir_mono = float(raw_ir.get("_mono", now_mono))
-                ir_wire = _strip_mono(raw_ir)
-                ir_wire["age_s"] = round(max(0.0, now_mono - ir_mono), 3)
-                base["intel_report"] = ir_wire
-                if _json_len(base) <= _MAX_UNCOMPRESSED_BYTES:
-                    self._intel_report_parts.popleft()
-                    added_any = True
-                else:
-                    base.pop("intel_report", None)
-                    # Drop unsendable oversized part rather than wedging the queue forever.
-                    self._intel_report_parts.popleft()
 
             # Drain scout_intel
             while allow_scout_intel and self._scout_intel and len(base["scout_intel"]) < 20:

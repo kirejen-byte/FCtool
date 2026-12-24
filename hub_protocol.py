@@ -48,6 +48,7 @@ WeaponClass = Literal["gun", "drone", "area", "other"]
 ACCEPT_MESSAGES_HEADER = "X-FCT-Accept-Messages"
 ACCEPT_ROLES_HEADER = "X-FCT-Accept-Roles"
 ACCEPT_INTEL_ACKS_HEADER = "X-FCT-Accept-Intel-Acks"
+FC_ACCEPT_INTEL_REPORTS_HEADER = "X-FCT-Accept-Intel-Reports"
 ROLE_REV_HEADER = "X-FCT-Role-Rev"
 IDLE_INTERVAL_HEADER = "X-FCT-Idle-Interval-Ms"
 MAX_INTEL_REPORT_ID_LEN = 40
