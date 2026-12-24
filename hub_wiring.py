@@ -40,6 +40,79 @@ _NON_BOSS_ROSTER_MSG = (
     "Take boss, or ask the boss to run FCTool."
 )
 _BOSS_HANDOFF_ROSTER_MSG = "Taking over the fleet list, about 1 minute."
+_MOTD_EMBED_INTERVAL_S = 60.0
+_MOTD_TAG_RE = re.compile(r"<[^>]*>")
+_MOTD_BR_SPLIT_RE = re.compile(r"(<br\s*/?>)", re.IGNORECASE)
+_CROCKFORD_BODY = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+_TRAILING_COLOR_CLOSE_RE = re.compile(r"(</color>)(\s*)$", re.IGNORECASE)
+
+
+def _is_standalone_member_code(text: str, prefix: str = "MC") -> bool:
+    """Return True iff *text* is solely a member code matching ``prefix`` or ``MC``."""
+    clean = str(text or "").strip().upper()
+    if not clean:
+        return False
+    p = "".join(ch for ch in str(prefix or "MC").strip().upper() if ch.isascii() and ch.isalnum())[:8] or "MC"
+    prefixes = {p, hub_protocol.DEFAULT_MOTD_PREFIX}
+    pat = r"^(?:" + "|".join(re.escape(px) for px in sorted(prefixes)) + r")[" + _CROCKFORD_BODY + r"]{6}$"
+    return bool(re.match(pat, clean))
+
+
+def embed_hub_code_in_motd(existing_motd: str, code: str, prefix: str = "MC") -> tuple[str, bool]:
+    """Ensure member *code* appears as a standalone line in *existing_motd*.
+
+    Returns ``(updated_motd, changed)``. Preserves colours, fit links, and all
+    non-code lines verbatim. Replaces any standalone old code line matching
+    *prefix* (or default ``MC``). Empty/whitespace/tags-only MOTDs become just
+    ``code``.
+    """
+    target = str(code or "").strip().upper()
+    if not target or not hub_protocol.is_valid_header_code(target):
+        return (str(existing_motd or ""), False)
+    raw = str(existing_motd or "")
+    plain_all = _MOTD_TAG_RE.sub(" ", _MOTD_BR_SPLIT_RE.sub("\n", raw))
+    visible_all = "".join(ch for ch in plain_all if not ch.isspace())
+    if not visible_all:
+        return (target, True)
+
+    token_re = re.compile(r"(?<![A-Za-z0-9])" + re.escape(target) + r"(?![A-Za-z0-9])", re.IGNORECASE)
+    if token_re.search(plain_all):
+        return (raw, False)
+
+    parts = _MOTD_BR_SPLIT_RE.split(raw)
+    replaced = False
+    last_code_slot: tuple[int, int] | None = None
+    split_sublines: list[list[str]] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            split_sublines.append([part])
+            continue
+        subs = re.split(r"(\r?\n)", part)
+        split_sublines.append(subs)
+        for j, sub in enumerate(subs):
+            if j % 2 == 1:
+                continue
+            plain_line = _MOTD_TAG_RE.sub("", sub).strip()
+            if _is_standalone_member_code(plain_line, prefix=prefix):
+                last_code_slot = (i, j)
+
+    if last_code_slot is not None:
+        si, sj = last_code_slot
+        orig = split_sublines[si][sj]
+        plain_line = _MOTD_TAG_RE.sub("", orig).strip()
+        pos = orig.upper().find(plain_line.upper())
+        if pos >= 0:
+            split_sublines[si][sj] = orig[:pos] + target + orig[pos + len(plain_line):]
+            replaced = True
+    if replaced:
+        out = "".join("".join(subs) for subs in split_sublines)
+        return (out, out != raw)
+
+    m_close = _TRAILING_COLOR_CLOSE_RE.search(raw)
+    if m_close:
+        idx = m_close.start()
+        return (f"{raw[:idx]}<br>{target}{raw[idx:]}", True)
+    return (f"{raw}<br>{target}", True)
 _HUB_INIT_LOCK = threading.Lock()
 DEFAULTS: dict[str, Any] = {
     "url": "",
@@ -308,6 +381,9 @@ class HubWiringMixin:
         self._hub_roster_synced_once: bool = False
         self._hub_roster_sync_pending_motd: bool = False
         self._hub_pending_bind_fleet_id: int | None = None
+        self._hub_motd_embed_inflight: bool = False
+        self._hub_motd_embed_next_at: float = 0.0
+        self._hub_motd_embed_last_code: str = ""
         if isinstance(getattr(self, "config", None), dict):
             self._hub_ensure_key_encrypted()
 
@@ -582,6 +658,133 @@ class HubWiringMixin:
                     lbl.pack_forget()
         except Exception:
             pass
+
+    def _hub_motd_embed_busy(self, *, include_self: bool = True) -> bool:
+        if include_self and getattr(self, "_hub_motd_embed_inflight", False):
+            return True
+        if (
+            getattr(self, "_motd_autopush_inflight", False)
+            or getattr(self, "_motd_quiet_inflight", False)
+            or getattr(self, "_motd_refit_inflight", False)
+            or getattr(self, "_motd_manual_inflight", False)
+        ):
+            return True
+        df = getattr(self, "_disband_flow", None)
+        if df is not None and getattr(df, "busy", False):
+            return True
+        return False
+
+    def _hub_maybe_embed_motd_async(self, fleet_id: int | None, *, force: bool = False) -> None:
+        """Boss-only background check: ensure the room code is in the in-game fleet MOTD."""
+        cfg = self._hub_cfg(create=False)
+        if not cfg.get("auto_embed_motd", True):
+            return
+        if not getattr(self, "_hub_roster_synced_once", False):
+            return
+        code = self._hub_motd_code()
+        if not code:
+            return
+        room = getattr(self, "_hub_room", None)
+        if not room or room.get("is_cofc_secret", False):
+            return
+        room_fid = room.get("eve_fleet_id")
+        if room_fid is None or fleet_id is None:
+            return
+        try:
+            fid_int = int(fleet_id)
+            if int(room_fid) != fid_int:
+                return
+        except (TypeError, ValueError):
+            return
+        if self._hub_motd_embed_busy():
+            return
+        now = time.monotonic()
+        last_code = getattr(self, "_hub_motd_embed_last_code", "")
+        next_at = float(getattr(self, "_hub_motd_embed_next_at", 0.0) or 0.0)
+        if not (force and code != last_code) and now < next_at:
+            return
+        auth = getattr(self, "esi_auth", None)
+        if auth is None or not getattr(auth, "is_authenticated", False):
+            return
+        get_fleet_fn = getattr(auth, "get_fleet", None)
+        if not callable(get_fleet_fn):
+            return
+
+        rid = str(room.get("room_id") or "")
+        prefix = str(cfg.get("motd_prefix") or "MC")
+        self._hub_motd_embed_inflight = True
+        self._hub_motd_embed_next_at = now + _MOTD_EMBED_INTERVAL_S
+        self._hub_motd_embed_last_code = code
+
+        def _report_err(_rid: str, msg: str) -> None:
+            if not self._hub_matches_room(_rid):
+                return
+            panel = getattr(self, "_hub_panel", None)
+            if panel is not None and panel.exists():
+                panel.set_message(msg, FG_ORANGE)
+
+        def _work() -> None:
+            try:
+                get_info_fn = getattr(auth, "get_fleet_info", None)
+                is_boss_fn = getattr(auth, "is_boss", None)
+                if callable(get_info_fn) and callable(is_boss_fn):
+                    info = get_info_fn()
+                    if not info:
+                        return
+                    try:
+                        if int(info.get("fleet_id") or 0) != fid_int:
+                            return
+                    except (TypeError, ValueError):
+                        return
+                    if not is_boss_fn(info, getattr(auth, "character_id", None)):
+                        return
+                fleet = get_fleet_fn(fid_int)
+                if not isinstance(fleet, dict):
+                    self._post_ui(
+                        _report_err,
+                        rid,
+                        "Could not read fleet MOTD to add room code. Retrying in 60s.",
+                    )
+                    return
+                raw_motd = str(fleet.get("motd") or "")
+                try:
+                    import disband_dialog
+                    disband_text = str(disband_dialog.DISBAND_MOTD or "").casefold()
+                except Exception:
+                    disband_text = "fleet is over"
+                plain_motd = _MOTD_TAG_RE.sub(" ", _MOTD_BR_SPLIT_RE.sub(" ", raw_motd)).casefold()
+                if disband_text and disband_text in plain_motd:
+                    return
+                updated, changed = embed_hub_code_in_motd(raw_motd, code, prefix=prefix)
+                if not changed:
+                    return
+                if self._hub_motd_embed_busy(include_self=False):
+                    return
+                if not self._hub_matches_room(rid) or self._hub_motd_code() != code:
+                    return
+                put_ex = getattr(auth, "set_fleet_motd_ex", None)
+                if callable(put_ex):
+                    res = put_ex(fid_int, updated)
+                    ok = bool(res[0]) if isinstance(res, tuple) and res else bool(res)
+                else:
+                    ok = bool(auth.set_fleet_motd(fid_int, updated))
+                if not ok:
+                    self._post_ui(
+                        _report_err,
+                        rid,
+                        "Could not add room code to fleet MOTD (check boss / length). Retrying in 60s.",
+                    )
+            except Exception as exc:
+                log.warning("[hub] auto-embed MOTD check failed: %s", exc)
+                self._post_ui(
+                    _report_err,
+                    rid,
+                    "Could not update fleet MOTD with room code. Retrying in 60s.",
+                )
+            finally:
+                self._post_ui(lambda: setattr(self, "_hub_motd_embed_inflight", False))
+
+        threading.Thread(target=_work, daemon=True, name="hub-motd-embed").start()
 
     def _hub_refresh_motd_preview(self) -> None:
         fn = getattr(self, "_rebuild_motd_preview", None)
@@ -910,6 +1113,8 @@ class HubWiringMixin:
             if initial_snap is not None:
                 self._hub_panel.update_snapshot(initial_snap)
         self._hub_refresh_motd_preview()
+        if not is_cofc and already_synced:
+            self._hub_maybe_embed_motd_async(room_fid, force=True)
 
         # R26: Resolve our fc_id via /fc/v1/me when joining an existing room.
         if not is_cofc and not self._hub_my_fc_id:
@@ -1208,6 +1413,8 @@ class HubWiringMixin:
             cur = self._hub_room
             if cur is not None and str(cur.get("room_id") or "") != str(expected_room_id):
                 return
+        self._hub_motd_embed_next_at = 0.0
+        self._hub_motd_embed_last_code = ""
         self._hub_room = None
         self._hub_room_token_override = ""
         self._hub_latest_snapshot = None
@@ -1371,6 +1578,9 @@ class HubWiringMixin:
                 code = str((self._hub_room or {}).get("member_code") or "")
                 self._hub_panel.set_message(f"Room ready ({code}).", FG_GREEN)
             self._hub_refresh_motd_preview()
+            self._hub_maybe_embed_motd_async(
+                (self._hub_room or {}).get("eve_fleet_id"), force=True
+            )
         conflict_count = _count_conflicts(
             snap.get("conflicts") if isinstance(snap, dict) else None
         )
@@ -1558,6 +1768,9 @@ class HubWiringMixin:
                 code = str((self._hub_room or {}).get("member_code") or "")
                 self._hub_panel.set_message(f"Room ready ({code}).", FG_GREEN)
             self._hub_refresh_motd_preview()
+            self._hub_maybe_embed_motd_async(
+                (self._hub_room or {}).get("eve_fleet_id"), force=True
+            )
         else:
             self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
             if self._hub_panel and self._hub_panel.exists():
@@ -1713,6 +1926,7 @@ class HubWiringMixin:
             return
         rid = str(room["room_id"])
         self._hub_push_roster_async(rid, list(enriched_members or ()), eve_fleet_id=fleet_id)
+        self._hub_maybe_embed_motd_async(fleet_id, force=False)
 
     def _hub_bind_succeeded(self, rid: str, fleet_id: int) -> None:
         self._hub_pending_bind_fleet_id = None

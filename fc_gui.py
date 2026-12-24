@@ -17655,6 +17655,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if quiet and not getattr(self, "_motd_is_boss", False):
             fleet_id = None        # a stale "not boss" id is no fallback
         self._motd_fleet_status.config(text="Setting MOTD...", fg=FG_ACCENT)
+        if not quiet:
+            self._motd_manual_inflight = True
 
         pushed_doctrine = ""
         _mvar = getattr(self, "_motd_doctrine_var", None)
@@ -17732,6 +17734,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # queued behind this one goes out (motd_idle).
                 if quiet:
                     self._motd_quiet_inflight = False
+                else:
+                    self._motd_manual_inflight = False
                 if on_done is not None:
                     try:
                         on_done(bool(ok))
@@ -18280,6 +18284,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
 
         fleet_id = self._motd_fleet_id
+        clear_payload = ""
+        try:
+            if (getattr(self, "_hub_cfg", None) is not None
+                    and self._hub_cfg(create=False).get("auto_embed_motd", True)):
+                clear_payload = self._hub_motd_code() or ""
+        except Exception:
+            clear_payload = ""
+        self._motd_manual_inflight = True
         self._motd_fleet_status.config(text="Clearing in-game MOTD...",
                                        fg=FG_ACCENT)
 
@@ -18287,12 +18299,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             ok = False
             err = None
             try:
-                ok = auth.set_fleet_motd(fleet_id, "")
+                ok = auth.set_fleet_motd(fleet_id, clear_payload)
             except Exception as e:
                 err = str(e)
             self._post_ui(_done, ok, err)
 
         def _done(ok, err):
+            self._motd_manual_inflight = False
             if ok:
                 self._motd_fleet_status.config(
                     text="In-game MOTD cleared (204).", fg=FG_GREEN)
