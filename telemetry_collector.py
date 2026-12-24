@@ -110,12 +110,12 @@ class TelemetryCollector:
         with self._lock:
             return self._active
 
-    def set_active(self, active: bool) -> None:
-        """Enable or disable buffering. Clears all buffers when set False."""
+    def set_active(self, active: bool, *, keep_scout: bool = False) -> None:
+        """Enable or disable buffering. Clears buffers when set False."""
         with self._lock:
             want = bool(active)
             if not want:
-                self._clear_locked()
+                self._clear_locked(keep_scout=keep_scout)
             self._active = want
 
     def set_pilot_filter(self, name: str) -> None:
@@ -177,14 +177,8 @@ class TelemetryCollector:
     def _evict_oldest_combat_bucket_locked(buf: dict[Any, dict[str, Any]]) -> None:
         if not buf:
             return
-        buckets = {k[0] for k in buf}
-        if len(buckets) > 1:
-            min_bucket = min(buckets)
-            for k in [k for k in buf if k[0] == min_bucket]:
-                del buf[k]
-        else:
-            oldest_k = min(buf, key=lambda k: float(buf[k].get("_mono", 0.0)))
-            del buf[oldest_k]
+        oldest_k = min(buf, key=lambda k: float(buf[k].get("_mono", 0.0)))
+        del buf[oldest_k]
 
     def _drop_stale_scout_locked(self, now_mono: float | None = None) -> bool:
         cur = time.monotonic() if now_mono is None else float(now_mono)

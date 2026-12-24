@@ -409,7 +409,7 @@ class BeaconClient:
     ) -> None:
         if clear_now:
             self.collector.clear(keep_scout=keep_scout)
-        self.collector.set_active(ready)
+        self.collector.set_active(ready, keep_scout=keep_scout)
 
     def _clear_token_entry_locked(self, hub_url: str, room_code: str, pilot_name: str) -> None:
         key = _token_key(hub_url, room_code, pilot_name)
@@ -443,6 +443,23 @@ class BeaconClient:
             self._force_send_eve_jwt = True
             self._next_send_at = 0.0
         self._wake.set()
+
+    def clear_eve_login_flag(self) -> None:
+        """Clear pending one-shot X-FCT-EVE-JWT send flag (e.g., sign-out or pilot switch)."""
+        with self._lock:
+            self._force_send_eve_jwt = False
+
+    def clear_invalid_code(self) -> None:
+        """Clear terminal invalid_code state (e.g., FC removed bad code from MOTD)."""
+        emit = False
+        with self._lock:
+            if self._terminal_state == "invalid_code":
+                self._terminal_state = ""
+                self.last_error = ""
+                self.last_http_status = None
+                emit = True
+        if emit:
+            self._emit_status()
 
     # -- configuration ------------------------------------------------------
 
@@ -1046,7 +1063,7 @@ class BeaconClient:
                         self._retry_payload = None
                         self._retry_created_mono = 0.0
                         self._conflict = False
-                        if force_jwt and sent_eve_jwt:
+                        if force_jwt:
                             self._force_send_eve_jwt = False
                         prev_in_fleet = self._in_fleet
                         self._in_fleet = in_fleet

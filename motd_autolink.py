@@ -20,7 +20,12 @@ class MotdAutoLinker:
         prefix: str = hp.DEFAULT_MOTD_PREFIX,
         auto_enabled: bool = True,
     ) -> None:
-        self.prefix = (prefix or hp.DEFAULT_MOTD_PREFIX).strip().upper() or hp.DEFAULT_MOTD_PREFIX
+        clean = (prefix or hp.DEFAULT_MOTD_PREFIX).strip().upper()
+        self.prefix = (
+            clean
+            if (clean and clean.isascii() and clean.isalnum())
+            else hp.DEFAULT_MOTD_PREFIX
+        )
         self.auto_enabled = bool(auto_enabled)
         self.auto_code: str = ""
         self.manual_code: str = ""
@@ -46,8 +51,11 @@ class MotdAutoLinker:
 
     def set_prefix(self, prefix: str) -> None:
         clean = (prefix or hp.DEFAULT_MOTD_PREFIX).strip().upper()
-        if clean and clean.isalnum():
-            self.prefix = clean
+        self.prefix = (
+            clean
+            if (clean and clean.isascii() and clean.isalnum())
+            else hp.DEFAULT_MOTD_PREFIX
+        )
 
     def set_auto_enabled(self, enabled: bool) -> tuple[str, str]:
         before = self.effective_code
@@ -91,6 +99,12 @@ class MotdAutoLinker:
         self.auto_code = ""
         after = self.effective_code
         return self._transition(before, after), after
+
+    def reset(self) -> None:
+        """Clear all linked/suppressed codes without suppressing any code."""
+        self.auto_code = ""
+        self.manual_code = ""
+        self._suppressed_auto_code = ""
 
     def clear_auto(self) -> tuple[str, str]:
         before = self.effective_code

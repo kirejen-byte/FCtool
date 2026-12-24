@@ -191,6 +191,11 @@ class HubWiringMixin:
     _hub_closed_fleet_ids: set[int] | None = None
     _hub_disband_grace_until: dict[int, float] | None = None
     _hub_closed_notice: str = ""
+    _hub_closed_notice_fleet_id: int | None = None
+    _hub_auto_retry_fleet_id: int | None = None
+    _hub_left_fleet_ids: set[int] | None = None
+    _hub_last_error_msg: str = ""
+    _hub_last_error_color: str = FG_RED
     _hub_bind_forbidden_room_id: str = ""
     _hub_manual_open_inflight: bool = False
 
@@ -225,6 +230,13 @@ class HubWiringMixin:
             grace = {}
             self._hub_disband_grace_until = grace
         return grace
+
+    def _hub_left_fleet_id_set(self) -> set[int]:
+        left = getattr(self, "_hub_left_fleet_ids", None)
+        if left is None:
+            left = set()
+            self._hub_left_fleet_ids = left
+        return left
 
     def _hub_pending_roster_message(self, *, forbidden: bool = False) -> str:
         is_boss = bool(getattr(self, "_last_polled_fleet_is_boss", False))
@@ -269,6 +281,11 @@ class HubWiringMixin:
         self._hub_suppressed_fleet_ids: set[int] = set()
         self._hub_disband_grace_until: dict[int, float] = {}
         self._hub_closed_notice: str = ""
+        self._hub_closed_notice_fleet_id: int | None = None
+        self._hub_auto_retry_fleet_id: int | None = None
+        self._hub_left_fleet_ids: set[int] = set()
+        self._hub_last_error_msg: str = ""
+        self._hub_last_error_color: str = FG_RED
         self._hub_bind_forbidden_room_id: str = ""
         self._hub_manual_open_inflight: bool = False
         self._hub_roster_forbidden_room_id: str = ""
@@ -429,6 +446,8 @@ class HubWiringMixin:
         creds_changed = (new_url != old_url) or (raw_key != old_key)
         if creds_changed and not preserve_unreadable:
             self._hub_auth_failed = False
+            self._hub_last_error_msg = ""
+            self._hub_last_error_color = FG_DIM
         self._hub_toasts.set_enabled(bool(cfg.get("toasts_enabled", False)))
         self._hub_client.configure(new_url, raw_key)
         try:
@@ -454,6 +473,7 @@ class HubWiringMixin:
         else:
             if creds_changed and self._hub_last_roster_fleet_id is not None:
                 self._hub_auto_retry_after = 0.0
+                self._hub_auto_retry_fleet_id = None
             self._hub_set_badge("HUB: --", FG_DIM)
         self._hub_refresh_motd_preview()
 
@@ -510,6 +530,18 @@ class HubWiringMixin:
             return ""
         if not self._hub_cfg().get("auto_embed_motd", True):
             return ""
+        room_fid = room.get("eve_fleet_id")
+        if room_fid is not None:
+            if hasattr(self, "_last_polled_fleet_id"):
+                cur_fleet = getattr(self, "_last_polled_fleet_id")
+            else:
+                cur_fleet = getattr(self, "_hub_last_roster_fleet_id", None)
+            if cur_fleet is not None:
+                try:
+                    if int(room_fid) != int(cur_fleet):
+                        return ""
+                except (TypeError, ValueError):
+                    return ""
         return str(room.get("member_code") or "").strip().upper()
 
     def _hub_snapshot(self) -> dict[str, Any] | None:
@@ -602,6 +634,13 @@ class HubWiringMixin:
             self._hub_panel.set_message(self._hub_pending_roster_message(), FG_ORANGE)
         elif not self._hub_room and getattr(self, "_hub_closed_notice", ""):
             self._hub_panel.set_message(self._hub_closed_notice, FG_ORANGE)
+        elif not self._hub_room and getattr(self, "_hub_last_error_msg", ""):
+            self._hub_panel.set_message(
+                self._hub_last_error_msg,
+                getattr(self, "_hub_last_error_color", FG_RED) or FG_RED,
+            )
+        elif not self._hub_room and getattr(self, "_hub_auth_failed", False):
+            self._hub_panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
 
     # -- room lifecycle -----------------------------------------------------
 
@@ -627,6 +666,9 @@ class HubWiringMixin:
                 return
         if not _auto_created:
             self._hub_closed_notice = ""
+            self._hub_closed_notice_fleet_id = None
+            self._hub_auto_retry_fleet_id = None
+            self._hub_left_fleet_id_set().clear()
             if eve_fleet_id is not None:
                 try:
                     fid_int = int(eve_fleet_id)
@@ -742,6 +784,7 @@ class HubWiringMixin:
         if not meta.get("_auto_created") and not meta.get("is_cofc_secret"):
             self._hub_manual_open_inflight = False
         self._hub_auto_retry_after = 0.0
+        self._hub_auto_retry_fleet_id = None
 
         # R6: If an auto-created room returns after the fleet changed or ended,
         # detach cleanly instead of attaching the stale room.
@@ -798,7 +841,10 @@ class HubWiringMixin:
         prev_room = getattr(self, "_hub_room", None)
         old_rid = str(prev_room.get("room_id") or "") if isinstance(prev_room, dict) else ""
         self._hub_auth_failed = False
+        self._hub_last_error_msg = ""
+        self._hub_last_error_color = FG_DIM
         self._hub_closed_notice = ""
+        self._hub_closed_notice_fleet_id = None
         self._hub_room = meta
         self._hub_room_token_override = token if is_cofc else ""
         self._hub_auto_fleet_id = meta.get("eve_fleet_id")
@@ -912,8 +958,14 @@ class HubWiringMixin:
             )
         ):
             self._hub_auto_retry_after = time.monotonic() + 60.0
+            try:
+                closed_fid: int | None = int(fleet_id) if fleet_id is not None else None
+            except (TypeError, ValueError):
+                closed_fid = None
+            self._hub_auto_retry_fleet_id = closed_fid
             msg = "This fleet's room was closed. Click Start / Join Room to open a new one."
             self._hub_closed_notice = msg
+            self._hub_closed_notice_fleet_id = closed_fid
             log.info("[hub] auto-create waiting 60s for closed fleet %s", fleet_id)
             if not self._hub_room:
                 self._hub_set_badge("HUB: --", FG_DIM)
@@ -941,7 +993,10 @@ class HubWiringMixin:
                 self._hub_set_badge("HUB: --", FG_DIM)
             return
         self._hub_auto_retry_after = time.monotonic() + 30.0
+        self._hub_auto_retry_fleet_id = None
         if is_auth:
+            self._hub_last_error_msg = "Your hub key was refused. Check Settings."
+            self._hub_last_error_color = FG_RED
             self._hub_set_badge("HUB: KEY", FG_RED)
             if self._hub_panel and self._hub_panel.exists():
                 self._hub_panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
@@ -949,6 +1004,8 @@ class HubWiringMixin:
             self._hub_refresh_motd_preview()
             log.warning("[hub] room auth failed (%s): %s", status, message)
             return
+        self._hub_last_error_msg = str(message or "")
+        self._hub_last_error_color = FG_RED
         log.warning("[hub] room operation failed: %s", message)
         self._hub_set_badge("HUB: ERR", FG_RED)
         if self._hub_panel and self._hub_panel.exists():
@@ -978,6 +1035,13 @@ class HubWiringMixin:
 
     def _hub_leave_room(self) -> None:
         """Non-owner leave: detach locally without closing the room for everyone."""
+        room = getattr(self, "_hub_room", None)
+        fid = room.get("eve_fleet_id") if isinstance(room, dict) else None
+        if fid is not None:
+            try:
+                self._hub_left_fleet_id_set().add(int(fid))
+            except (TypeError, ValueError):
+                pass
         self._hub_detach_room(mark_ended=False, reason_state="left")
 
     def _hub_close_room(self, *, from_disband: bool = False) -> None:
@@ -1135,9 +1199,12 @@ class HubWiringMixin:
         self._hub_latest_snapshot = None
         self._hub_snapshot_at = None
         self._hub_state = "idle"
+        self._hub_last_error_msg = ""
+        self._hub_last_error_color = FG_DIM
         self._hub_set_badge("HUB: --", FG_DIM)
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.update_room_meta({}, reason_state)
+            self._hub_panel.set_message("", FG_DIM)
         self._hub_refresh_motd_preview()
 
     def _hub_set_tidi(self, tidi: float) -> None:
@@ -1189,14 +1256,20 @@ class HubWiringMixin:
         code = room.get("member_code") or ""
         if state == "connected":
             self._hub_auth_failed = False
+            self._hub_last_error_msg = ""
+            self._hub_last_error_color = FG_DIM
             self._hub_restore_normal_badge()
         elif state == "auth_error":
             if bool(room.get("is_cofc_secret")):
+                self._hub_last_error_msg = "Ask your FC for the new code."
+                self._hub_last_error_color = FG_RED
                 self._hub_set_badge("HUB: KEY", FG_RED)
                 if self._hub_panel and self._hub_panel.exists():
                     self._hub_panel.set_message("Ask your FC for the new code.", FG_RED)
             else:
                 self._hub_auth_failed = True
+                self._hub_last_error_msg = "Your hub key was refused. Check Settings."
+                self._hub_last_error_color = FG_RED
                 self._hub_refresh_motd_preview()
                 self._hub_set_badge("HUB: KEY", FG_RED)
                 if self._hub_panel and self._hub_panel.exists():
@@ -1237,6 +1310,8 @@ class HubWiringMixin:
             if self._hub_panel and self._hub_panel.exists():
                 self._hub_panel.set_message("Set Hub URL and Org FC Key first.", FG_ORANGE)
         elif state == "error":
+            self._hub_last_error_msg = "Hub connection error. Check Settings or network."
+            self._hub_last_error_color = FG_RED
             self._hub_set_badge("HUB: ERR", FG_RED)
             if self._hub_panel and self._hub_panel.exists():
                 self._hub_panel.set_message("Hub connection error. Check Settings or network.", FG_RED)
@@ -1321,18 +1396,30 @@ class HubWiringMixin:
         if not self._hub_matches_room(target_rid):
             return
         reason = str((payload or {}).get("reason") or "").strip() if isinstance(payload, dict) else ""
+        show_closed_notice = False
         if reason in ("owner_closed", "admin_closed"):
             room = self._hub_room or {}
             fid = room.get("eve_fleet_id")
+            fid_int: int | None = None
             if fid is not None:
                 try:
                     fid_int = int(fid)
+                except (TypeError, ValueError):
+                    fid_int = None
+            if room.get("is_owner") is True:
+                if fid_int is not None:
                     closed, disbanded, suppressed = self._hub_fleet_id_sets()
                     closed.add(fid_int)
                     if fid_int not in disbanded:
                         suppressed.add(fid_int)
-                except (TypeError, ValueError):
-                    pass
+            else:
+                self._hub_auto_retry_after = time.monotonic() + 60.0
+                self._hub_auto_retry_fleet_id = fid_int
+                self._hub_closed_notice = (
+                    "This fleet's room was closed. Click Start / Join Room to open a new one."
+                )
+                self._hub_closed_notice_fleet_id = fid_int
+                show_closed_notice = True
         elif reason == "disbanded":
             room = self._hub_room or {}
             fid = room.get("eve_fleet_id")
@@ -1350,6 +1437,8 @@ class HubWiringMixin:
                  reason or "unknown", aar.get("total_packets", 0), aar.get("peak_beacons", 0))
         self._hub_auto_fleet_id = None
         self._hub_clear_room_state(target_rid)
+        if show_closed_notice and self._hub_panel and self._hub_panel.exists():
+            self._hub_panel.set_message(self._hub_closed_notice, FG_ORANGE)
 
     # -- fleet lifecycle hooks ----------------------------------------------
 
@@ -1463,6 +1552,33 @@ class HubWiringMixin:
             log.warning("[hub] initial roster sync failed; keeping MOTD code withheld until retry succeeds")
 
     def _hub_on_fleet_roster(self, fleet_id: int | None, enriched_members: list[dict[str, Any]]) -> None:
+        prev_fid = getattr(self, "_hub_last_roster_fleet_id", None)
+        try:
+            fleet_changed = (
+                fleet_id is not None
+                and (prev_fid is None or int(prev_fid) != int(fleet_id))
+            )
+        except (TypeError, ValueError):
+            fleet_changed = False
+        left_ids = self._hub_left_fleet_id_set()
+        if fleet_id is not None:
+            try:
+                cur_fid_int = int(fleet_id)
+            except (TypeError, ValueError):
+                cur_fid_int = None
+            if cur_fid_int is not None:
+                notice_fid = getattr(self, "_hub_closed_notice_fleet_id", None)
+                if notice_fid is not None and notice_fid != cur_fid_int:
+                    self._hub_closed_notice = ""
+                    self._hub_closed_notice_fleet_id = None
+                    if self._hub_panel and self._hub_panel.exists():
+                        self._hub_panel.set_message("", FG_DIM)
+                retry_fid = getattr(self, "_hub_auto_retry_fleet_id", None)
+                if retry_fid is not None and retry_fid != cur_fid_int:
+                    self._hub_auto_retry_after = 0.0
+                    self._hub_auto_retry_fleet_id = None
+                if fleet_changed:
+                    left_ids.intersection_update({cur_fid_int})
         self._hub_last_roster_fleet_id = fleet_id
         self._hub_last_enriched_members = list(enriched_members or ())
 
@@ -1483,13 +1599,13 @@ class HubWiringMixin:
 
         # R6: If the polled fleet ID differs from the attached room's fleet ID,
         # detach immediately and auto-create/join a room for the new fleet.
-        # T20 / U17: Never detach a joined co-FC or non-owner room when boss of another fleet.
+        # T20 / U17 / V1: Keep co-FC secret rooms and non-owner room-ID joins attached;
+        # detach non-owners who took boss or owners who joined their own room by ID.
         room = self._hub_room
         if (
             room is not None
             and not room.get("is_cofc_secret", False)
-            and not room.get("_joined_by_room_id", False)
-            and room.get("is_owner") is not False
+            and not (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
             and room.get("eve_fleet_id") is not None
             and fleet_id is not None
         ):
@@ -1504,6 +1620,13 @@ class HubWiringMixin:
             except (TypeError, ValueError):
                 pass
 
+        if room is not None and room.get("eve_fleet_id") is not None and fleet_id is not None:
+            try:
+                if int(room["eve_fleet_id"]) != int(fleet_id):
+                    self._hub_refresh_motd_preview()
+            except (TypeError, ValueError):
+                pass
+
         cfg = self._hub_cfg()
         try:
             fid_check = int(fleet_id) if fleet_id is not None else None
@@ -1511,6 +1634,7 @@ class HubWiringMixin:
                 fid_check in closed
                 or fid_check in disbanded
                 or fid_check in suppressed
+                or fid_check in left_ids
             )
         except (TypeError, ValueError):
             fleet_closed = False
@@ -1602,10 +1726,49 @@ class HubWiringMixin:
                 rid, fleet_id,
             )
             if was_owner:
+                def _maybe_close_orphan(_rid: str = rid) -> None:
+                    try:
+                        snap = self._hub_client.get_snapshot(_rid)
+                    except Exception as exc:
+                        log.warning(
+                            "[hub] bind_fleet 409 snapshot check failed for %s: %s",
+                            _rid, exc,
+                        )
+                        return
+                    if not isinstance(snap, dict) or snap.get("eve_fleet_id") is not None:
+                        log.info(
+                            "[hub] skipping orphan close for %s (already bound or invalid snapshot)",
+                            _rid,
+                        )
+                        return
+                    beacons = snap.get("beacons")
+                    if beacons is not None and (
+                        not isinstance(beacons, (list, tuple)) or len(beacons) > 0
+                    ):
+                        log.info("[hub] skipping orphan close for %s (has beacons)", _rid)
+                        return
+                    fleet_obj = snap.get("fleet") if isinstance(snap.get("fleet"), dict) else {}
+                    for val in (
+                        snap.get("total_beacons"),
+                        snap.get("active_beacons"),
+                        fleet_obj.get("total_beacons"),
+                        fleet_obj.get("active_beacons"),
+                    ):
+                        if val is None:
+                            continue
+                        try:
+                            if int(val) != 0:
+                                log.info(
+                                    "[hub] skipping orphan close for %s (non-zero beacon count)",
+                                    _rid,
+                                )
+                                return
+                        except (TypeError, ValueError, OverflowError):
+                            return
+                    self._safe_rest(self._hub_client.close_room, _rid, disband=False)
+
                 threading.Thread(
-                    target=lambda _rid=rid: self._safe_rest(
-                        self._hub_client.close_room, _rid, disband=False
-                    ),
+                    target=_maybe_close_orphan,
                     daemon=True,
                     name="hub-orphan-close",
                 ).start()
@@ -1613,13 +1776,12 @@ class HubWiringMixin:
             self._hub_start_or_join_room(eve_fleet_id=fleet_id, _auto_created=was_auto)
 
     def _hub_on_fleet_ended(self) -> None:
-        # T20 / U17: Keep unbound manual rooms and co-FC / non-owner rooms open.
+        # T20 / U17 / V1: Keep unbound manual rooms and co-FC rooms open.
         room = getattr(self, "_hub_room", None)
         if room is not None and (
             room.get("eve_fleet_id") is None
             or room.get("is_cofc_secret", False)
-            or room.get("_joined_by_room_id", False)
-            or room.get("is_owner") is False
+            or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
         ):
             return
         self._hub_detach_room(mark_ended=True)
@@ -1853,9 +2015,9 @@ class HubWiringMixin:
         channel = f"HUB - {scout}"
         age_s = _parse_age_s(item.get("age_s")) or 0.0
         age_suffix = _fmt_intel_age(age_s)
-        intel_text = f"{text}{age_suffix}"
+        intel_text = text
         if self._hub_panel and self._hub_panel.exists():
-            self._hub_panel.append_event_line(f"[scout_intel] {scout}: {intel_text}")
+            self._hub_panel.append_event_line(f"[scout_intel] {scout}: {text}{age_suffix}")
         ingest = getattr(self, "_intel_stream_ingest", None)
         if not callable(ingest):
             return
@@ -1877,13 +2039,18 @@ class HubWiringMixin:
             except Exception as exc:
                 log.warning("[hub] scout intel annotate failed: %s", exc)
                 spans = ()
-            try:
-                import intel_monitor
-                import system_coords
-                report = intel_monitor.parse_intel_message(msg, system_coords.resolve_name)
-            except Exception as exc:
-                log.warning("[hub] scout intel parse failed: %s", exc)
+            if age_s > 120.0:
                 report = None
+                priority = False
+                spans = tuple(sp for sp in spans if getattr(sp, "kind", None) != "system")
+            else:
+                try:
+                    import intel_monitor
+                    import system_coords
+                    report = intel_monitor.parse_intel_message(msg, system_coords.resolve_name)
+                except Exception as exc:
+                    log.warning("[hub] scout intel parse failed: %s", exc)
+                    report = None
             ingest(msg, spans, report, priority)
         except Exception as exc:
             log.warning("[hub] scout intel ingest failed: %s", exc)

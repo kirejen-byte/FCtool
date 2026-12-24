@@ -7,8 +7,10 @@ secret.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import queue
 import re
 import socket
 import threading
@@ -25,8 +27,11 @@ _BAD_URL_MSG = "Hub URL must use https:// (http:// allowed only for localhost)"
 _ROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_REST_JSON_BYTES = 2 * 1024 * 1024  # 2 MB
 _MAX_SSE_EVENT_BYTES = 1 * 1024 * 1024  # 1 MB
+_HTML_STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
+_HTML_SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
+_SESSION_POOL_SIZE = 4
 
 
 def _validate_room_id(room_id: str) -> str:
@@ -47,7 +52,9 @@ def _has_bad_token_chars(tok: str) -> bool:
 
 
 def _strip_html_error(text: str, limit: int = 160) -> str:
-    plain = _HTML_TAG_RE.sub(" ", text or "")
+    plain = _HTML_STYLE_RE.sub(" ", text or "")
+    plain = _HTML_SCRIPT_RE.sub(" ", plain)
+    plain = _HTML_TAG_RE.sub(" ", plain)
     plain = _WS_RE.sub(" ", plain).strip()
     return plain[:limit]
 
@@ -225,22 +232,37 @@ class HubClient:
         self._lock = threading.Lock()
         self._hub_url = (hub_url or "").strip().rstrip("/")
         self._token = (token or "").strip()
-        self._session_local = threading.local()
-        self._sessions: list[requests.Session] = []
+        self._session_pool: queue.Queue[requests.Session] = queue.Queue(
+            maxsize=_SESSION_POOL_SIZE
+        )
+        self._closed = False
 
         self._stream_stop: threading.Event | None = None
         self._stream_thread: threading.Thread | None = None
         self._stream_resp: requests.Response | None = None
         self._stream_room_id: str = ""
 
-    def _get_session(self) -> requests.Session:
-        sess = getattr(self._session_local, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            self._session_local.session = sess
-            with self._lock:
-                self._sessions.append(sess)
-        return sess
+    def _acquire_session(self) -> requests.Session:
+        try:
+            return self._session_pool.get_nowait()
+        except queue.Empty:
+            return requests.Session()
+
+    def _release_session(self, sess: requests.Session) -> None:
+        close_now = False
+        with self._lock:
+            if self._closed:
+                close_now = True
+            else:
+                try:
+                    self._session_pool.put_nowait(sess)
+                except queue.Full:
+                    close_now = True
+        if close_now:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     # -- configuration ------------------------------------------------------
 
@@ -293,49 +315,68 @@ class HubClient:
         if require_auth and "Authorization" not in headers:
             raise HubClientError(401, "FC API key or room secret is required")
         full = f"{url}{path}"
+        sess = self._acquire_session()
         try:
-            resp = self._get_session().request(
-                method, full, json=body, headers=headers, timeout=timeout,
-                allow_redirects=False, stream=True,
-            )
-        except requests.RequestException as exc:
-            raise HubClientError(0, f"Hub unreachable ({type(exc).__name__})") from exc
-        try:
-            if 300 <= resp.status_code < 400:
-                raise HubClientError(resp.status_code, "Hub redirect rejected")
-            if resp.status_code >= 400:
-                detail = ""
-                err_code = ""
-                raw_bytes = _read_bounded_body(
-                    resp, _MAX_REST_JSON_BYTES, truncate=True
+            try:
+                resp = sess.request(
+                    method, full, json=body, headers=headers, timeout=timeout,
+                    allow_redirects=False, stream=True,
                 )
+            except requests.RequestException as exc:
+                log.debug("[hub] request failed: %s", exc)
+                raise HubClientError(
+                    0, "Could not reach the hub. Check your connection and try again."
+                ) from exc
+            try:
+                if 300 <= resp.status_code < 400:
+                    raise HubClientError(resp.status_code, "Hub redirect rejected")
+                if resp.status_code >= 400:
+                    detail = ""
+                    err_code = ""
+                    try:
+                        raw_bytes = _read_bounded_body(
+                            resp, _MAX_REST_JSON_BYTES, truncate=True
+                        )
+                    except (requests.RequestException, http.client.IncompleteRead, OSError) as exc:
+                        log.debug("[hub] error response body interrupted: %s", exc)
+                        raise HubClientError(
+                            0, "Hub connection was interrupted. Try again in a moment."
+                        ) from exc
+                    raw_text = raw_bytes.decode("utf-8", errors="replace")
+                    try:
+                        data = json.loads(raw_text, parse_constant=_reject_json_constant)
+                        if isinstance(data, dict):
+                            detail = str(data.get("detail") or "")
+                            err_code = str(data.get("code") or data.get("error") or "")
+                    except ValueError:
+                        detail = _strip_html_error(raw_text, 160)
+                    raise HubClientError(
+                        resp.status_code,
+                        detail or f"HTTP {resp.status_code}",
+                        code=err_code,
+                    )
+                try:
+                    raw_bytes = _read_bounded_body(
+                        resp, _MAX_REST_JSON_BYTES, truncate=False
+                    )
+                except (requests.RequestException, http.client.IncompleteRead, OSError) as exc:
+                    log.debug("[hub] response body interrupted: %s", exc)
+                    raise HubClientError(
+                        0, "Hub connection was interrupted. Try again in a moment."
+                    ) from exc
                 raw_text = raw_bytes.decode("utf-8", errors="replace")
                 try:
                     data = json.loads(raw_text, parse_constant=_reject_json_constant)
-                    if isinstance(data, dict):
-                        detail = str(data.get("detail") or "")
-                        err_code = str(data.get("code") or data.get("error") or "")
-                except ValueError:
-                    detail = _strip_html_error(raw_text, 160)
-                raise HubClientError(
-                    resp.status_code,
-                    detail or f"HTTP {resp.status_code}",
-                    code=err_code,
-                )
-            raw_bytes = _read_bounded_body(
-                resp, _MAX_REST_JSON_BYTES, truncate=False
-            )
-            raw_text = raw_bytes.decode("utf-8", errors="replace")
-            try:
-                data = json.loads(raw_text, parse_constant=_reject_json_constant)
-            except ValueError as exc:
-                raise HubClientError(resp.status_code, "Invalid response from hub") from exc
-            return data if isinstance(data, dict) else {"data": data}
+                except ValueError as exc:
+                    raise HubClientError(resp.status_code, "Invalid response from hub") from exc
+                return data if isinstance(data, dict) else {"data": data}
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
         finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
+            self._release_session(sess)
 
     # -- REST API -----------------------------------------------------------
 
@@ -745,9 +786,14 @@ class HubClient:
 
     def close(self) -> None:
         self.stop_stream()
+        sessions: list[requests.Session] = []
         with self._lock:
-            sessions = list(self._sessions)
-            self._sessions.clear()
+            self._closed = True
+            while True:
+                try:
+                    sessions.append(self._session_pool.get_nowait())
+                except queue.Empty:
+                    break
         for sess in sessions:
             try:
                 sess.close()

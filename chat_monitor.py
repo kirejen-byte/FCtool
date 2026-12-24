@@ -673,6 +673,9 @@ def find_current_session_file(logs_path: str, channel_prefix: str,
         if meta is None:
             raise OSError(f"newest candidate header unreadable: {fp}")
         found_listener, found_ch, found_cid = meta
+        if require_listener and not found_listener:
+            if (not found_ch and not found_cid) or (not want_ch or not found_ch or found_ch.lower() == want_ch):
+                raise OSError(f"newest candidate header incomplete: {fp}")
         if want_ch and found_ch.lower() != want_ch:
             continue
         if want_cid_prefix and not found_cid.lower().startswith(want_cid_prefix):
@@ -1369,19 +1372,28 @@ class ChatMonitor:
                 else:
                     header = header_bytes.decode("utf-16-le", errors="replace")
                     log_file._parse_header(header.split("\n"))
+                    if (
+                        self.listener_filter
+                        and not log_file.listener
+                        and (now_wall - st_mtime) < 120.0
+                        and st_size < 4096
+                    ):
+                        header_ok = False
             except OSError:
                 header_ok = False
 
             if not header_ok:
                 # Could not READ it — so we know nothing, and the filter can
                 # only exclude what it positively read. NEVER ignored: budget a
-                # re-probe instead (bounded, so a permanently unreadable file
-                # cannot turn into a per-poll retry) and leave it untracked so
-                # the retry actually re-reads the header. Tracking it blind
-                # would fix a wrong group key and an unknowable listener in
-                # place for the monitor's whole life.
+                # re-probe instead (bounded for old files so a permanently
+                # unreadable file cannot turn into a per-poll retry; kept alive
+                # while recent so a just-created log finishes writing its header)
+                # and leave it untracked so the retry actually re-reads it.
                 left = self._header_retry.get(filepath, _HEADER_RETRY_ATTEMPTS)
-                if left > 1:
+                is_recent_incomplete = (now_wall - st_mtime) < 120.0
+                if is_recent_incomplete:
+                    self._header_retry[filepath] = max(1, left - 1)
+                elif left > 1:
                     self._header_retry[filepath] = left - 1
                 else:
                     self._header_retry.pop(filepath, None)

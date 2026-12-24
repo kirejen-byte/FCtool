@@ -930,6 +930,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._refresh_chars_status(extra_msg="" if ok else str(msg or "EVE login failed."))
 
     def _on_eve_logout_clicked(self) -> None:
+        clear_fn = getattr(getattr(self, "beacon", None), "clear_eve_login_flag", None)
+        if callable(clear_fn):
+            clear_fn()
         auth = self._eve_identity_auth
         if auth is None:
             self._refresh_chars_status()
@@ -1261,7 +1264,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         # R15: changing tracked pilot clears the old fleet link so the new pilot
         # never appears in the previous pilot's room.
         if new_tracked.casefold() != old_tracked.casefold():
-            self.motd_linker.unlink_current()
+            self.motd_linker.reset()
+            clear_jwt_fn = getattr(getattr(self, "beacon", None), "clear_eve_login_flag", None)
+            if callable(clear_jwt_fn):
+                clear_jwt_fn()
             _manual_var = getattr(self, "_manual_code_var", None)
             if _manual_var is not None:
                 _manual_var.set("")
@@ -1325,6 +1331,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if lbl is not None and not st.get("scout_pending_total") and not st.get("has_pending_scout"):
             self._last_scout_delivered_seq = int(st.get("scout_delivered_seq", 0) or 0)
             lbl.configure(text="", fg=FG_DIM)
+
+    def _prune_expired_refused_codes(self, now: float | None = None) -> bool:
+        """Prune expired entries from ``_refused_motd_codes``; return True if any expired."""
+        refused = getattr(self, "_refused_motd_codes", None)
+        if not isinstance(refused, dict) or not refused:
+            return False
+        cur = time.monotonic() if now is None else float(now)
+        expired = [
+            k for k, ts in refused.items()
+            if not isinstance(ts, (int, float)) or (cur - float(ts)) >= _REFUSED_CODE_TTL_S
+        ]
+        for k in expired:
+            refused.pop(k, None)
+        return bool(expired)
 
     def _is_refused_motd_code(self, code: str, now: float | None = None) -> bool:
         """Return True if ``code`` was refused within ``_REFUSED_CODE_TTL_S``."""
@@ -1462,7 +1482,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 elif in_fleet is not True:
                     reason = "Waiting for fleet list."
                 else:
-                    reason = "Hub unreachable - retrying."
+                    reason = "Sending now..."
                 lbl.configure(
                     text=f"Scout queue is full ({pending_total} waiting). {reason}",
                     fg=FG_ORANGE,
@@ -1506,6 +1526,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         elif delivered_seq > last_delivered:
             self._last_scout_delivered_seq = delivered_seq
             lbl.configure(text="Sent to FC.", fg=FG_GREEN)
+        else:
+            try:
+                cur_text = str(lbl.cget("text") or "")
+            except Exception:
+                cur_text = ""
+            if cur_text and (
+                state in ("disabled", "waiting")
+                or any(marker in cur_text for marker in (
+                    "Retrying",
+                    "Sending",
+                    "Will send",
+                    "Room closed",
+                    "Conflict",
+                    "Scout queue is full",
+                    "Not linked",
+                    "waiting)",
+                ))
+            ):
+                lbl.configure(text="", fg=FG_DIM)
 
     def _apply_beacon_status(self, st: dict[str, Any]) -> None:
         state = str(st.get("state") or "idle")
@@ -1747,11 +1786,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 listener_filter=tracked,
                 state_path=os.path.join(app_path.app_dir(), "pilot_chat_state.json"),
             )
+            gen = getattr(self, "_monitor_gen", 0)
             cm.on_message(self._on_fleet_chat)
-            cm.on_motd(self._on_fleet_motd)
+            cm.on_motd(lambda m, _g=gen: self._on_fleet_motd(m, gen=_g))
             self.chat_monitor = cm
             # Startup backfill for links + latest MOTD code
-            gen = getattr(self, "_monitor_gen", 0)
             threading.Thread(
                 target=self._startup_chat_backfill,
                 args=(logs_path, channel, tracked, gen),
@@ -1760,7 +1799,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             chat_stop = threading.Event()
             self._chat_stop = chat_stop
             self._chat_thread = threading.Thread(
-                target=self._chat_loop, args=(chat_stop, cm, channel, tracked),
+                target=self._chat_loop, args=(chat_stop, cm, channel, tracked, gen),
                 daemon=True, name="pilot-chat-poll",
             )
             self._chat_thread.start()
@@ -1804,7 +1843,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         is_old = False
                     if _stale():
                         return
-                    self._on_fleet_motd(motd, filepath=fp, from_old_log=is_old)
+                    if gen is None:
+                        self._on_fleet_motd(motd, filepath=fp, from_old_log=is_old)
+                    else:
+                        self._on_fleet_motd(motd, filepath=fp, from_old_log=is_old, gen=gen)
         except Exception:
             log.warning("[pilot] MOTD backfill failed", exc_info=True)
         if _stale():
@@ -1829,7 +1871,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         cm: chat_monitor.ChatMonitor,
         channel: str = "Fleet",
         tracked: str | None = None,
+        gen: int | None = None,
     ) -> None:
+        if gen is not None and gen != getattr(self, "_monitor_gen", gen):
+            return
         prev_fp = str(self._linked_fleet_file or "")
         prev_size = -1
         last_motd_probe_at = 0.0
@@ -1839,8 +1884,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             except OSError:
                 prev_size = -1
         while not stop.is_set():
+            if gen is not None and gen != getattr(self, "_monitor_gen", gen):
+                return
             try:
                 cm.poll()
+                if gen is not None and gen != getattr(self, "_monitor_gen", gen):
+                    return
                 # P5/S17: detect rollover or resumed chat growth on a quiet Fleet session file.
                 pinned = cm.pinned_session_file(channel, tracked)
                 if pinned is not None:
@@ -1861,7 +1910,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         if ch_id and ch_id.startswith("fleet_"):
                             latest = chat_monitor.read_latest_motd(fp)
                             if latest is not None:
-                                self._on_fleet_motd(latest, filepath=fp, from_old_log=False)
+                                if gen is None:
+                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=False)
+                                else:
+                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=False, gen=gen)
                             elif old_fp and self.motd_linker.source == "motd":
                                 log.info("[pilot] new Fleet session without code; auto-unlinking")
                                 self.motd_linker.clear_auto()
@@ -1878,9 +1930,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                                 last_motd_probe_at = now_m
                                 latest = chat_monitor.read_latest_motd(fp)
                                 if latest is not None:
-                                    self._on_fleet_motd(latest, filepath=fp)
+                                    if gen is None:
+                                        self._on_fleet_motd(latest, filepath=fp)
+                                    else:
+                                        self._on_fleet_motd(latest, filepath=fp, gen=gen)
                         elif prev_size < 0 and cur_size >= 0:
                             prev_size = cur_size
+                        if (
+                            not self.motd_linker.effective_code
+                            and FCToolPilotGUI._prune_expired_refused_codes(self)
+                        ):
+                            last_motd_probe_at = time.monotonic()
+                            latest = chat_monitor.read_latest_motd(fp)
+                            if latest is not None:
+                                if gen is None:
+                                    self._on_fleet_motd(latest, filepath=fp)
+                                else:
+                                    self._on_fleet_motd(latest, filepath=fp, gen=gen)
             except Exception:
                 log.warning("[pilot] chat poll failed", exc_info=True)
             stop.wait(1.0)
@@ -1891,7 +1957,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         filepath: str | None = None,
         *,
         from_old_log: bool = False,
+        gen: int | None = None,
     ) -> None:
+        if gen is not None and gen != getattr(self, "_monitor_gen", gen):
+            return
         # P8: reject non-Fleet or non-fleet_* player channels.
         if not _is_real_fleet_motd(motd):
             log.warning("[pilot] ignoring non-Fleet MOTD channel=%r id=%r",
@@ -1918,18 +1987,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             except Exception:
                 pass
         closed_set = getattr(self, "_closed_motd_codes", None)
-        refused_set = getattr(self, "_refused_motd_codes", None)
-        if closed_set or refused_set:
-            extracted = hub_protocol.extract_member_code(
-                str(getattr(motd, "text", "") or ""),
-                prefix=self.motd_linker.prefix,
-            )
-            if extracted and closed_set and extracted in closed_set:
-                log.info("[pilot] ignoring closed Fleet MOTD code %s", extracted)
-                return
-            if extracted and FCToolPilotGUI._is_refused_motd_code(self, extracted):
-                log.info("[pilot] ignoring refused Fleet MOTD code %s", extracted)
-                return
+        extracted = hub_protocol.extract_member_code(
+            str(getattr(motd, "text", "") or ""),
+            prefix=self.motd_linker.prefix,
+        )
+        if not extracted:
+            snap_fn = getattr(getattr(self, "beacon", None), "status_snapshot", None)
+            if callable(snap_fn) and str(snap_fn().get("state") or "") == "invalid_code":
+                clear_fn = getattr(self.beacon, "clear_invalid_code", None)
+                if callable(clear_fn):
+                    clear_fn()
+        if extracted and closed_set and extracted in closed_set:
+            log.info("[pilot] ignoring closed Fleet MOTD code %s", extracted)
+            return
+        if extracted and FCToolPilotGUI._is_refused_motd_code(self, extracted):
+            log.info("[pilot] ignoring refused Fleet MOTD code %s", extracted)
+            return
         action, code = self.motd_linker.observe_motd(motd)
         if action in ("linked", "changed"):
             self._last_linked_from_old_log = bool(from_old_log)
