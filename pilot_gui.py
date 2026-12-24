@@ -2530,7 +2530,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         def _sync_signup_scroll(_event: Any = None) -> None:
             try:
                 canvas_w = int(self._role_signup_canvas.winfo_width() or 0)
-                target_wrap = max(180, canvas_w - 16) if canvas_w > 1 else 460
+                target_wrap = max(120, canvas_w - 190) if canvas_w > 1 else 280
                 labels = getattr(self, "_role_status_labels", None)
                 if isinstance(labels, list):
                     alive = []
@@ -5319,16 +5319,56 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         cur = pstates.get(role_key)
         cur_state = str(cur.get("state") or "") if isinstance(cur, dict) else ""
         pend_info = pending.get((pilot_key, role_key))
-        # L3: clicking while "Sending..." a join cancels cleanly with "leave".
+        # Role button signs up ONLY; leaving is done via the Cancel button.
         if pend_info and pend_info.get("action") == "join":
-            action = "leave"
-        elif cur_state in ("waiting", "placed"):
-            action = "leave"
-        else:
-            action = "join"
-        op_id = slot.beacon.enqueue_role_signup(role_key, action)
+            return
+        if pend_info and pend_info.get("action") == "leave" and not pend_info.get("hub_accepted"):
+            return
+        if cur_state in ("waiting", "placed") and not (pend_info and pend_info.get("action") == "leave"):
+            return
+        op_id = slot.beacon.enqueue_role_signup(role_key, "join")
         pending[(pilot_key, role_key)] = {
-            "action": action,
+            "action": "join",
+            "op_id": op_id,
+            "hub_accepted": False,
+        }
+        self._refresh_role_signup_ui()
+
+    def _on_role_cancel_click(self, pilot_key: str, role_key: str) -> None:
+        slots = getattr(self, "_pilot_slots", None)
+        if not isinstance(slots, dict):
+            return
+        slot = slots.get(pilot_key)
+        if slot is None:
+            return
+        st = slot.beacon.status_snapshot()
+        linked = (
+            str(st.get("state") or "") == "linked"
+            and bool(st.get("room_code"))
+        )
+        if not linked:
+            return
+        feats = getattr(slot.beacon, "hub_features", frozenset())
+        if "role_signup" not in feats:
+            return
+        role_key = str(role_key or "").strip().casefold()
+        pstates = (getattr(self, "_role_statuses_by_pilot", None) or {}).get(pilot_key) or {}
+        pending = getattr(self, "_role_pending_clicks", None)
+        if pending is None:
+            pending = {}
+            self._role_pending_clicks = pending
+        cur = pstates.get(role_key)
+        cur_state = str(cur.get("state") or "") if isinstance(cur, dict) else ""
+        pend_info = pending.get((pilot_key, role_key))
+        # Already cancelling
+        if pend_info and pend_info.get("action") == "leave":
+            return
+        # Nothing active to cancel
+        if not (pend_info and pend_info.get("action") == "join") and cur_state not in ("waiting", "placed"):
+            return
+        op_id = slot.beacon.enqueue_role_signup(role_key, "leave")
+        pending[(pilot_key, role_key)] = {
+            "action": "leave",
             "op_id": op_id,
             "hub_accepted": False,
         }
@@ -5570,7 +5610,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             elif not any_supports:
                 hint_lbl.config(text="Hub does not support role sign-up yet", fg=FG_YELLOW)
             else:
-                hint_lbl.config(text="Click a role to sign up or leave.", fg=FG_DIM)
+                hint_lbl.config(text="Click a role to sign up.", fg=FG_DIM)
 
         # Build structural render key so 1 Hz polls don't churn buttons needlessly.
         render_key = (
@@ -5620,7 +5660,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 canvas_w = int(canvas_widget.winfo_width() or 0)
             except Exception:
                 canvas_w = 0
-        initial_wrap = max(180, canvas_w - 16) if canvas_w > 1 else 460
+        initial_wrap = max(120, canvas_w - 190) if canvas_w > 1 else 280
 
         for pk, pname, linked, supports in per_pilot_state:
             p_block = tk.Frame(frame, bg=BG_PANEL)
@@ -5633,41 +5673,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             ).pack(side=tk.LEFT)
 
             p_map = all_states.get(pk) or {}
-            status_parts: list[str] = []
-            for p in presets:
-                rk = p["key"]
-                if (pk, rk) in pending:
-                    pinfo = pending[(pk, rk)]
-                    label_txt = title_by_key.get(rk, rk)
-                    if pinfo.get("hub_accepted"):
-                        status_parts.append(f"{label_txt}: Sent, waiting for the FC")
-                    else:
-                        status_parts.append(f"{label_txt}: Sending...")
-                elif rk in p_map:
-                    status_parts.append(
-                        role_signup.format_pilot_role_status(
-                            p_map[rk], title_by_key.get(rk, rk)
-                        )
-                    )
-            for rk, item in p_map.items():
-                if rk not in title_by_key and (pk, rk) not in pending:
-                    status_parts.append(role_signup.format_pilot_role_status(item, rk))
-            if status_parts:
-                # AG1: Wrap role status below the pilot name so long multi-role text
-                # never clips past the right edge of the sign-up pane.
-                status_lbl = tk.Label(
-                    p_block,
-                    text="   ".join(status_parts),
-                    font=("Consolas", 8),
-                    fg=FG_GREEN if any(": you are up" in s for s in status_parts) else FG_ACCENT,
-                    bg=BG_PANEL,
-                    anchor="w",
-                    justify=tk.LEFT,
-                    wraplength=initial_wrap,
-                )
-                status_lbl.pack(fill=tk.X, pady=(0, 2))
-                self._role_status_labels.append(status_lbl)
-
             btn_grid = tk.Frame(p_block, bg=BG_PANEL)
             btn_grid.pack(fill=tk.X)
 
@@ -5685,24 +5690,117 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     else title
                 )
                 st_item = p_map.get(rk)
-                is_pending = (pk, rk) in pending
-                btn_text = disp_title
-                if is_pending:
-                    btn_text = f"{disp_title} ..."
-                elif isinstance(st_item, dict):
-                    st_val = str(st_item.get("state") or "")
-                    if st_val == "waiting":
-                        btn_text = f"{disp_title} *"
-                    elif st_val == "placed":
-                        btn_text = f"{disp_title} \u2713"
+                st_val = str(st_item.get("state") or "") if isinstance(st_item, dict) else ""
+                pinfo = pending.get((pk, rk))
+                is_signed_up = False
+                if pinfo:
+                    if pinfo.get("action") == "join":
+                        is_signed_up = True
+                    elif pinfo.get("action") == "leave" and not pinfo.get("hub_accepted"):
+                        is_signed_up = True
+                elif st_val in ("waiting", "placed"):
+                    is_signed_up = True
+
+                btn_text = f"{disp_title}: signed up" if is_signed_up else disp_title
+                btn_enabled = enabled and not is_signed_up
                 b = ttk.Button(
                     cur_row,
                     text=btn_text,
                     style="RoleSignup.TButton",
-                    state=(tk.NORMAL if enabled else tk.DISABLED),
+                    state=(tk.NORMAL if btn_enabled else tk.DISABLED),
                     command=lambda _pk=pk, _rk=rk: self._on_role_signup_click(_pk, _rk),
                 )
                 b.pack(side=tk.LEFT, padx=1)
+
+            # Build "Your sign-ups" rows in steady order ("You are up" first, green).
+            ordered_rks: list[str] = [p["key"] for p in presets]
+            extra_rks = sorted(
+                {rk for rk in p_map if rk not in title_by_key}
+                | {rk for (p2, rk) in pending if p2 == pk and rk not in title_by_key}
+            )
+            ordered_rks.extend(extra_rks)
+
+            signup_rows: list[tuple[bool, str, str, str, bool, str]] = []
+            for rk in ordered_rks:
+                label_txt = title_by_key.get(rk, rk)
+                disp_role = (
+                    "Conduit CC"
+                    if label_txt.strip().casefold() == "conduit command carrier"
+                    else label_txt
+                )
+                pinfo = pending.get((pk, rk))
+                if pinfo:
+                    if pinfo.get("action") == "leave":
+                        if pinfo.get("hub_accepted"):
+                            continue  # Hub accepted the leave; hide immediately.
+                        signup_rows.append((False, rk, disp_role, "Cancelling...", False, FG_DIM))
+                        continue
+                    if pinfo.get("action") == "join":
+                        st_txt = (
+                            "Sent, waiting for the FC"
+                            if pinfo.get("hub_accepted")
+                            else "Sending..."
+                        )
+                        signup_rows.append((False, rk, disp_role, st_txt, True, FG_ACCENT))
+                        continue
+                item = p_map.get(rk)
+                if not isinstance(item, dict):
+                    continue
+                st_val = str(item.get("state") or "")
+                full_txt = role_signup.format_pilot_role_status(item, label_txt)
+                prefix = f"{label_txt}: "
+                state_txt = full_txt[len(prefix):] if full_txt.startswith(prefix) else full_txt
+                is_placed = (st_val == "placed")
+                show_cancel = st_val in ("waiting", "placed")
+                fg = FG_GREEN if is_placed else (FG_ORANGE if st_val == "removed" else FG_ACCENT)
+                signup_rows.append((is_placed, rk, disp_role, state_txt, show_cancel, fg))
+
+            if signup_rows:
+                # Stable sort: placed ("you are up") rows first, preserving preset order.
+                signup_rows.sort(key=lambda r: (0 if r[0] else 1))
+                list_frame = tk.Frame(p_block, bg=BG_PANEL)
+                list_frame.pack(fill=tk.X, pady=(3, 0))
+                tk.Label(
+                    list_frame,
+                    text="Your sign-ups",
+                    font=("Consolas", 8, "bold"),
+                    fg=FG_DIM,
+                    bg=BG_PANEL,
+                    anchor="w",
+                ).pack(fill=tk.X, pady=(0, 1))
+                for is_placed, rk, disp_role, state_txt, show_cancel, fg in signup_rows:
+                    row_f = tk.Frame(list_frame, bg=BG_PANEL)
+                    row_f.pack(fill=tk.X, pady=(0, 1))
+                    if show_cancel:
+                        cancel_btn = ttk.Button(
+                            row_f,
+                            text="Cancel",
+                            style="RoleSignup.TButton",
+                            state=(tk.NORMAL if enabled else tk.DISABLED),
+                            command=lambda _pk=pk, _rk=rk: self._on_role_cancel_click(_pk, _rk),
+                        )
+                        cancel_btn.pack(side=tk.RIGHT, padx=(4, 0))
+                    tk.Label(
+                        row_f,
+                        text=disp_role,
+                        font=("Consolas", 8, "bold"),
+                        fg=FG_GREEN if is_placed else FG_TEXT,
+                        bg=BG_PANEL,
+                        width=14,
+                        anchor="w",
+                    ).pack(side=tk.LEFT, padx=(6, 4))
+                    st_lbl = tk.Label(
+                        row_f,
+                        text=state_txt,
+                        font=("Consolas", 8),
+                        fg=fg,
+                        bg=BG_PANEL,
+                        anchor="w",
+                        justify=tk.LEFT,
+                        wraplength=initial_wrap,
+                    )
+                    st_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+                    self._role_status_labels.append(st_lbl)
         sync_scroll = getattr(self, "_sync_role_signup_scroll", None)
         if callable(sync_scroll):
             try:
