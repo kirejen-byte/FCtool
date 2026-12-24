@@ -573,6 +573,8 @@ class CallsStrip(tk.Frame):
             fg=pal["FG_DIM"],
             bg=bg,
             anchor="w",
+            justify="left",
+            wraplength=200 if self._compact else 360,
         )
 
     # -- public API ---------------------------------------------------------
@@ -1247,6 +1249,8 @@ class CallsStrip(tk.Frame):
             if raw_w > 1 or wrap_w > 1:
                 self._saved_canvas.itemconfigure(self._saved_canvas_win, width=w)
                 self._saved_flow.configure(width=w)
+                if self._saved_empty_lbl is not None:
+                    self._saved_empty_lbl.configure(wraplength=max(120, w - 8))
                 self._saved_flow.invalidate_and_reflow()
             self._sync_saved_scroll()
         except tk.TclError:

@@ -2317,6 +2317,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
         body.bind("<Configure>", _sync_scroll)
         canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(cw, width=e.width), _sync_scroll()))
+        self._register_scroll_canvas(canvas)
 
         # Top control bar: single clear On/Off button + live status
         top = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
@@ -2335,9 +2336,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._btn_preview_toggle.pack(side=tk.LEFT)
         self._preview_status_label = tk.Label(
             tr, text=self._preview_status_text(),
-            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w", justify=tk.LEFT,
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w", justify=tk.LEFT, wraplength=380,
         )
         self._preview_status_label.pack(side=tk.LEFT, padx=(12, 0), fill=tk.X, expand=True)
+        self._preview_status_label.bind(
+            "<Configure>",
+            lambda e, _lbl=self._preview_status_label: _lbl.configure(wraplength=max(140, e.width - 8)),
+        )
         self._refresh_preview_toggle_button()
 
         # Size & Opacity
@@ -2556,6 +2561,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             anchor="w", justify=tk.LEFT, wraplength=660,
         )
         self._preview_hotkey_status_lbl.pack(fill=tk.X)
+        self._preview_hotkey_status_lbl.bind(
+            "<Configure>",
+            lambda e, _lbl=self._preview_hotkey_status_lbl: _lbl.configure(wraplength=max(200, e.width - 8)),
+        )
         attach_tooltip(
             self._preview_hotkey_status_lbl,
             "Warnings about global hotkeys that could not be registered "
@@ -2578,13 +2587,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._preview_update_shown_summary()
 
         # Note about Part 3 & privacy
-        tk.Label(
+        preview_note_lbl = tk.Label(
             body,
             text="Flash and icons stay on this PC. Only your tracked pilots' data goes "
                  "to the fleet hub. Only one of FCTool / FCPilot shows previews at a time.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor="w", justify=tk.LEFT,
             wraplength=680,
-        ).pack(fill=tk.X, padx=12, pady=(2, 10))
+        )
+        preview_note_lbl.pack(fill=tk.X, padx=12, pady=(2, 10))
+        preview_note_lbl.bind(
+            "<Configure>",
+            lambda e, _lbl=preview_note_lbl: _lbl.configure(wraplength=max(200, e.width - 8)),
+        )
 
         self._preview_snapshot_native_vars()
 
@@ -2721,15 +2735,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             activebackground=BG_PANEL, activeforeground=FG_WHITE,
             command=self._on_fit_check_toggle,
         ).pack(side=tk.LEFT)
+        # P2: Full-width wrapping status line below fit_row; packed only when non-empty.
         self._lbl_my_fit_status = tk.Label(
-            fit_row, text="", font=("Consolas", 8, "bold"),
-            fg=FG_DIM, bg=BG_PANEL, anchor="e",
+            chars_box, text="", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify=tk.LEFT, wraplength=700,
         )
-        self._lbl_my_fit_status.pack(side=tk.RIGHT, padx=(8, 0))
+        self._lbl_my_fit_status.bind(
+            "<Configure>",
+            lambda e, _lbl=self._lbl_my_fit_status: _lbl.configure(wraplength=max(200, e.width - 16)),
+        )
 
         # Scrollable character list so controls stay visible and all rows stay
         # accessible at 780x560 and elevated tk scaling (e.g. 1.51) (Y15).
         list_wrap = tk.Frame(chars_box, bg=BG_PANEL)
+        self._chars_list_wrap = list_wrap
         list_wrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
         chars_canvas = tk.Canvas(list_wrap, bg=BG_PANEL, highlightthickness=0, bd=0)
         chars_vbar = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL, command=chars_canvas.yview)
@@ -5278,12 +5297,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             ).pack(side=tk.RIGHT)
 
         if draft.local_names:
-            _add_row("Local", f"{len(draft.local_names)} names", "local")
+            n_loc = len(draft.local_names)
+            _add_row("Local", f"{n_loc} name" + ("" if n_loc == 1 else "s"), "local")
         if draft.dscan is not None:
             _add_row("D-scan", intel_report_builder.format_dscan_preview(draft.dscan), "dscan")
         if draft.capture is not None:
             pcnt = len(draft.capture.get("pilots") or ())
-            _add_row("Capture", f"{pcnt} pilot(s)", "capture")
+            _add_row("Capture", f"{pcnt} pilot" + ("" if pcnt == 1 else "s"), "capture")
+        if not draft.local_names and draft.dscan is None and draft.capture is None:
+            tk.Label(
+                container,
+                text="Nothing attached yet — paste Local/D-scan from clipboard or click New capture.",
+                font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w", justify=tk.LEFT,
+            ).pack(fill=tk.X, pady=1)
 
         btn_ds = getattr(self, "_btn_use_dscan_sys", None)
         if btn_ds is not None:
@@ -5493,6 +5519,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             lbl.configure(text="Sending...", fg=FG_DIM)
         bcn.trigger_flush()
 
+    def _set_my_fit_status(self, text: str, color: str = FG_DIM) -> None:
+        lbl = getattr(self, "_lbl_my_fit_status", None)
+        if lbl is None:
+            return
+        try:
+            lbl.configure(text=text, fg=color)
+            if text:
+                if callable(getattr(lbl, "winfo_manager", None)) and not lbl.winfo_manager():
+                    lw = getattr(self, "_chars_list_wrap", None)
+                    if lw is not None and lw.winfo_exists():
+                        lbl.pack(fill=tk.X, padx=8, pady=(0, 4), before=lw)
+                    else:
+                        lbl.pack(fill=tk.X, padx=8, pady=(0, 4))
+            else:
+                if callable(getattr(lbl, "winfo_manager", None)) and lbl.winfo_manager():
+                    lbl.pack_forget()
+        except tk.TclError:
+            pass
+
     def _on_fit_check_toggle(self) -> None:
         enabled = bool(self._fit_check_enabled_var.get())
         self.config.setdefault("char_checks", {})["fit_check_enabled"] = enabled
@@ -5501,15 +5546,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if cc is not None:
             cc.set_fit_check_enabled(enabled)
         if not enabled:
-            lbl = getattr(self, "_lbl_my_fit_status", None)
-            if lbl is not None:
-                lbl.configure(text="")
+            self._set_my_fit_status("")
 
     def _on_doctrine_version_changed(self, pilot_key: str, ver: int) -> None:
         cc = getattr(self, "_char_checks", None)
         if ver == 0:
             if cc is not None:
                 cc.set_doctrine_fits(None)
+            self._set_my_fit_status("")
             return
         slots = getattr(self, "_pilot_slots", None)
         slot = slots.get(pilot_key) if isinstance(slots, dict) else None
@@ -5536,18 +5580,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         slot.collector.set_fit_check(result)
         slot.beacon.trigger_flush()
-        lbl = getattr(self, "_lbl_my_fit_status", None)
-        if lbl is not None:
-            import fit_compliance
-            txt = fit_compliance.format_pilot_self_status(result)
-            disp_name = str(getattr(slot, "name", "") or pilot_key)
-            full_txt = f"{disp_name} — {txt}" if txt else ""
-            st = str(result.get("status") or "")
-            color = FG_GREEN if st == "match" else (FG_ORANGE if st == "no_match" else FG_DIM)
-            try:
-                lbl.configure(text=full_txt, fg=color)
-            except tk.TclError:
-                pass
+        import fit_compliance
+        txt = fit_compliance.format_pilot_self_status(result)
+        disp_name = str(getattr(slot, "name", "") or pilot_key)
+        full_txt = f"{disp_name} — {txt}" if txt else ""
+        st = str(result.get("status") or "")
+        color = FG_GREEN if st == "match" else (FG_ORANGE if st == "no_match" else FG_DIM)
+        self._set_my_fit_status(full_txt, color)
 
     def _on_intel_acks_received(self, _pilot_key: str, acks: list[dict[str, str]]) -> None:
         lbl = getattr(self, "_lbl_intel_report_status", None)

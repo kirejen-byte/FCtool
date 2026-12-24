@@ -1224,7 +1224,8 @@ def format_full_detail_text(
             lines.append(f"  Trend: {int(loc.get('total', 0) or 0)} in Local, was {int(prev_cnt)} {p_age_txt} ago")
     ds = merged_sys.get("dscan")
     if ds:
-        lines.append("")
+        if lines:
+            lines.append("")
         hdr = f"D-scan ({int(ds.get('total_ships', 0) or 0)} ships"
         caps = int(ds.get("capsules", 0) or 0)
         omit = int(ds.get("omitted", 0) or 0)
@@ -1242,7 +1243,8 @@ def format_full_detail_text(
             lines.append("  Ships: " + ", ".join(f"{n} {s}" for s, n in by_ship))
     note = sanitize_single_line(merged_sys.get("note") or "", 120)
     if note:
-        lines.append("")
+        if lines:
+            lines.append("")
         lines.append(f"Note: {note}")
     return sanitize_plain_text("\n".join(lines), 4000)
 
@@ -1342,7 +1344,7 @@ class FleetIntelReportsPanel:
         self.detail_frame = tk.Frame(self.frame, bg=BG_PANEL)
         self._detail_meta = tk.Label(
             self.detail_frame, text="", font=("Consolas", 8, "bold"),
-            fg=FG_ACCENT, bg=BG_PANEL, anchor="w", justify=tk.LEFT,
+            fg=FG_ACCENT, bg=BG_PANEL, anchor="w", justify=tk.LEFT, wraplength=740,
         )
         self._detail_meta.pack(fill=tk.X, padx=6, pady=(0, 2))
         self._detail_headline = tk.Label(
@@ -1352,7 +1354,18 @@ class FleetIntelReportsPanel:
         self._detail_headline.pack(fill=tk.X, padx=6, pady=(0, 2))
         # AO7: 12-line scrollable detail box (headline shown once above, not duplicated).
         detail_wrap = tk.Frame(self.detail_frame, bg=BG_PANEL)
+        self._detail_wrap = detail_wrap
         detail_wrap.pack(fill=tk.X, padx=6, pady=(0, 3))
+        def _sync_detail_wrap(event: Any) -> None:
+            if event.widget is not self.detail_frame:
+                return
+            wl = max(260, int(event.width) - 20)
+            try:
+                self._detail_meta.configure(wraplength=wl)
+                self._detail_headline.configure(wraplength=wl)
+            except tk.TclError:
+                pass
+        self.detail_frame.bind("<Configure>", _sync_detail_wrap, add="+")
         self._detail_text = tk.Text(
             detail_wrap, height=12, font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_TEXT, relief=tk.RIDGE, bd=1,
@@ -1645,6 +1658,12 @@ class FleetIntelReportsPanel:
         try:
             self._detail_meta.configure(text=" · ".join(meta_bits))
             self._detail_headline.configure(text=headline)
+            if not self._detail_headline.winfo_manager():
+                dw = getattr(self, "_detail_wrap", None)
+                if dw is not None and dw.winfo_exists():
+                    self._detail_headline.pack(fill=tk.X, padx=6, pady=(0, 2), before=dw)
+                else:
+                    self._detail_headline.pack(fill=tk.X, padx=6, pady=(0, 2))
             if eid != self._detail_shown_id or full_txt != self._detail_shown_text:
                 self._detail_text.configure(state=tk.NORMAL)
                 self._detail_text.delete("1.0", tk.END)
@@ -1664,11 +1683,19 @@ class FleetIntelReportsPanel:
     def _show_legacy_detail(self, rep: FleetIntelReport, now_ts: float) -> None:
         if not self.exists():
             return
+        on_map = bool(rep.system)
+        if on_map and callable(self._system_info_fn):
+            try:
+                _reg, on_map = self._system_info_fn(rep.system)
+            except Exception:
+                on_map = bool(rep.system)
         try:
             sys_part = sanitize_single_line(rep.system, 60) or "Unknown system"
             meta = f"{sys_part} · {format_age(rep.ts, now_ts)} ago · from {sanitize_single_line(rep.scout, 60)}"
             self._detail_meta.configure(text=meta)
             self._detail_headline.configure(text="")
+            if self._detail_headline.winfo_manager():
+                self._detail_headline.pack_forget()
             full_txt = sanitize_plain_text(rep.full_text(), 4000)
             eid = f"leg:{id(rep.key)}:{rep.key}"
             if eid != self._detail_shown_id or full_txt != self._detail_shown_text:
@@ -1679,7 +1706,7 @@ class FleetIntelReportsPanel:
                 self._detail_shown_id = eid
                 self._detail_shown_text = full_txt
             self._btn_copy.configure(state=tk.NORMAL)
-            self._btn_show_map.configure(state=(tk.NORMAL if rep.system else tk.DISABLED))
+            self._btn_show_map.configure(state=(tk.NORMAL if on_map else tk.DISABLED))
             self._btn_remove.configure(state=tk.NORMAL)
             self._btn_mute.configure(state=tk.NORMAL)
             if not self.detail_frame.winfo_manager():

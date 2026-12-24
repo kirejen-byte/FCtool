@@ -2867,12 +2867,46 @@ class HubWiringMixin:
                 fir_panel.set_has_room(False)
             except Exception:
                 pass
+        # P1: Cancel pending doctrine-fits debounce and clear cached fit compliance state.
+        deb_after = getattr(self, "_hub_doc_fits_debounce_after", None)
+        self._hub_doc_fits_debounce_after = None
+        self._hub_doc_fits_debounce_key = None
+        if deb_after is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(deb_after)
+                except Exception:
+                    pass
+        self._hub_last_fit_compliance = None
+        self._hub_doctrine_fits_payload = None
+        self._hub_doc_fits_last_hash = ""
+        self._hub_doc_fits_last_room = ""
+        self._hub_doc_fits_last_rev = None
+        self._hub_doc_fits_last_doc_id = None
+        self._hub_doc_fits_pending_hash = ""
+        self._hub_doc_fits_pending_rev = None
+        self._hub_doc_fits_pending_doc_id = None
+        self._hub_doc_fits_pending_room = ""
+        self._hub_doc_fits_last_try_mono = 0.0
+        flbl = getattr(self, "_lbl_fleet_fits", None)
+        if flbl is not None:
+            try:
+                flbl.configure(text="")
+                ui_helpers.update_tooltip(flbl, "")
+                if callable(getattr(flbl, "winfo_manager", None)) and flbl.winfo_manager():
+                    flbl.pack_forget()
+            except Exception:
+                pass
         self._hub_set_badge("HUB: --", FG_DIM)
         tab_host = getattr(self, "_hub_tab_host", None)
         if tab_host is not None:
             fn = getattr(tab_host, "set_own_fleet_banner", None)
             if callable(fn):
                 fn(False)
+            fc_fn = getattr(tab_host, "set_fit_compliance", None)
+            if callable(fc_fn):
+                fc_fn(None)
             cs = getattr(tab_host, "clear_snapshot", None)
             if callable(cs):
                 cs()
@@ -2882,6 +2916,9 @@ class HubWiringMixin:
             fn = getattr(self._hub_panel, "set_own_fleet_banner", None)
             if callable(fn):
                 fn(False)
+            fc_fn = getattr(self._hub_panel, "set_fit_compliance", None)
+            if callable(fc_fn):
+                fc_fn(None)
             self._hub_panel.update_room_meta({}, reason_state)
             self._hub_panel.set_message("", FG_DIM)
         self._hub_refresh_motd_preview()

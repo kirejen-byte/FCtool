@@ -24,6 +24,7 @@ import threading
 import time
 import tkinter as tk
 from collections import deque
+from typing import Any
 
 import map_camera as mc
 import map_data
@@ -1655,6 +1656,7 @@ class MapTab:
         self._killping_cache: dict[int, tuple] = {}
         self._killping_struct_ms = 0.0
         self._pending_focus_sid: int | None = None
+        self._pending_focus_system: Any = None
         # --- region framing (fcmap) ---------------------------------------------
         # _pending_region: a frame_region request that arrived before the tab was
         # shown; applied at the END of on_shown (after restore_camera), exactly
@@ -2066,6 +2068,7 @@ class MapTab:
         self._visible = False
         self._pending_region = None
         self._pending_focus_sid = None
+        self._pending_focus_system = None
         self._cancel_loop_timers()
         try:
             self._cancel_overlay_redraw()
@@ -2257,6 +2260,7 @@ class MapTab:
         # reason (after restore_camera); a pending kill focus still wins last.
         self._apply_pending_region()
         self._apply_pending_focus()
+        self._apply_pending_focus_system()
 
     def save_state(self) -> None:
         """Persist the camera, bloom, zoom animation and layer toggles through
@@ -3504,15 +3508,26 @@ class MapTab:
             self._schedule_tick()            # ensure the tick loop animates it
 
     def focus_system(self, system_id_or_name) -> None:
-        """Center the camera on a system without replaying a kill burst (Step 4)."""
-        sid = self._resolve_intel_target(system_id_or_name)
-        if sid is None:
+        """Center the camera on a system without replaying a kill burst (Step 4 / P4)."""
+        if system_id_or_name is None or (isinstance(system_id_or_name, str) and not system_id_or_name.strip()):
             return
-        known = self.state.model is not None and sid in self.state.model.systems
-        if self._visible and known:
-            self._center_on_kill(sid)
-        elif not self._visible:
-            self._pending_focus_sid = sid
+        if self._visible and self.state.model is not None:
+            sid = self._resolve_intel_target(system_id_or_name)
+            if sid is not None and sid in self.state.model.systems:
+                self._center_on_kill(sid)
+        else:
+            self._pending_focus_system = system_id_or_name
+            self._pending_focus_sid = None
+
+    def _apply_pending_focus_system(self) -> None:
+        target = self._pending_focus_system
+        if target is None:
+            return
+        self._pending_focus_system = None
+        sid = self._resolve_intel_target(target)
+        if sid is None or self.state.model is None or sid not in self.state.model.systems:
+            return
+        self._center_on_kill(sid)
 
     def focus_kill(self, system_id) -> None:
         """Center the camera on ``system_id`` at a readable zoom and REPLAY its burst
