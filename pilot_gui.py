@@ -2134,8 +2134,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _ozone_on_cyno_active(self, *_a, **_kw) -> None:
         return None
 
-    # Part 2 scope: single shared GamelogMonitor drives previews + tracked hub telemetry.
-    # Hotkeys & cycle groups arrive in Part 3.
+    # Step 6b: single shared GamelogMonitor (Part 2) + hotkeys & cycle groups (Part 3).
+    # _preview_arm_fast_drain / _preview_cancel_fast_drain are inherited from PreviewWiringMixin.
     def _preview_start_gamelog(self) -> None:
         self._preview_wants_gamelog = True
         self._sync_gamelog_monitor()
@@ -2147,14 +2147,53 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _preview_sync_gamelog_scope(self) -> None:
         self._sync_gamelog_monitor()
 
-    def _preview_restart_hotkeys(self) -> None:
-        return None
+    def _preview_restart_hotkeys(self):
+        cfg = self._preview_cfg()
+        live_keys = {c.key for c in self._preview_clients.values() if not c.is_login}
+        bindings, actions, errors = self._preview_hotkey_bindings(
+            cfg.get("hotkeys", {}), live_keys
+        )
+        # Avoid stealing FCPilot's Intel/Overview scan hotkey when the Intel tab is ON.
+        if bool((self.config.get("optional_modules") or {}).get("intel", False)):
+            ov_combo = str((self.config.get("overview_scan") or {}).get("hotkey") or "").strip()
+            if ov_combo:
+                try:
+                    ov_mv = hotkey_service.parse_hotkey(ov_combo)
+                except ValueError:
+                    ov_mv = None
+                if ov_mv is not None:
+                    for hk_id, mv in list(bindings.items()):
+                        if mv == ov_mv:
+                            act = actions.pop(hk_id, None)
+                            bindings.pop(hk_id, None)
+                            desc = self._preview_describe_hotkey_action(act)
+                            errors.append(f"{desc}: already used by Overview scan ({ov_combo})")
+        self._preview_hotkey_map = actions
+        gated = bool(getattr(self, "_preview_hotkeys_gated", False))
+        svc = self._preview_hotkeys
+        if svc is None:
+            svc = self._preview_hotkey_factory()
+            self._preview_hotkeys = svc
+            if gated:
+                svc.suspend()
+            svc.start(bindings)
+        else:
+            if gated:
+                svc.suspend()
+            svc.restart(bindings)
+        if not gated and getattr(svc, "suspended", False):
+            svc.resume()
+        self._preview_surface_hotkey_problems(svc, errors)
+        return svc
 
-    def _preview_arm_fast_drain(self) -> None:
-        return None
-
-    def _preview_cancel_fast_drain(self) -> None:
-        return None
+    def _ovscan_set_hotkey(self, combo: str):
+        res = super()._ovscan_set_hotkey(combo)
+        if getattr(self, "_preview_hotkeys", None) is not None:
+            try:
+                self._preview_restart_hotkeys()
+            except Exception:
+                log.exception("[preview] hotkey refresh after overview scan change failed")
+        return res
 
     def _preview_sync_native_widgets(self) -> None:
         spin_h = getattr(self, "_preview_tileh_spin", None)
@@ -2167,6 +2206,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _preview_set_mode(self, new_mode: str):
         super()._preview_set_mode(new_mode)
+        if new_mode == "off":
+            self._preview_set_hotkey_status("")
         self._refresh_preview_toggle_button()
 
     def _refresh_preview_toggle_button(self) -> None:
@@ -2420,6 +2461,48 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                            command=self._preview_apply_native_state)
         sp_cd.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state())
         sp_cd.pack(side=tk.LEFT, padx=(4, 0))
+
+        # Hotkeys & cycle groups (Step 6b Part 3)
+        hk_box = tk.LabelFrame(body, text="Hotkeys & cycle groups",
+                               font=("Consolas", 9, "bold"),
+                               fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        hk_box.pack(fill=tk.X, padx=10, pady=(0, 6))
+        hr1 = tk.Frame(hk_box, bg=BG_PANEL)
+        hr1.pack(fill=tk.X, padx=8, pady=(6, 4))
+        ttk.Button(hr1, text="Hotkeys...", style="Dark.TButton",
+                   command=self._open_preview_hotkeys_dialog).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(hr1, text="Cycle groups...", style="Dark.TButton",
+                   command=self._open_preview_cycle_groups_dialog).pack(side=tk.LEFT, padx=(0, 12))
+        self._preview_hotkeys_eve_only_var = tk.BooleanVar(
+            value=bool(cfg.get("hotkeys_eve_only", False)))
+        cbhke = tk.Checkbutton(
+            hr1, text="Hotkeys only while EVE is focused",
+            variable=self._preview_hotkeys_eve_only_var,
+            command=self._preview_apply_native_state, font=("Consolas", 9),
+            fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_TEXT,
+        )
+        cbhke.pack(side=tk.LEFT)
+        attach_tooltip(
+            cbhke,
+            "Registers preview hotkeys only while an EVE client is focused, "
+            "so keys like Tab keep working in other apps.",
+        )
+
+        hr2 = tk.Frame(hk_box, bg=BG_PANEL)
+        hr2.pack(fill=tk.X, padx=8, pady=(0, 6))
+        _hk_status = getattr(self, "_preview_hotkey_status", "") or ""
+        self._preview_hotkey_status_lbl = tk.Label(
+            hr2, text=_hk_status, font=("Consolas", 9),
+            fg=FG_ORANGE if _hk_status else FG_DIM, bg=BG_PANEL,
+            anchor="w", justify=tk.LEFT, wraplength=660,
+        )
+        self._preview_hotkey_status_lbl.pack(fill=tk.X)
+        attach_tooltip(
+            self._preview_hotkey_status_lbl,
+            "Warnings about global hotkeys that could not be registered "
+            "(another app or Overview scan already uses that key).",
+        )
 
         # Characters to show
         ch = tk.LabelFrame(body, text="Characters", font=("Consolas", 9, "bold"),
@@ -4034,6 +4117,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             idx_settings = self._nb.index(self._tab_settings)
             if self._monitors_started:
                 self._ovscan_start()
+            if getattr(self, "_preview_hotkeys", None) is not None:
+                try:
+                    self._preview_restart_hotkeys()
+                except Exception:
+                    log.exception("[preview] hotkey refresh after intel enable failed")
         elif not want_intel and self._tab_intel is not None:
             if self._monitors_started:
                 try:
@@ -4043,6 +4131,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._nb.forget(self._tab_intel)
             self._tab_intel.destroy()
             self._tab_intel = None
+            if getattr(self, "_preview_hotkeys", None) is not None:
+                try:
+                    self._preview_restart_hotkeys()
+                except Exception:
+                    log.exception("[preview] hotkey refresh after intel disable failed")
 
         if want_map and self._tab_map is None:
             self._tab_map = tk.Frame(self._nb, bg=BG_DARK)

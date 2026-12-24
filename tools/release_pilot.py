@@ -15,6 +15,7 @@ from pathlib import Path
 PILOT_FILES: tuple[str, ...] = (
     # Entry point + packaging
     ".gitignore",
+    "README_PILOT.md",
     "pilot_gui.py",
     "FCToolPilot.spec",
     "FCToolPilot.bat",
