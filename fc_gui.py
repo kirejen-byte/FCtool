@@ -3646,6 +3646,23 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         title_frame = tk.Frame(parent, bg=BG_DARK, pady=8)
         title_frame.pack(fill=tk.X)
         self._title_frame = title_frame
+        # EVE Time (UTC) — always-visible clock (EVE servers run on UTC).
+        # FIRST side=RIGHT slave: rightmost, and the one thing in this row that
+        # never yields.
+        self._eve_clock = tk.Label(
+            title_frame, text="EVE --:--:--",
+            font=("Consolas", 12, "bold"), fg=FG_ACCENT, bg=BG_DARK)
+        self._eve_clock.pack(side=tk.RIGHT, padx=(8, 15))
+
+        # HUB badge (Part 2): packed directly on title_frame immediately after
+        # _eve_clock so it shares top packing priority and NEVER gets clipped or
+        # pushed off screen at 1000x700 / high DPI scaling. Hidden at startup
+        # when no Hub URL is configured.
+        self._hub_status = tk.Label(title_frame, text="HUB: --",
+                                    font=("Consolas", 9, "bold"), fg=FG_DIM,
+                                    bg=BG_DARK, cursor="hand2")
+        self._hub_status.bind("<Button-1>", lambda e: self._hub_open_panel())
+
         # The logo block: a frame so the group tag ("by <tag>", group_wiring)
         # can sit under the word. With no tag it requests exactly what the bare
         # label did -- the notice fitting below measures this row's slaves.
@@ -3678,15 +3695,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._current_system_name = ""
         self._current_system_region = ""
 
-        # EVE Time (UTC) — always-visible clock (EVE servers run on UTC).
-        # FIRST side=RIGHT slave: rightmost, and the one thing in this row that
-        # never yields.
-        self._eve_clock = tk.Label(
-            title_frame, text="EVE --:--:--",
-            font=("Consolas", 12, "bold"), fg=FG_ACCENT, bg=BG_DARK)
-        self._eve_clock.pack(side=tk.RIGHT, padx=15)
-
-        # Status indicators on right
+        # Status indicators on right (yield before HUB and clock)
         self._status_frame = tk.Frame(title_frame, bg=BG_DARK)
         self._status_frame.pack(side=tk.RIGHT, padx=15)
         self._chat_status = tk.Label(self._status_frame, text="CHAT: --",
@@ -3695,10 +3704,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._zkill_status = tk.Label(self._status_frame, text="ZKILL: --",
                                        font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
         self._zkill_status.pack(side=tk.LEFT, padx=8)
-        self._hub_status = tk.Label(self._status_frame, text="HUB: --",
-                                    font=("Consolas", 9, "bold"), fg=FG_DIM,
-                                    bg=BG_DARK, cursor="hand2")
-        self._hub_status.bind("<Button-1>", lambda e: self._hub_open_panel())
+
+        # Show HUB badge immediately at startup if a Hub URL is configured.
+        self._hub_restore_normal_badge()
 
         # Update-available link. Built here but NOT packed: it stays invisible
         # until _apply_update_info has a newer GitHub release to advertise, and
@@ -3974,7 +3982,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         row = self._title_frame
         slaves = (self._title_subtitle, self._staging_display,
                   self._current_system_display, self._eve_clock,
-                  self._status_frame, self._update_link)
+                  self._hub_status, self._status_frame, self._update_link)
         reqs = tuple(w.winfo_reqwidth() for w in slaves)
         inner = (self._chat_status.winfo_reqwidth(),
                  self._zkill_status.winfo_reqwidth())

@@ -572,7 +572,11 @@ class HubWiringMixin:
                 lbl.configure(text=text, fg=color)
                 if not lbl.winfo_manager():
                     import tkinter as tk
-                    lbl.pack(side=tk.LEFT, padx=8)
+                    clock = getattr(self, "_eve_clock", None)
+                    if clock is not None and clock.master == lbl.master and clock.winfo_manager() == "pack":
+                        lbl.pack(side=tk.RIGHT, padx=(8, 4), after=clock)
+                    else:
+                        lbl.pack(side=tk.RIGHT, padx=(8, 4))
             else:
                 if lbl.winfo_manager():
                     lbl.pack_forget()
