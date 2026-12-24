@@ -15,7 +15,8 @@ from typing import Any
 import hotkey_service
 import hub_protocol
 
-DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
+DEFAULT_QUICK_TEXTS: tuple[str, ...] = ()
+LEGACY_DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
     "Cap up",
     "Siege green",
     "Siege red",
@@ -112,17 +113,86 @@ def sanitize_calls_hotkey(raw: Any) -> str:
 
 
 def sanitize_quick_texts(raw: Any) -> list[str]:
-    """Return bounded, sanitized quick texts (falls back to defaults if empty)."""
+    """Return bounded, deduplicated, sanitized quick texts (never falls back to defaults)."""
     if not isinstance(raw, (list, tuple)):
-        return list(DEFAULT_QUICK_TEXTS)
+        return []
     out: list[str] = []
+    seen: set[str] = set()
     for item in raw:
         clean = hub_protocol.sanitize_fc_message_text(item)
-        if clean:
+        if clean and clean not in seen:
+            seen.add(clean)
             out.append(clean)
         if len(out) >= MAX_QUICK_TEXTS:
             break
-    return out if out else list(DEFAULT_QUICK_TEXTS)
+    return out
+
+
+def migrate_legacy_quick_texts(hub_cfg: dict[str, Any]) -> bool:
+    """One-time migration: clear ``quick_texts`` if it matches the old 5 defaults exactly.
+
+    Sets ``quick_texts_defaults_cleared = True`` once so an FC who later types
+    the same five messages keeps them. Returns True if *hub_cfg* was modified.
+    """
+    if not isinstance(hub_cfg, dict):
+        return False
+    if hub_cfg.get("quick_texts_defaults_cleared"):
+        return False
+    raw_qt = hub_cfg.get("quick_texts")
+    if (
+        isinstance(raw_qt, (list, tuple))
+        and [str(x) for x in raw_qt] == list(LEGACY_DEFAULT_QUICK_TEXTS)
+    ):
+        hub_cfg["quick_texts"] = []
+    hub_cfg["quick_texts_defaults_cleared"] = True
+    return True
+
+
+def is_quick_text_saved(text: str, quick_texts: Iterable[str]) -> bool:
+    """Return True if sanitized *text* is already in *quick_texts*."""
+    clean = hub_protocol.sanitize_fc_message_text(text)
+    if not clean:
+        return False
+    return any(hub_protocol.sanitize_fc_message_text(t) == clean for t in (quick_texts or ()))
+
+
+def is_saved_call_saved(
+    text: str,
+    groups: Iterable[str],
+    hulls: Iterable[str],
+    saved_calls: Iterable[Mapping[str, Any]],
+) -> bool:
+    """Return True if the exact (text, groups, hulls) call is already in *saved_calls*."""
+    clean_text = hub_protocol.sanitize_fc_message_text(text)
+    if not clean_text:
+        return False
+    want_g = tuple(sorted({str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()}))
+    want_h = tuple(sorted({str(h or "").strip().casefold() for h in (hulls or ()) if str(h or "").strip()}))
+    for entry in (saved_calls or ()):
+        if not isinstance(entry, Mapping):
+            continue
+        et = hub_protocol.sanitize_fc_message_text(entry.get("text"))
+        eg = tuple(sorted({str(g or "").strip().lower() for g in (entry.get("groups") or ()) if str(g or "").strip()}))
+        eh = tuple(sorted({str(h or "").strip().casefold() for h in (entry.get("hulls") or ()) if str(h or "").strip()}))
+        if et == clean_text and eg == want_g and eh == want_h:
+            return True
+    return False
+
+
+def is_call_saved(
+    text: str,
+    groups: Iterable[str],
+    hulls: Iterable[str],
+    quick_texts: Iterable[str],
+    saved_calls: Iterable[Mapping[str, Any]],
+) -> bool:
+    """Return True when a sent call is already saved (with ships or text-only)."""
+    has_targets = any(str(g or "").strip() for g in (groups or ())) or any(
+        str(h or "").strip() for h in (hulls or ())
+    )
+    if has_targets:
+        return is_saved_call_saved(text, groups, hulls, saved_calls)
+    return is_quick_text_saved(text, quick_texts)
 
 
 def format_target_summary(

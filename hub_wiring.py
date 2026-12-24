@@ -193,13 +193,7 @@ def strip_hub_code_from_motd(motd: str, prefix: str = "MC") -> str:
             keep[idx + 1] = False
     return "".join(val for flag, (_kind, val) in zip(keep, tokens) if flag)
 _HUB_INIT_LOCK = threading.Lock()
-DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
-    "Cap up",
-    "Siege green",
-    "Siege red",
-    "Align out",
-    "Jump on contact",
-)
+DEFAULT_QUICK_TEXTS: tuple[str, ...] = ()
 _MAX_QUICK_TEXTS = 12
 DEFAULTS: dict[str, Any] = {
     "url": "",
@@ -208,7 +202,7 @@ DEFAULTS: dict[str, Any] = {
     "auto_create_room": True,
     "auto_embed_motd": True,
     "toasts_enabled": False,
-    "quick_texts": list(DEFAULT_QUICK_TEXTS),
+    "quick_texts": [],
     "saved_calls": [],
     "calls_hotkey": "",
     "enabled": None,
@@ -1947,6 +1941,7 @@ class HubWiringMixin:
             is_popped_out=(_is_popped_out if tab_host is not None else None),
             on_toggle_calls=self._hub_toggle_calls_tile,
             get_saved_calls=self._hub_get_saved_calls,
+            save_calls_lists=self._hub_save_calls_lists,
             open_calls_editor=self._hub_open_calls_editor,
         )
 
@@ -2879,7 +2874,21 @@ class HubWiringMixin:
             daemon=True, name="hub-mute",
         ).start()
 
+    def _hub_migrate_legacy_quick_texts(self) -> None:
+        raw_cfg = getattr(self, "config", None)
+        if not isinstance(raw_cfg, dict):
+            return
+        hub_cfg = raw_cfg.get(CONFIG_KEY)
+        if not isinstance(hub_cfg, dict):
+            return
+        if fast_calls.migrate_legacy_quick_texts(hub_cfg):
+            try:
+                self._save_config()
+            except Exception:
+                log.warning("[hub] failed to persist quick texts migration", exc_info=True)
+
     def _hub_get_quick_texts(self) -> list[str]:
+        self._hub_migrate_legacy_quick_texts()
         cfg = self._hub_cfg(create=False, side_effects=False)
         return fast_calls.sanitize_quick_texts(cfg.get("quick_texts"))
 
@@ -2887,12 +2896,29 @@ class HubWiringMixin:
         out = fast_calls.sanitize_quick_texts(texts)
         cfg = self._hub_cfg(create=True)
         cfg["quick_texts"] = list(out)
+        cfg["quick_texts_defaults_cleared"] = True
         try:
             self._save_config()
         except Exception:
             log.warning("[hub] failed to save quick texts", exc_info=True)
         self._hub_push_calls_config(out, self._hub_get_saved_calls())
         return out
+
+    def _hub_save_calls_lists(
+        self, quick_texts: list[str], saved_calls: list[dict[str, Any]]
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        clean_qt = fast_calls.sanitize_quick_texts(quick_texts)
+        clean_sc = fast_calls.sanitize_saved_calls(saved_calls)
+        cfg = self._hub_cfg(create=True)
+        cfg["quick_texts"] = list(clean_qt)
+        cfg["saved_calls"] = [dict(c) for c in clean_sc]
+        cfg["quick_texts_defaults_cleared"] = True
+        try:
+            self._save_config()
+        except Exception:
+            log.warning("[hub] failed to save calls lists", exc_info=True)
+        self._hub_push_calls_config(clean_qt, clean_sc)
+        return (clean_qt, clean_sc)
 
     def _hub_get_saved_calls(self) -> list[dict[str, Any]]:
         cfg = self._hub_cfg(create=False, side_effects=False)
@@ -2926,6 +2952,7 @@ class HubWiringMixin:
         cfg["quick_texts"] = list(clean_qt)
         cfg["saved_calls"] = [dict(c) for c in clean_sc]
         cfg["calls_hotkey"] = clean_hk
+        cfg["quick_texts_defaults_cleared"] = True
         reg_err = self._hub_sync_calls_hotkeys(report_to_ui=False)
         if reg_err:
             # AD10: Do NOT save a conflicting hotkey; restore previous bindings cleanly.
@@ -3358,6 +3385,8 @@ class HubWiringMixin:
             "on_open_editor": self._hub_open_calls_editor,
             "get_quick_texts": self._hub_get_quick_texts,
             "get_saved_calls": self._hub_get_saved_calls,
+            "on_update_saved": self._hub_save_calls_lists,
+            "on_open_type_popup": self._hub_open_call_popup_from_tile,
         }
 
     def _hub_active_sender_character(self) -> str:
@@ -3604,10 +3633,14 @@ class HubWiringMixin:
             try:
                 if waiting_count > 0:
                     ui.track_sent_fc_message(
-                        msg_id, shown_i, total_i, desc=desc, waiting_count=waiting_count
+                        msg_id, shown_i, total_i, desc=desc, waiting_count=waiting_count,
+                        text=sc_text, groups=sc_groups, hulls=sc_hulls,
                     )
                 else:
-                    ui.track_sent_fc_message(msg_id, shown_i, total_i, desc=desc)
+                    ui.track_sent_fc_message(
+                        msg_id, shown_i, total_i, desc=desc,
+                        text=sc_text, groups=sc_groups, hulls=sc_hulls,
+                    )
             except TypeError:
                 try:
                     ui.track_sent_fc_message(msg_id, shown_i, total_i, desc=desc)
@@ -3627,7 +3660,13 @@ class HubWiringMixin:
                     strip.set_waiting(True, queued=waiting_count)
                 else:
                     strip.set_waiting(False, queued=0)
-                strip.track_sent_message(msg_id, shown_i, total_i, desc=desc)
+                try:
+                    strip.track_sent_message(
+                        msg_id, shown_i, total_i, desc=desc,
+                        text=sc_text, groups=sc_groups, hulls=sc_hulls,
+                    )
+                except TypeError:
+                    strip.track_sent_message(msg_id, shown_i, total_i, desc=desc)
             except Exception:
                 pass
 
@@ -3658,6 +3697,21 @@ class HubWiringMixin:
             on_close=lambda: setattr(self, "_hub_calls_editor_dlg", None),
             active_hulls=active_hulls,
         )
+
+    def _hub_open_call_popup_from_tile(
+        self,
+        groups: list[str] | tuple[str, ...] = (),
+        hulls: list[str] | tuple[str, ...] = (),
+        text: str = "",
+    ) -> None:
+        prefill = None
+        if groups or hulls or text:
+            prefill = {
+                "groups": list(groups or ()),
+                "hulls": list(hulls or ()),
+                "text": str(text or ""),
+            }
+        self._hub_open_call_popup(prefill_call=prefill)
 
     def _hub_open_call_popup(self, prefill_call: dict[str, Any] | None = None) -> None:
         from calls_panel import CallHotkeyPopup

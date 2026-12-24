@@ -3453,6 +3453,8 @@ class CallsRenderer:
         self._strip.set_callbacks(
             on_send=callbacks.get("on_send"),
             on_open_editor=callbacks.get("on_open_editor"),
+            on_update_saved=callbacks.get("on_update_saved"),
+            on_open_type_popup=callbacks.get("on_open_type_popup"),
         )
         qt_fn = callbacks.get("get_quick_texts")
         sc_fn = callbacks.get("get_saved_calls")

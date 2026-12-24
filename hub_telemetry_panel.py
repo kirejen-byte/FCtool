@@ -101,13 +101,7 @@ def _state_banner(state: str, is_cofc: bool = False) -> str:
     }.get(state, "Waiting for Hub data...")
 
 
-_DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
-    "Cap up",
-    "Siege green",
-    "Siege red",
-    "Align out",
-    "Jump on contact",
-)
+_DEFAULT_QUICK_TEXTS: tuple[str, ...] = ()
 
 _GROUP_REACH_NOUNS: dict[str, str] = {
     "everyone": "pilots",
@@ -189,6 +183,7 @@ class HubPanelCallbacks:
     is_popped_out: Callable[[], bool] | None = None
     on_toggle_calls: Callable[[], None] | None = None
     get_saved_calls: Callable[[], list[dict[str, Any]]] | None = None
+    save_calls_lists: Callable[[list[str], list[dict[str, Any]]], Any] | None = None
     open_calls_editor: Callable[[], None] | None = None
 
 
@@ -859,6 +854,7 @@ class HubTelemetryPanel:
             compact=False,
             on_send=self._on_calls_strip_send,
             on_open_editor=self._on_open_calls_editor,
+            on_update_saved=self._on_calls_update_saved,
             quick_texts=initial_qt,
             saved_calls=initial_sc,
         )
@@ -952,6 +948,11 @@ class HubTelemetryPanel:
             command=self._on_send_fc_message,
         )
         self._btn_msg_send.pack(side=tk.RIGHT)
+        self._btn_msg_save = ttk.Button(
+            in_row, text="Save", style="HubCompact.TButton",
+            command=self._on_save_legacy_quick_text,
+        )
+        self._btn_msg_save.pack(side=tk.RIGHT, padx=(0, 3))
 
         # Pre-send reach + post-send delivery status row
         st_row = tk.Frame(body, bg=BG_PANEL)
@@ -1085,11 +1086,11 @@ class HubTelemetryPanel:
             c = hub_protocol.sanitize_fc_message_text(t)
             if c:
                 clean_list.append(c)
-        self._quick_texts = clean_list or list(_DEFAULT_QUICK_TEXTS)
+        self._quick_texts = clean_list
         for w in self._msg_quick_row.winfo_children():
             w.destroy()
         self._msg_quick_label = tk.Label(
-            self._msg_quick_row, text="Quick:", font=("Consolas", 8),
+            self._msg_quick_row, text="Saved:", font=("Consolas", 8),
             fg=FG_DIM, bg=BG_PANEL,
         )
         self._msg_quick_label.pack(side=tk.LEFT, anchor="n", padx=(0, 4), pady=(2, 0))
@@ -1104,6 +1105,12 @@ class HubTelemetryPanel:
         self._msg_quick_btns_frame = btns_frame
         self._msg_quick_buttons = []
         self._msg_quick_layout_key = ()
+        if not self._quick_texts:
+            tk.Label(
+                btns_frame, text="Type a message and press Save to keep it here.",
+                font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+            ).grid(row=0, column=0, sticky="w")
+            return
         for txt in self._quick_texts:
             btn = ttk.Button(
                 btns_frame, text=txt, style="HubCompact.TButton",
@@ -1111,6 +1118,28 @@ class HubTelemetryPanel:
             )
             self._msg_quick_buttons.append(btn)
         self._reflow_quick_texts()
+
+    def _on_save_legacy_quick_text(self) -> None:
+        import fast_calls
+        clean = hub_protocol.sanitize_fc_message_text(self._msg_text_var.get())
+        if not clean:
+            return
+        if fast_calls.is_quick_text_saved(clean, self._quick_texts):
+            self._lbl_msg_delivery.configure(text="Already saved.", fg=FG_DIM)
+            return
+        if len(self._quick_texts) >= fast_calls.MAX_QUICK_TEXTS:
+            self._lbl_msg_delivery.configure(
+                text=f"Text-only saved messages full (max {fast_calls.MAX_QUICK_TEXTS}).",
+                fg=FG_ORANGE,
+            )
+            return
+        updated = list(self._quick_texts) + [clean]
+        if self._cb.save_quick_texts is not None:
+            saved = self._cb.save_quick_texts(updated)
+            if isinstance(saved, list):
+                updated = saved
+        self._render_quick_texts(updated)
+        self._lbl_msg_delivery.configure(text="Saved.", fg=FG_GREEN)
 
     def _fill_quick_text(self, text: str) -> None:
         clean = hub_protocol.sanitize_fc_message_text(text)
@@ -1374,6 +1403,15 @@ class HubTelemetryPanel:
         else:
             self._open_quick_text_editor()
 
+    def _on_calls_update_saved(
+        self, quick_texts: list[str], saved_calls: list[dict[str, Any]]
+    ) -> None:
+        if self._cb.save_calls_lists is not None:
+            self._cb.save_calls_lists(quick_texts, saved_calls)
+        elif self._cb.save_quick_texts is not None:
+            self._cb.save_quick_texts(quick_texts)
+        self._render_quick_texts(quick_texts)
+
     def _set_fast_calls_mode(self, enabled: bool) -> None:
         want = bool(enabled)
         btn_calls = self._btn_calls
@@ -1486,6 +1524,9 @@ class HubTelemetryPanel:
         desc: str = "",
         *,
         waiting_count: int = 0,
+        text: str = "",
+        groups: list[str] | tuple[str, ...] = (),
+        hulls: list[str] | tuple[str, ...] = (),
     ) -> None:
         if not self.exists():
             return
@@ -1511,7 +1552,15 @@ class HubTelemetryPanel:
                 self._calls_strip.set_waiting(True, queued=int(waiting_count))
             else:
                 self._calls_strip.set_waiting(False, queued=0)
-            self._calls_strip.track_sent_message(valid_id, shown, total, desc=desc if valid_id is not None else "")
+            try:
+                self._calls_strip.track_sent_message(
+                    valid_id, shown, total, desc=desc if valid_id is not None else "",
+                    text=text, groups=groups, hulls=hulls,
+                )
+            except TypeError:
+                self._calls_strip.track_sent_message(
+                    valid_id, shown, total, desc=desc if valid_id is not None else ""
+                )
 
     def _refresh_message_delivery_from_snapshot(self, snap: dict[str, Any]) -> None:
         # AD1: Never overwrite an active error status until the next send click.
