@@ -38,6 +38,7 @@ REPLAY_METHODS = (
     "set_wh_route",
     "update_fleet",
     "set_route_destination",
+    "set_intel_markers",
 )
 
 _LAST_ATTR = "_map_push_last"

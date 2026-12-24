@@ -9432,9 +9432,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             print(f"[MAP] WH route marshal failed: {exc}")
 
     def _on_map_intel_click(self, system_id):
-        """Map intel-pulse click (Task 31): focus the Intelligence tab and reveal the
-        most recent line naming the clicked system. Every step is guarded so a
-        missing notebook / log widget / unknown id degrades silently."""
+        """Map intel click (Task 31 + Step 4): focus the Intelligence tab and open
+        the structured Fleet intel report for that system if one exists (report
+        wins over chat pulse); otherwise reveal the chat pulse line."""
         try:
             self._select_intel_tab()
         except Exception:
@@ -9442,6 +9442,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         name = self._system_name_from_id(system_id)
         if not name:
             return
+        panel = getattr(self, "_hub_intel_reports_panel", None)
+        if panel is not None and callable(getattr(panel, "select_system", None)):
+            try:
+                if panel.select_system(name):
+                    cv = getattr(self, "_intel_scroll_canvas", None)
+                    if cv is not None:
+                        try:
+                            cv.yview_moveto(0.0)
+                        except Exception:
+                            pass
+                    return
+            except Exception:
+                pass
         try:
             self._intel_reveal_system(name)
         except Exception:

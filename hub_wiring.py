@@ -4945,6 +4945,131 @@ class HubWiringMixin:
                     pass
         return store
 
+    def _hub_intel_system_info(self, system_name: str) -> tuple[str, bool]:
+        """Return ``(region_name, on_map)`` using the loaded MapTab model (no ESI)."""
+        mt = getattr(self, "map_tab", None)
+        model = getattr(getattr(mt, "state", None), "model", None)
+        name_to_id = getattr(getattr(mt, "state", None), "_name_to_id", None)
+        clean = str(system_name or "").strip().casefold()
+        if not clean or model is None or not isinstance(name_to_id, dict):
+            return ("", not clean.startswith("j") if clean else True)
+        sid = name_to_id.get(clean)
+        if sid is None:
+            return ("", False)
+        sys_obj = getattr(model, "systems", {}).get(sid)
+        if sys_obj is None:
+            return ("", False)
+        reg = ""
+        reg_id = getattr(sys_obj, "region_id", None)
+        if reg_id is not None:
+            reg_obj = getattr(model, "regions", {}).get(reg_id)
+            if reg_obj is not None:
+                reg = str(getattr(reg_obj, "name", "") or "")
+        return (reg, True)
+
+    def _hub_intel_jumps(self, system_name: str) -> int | None:
+        """Gate jump distance from own system using the loaded MapTab model (zero ESI)."""
+        mt = getattr(self, "map_tab", None)
+        st = getattr(mt, "state", None)
+        model = getattr(st, "model", None)
+        name_to_id = getattr(st, "_name_to_id", None)
+        clean = str(system_name or "").strip().casefold()
+        if not clean or model is None or not isinstance(name_to_id, dict) or not hasattr(model, "gate_distances"):
+            return None
+        own_sid = getattr(st, "own_location_id", None) or getattr(self, "_own_system_id", None)
+        target_sid = name_to_id.get(clean)
+        if own_sid is None or target_sid is None:
+            return None
+        try:
+            own_i = int(own_sid)
+            target_i = int(target_sid)
+        except (TypeError, ValueError):
+            return None
+        cache = getattr(self, "_hub_intel_jump_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == own_i:
+            dists = cache[1]
+        else:
+            try:
+                dists = model.gate_distances(own_i)
+            except Exception:
+                return None
+            self._hub_intel_jump_cache = (own_i, dists)
+        val = dists.get(target_i)
+        return int(val) if val is not None else None
+
+    def _hub_intel_merge_context(self) -> dict[str, Any]:
+        """Best-effort friendly/catalog context for merged intel summaries (pure local, zero ESI)."""
+        ctx: dict[str, Any] = {}
+        try:
+            cat = getattr(self, "type_catalog", None)
+            if cat is not None:
+                ctx["catalog"] = cat
+            auth = getattr(self, "esi_auth", None)
+            ally_id = getattr(auth, "alliance_id", None) if auth is not None else None
+            if isinstance(ally_id, int) and ally_id > 0:
+                ctx["own_alliance_id"] = ally_id
+            roster = getattr(self, "_hub_last_roster_names", None) or getattr(self, "_last_fleet_members", None)
+            if isinstance(roster, (list, tuple, set)):
+                names: set[str] = set()
+                for m in roster:
+                    if isinstance(m, str) and m.strip():
+                        names.add(m.strip())
+                    elif isinstance(m, dict):
+                        nm = str(m.get("character_name") or m.get("name") or "").strip()
+                        if nm:
+                            names.add(nm)
+                if names:
+                    ctx["fleet_pilot_names"] = names
+            fleet_sys = getattr(self, "_hub_last_fleet_system", None)
+            if isinstance(fleet_sys, str) and fleet_sys.strip():
+                ctx["fleet_system"] = fleet_sys.strip()
+            fleet_ships = getattr(self, "_hub_last_fleet_ship_counts", None)
+            if isinstance(fleet_ships, dict) and fleet_ships:
+                ctx["fleet_ship_counts"] = dict(fleet_ships)
+        except Exception:
+            pass
+        return ctx
+
+    def _hub_push_intel_markers_to_map(self) -> None:
+        """Push 30-min structured intel report markers + hover lines to all live maps."""
+        import hub_intel_reports
+        import map_fanout
+
+        store = getattr(self, "_hub_intel_reports_store", None)
+        if store is None:
+            return
+        now_ts = time.time()
+        try:
+            merged = store.merged_systems(
+                now=now_ts,
+                max_age_s=1800.0,
+                **self._hub_intel_merge_context(),
+            )
+        except Exception:
+            return
+        markers: dict[str, dict[str, Any]] = {}
+        for m in merged:
+            sys_name = str(m.get("system") or "").strip()
+            if not sys_name or sys_name == "(unknown)":
+                continue
+            _reg, on_map = self._hub_intel_system_info(sys_name)
+            if not on_map:
+                continue
+            loc = m.get("local")
+            ds = m.get("dscan")
+            if loc:
+                cnt = int(loc.get("hostile", 0) or loc.get("total", 0) or 0)
+            elif ds:
+                cnt = int(ds.get("total_ships", 0) or 0)
+            else:
+                cnt = 0
+            markers[sys_name] = {
+                "count": cnt,
+                "ts": float(m["ts"]),
+                "lines": hub_intel_reports.format_hover_lines(m, now=now_ts),
+            }
+        map_fanout.push(self, "set_intel_markers", markers)
+
     def _hub_build_intel_reports_panel(self, parent):
         import hub_intel_reports
         store = self._hub_get_intel_reports_store()
@@ -4956,11 +5081,42 @@ class HubWiringMixin:
             except Exception:
                 pass
 
+        def _show_on_map(sys_name: str) -> None:
+            try:
+                sel_map = getattr(self, "_select_map_tab", None)
+                if callable(sel_map):
+                    sel_map()
+                mt = getattr(self, "map_tab", None)
+                if mt is not None and callable(getattr(mt, "focus_system", None)):
+                    mt.focus_system(sys_name)
+            except Exception:
+                pass
+
+        def _on_remove(_sys_name: str, _key: Any) -> None:
+            store.schedule_save(self._hub_intel_state_path())
+            self._hub_push_intel_markers_to_map()
+
+        def _on_mute(scout: str) -> None:
+            try:
+                self._hub_toggle_mute(scout, True)
+            except Exception:
+                pass
+
         panel = hub_intel_reports.FleetIntelReportsPanel(
-            parent, store, copy_cb=_copy,
+            parent,
+            store,
+            copy_cb=_copy,
+            on_show_map=_show_on_map,
+            on_remove=_on_remove,
+            on_mute=_on_mute,
+            on_change=self._hub_push_intel_markers_to_map,
+            system_info_fn=self._hub_intel_system_info,
+            jumps_fn=self._hub_intel_jumps,
+            context_fn=self._hub_intel_merge_context,
         )
         self._hub_intel_reports_panel = panel
         panel.set_has_room(bool(getattr(self, "_hub_room", None)))
+        self._hub_push_intel_markers_to_map()
         return panel
 
     def _hub_after_intel_report(self, is_new: bool, *, count_unread: bool = True) -> None:
@@ -4970,6 +5126,7 @@ class HubWiringMixin:
                 panel.schedule_refresh()
             except Exception:
                 pass
+        self._hub_push_intel_markers_to_map()
         if not is_new or not count_unread:
             return
         is_sel = getattr(self, "_is_intel_tab_selected", None)
@@ -5079,6 +5236,7 @@ class HubWiringMixin:
                     panel = getattr(self, "_hub_intel_reports_panel", None)
                     if panel is not None:
                         panel.schedule_refresh()
+                    self._hub_push_intel_markers_to_map()
             self._post_ui(_apply)
 
         resolver = hub_intel_reports.BoundedAffiliationResolver(
@@ -5158,6 +5316,7 @@ class HubWiringMixin:
                     panel.schedule_refresh()
                 except Exception:
                     pass
+            self._hub_push_intel_markers_to_map()
 
     def _hub_on_scout_intel(
         self, item: dict[str, Any], expected_room_id: str | None = None

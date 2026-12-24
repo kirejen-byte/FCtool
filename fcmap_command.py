@@ -127,14 +127,14 @@ def popup_map_cfg(map_cfg) -> dict:
 #:                             vanished while its Infra box read ON);
 #:   open_infra_manager     -- opens the manager window behind the client;
 #:   open_dotlan            -- opens a browser window (may land behind it);
-#:   navigate_wh / titan_bridge / on_intel_click -- switch the MAIN window's
+#:   navigate_wh / titan_bridge -- switch the MAIN window's
 #:                             notebook tab (behind the client) and fill it;
 #:   add_/remove_*_staging  -- rewrite the saved staging lists (config);
 #:   get_char_filter_roles / apply_char_filter / recompute_char_filter --
 #:                             Chars is off in the popup (D5), and the apply
 #:                             writes the MAP TAB's filter, not the popup's.
 POPUP_CALLBACKS = ("set_destination", "destination_scope_var", "copy",
-                   "get_bridges", "get_system_structures")
+                   "get_bridges", "get_system_structures", "on_intel_click")
 
 
 def popup_callbacks(main_callbacks) -> dict:

@@ -581,12 +581,20 @@ class FleetIntelReportStore:
                     catalog=catalog,
                 )
 
+            merged_note = ""
+            for r in reps:
+                if abs(newest.ts - r.ts) <= CONFIRM_WINDOW_S:
+                    n_txt = str(r.extra.get("note") or "").strip()
+                    if n_txt:
+                        merged_note = n_txt
+                        break
+
             entry = {
                 "system": sys_name,
                 "ts": newest.ts,
                 "age_s": max(0.0, now_ts - newest.ts),
                 "scout": newest.scout,
-                "note": newest.extra.get("note", ""),
+                "note": merged_note,
                 "incomplete": bool(newest.extra.get("incomplete", False)),
                 "confirmed_scouts": confirmed_scouts,
                 "report_count": len(reps),
@@ -737,6 +745,35 @@ class FleetIntelReportStore:
     def get(self, key: tuple[Any, ...]) -> FleetIntelReport | None:
         with self._lock:
             return self._by_key.get(key)
+
+    def remove_key(self, key: tuple[Any, ...]) -> int:
+        """Remove a single report by key and invalidate caches."""
+        with self._lock:
+            if key in self._by_key:
+                del self._by_key[key]
+                self._rev += 1
+                self._sys_cache.clear()
+                return 1
+            return 0
+
+    def remove_system(self, system_name: str) -> int:
+        """Remove all structured ``intel_report`` entries for a system."""
+        target = str(system_name or "").strip().casefold()
+        if not target:
+            return 0
+        removed = 0
+        with self._lock:
+            to_del = [
+                k for k, r in self._by_key.items()
+                if r.kind == "intel_report" and r.system.casefold() == target
+            ]
+            for k in to_del:
+                del self._by_key[k]
+                removed += 1
+            if removed:
+                self._rev += 1
+                self._sys_cache.clear()
+        return removed
 
     def __len__(self) -> int:
         with self._lock:
@@ -1128,8 +1165,66 @@ class BoundedAffiliationResolver:
                 pass
 
 
+def format_full_detail_text(
+    merged_sys: dict[str, Any],
+    *,
+    now: float | None = None,
+) -> str:
+    """Comprehensive plain-text breakdown for the Intelligence tab detail pane."""
+    now_ts = time.time() if now is None else float(now)
+    lines: list[str] = [format_headline(merged_sys)]
+    loc = merged_sys.get("local")
+    if loc:
+        lines.append("")
+        fr = int(loc.get("friendly", 0) or 0)
+        unk = int(loc.get("unknown", 0) or 0)
+        hdr = f"Local ({int(loc.get('total', 0) or 0)} total: {int(loc.get('hostile', 0) or 0)} hostile"
+        if fr:
+            hdr += f", {fr} friendly"
+        if unk:
+            hdr += f", {unk} unknown"
+        hdr += "):"
+        lines.append(hdr)
+        for idx, a in enumerate(loc.get("alliances") or ()):
+            pct = int(round(float(a.get("share", 0.0)) * 100.0))
+            lines.append(f"  {a['label']}: {a['count']} ({pct}%)")
+            if idx < 3:
+                corps = a.get("corps") or ()
+                if corps:
+                    corp_txt = ", ".join(f"{cname} ({ccnt})" for cname, ccnt in corps)
+                    lines.append(f"    Corps: {corp_txt}")
+        prev_cnt = merged_sys.get("prev_local_count")
+        prev_age = merged_sys.get("prev_local_age_s")
+        if prev_cnt is not None and prev_age is not None:
+            p_age_txt = "<1 m" if prev_age < 60.0 else f"{int(prev_age // 60)} m"
+            lines.append(f"  Trend: {int(loc.get('total', 0) or 0)} in Local, was {int(prev_cnt)} {p_age_txt} ago")
+    ds = merged_sys.get("dscan")
+    if ds:
+        lines.append("")
+        hdr = f"D-scan ({int(ds.get('total_ships', 0) or 0)} ships"
+        caps = int(ds.get("capsules", 0) or 0)
+        omit = int(ds.get("omitted", 0) or 0)
+        if caps:
+            hdr += f", {caps} capsules"
+        if omit:
+            hdr += f", {omit} non-ship omitted"
+        hdr += "):"
+        lines.append(hdr)
+        by_cls = ds.get("by_class") or ()
+        if by_cls:
+            lines.append("  Classes: " + ", ".join(f"{c} {n}" for c, n in by_cls))
+        by_ship = ds.get("by_ship") or ()
+        if by_ship:
+            lines.append("  Ships: " + ", ".join(f"{n} {s}" for s, n in by_ship))
+    note = sanitize_single_line(merged_sys.get("note") or "", 120)
+    if note:
+        lines.append("")
+        lines.append(f"Note: {note}")
+    return sanitize_plain_text("\n".join(lines), 4000)
+
+
 class FleetIntelReportsPanel:
-    """Compact auto-showing block at the top of FCTool's Intelligence tab."""
+    """Compact auto-showing block at the top of FCTool's Intelligence tab (Step 4)."""
 
     def __init__(
         self,
@@ -1138,18 +1233,33 @@ class FleetIntelReportsPanel:
         *,
         copy_cb: Callable[[str], Any] | None = None,
         before: tk.Widget | None = None,
+        on_show_map: Callable[[str], Any] | None = None,
+        on_remove: Callable[[str, tuple[Any, ...] | None], Any] | None = None,
+        on_mute: Callable[[str], Any] | None = None,
+        on_change: Callable[[], Any] | None = None,
+        system_info_fn: Callable[[str], tuple[str, bool]] | None = None,
+        jumps_fn: Callable[[str], int | None] | None = None,
+        context_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._parent = parent
         self.store = store
         self._copy_cb = copy_cb
         self._before = before
+        self._on_show_map = on_show_map
+        self._on_remove = on_remove
+        self._on_mute = on_mute
+        self._on_change = on_change
+        self._system_info_fn = system_info_fn
+        self._jumps_fn = jumps_fn
+        self._context_fn = context_fn
         self._has_room = False
         self._refresh_after: str | None = None
         self._age_after: str | None = None
-        self._iid_to_key: dict[str, tuple[Any, ...]] = {}
-        self._rendered_keys: list[tuple[Any, ...]] = []
-        self._selected_key: tuple[Any, ...] | None = None
-        self._detail_shown_key: tuple[Any, ...] | None = None
+        self._iid_to_entry: dict[str, tuple[str, Any]] = {}
+        self._rendered_ids: list[str] = []
+        self._selected_id: str | None = None
+        self._merged_by_sys: dict[str, dict[str, Any]] = {}
+        self._detail_shown_id: str | None = None
         self._detail_shown_text: str = ""
         self._destroyed = False
 
@@ -1165,7 +1275,6 @@ class FleetIntelReportsPanel:
             highlightthickness=1,
         )
 
-        # Extension toolbar (Step 4 can add controls here).
         self.toolbar_frame = tk.Frame(self.frame, bg=BG_PANEL)
         self.toolbar_frame.pack(fill=tk.X, padx=6, pady=(2, 2))
         self._lbl_count = tk.Label(
@@ -1174,7 +1283,7 @@ class FleetIntelReportsPanel:
         )
         self._lbl_count.pack(side=tk.LEFT)
         self._btn_copy = ttk.Button(
-            self.toolbar_frame, text="Copy", style="Dark.TButton",
+            self.toolbar_frame, text="Copy summary", style="Dark.TButton",
             state=tk.DISABLED, command=self._on_copy,
         )
         self._btn_copy.pack(side=tk.RIGHT)
@@ -1183,7 +1292,7 @@ class FleetIntelReportsPanel:
         tree_wrap.pack(fill=tk.X, padx=6, pady=(0, 4))
         self._tree = ttk.Treeview(
             tree_wrap,
-            columns=("age", "system", "report", "sender"),
+            columns=("age", "system", "local", "dscan", "sender"),
             show="headings",
             height=5,
             style="Dark.Treeview",
@@ -1191,12 +1300,14 @@ class FleetIntelReportsPanel:
         )
         self._tree.heading("age", text="Age")
         self._tree.heading("system", text="System")
-        self._tree.heading("report", text="Report")
+        self._tree.heading("local", text="Local")
+        self._tree.heading("dscan", text="D-scan")
         self._tree.heading("sender", text="From")
-        self._tree.column("age", width=56, minwidth=44, stretch=False, anchor="w")
-        self._tree.column("system", width=110, minwidth=70, stretch=False, anchor="w")
-        self._tree.column("report", width=420, minwidth=140, stretch=True, anchor="w")
-        self._tree.column("sender", width=150, minwidth=90, stretch=False, anchor="w")
+        self._tree.column("age", width=54, minwidth=42, stretch=False, anchor="w")
+        self._tree.column("system", width=106, minwidth=70, stretch=False, anchor="w")
+        self._tree.column("local", width=230, minwidth=110, stretch=True, anchor="w")
+        self._tree.column("dscan", width=200, minwidth=100, stretch=True, anchor="w")
+        self._tree.column("sender", width=145, minwidth=85, stretch=False, anchor="w")
         sb = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self._tree.yview)
         self._tree.configure(yscrollcommand=sb.set)
         self._tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -1210,12 +1321,35 @@ class FleetIntelReportsPanel:
             fg=FG_ACCENT, bg=BG_PANEL, anchor="w", justify=tk.LEFT,
         )
         self._detail_meta.pack(fill=tk.X, padx=6, pady=(0, 2))
+        self._detail_headline = tk.Label(
+            self.detail_frame, text="", font=("Consolas", 9, "bold"),
+            fg=FG_TEXT, bg=BG_PANEL, anchor="w", justify=tk.LEFT, wraplength=740,
+        )
+        self._detail_headline.pack(fill=tk.X, padx=6, pady=(0, 2))
         self._detail_text = tk.Text(
-            self.detail_frame, height=4, font=("Consolas", 9),
+            self.detail_frame, height=6, font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_TEXT, relief=tk.RIDGE, bd=1,
             wrap=tk.WORD, state=tk.DISABLED,
         )
-        self._detail_text.pack(fill=tk.X, padx=6, pady=(0, 4))
+        self._detail_text.pack(fill=tk.X, padx=6, pady=(0, 3))
+
+        btn_row = tk.Frame(self.detail_frame, bg=BG_PANEL)
+        btn_row.pack(fill=tk.X, padx=6, pady=(0, 4))
+        self._btn_show_map = ttk.Button(
+            btn_row, text="Show on map", style="Dark.TButton",
+            command=self._on_show_map_click,
+        )
+        self._btn_show_map.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_remove = ttk.Button(
+            btn_row, text="Remove", style="Dark.TButton",
+            command=self._on_remove_click,
+        )
+        self._btn_remove.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_mute = ttk.Button(
+            btn_row, text="Mute sender", style="Dark.TButton",
+            command=self._on_mute_click,
+        )
+        self._btn_mute.pack(side=tk.LEFT)
 
         self.frame.bind("<Destroy>", self._on_destroy, add="+")
         self.refresh()
@@ -1264,61 +1398,157 @@ class FleetIntelReportsPanel:
         self._refresh_after = None
         self.refresh()
 
+    def _merge_kwargs(self) -> dict[str, Any]:
+        if callable(self._context_fn):
+            try:
+                ctx = self._context_fn()
+                if isinstance(ctx, dict):
+                    return dict(ctx)
+            except Exception:
+                pass
+        return {}
+
+    def select_system(self, system_name: str) -> bool:
+        """Select and open the merged structured report for ``system_name`` (map click)."""
+        target = str(system_name or "").strip().casefold()
+        if not target or not self.exists():
+            return False
+        self.refresh()
+        entry_id = f"sys:{target}"
+        for iid, (kind, payload) in self._iid_to_entry.items():
+            if kind == "merged" and str(payload).casefold() == target:
+                try:
+                    self._tree.selection_set(iid)
+                    self._tree.see(iid)
+                except tk.TclError:
+                    pass
+                self._selected_id = entry_id
+                m = self._merged_by_sys.get(target)
+                if m is not None:
+                    self._show_merged_detail(m, time.time())
+                    return True
+        return False
+
     def refresh(self, now: float | None = None) -> None:
         if not self.exists():
             return
         now_ts = time.time() if now is None else float(now)
-        reports = self.store.list_reports(now_ts)
+        mkw = self._merge_kwargs()
+        merged_list = self.store.merged_systems(now=now_ts, **mkw)
+        legacy_list = [r for r in self.store.list_reports(now_ts) if r.kind != "intel_report"]
+        self._merged_by_sys = {
+            str(m.get("system") or "").casefold(): m for m in merged_list
+        }
         self._sync_visibility()
-        new_keys = [r.key for r in reports]
+
+        rows: list[tuple[str, str, Any, tuple[str, str, str, str, str]]] = []
+        for m in merged_list:
+            sys_name = sanitize_single_line(m.get("system") or "(unknown)", 40)
+            sys_cf = sys_name.casefold()
+            eid = f"sys:{sys_cf}"
+            scouts = list(m.get("confirmed_scouts") or ())
+            sender_txt = sanitize_single_line(m.get("scout") or "Scout", 32)
+            if len(scouts) >= 2:
+                sender_txt = f"{sender_txt}  ({len(scouts)} scouts)"
+            loc_txt = format_local_short(m.get("local"))
+            ds_txt = format_dscan_short(m.get("dscan"))
+            if m.get("incomplete"):
+                loc_txt = f"{loc_txt} [partial]" if loc_txt != "-" else "[partial]"
+            sys_disp = sys_name
+            if callable(self._system_info_fn):
+                try:
+                    _reg, on_map = self._system_info_fn(sys_name)
+                    if not on_map:
+                        sys_disp = f"{sys_name} *"
+                except Exception:
+                    pass
+            rows.append((eid, "merged", sys_cf, (
+                format_age(float(m["ts"]), now_ts),
+                sys_disp,
+                loc_txt,
+                ds_txt,
+                sender_txt,
+            )))
+
+        for r in legacy_list:
+            eid = f"leg:{id(r.key)}:{r.key}"
+            rows.append((eid, "legacy", r.key, (
+                format_age(r.ts, now_ts),
+                sanitize_single_line(r.system, 40) or "-",
+                r.preview_text(LIST_PREVIEW_MAX_LEN),
+                "-",
+                sanitize_single_line(r.scout, 40),
+            )))
+
+        new_ids = [row[0] for row in rows]
         try:
-            # AH7: If the report list order is unchanged, update ONLY ages in place
+            # AH7: If row ordering is unchanged, update ONLY ages in place
             # so a reading scroll position never jumps back to the top.
-            if new_keys == self._rendered_keys and self._rendered_keys:
-                for idx, r in enumerate(reports):
+            if new_ids == self._rendered_ids and self._rendered_ids:
+                for idx, (eid, kind, payload, vals) in enumerate(rows):
                     iid = f"fir:{idx}"
                     if self._tree.exists(iid):
-                        self._tree.set(iid, "age", format_age(r.ts, now_ts))
-                if self._selected_key is not None:
-                    rep = self.store.get(self._selected_key)
-                    if rep is not None:
-                        self._show_detail(rep, now_ts)
+                        self._tree.set(iid, "age", vals[0])
+                        if kind == "merged":
+                            self._tree.set(iid, "local", vals[2])
+                            self._tree.set(iid, "dscan", vals[3])
+                            self._tree.set(iid, "sender", vals[4])
+                if self._selected_id is not None:
+                    self._refresh_selected_detail(now_ts)
             else:
                 self._tree.delete(*self._tree.get_children(""))
-                self._iid_to_key.clear()
-                self._rendered_keys = list(new_keys)
+                self._iid_to_entry.clear()
+                self._rendered_ids = list(new_ids)
                 restore_iid = None
-                for idx, r in enumerate(reports):
+                for idx, (eid, kind, payload, vals) in enumerate(rows):
                     iid = f"fir:{idx}"
-                    self._iid_to_key[iid] = r.key
-                    vals = (
-                        format_age(r.ts, now_ts),
-                        sanitize_single_line(r.system, 40) or "-",
-                        r.preview_text(LIST_PREVIEW_MAX_LEN),
-                        sanitize_single_line(r.scout, 40),
-                    )
+                    self._iid_to_entry[iid] = (kind, payload)
                     self._tree.insert("", tk.END, iid=iid, values=vals)
-                    if self._selected_key is not None and r.key == self._selected_key:
+                    if self._selected_id is not None and eid == self._selected_id:
                         restore_iid = iid
-                n = len(reports)
-                if n == 0:
+                n_sys = len(merged_list)
+                n_leg = len(legacy_list)
+                if n_sys == 0 and n_leg == 0:
                     self._lbl_count.configure(text="No reports yet.", fg=FG_DIM)
-                elif n == 1:
-                    self._lbl_count.configure(text="1 report (last 30 min)", fg=FG_DIM)
                 else:
-                    self._lbl_count.configure(text=f"{n} reports (last 30 min)", fg=FG_DIM)
+                    parts = []
+                    if n_sys:
+                        parts.append(f"{n_sys} system" + ("s" if n_sys != 1 else "") + " (last 24 h)")
+                    if n_leg:
+                        parts.append(f"{n_leg} note" + ("s" if n_leg != 1 else "") + " (last 30 m)")
+                    self._lbl_count.configure(text=" · ".join(parts), fg=FG_DIM)
                 if restore_iid is not None:
                     self._tree.selection_set(restore_iid)
-                    self._show_detail(self.store.get(self._selected_key), now_ts)
+                    self._refresh_selected_detail(now_ts)
                 else:
-                    self._selected_key = None
+                    self._selected_id = None
                     self._hide_detail()
         except tk.TclError:
             return
-        if reports:
+        if rows:
             self._schedule_age_tick()
         else:
             self._cancel_age_tick()
+
+    def _refresh_selected_detail(self, now_ts: float) -> None:
+        sid = self._selected_id
+        if not sid:
+            self._hide_detail()
+            return
+        if sid.startswith("sys:"):
+            m = self._merged_by_sys.get(sid[4:])
+            if m is not None:
+                self._show_merged_detail(m, now_ts)
+            else:
+                self._hide_detail()
+            return
+        for _iid, (kind, payload) in self._iid_to_entry.items():
+            if kind == "legacy" and f"leg:{id(payload)}:{payload}" == sid:
+                rep = self.store.get(payload)
+                if rep is not None:
+                    self._show_legacy_detail(rep, now_ts)
+                    return
+        self._hide_detail()
 
     def _on_select(self, _event: Any = None) -> None:
         try:
@@ -1326,41 +1556,109 @@ class FleetIntelReportsPanel:
         except tk.TclError:
             return
         if not sel:
-            self._selected_key = None
+            self._selected_id = None
             self._hide_detail()
             return
-        key = self._iid_to_key.get(sel[0])
-        self._selected_key = key
-        rep = self.store.get(key) if key is not None else None
-        if rep is None:
+        entry = self._iid_to_entry.get(sel[0])
+        if entry is None:
             self._hide_detail()
             return
-        self._show_detail(rep, time.time())
+        kind, payload = entry
+        now_ts = time.time()
+        if kind == "merged":
+            self._selected_id = f"sys:{payload}"
+            m = self._merged_by_sys.get(str(payload))
+            if m is not None:
+                self._show_merged_detail(m, now_ts)
+            else:
+                self._hide_detail()
+        else:
+            self._selected_id = f"leg:{id(payload)}:{payload}"
+            rep = self.store.get(payload)
+            if rep is not None:
+                self._show_legacy_detail(rep, now_ts)
+            else:
+                self._hide_detail()
 
-    def _show_detail(self, rep: FleetIntelReport | None, now_ts: float) -> None:
-        if rep is None or not self.exists():
-            self._hide_detail()
+    def _show_merged_detail(self, m: dict[str, Any], now_ts: float) -> None:
+        if not self.exists():
+            return
+        sys_name = sanitize_single_line(m.get("system") or "Unknown system", 60)
+        region = ""
+        on_map = True
+        if callable(self._system_info_fn):
+            try:
+                region, on_map = self._system_info_fn(sys_name)
+            except Exception:
+                region, on_map = "", True
+        meta_bits = [sys_name]
+        if region:
+            meta_bits.append(sanitize_single_line(region, 40))
+        if not on_map:
+            meta_bits.append("not on map")
+        elif callable(self._jumps_fn):
+            try:
+                j = self._jumps_fn(sys_name)
+                if j is not None:
+                    meta_bits.append(f"{j} jump" + ("s" if j != 1 else ""))
+            except Exception:
+                pass
+        meta_bits.append(f"{format_age(float(m['ts']), now_ts)} ago")
+        scouts = list(m.get("confirmed_scouts") or ())
+        if len(scouts) >= 2:
+            meta_bits.append("confirmed by " + ", ".join(sanitize_single_line(s, 32) for s in scouts))
+        else:
+            meta_bits.append(f"from {sanitize_single_line(m.get('scout') or 'Scout', 40)}")
+        eid = f"sys:{sys_name.casefold()}"
+        headline = format_headline(m)
+        full_txt = format_full_detail_text(m, now=now_ts)
+        try:
+            self._detail_meta.configure(text=" · ".join(meta_bits))
+            self._detail_headline.configure(text=headline)
+            if eid != self._detail_shown_id or full_txt != self._detail_shown_text:
+                self._detail_text.configure(state=tk.NORMAL)
+                self._detail_text.delete("1.0", tk.END)
+                self._detail_text.insert("1.0", full_txt)
+                self._detail_text.configure(state=tk.DISABLED)
+                self._detail_shown_id = eid
+                self._detail_shown_text = full_txt
+            self._btn_copy.configure(state=tk.NORMAL)
+            self._btn_show_map.configure(state=(tk.NORMAL if on_map else tk.DISABLED))
+            self._btn_remove.configure(state=tk.NORMAL)
+            self._btn_mute.configure(state=tk.NORMAL)
+            if not self.detail_frame.winfo_manager():
+                self.detail_frame.pack(fill=tk.X)
+        except tk.TclError:
+            pass
+
+    def _show_legacy_detail(self, rep: FleetIntelReport, now_ts: float) -> None:
+        if not self.exists():
             return
         try:
             sys_part = sanitize_single_line(rep.system, 60) or "Unknown system"
             meta = f"{sys_part} · {format_age(rep.ts, now_ts)} ago · from {sanitize_single_line(rep.scout, 60)}"
             self._detail_meta.configure(text=meta)
+            self._detail_headline.configure(text="")
             full_txt = sanitize_plain_text(rep.full_text(), 4000)
-            if rep.key != self._detail_shown_key or full_txt != self._detail_shown_text:
+            eid = f"leg:{id(rep.key)}:{rep.key}"
+            if eid != self._detail_shown_id or full_txt != self._detail_shown_text:
                 self._detail_text.configure(state=tk.NORMAL)
                 self._detail_text.delete("1.0", tk.END)
                 self._detail_text.insert("1.0", full_txt)
                 self._detail_text.configure(state=tk.DISABLED)
-                self._detail_shown_key = rep.key
+                self._detail_shown_id = eid
                 self._detail_shown_text = full_txt
             self._btn_copy.configure(state=tk.NORMAL)
+            self._btn_show_map.configure(state=(tk.NORMAL if rep.system else tk.DISABLED))
+            self._btn_remove.configure(state=tk.NORMAL)
+            self._btn_mute.configure(state=tk.NORMAL)
             if not self.detail_frame.winfo_manager():
                 self.detail_frame.pack(fill=tk.X)
         except tk.TclError:
             pass
 
     def _hide_detail(self) -> None:
-        self._detail_shown_key = None
+        self._detail_shown_id = None
         self._detail_shown_text = ""
         try:
             if self.detail_frame.winfo_manager():
@@ -1369,19 +1667,39 @@ class FleetIntelReportsPanel:
         except tk.TclError:
             pass
 
+    def _current_sys_and_scout(self) -> tuple[str, str, tuple[Any, ...] | None]:
+        sid = self._selected_id
+        if not sid:
+            return ("", "", None)
+        if sid.startswith("sys:"):
+            m = self._merged_by_sys.get(sid[4:])
+            if m is not None:
+                return (str(m.get("system") or ""), str(m.get("scout") or ""), None)
+        for _iid, (kind, payload) in self._iid_to_entry.items():
+            if kind == "legacy" and f"leg:{id(payload)}:{payload}" == sid:
+                rep = self.store.get(payload)
+                if rep is not None:
+                    return (rep.system, rep.scout, rep.key)
+        return ("", "", None)
+
     def _on_copy(self) -> None:
-        if self._selected_key is None:
+        sid = self._selected_id
+        if not sid:
             return
-        rep = self.store.get(self._selected_key)
-        if rep is None:
-            return
-        header = " | ".join(
-            p for p in (
-                sanitize_single_line(rep.system, 60),
-                sanitize_single_line(rep.scout, 60),
-            ) if p
-        )
-        text = f"{header}: {rep.full_text()}" if header else rep.full_text()
+        if sid.startswith("sys:"):
+            m = self._merged_by_sys.get(sid[4:])
+            if m is None:
+                return
+            text = f"{m.get('system', '')}: {format_full_detail_text(m)}"
+        else:
+            _s, _sc, key = self._current_sys_and_scout()
+            rep = self.store.get(key) if key is not None else None
+            if rep is None:
+                return
+            header = " | ".join(
+                p for p in (sanitize_single_line(rep.system, 60), sanitize_single_line(rep.scout, 60)) if p
+            )
+            text = f"{header}: {rep.full_text()}" if header else rep.full_text()
         if callable(self._copy_cb):
             self._copy_cb(text)
             return
@@ -1390,6 +1708,31 @@ class FleetIntelReportsPanel:
             self.frame.clipboard_append(text)
         except tk.TclError:
             pass
+
+    def _on_show_map_click(self) -> None:
+        sys_name, _sc, _key = self._current_sys_and_scout()
+        if sys_name and callable(self._on_show_map):
+            self._on_show_map(sys_name)
+
+    def _on_remove_click(self) -> None:
+        sys_name, _sc, key = self._current_sys_and_scout()
+        if key is not None:
+            self.store.remove_key(key)
+        elif sys_name:
+            self.store.remove_system(sys_name)
+        else:
+            return
+        self._selected_id = None
+        if callable(self._on_remove):
+            self._on_remove(sys_name, key)
+        if callable(self._on_change):
+            self._on_change()
+        self.refresh()
+
+    def _on_mute_click(self) -> None:
+        _sys_name, scout, _key = self._current_sys_and_scout()
+        if scout and callable(self._on_mute):
+            self._on_mute(scout)
 
     def _schedule_age_tick(self) -> None:
         if not self.exists() or self._age_after is not None:

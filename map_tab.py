@@ -119,6 +119,12 @@ AMBIENT_INTERVAL_S = 3600.0
 # refresh idiom) while each 16 ms tick only MUTATES the existing ring items
 # (coords / itemconfigure), never delete/recreate -- so the hot path stays cheap.
 INTEL_AMBER = "#ffd166"
+INTEL_MARKER_COLOR = "#ff5c33"       # filled ring for structured intel reports (distinct from amber pulses)
+INTEL_MARKER_FILL_BASE = "#3a1a12"   # dark tinted interior for readability under count text
+INTEL_MARKER_FULL_S = 900.0          # full opacity for first 15 min
+INTEL_MARKER_TTL_S = 1800.0          # faded evenly to invisible by 30 min
+INTEL_MARKER_REFRESH_MS = 30_000     # separate 30 s fade redraw timer
+INTEL_MARKER_R = 11.0                # filled ring radius (px)
 INTEL_R0 = 9.0               # base ring radius (px) at the oscillation trough
 INTEL_AMP = 6.0              # max radial oscillation amplitude (px), * intensity
 INTEL_PULSE_MS = 1100.0      # oscillation period (~0.9 Hz throb)
@@ -1629,6 +1635,8 @@ class MapTab:
         self._intel_items: dict[int, int] = {}
         self._intel_cache: dict[int, float] = {}
         self._intel_struct_ms = 0.0
+        self._intel_markers: dict[int, dict[str, Any]] = {}
+        self._intel_markers_after: str | None = None
         self._press_xy: tuple[int, int] | None = None
 
         # --- kill-ping layer (Task 36) -------------------------------------------
@@ -1678,6 +1686,8 @@ class MapTab:
         # in the hovered system, gated on _layer_on("chars") by the engine and
         # composed alongside the infra section.
         self.register_hover_provider("chars", self._chars_hover_lines)
+        # Structured intel report markers hover (Step 4): host passes finished lines.
+        self.register_hover_provider("intel", self._intel_marker_hover_lines)
 
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
@@ -2174,6 +2184,7 @@ class MapTab:
         self._stall_sentinel_scheduled = False
         self._stall_sentinel_last_ms = None
         self._stall_sentinel_ws_last = None
+        self._cancel_intel_markers_timer()
 
     def _tele_lag_beat(self) -> None:
         """Event-loop lag heartbeat (Task 23). Records actual_delay_ms - 50 each
@@ -3213,6 +3224,112 @@ class MapTab:
             self._schedule_overlay_redraw()
             self._schedule_tick()            # ensure the tick loop animates it
 
+    # ---- structured intel report markers (Step 4: 15-30 min fade) ------------
+    @staticmethod
+    def _intel_marker_alpha(age_s: float) -> float:
+        if age_s <= INTEL_MARKER_FULL_S:
+            return 1.0
+        if age_s >= INTEL_MARKER_TTL_S:
+            return 0.0
+        return max(0.0, 1.0 - (age_s - INTEL_MARKER_FULL_S) / (INTEL_MARKER_TTL_S - INTEL_MARKER_FULL_S))
+
+    @staticmethod
+    def _blend_hex(fg_hex: str, bg_hex: str, alpha: float) -> str:
+        a = max(0.0, min(1.0, float(alpha)))
+        try:
+            f = fg_hex.lstrip("#")
+            b = bg_hex.lstrip("#")
+            fr, fg, fb = int(f[0:2], 16), int(f[2:4], 16), int(f[4:6], 16)
+            br, bg, bb = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+            rr = int(round(br + (fr - br) * a))
+            rg = int(round(bg + (fg - bg) * a))
+            rb = int(round(bb + (fb - bb) * a))
+            return f"#{rr:02x}{rg:02x}{rb:02x}"
+        except Exception:
+            return fg_hex
+
+    def set_intel_markers(self, markers, now: float | None = None) -> None:
+        """Set structured intel report markers (pure data, no intel module coupling).
+
+        Accepts ``{system_id_or_name: {"count": int, "ts": float, "lines": [str], ...}}``
+        or a list of dicts carrying a ``"system"`` key. Redraws on a separate 30 s timer.
+        """
+        now_ts = time.time() if now is None else float(now)
+        resolved: dict[int, dict[str, Any]] = {}
+        items = markers.items() if isinstance(markers, dict) else (
+            ((m.get("system"), m) for m in markers) if isinstance(markers, (list, tuple)) else ()
+        )
+        for key, raw in items:
+            if not isinstance(raw, dict):
+                continue
+            sid = self._resolve_intel_target(key)
+            if sid is None:
+                continue
+            try:
+                ts = float(raw.get("ts", now_ts))
+                cnt = max(0, int(raw.get("count", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if (now_ts - ts) >= INTEL_MARKER_TTL_S:
+                continue
+            lines = [str(x) for x in (raw.get("lines") or ()) if x is not None]
+            resolved[sid] = {
+                "count": cnt,
+                "ts": ts,
+                "lines": lines,
+                "color": str(raw.get("color") or INTEL_MARKER_COLOR),
+            }
+        self._intel_markers = resolved
+        if resolved:
+            self._schedule_intel_markers_timer()
+        else:
+            self._cancel_intel_markers_timer()
+        if self._layer_on("intel"):
+            self._schedule_overlay_redraw()
+
+    def _intel_marker_hover_lines(self, sid) -> list[str] | None:
+        entry = self._intel_markers.get(sid)
+        if not entry:
+            return None
+        if (time.time() - float(entry["ts"])) >= INTEL_MARKER_TTL_S:
+            return None
+        lines = entry.get("lines")
+        return list(lines) if lines else None
+
+    def _schedule_intel_markers_timer(self) -> None:
+        if self._intel_markers_after is not None or self._torn_down:
+            return
+        try:
+            self._intel_markers_after = self.frame.after(
+                INTEL_MARKER_REFRESH_MS, self._on_intel_markers_tick
+            )
+        except Exception:
+            self._intel_markers_after = None
+
+    def _cancel_intel_markers_timer(self) -> None:
+        aid = getattr(self, "_intel_markers_after", None)
+        self._intel_markers_after = None
+        if aid is not None:
+            try:
+                self.frame.after_cancel(aid)
+            except Exception:
+                pass
+
+    def _on_intel_markers_tick(self) -> None:
+        self._intel_markers_after = None
+        if self._torn_down:
+            return
+        now_ts = time.time()
+        live = {
+            sid: ent for sid, ent in self._intel_markers.items()
+            if (now_ts - float(ent["ts"])) < INTEL_MARKER_TTL_S
+        }
+        self._intel_markers = live
+        if self._layer_on("intel"):
+            self._schedule_overlay_redraw()
+        if live:
+            self._schedule_intel_markers_timer()
+
     def _resolve_intel_target(self, system_id_or_name):
         """Resolve an intel push target to a system id. int / numeric-str -> that id;
         a name -> the model's exact (case-insensitive) name index; anything
@@ -3296,12 +3413,35 @@ class MapTab:
         cb = self.callbacks.get("on_intel_click")
         if cb is None:
             return False
-        active = self.state.intel_pulses.active(time.time())
-        if not active:
-            return False
         cam = self.state.camera
         vw, vh = self.state.vw, self.state.vh
         systems = self.state.model.systems
+        now_ts = time.time()
+        # Step 4: Structured intel report markers take precedence over chat pulses.
+        candidates = []
+        for sid, ent in self._intel_markers.items():
+            if (now_ts - float(ent["ts"])) < INTEL_MARKER_TTL_S:
+                candidates.append(sid)
+        if candidates:
+            best_m = None
+            best_md2 = None
+            for sid in candidates:
+                s = systems.get(sid)
+                if s is None:
+                    continue
+                px, py = cam.world_to_screen(s.x, s.y, vw, vh)
+                d2 = (px - sx) ** 2 + (py - sy) ** 2
+                if d2 <= INTEL_HIT_R ** 2 and (best_md2 is None or d2 < best_md2):
+                    best_m, best_md2 = sid, d2
+            if best_m is not None:
+                try:
+                    cb(best_m)
+                except Exception as exc:
+                    print(f"[MAP] intel click callback failed: {exc}")
+                return True
+        active = self.state.intel_pulses.active(now_ts)
+        if not active:
+            return False
         best = None
         best_d2 = None
         for sid in active:
@@ -3343,6 +3483,17 @@ class MapTab:
         if self._layer_on("kill_pings"):
             self._schedule_overlay_redraw()  # MP5: one rebuild per alert burst
             self._schedule_tick()            # ensure the tick loop animates it
+
+    def focus_system(self, system_id_or_name) -> None:
+        """Center the camera on a system without replaying a kill burst (Step 4)."""
+        sid = self._resolve_intel_target(system_id_or_name)
+        if sid is None:
+            return
+        known = self.state.model is not None and sid in self.state.model.systems
+        if self._visible and known:
+            self._center_on_kill(sid)
+        elif not self._visible:
+            self._pending_focus_sid = sid
 
     def focus_kill(self, system_id) -> None:
         """Center the camera on ``system_id`` at a readable zoom and REPLAY its burst
@@ -4378,7 +4529,8 @@ class MapTab:
         # the structure clock so the 1 s cull gate does not immediately re-fire.
         if self._layer_on("intel"):
             _now_ms_i = _now_ms()
-            for sid, intensity in st.intel_pulses.active(time.time()).items():
+            _now_wall = time.time()
+            for sid, intensity in st.intel_pulses.active(_now_wall).items():
                 p = project(sid)
                 if p is None:
                     continue
@@ -4390,6 +4542,32 @@ class MapTab:
                 self._intel_items[sid] = item
                 self._intel_cache[sid] = intensity
             self._intel_struct_ms = _now_ms_i
+            # Step 4: Filled ring + count number for structured intel reports (15-30 min fade).
+            bg_col = str((self.theme or {}).get("bg") or "#0d1117")
+            for sid, ent in self._intel_markers.items():
+                age_s = _now_wall - float(ent["ts"])
+                alpha = self._intel_marker_alpha(age_s)
+                if alpha <= 0.0:
+                    continue
+                p = project(sid)
+                if p is None:
+                    continue
+                sx, sy = p
+                outline_c = self._blend_hex(ent.get("color", INTEL_MARKER_COLOR), bg_col, alpha)
+                fill_c = self._blend_hex(INTEL_MARKER_FILL_BASE, bg_col, alpha)
+                txt_c = self._blend_hex("#ffffff", bg_col, alpha)
+                rm = INTEL_MARKER_R
+                canvas.create_oval(
+                    sx - rm, sy - rm, sx + rm, sy + rm,
+                    fill=fill_c, outline=outline_c, width=2, tags="ov_intel",
+                )
+                cnt = int(ent.get("count", 0) or 0)
+                if cnt > 0:
+                    lbl_txt = str(cnt) if cnt < 1000 else f"{cnt // 1000}k"
+                    canvas.create_text(
+                        sx, sy, text=lbl_txt, fill=txt_c,
+                        font=("Consolas", 8, "bold"), tags="ov_intel",
+                    )
         # -- kill pings (Task 36): discrete zkill-ALERT radar bursts (vivid red,
         # expanding rings) that decay to a small steady diamond marker over ~5 min --
         # DISTINCT from the amber intel pulses and the ambient heat glow. STRUCTURE
