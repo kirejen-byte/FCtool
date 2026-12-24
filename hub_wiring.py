@@ -59,7 +59,7 @@ _TRAILING_COLOR_CLOSE_RE = re.compile(r"(</color>)(\s*)$", re.IGNORECASE)
 
 def _is_standalone_member_code(text: str, prefix: str = "MC") -> bool:
     """Return True iff *text* is solely a member code matching ``prefix`` or ``MC``."""
-    clean = str(text or "").strip().upper()
+    clean = str(text or "").strip()
     if not clean:
         return False
     p = "".join(ch for ch in str(prefix or "MC").strip().upper() if ch.isascii() and ch.isalnum())[:8] or "MC"
@@ -607,14 +607,12 @@ class HubWiringMixin:
         return s
 
     def _hub_auto_watch_enabled(self) -> bool:
-        """True only when Hub URL and FC key are configured AND auto_create_room is ON."""
+        """True when Hub URL and FC key are configured."""
         try:
             cfg = self._hub_cfg(create=False, side_effects=False)
         except Exception:
             return False
         if not isinstance(cfg, dict):
-            return False
-        if not cfg.get("auto_create_room", True):
             return False
         url = str(cfg.get("url") or "").strip()
         key = str(cfg.get("fc_api_key") or "").strip()

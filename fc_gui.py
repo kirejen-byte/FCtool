@@ -15366,7 +15366,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     names[canon] = active_name
         return out
 
-    def _motd_build_resolve_context(self):
+    def _motd_build_resolve_context(self, fleet_id=None):
         """Assemble a fresh :class:`motd_doc.ResolveContext` from the live seams.
 
         ``fits_by_tag`` is memoised per (compact) bool so a single compose pass
@@ -15425,7 +15425,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             follows_temp=follows_temp,
             refit_name=refit_name,
             hub_member_code=(
-                self._hub_motd_code()
+                self._hub_motd_code(
+                    fleet_id=(
+                        fleet_id
+                        if fleet_id is not None
+                        else getattr(self, "_motd_fleet_id", None)
+                    )
+                )
                 if callable(getattr(self, "_hub_motd_code", None))
                 else ""
             ),
@@ -17755,19 +17761,33 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 if err is not None:
                     self._post_ui(_done, False, err, None, "")
                     return
+                push_markup = markup
+                if push_fid and callable(getattr(self, "_hub_motd_code", None)):
+                    push_code = self._hub_motd_code(fleet_id=push_fid)
+                    if push_code:
+                        hub_cfg = (
+                            self.config.get("hub")
+                            if isinstance(getattr(self, "config", None), dict)
+                            else None
+                        ) or {}
+                        push_markup, _ = hub_wiring.embed_hub_code_in_motd(
+                            markup,
+                            push_code,
+                            prefix=str(hub_cfg.get("motd_prefix") or "MC"),
+                        )
                 _ex = getattr(auth, "set_fleet_motd_ex", None)
-                _r = _ex(push_fid, markup) if _ex is not None else None
+                _r = _ex(push_fid, push_markup) if _ex is not None else None
                 if isinstance(_r, tuple) and len(_r) == 3:
                     ok, status, edetail = _r
                 else:
-                    ok = auth.set_fleet_motd(push_fid, markup)
+                    ok = auth.set_fleet_motd(push_fid, push_markup)
             except Exception as e:
                 err = str(e)
-            self._post_ui(_done, ok, err, status, edetail)
+            self._post_ui(_done, ok, err, status, edetail, push_markup)
 
-        def _done(ok, err, status=None, edetail=""):
+        def _done(ok, err, status=None, edetail="", pushed_markup=markup):
             try:
-                _settle(ok, err, status, edetail)
+                _settle(ok, err, status, edetail, pushed_markup)
             finally:
                 # Always, even when a status step raised: the quiet latch
                 # opens, on_done runs exactly once, then a temp-fit push
@@ -17783,7 +17803,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         log.exception("[motd] set-MOTD on_done failed")
                 temp_fit_wiring.notify(self, "motd_idle")
 
-        def _settle(ok, err, status, edetail):
+        def _settle(ok, err, status, edetail, pushed_markup=markup):
             if ok:
                 self._motd_fleet_status.config(
                     text="MOTD set successfully (204).", fg=FG_GREEN)
@@ -17792,7 +17812,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # already-synced. It does NOT touch the Auto-update checkbox —
                 # that is the owner's remembered choice (see
                 # _motd_link_initial_state).
-                self._motd_record_manual_push(markup)
+                self._motd_record_manual_push(pushed_markup)
             elif quiet:
                 # describe_write_failure already starts "ESI <status>: " and
                 # puts ESI's detail after a blank line: one status-label line.
@@ -17943,12 +17963,23 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if not unchanged and last_pushed is not None:
             hub_cfg = (self.config.get("hub") if isinstance(getattr(self, "config", None), dict) else None) or {}
             hub_prefix = str(hub_cfg.get("motd_prefix") or "MC")
+            room = getattr(self, "_hub_room", None)
+            room_code = str(room.get("member_code") or "").strip().upper() if isinstance(room, dict) else ""
             if (
-                hub_wiring.strip_hub_code_from_motd(markup, prefix=hub_prefix)
-                == hub_wiring.strip_hub_code_from_motd(last_pushed, prefix=hub_prefix)
+                isinstance(room, dict)
+                and room
+                and bool(hub_cfg.get("auto_embed_motd", True))
+                and room_code
             ):
-                self._motd_last_pushed_markup = markup
-                unchanged = True
+                code_re = re.compile(r"(?<![A-Za-z0-9])" + re.escape(room_code) + r"(?![A-Za-z0-9])")
+                if (
+                    code_re.search(markup)
+                    and not code_re.search(last_pushed)
+                    and hub_wiring.strip_hub_code_from_motd(markup, prefix=hub_prefix)
+                    == hub_wiring.strip_hub_code_from_motd(last_pushed, prefix=hub_prefix)
+                ):
+                    self._motd_last_pushed_markup = markup
+                    unchanged = True
         if unchanged and not guard_active:
             return  # unchanged and no staging guard → no redundant ESI write
         # One worker at a time: a slow PUT overlapped by the next tick would read
@@ -17964,6 +17995,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         def worker():
             ok = False
             reason = "quiet"
+            push_markup = markup
             try:
                 # Staging guard runs first: a departed FC disarms the link and
                 # skips the push this tick. Fail-open — get_location raising or
@@ -17987,7 +18019,20 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 if not fid or not is_boss:
                     reason = "not_boss"
                 else:
-                    ok, status, _detail = auth.set_fleet_motd_ex(fid, markup)
+                    if callable(getattr(self, "_hub_motd_code", None)):
+                        push_code = self._hub_motd_code(fleet_id=fid)
+                        if push_code:
+                            hub_cfg = (
+                                self.config.get("hub")
+                                if isinstance(getattr(self, "config", None), dict)
+                                else None
+                            ) or {}
+                            push_markup, _ = hub_wiring.embed_hub_code_in_motd(
+                                markup,
+                                push_code,
+                                prefix=str(hub_cfg.get("motd_prefix") or "MC"),
+                            )
+                    ok, status, _detail = auth.set_fleet_motd_ex(fid, push_markup)
                     if not ok:
                         # ESI said no for good (not the boss / no such fleet):
                         # a "rejected" failure. Anything else (5xx, timeout, no
@@ -17997,7 +18042,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             except Exception:
                 reason = "transient"
             finally:
-                self._post_ui(_done, ok, reason, markup)
+                self._post_ui(_done, ok, reason, push_markup)
 
         def _done(ok, reason, pushed):
             try:
@@ -18340,7 +18385,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         try:
             if (getattr(self, "_hub_cfg", None) is not None
                     and self._hub_cfg(create=False).get("auto_embed_motd", True)):
-                clear_payload = self._hub_motd_code() or ""
+                clear_payload = self._hub_motd_code(fleet_id=getattr(self, "_motd_fleet_id", None)) or ""
         except Exception:
             clear_payload = ""
         self._motd_manual_inflight = True

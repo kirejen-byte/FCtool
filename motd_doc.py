@@ -517,7 +517,7 @@ def _strip_standalone_hub_codes(motd: str, code: str) -> str:
     for idx, (kind, val) in enumerate(tokens):
         if kind != "txt":
             continue
-        plain_line = _HUB_CODE_TAG_RE.sub("", val).strip().upper()
+        plain_line = _HUB_CODE_TAG_RE.sub("", val).strip()
         if not pat.match(plain_line):
             continue
         tokens[idx] = ("txt", _prune_empty_inline_tags("".join(_HUB_CODE_TAG_RE.findall(val))))
@@ -525,7 +525,7 @@ def _strip_standalone_hub_codes(motd: str, code: str) -> str:
             keep[idx - 1] = False
         elif idx + 1 < len(tokens) and tokens[idx + 1][0] in ("br", "nl") and keep[idx + 1]:
             keep[idx + 1] = False
-    return _prune_empty_inline_tags("".join(val for flag, (_kind, val) in zip(keep, tokens) if flag))
+    return "".join(val for flag, (_kind, val) in zip(keep, tokens) if flag)
 
 
 def resolve(doc: Doc, ctx: ResolveContext, compact: bool = False) -> ResolvedMotd:
