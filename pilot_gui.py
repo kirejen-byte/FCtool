@@ -88,6 +88,87 @@ PILOT_BEACON_TOKENS_NAME = "pilot_beacon_tokens.json"
 PILOT_EVE_SSO_NAME = "pilot_eve_sso.json"
 _FLEET_LOG_MAX_IDLE_S = 2 * 3600
 _OLD_LOG_AGE_S = 12.0 * 3600.0
+_MOTD_MISSING_HELP_AFTER_S = 30.0
+_MOTD_MISSING_HELP_TEXT = (
+    "EVE hasn't logged the MOTD yet. Type the code below, or ask your FC to set the MOTD again."
+)
+_MOTD_NO_CODE_TEXT = "No code in the Fleet MOTD."
+
+
+def _read_fleet_channel_id_header(filepath: str) -> str:
+    """Read the ``Channel ID:`` header line from an EVE chatlog (UTF-16/UTF-8)."""
+    try:
+        with open(filepath, "rb") as fh:
+            raw = fh.read(4096)
+    except OSError:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="ignore")
+    else:
+        text = raw.decode("utf-8", errors="ignore")
+    for line in text.splitlines():
+        if line.lower().startswith("channel id:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def _find_peer_fleet_motd(
+    logs_path: str,
+    channel_id: str,
+    *,
+    exclude_file: str = "",
+    max_idle_s: float = _FLEET_LOG_MAX_IDLE_S,
+):
+    """Look for a MOTD in another current Fleet log with the EXACT same ``channel_id``.
+
+    Returns the newest ``MotdEvent`` found, or ``None``. Never reads a log with
+    a different Channel ID.
+    """
+    want_ch = str(channel_id or "").strip()
+    if not logs_path or not os.path.isdir(logs_path) or not want_ch.lower().startswith("fleet_"):
+        return None
+    want_cf = want_ch.casefold()
+    excl = os.path.normcase(os.path.abspath(exclude_file)) if exclude_file else ""
+    cutoff = time.time() - float(max_idle_s)
+    candidates: list[tuple[float, str]] = []
+    try:
+        with os.scandir(logs_path) as it:
+            for entry in it:
+                try:
+                    nm = entry.name
+                    if not nm.lower().startswith("fleet") or not nm.lower().endswith(".txt"):
+                        continue
+                    if not entry.is_file():
+                        continue
+                    full = entry.path
+                    if excl and os.path.normcase(os.path.abspath(full)) == excl:
+                        continue
+                    mt = entry.stat().st_mtime
+                    if mt >= cutoff:
+                        candidates.append((mt, full))
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    for _mt, full in candidates:
+        if _read_fleet_channel_id_header(full).casefold() != want_cf:
+            continue
+        motd = chat_monitor.read_latest_motd(full)
+        if motd is not None:
+            return motd
+    return None
+
+
+def _retag_motd_for_listener(motd, listener: str, channel_id: str):
+    """Return a MotdEvent attributed to ``listener`` with ``channel_id``."""
+    return chat_monitor.MotdEvent(
+        timestamp=getattr(motd, "timestamp", datetime.now()),
+        channel=getattr(motd, "channel", "Fleet") or "Fleet",
+        text=str(getattr(motd, "text", "") or ""),
+        channel_id=str(channel_id or getattr(motd, "channel_id", "") or ""),
+        listener=str(listener or ""),
+    )
 _REFUSED_CODE_TTL_S = 600.0
 _GAMELOG_DISCOVERY_MAX_FILES = 200
 _GAMELOG_DISCOVERY_MAX_AGE_DAYS = 30
@@ -562,6 +643,8 @@ class _PilotSlot:
     last_scout_delivered_seq: int = 0
     last_scout_dropped_seq: int = 0
     last_scout_expired_count: int = 0
+    fleet_seen_mono: float | None = None
+    motd_state: str = "none"
 
 
 class _PilotChipPicker(tk.Frame):
@@ -2746,6 +2829,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             return ("no hub URL", FG_ORANGE)
         if state == "no_pilot":
             return ("no pilot", FG_ORANGE)
+        if slot.motd_state == "no_code":
+            return (_MOTD_NO_CODE_TEXT, FG_YELLOW)
+        if slot.fleet_seen_mono is not None and (time.monotonic() - slot.fleet_seen_mono) >= _MOTD_MISSING_HELP_AFTER_S:
+            return (_MOTD_MISSING_HELP_TEXT, FG_YELLOW)
         return ("waiting for Fleet MOTD", FG_YELLOW)
 
     def _refresh_hub_status_ui(self) -> None:
@@ -3190,13 +3277,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             if fp:
                 if slot is not None:
                     slot.linked_fleet_file = fp
+                    if slot.fleet_seen_mono is None:
+                        slot.fleet_seen_mono = time.monotonic()
                 else:
                     self._linked_fleet_file = fp
+                fp_ch_id = _read_fleet_channel_id_header(fp)
                 motd = chat_monitor.read_latest_motd(fp)
+                if motd is None and fp_ch_id.lower().startswith("fleet_"):
+                    peer_motd = _find_peer_fleet_motd(logs_path, fp_ch_id, exclude_file=fp)
+                    if peer_motd is not None:
+                        motd = _retag_motd_for_listener(peer_motd, tracked or "", fp_ch_id)
                 if _stale():
                     return
                 if motd is not None:
-                    ch_id = str(getattr(motd, "channel_id", "") or "").strip()
+                    ch_id = str(getattr(motd, "channel_id", "") or fp_ch_id or "").strip()
                     if slot is not None:
                         slot.current_fleet_channel_id = ch_id
                     else:
@@ -3291,9 +3385,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             old_fp = slot.linked_fleet_file
                             slot.linked_fleet_file = fp
                             slot.current_fleet_channel_id = str(ch_id or "").strip()
+                            slot.fleet_seen_mono = time.monotonic()
+                            slot.motd_state = "none"
                             prev_by_slot[slot.key] = (fp, cur_size, 0.0)
                             if ch_id and ch_id.startswith("fleet_"):
                                 latest = chat_monitor.read_latest_motd(fp)
+                                if latest is None:
+                                    peer_motd = _find_peer_fleet_motd(cm.logs_path, ch_id, exclude_file=fp)
+                                    if peer_motd is not None:
+                                        latest = _retag_motd_for_listener(peer_motd, slot.name, ch_id)
                                 if latest is not None:
                                     if gen is None:
                                         self._on_fleet_motd(latest, filepath=fp, from_old_log=False)
@@ -3305,6 +3405,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                                     slot.beacon.unlink()
                                     self._post_ui(self._refresh_hub_status_ui)
                         elif fp and ch_id and ch_id.startswith("fleet_"):
+                            if slot.fleet_seen_mono is None:
+                                slot.fleet_seen_mono = time.monotonic()
+                            if not slot.motd_linker.effective_code and slot.motd_state == "none":
+                                now_m_peer = time.monotonic()
+                                if (now_m_peer - s_last_probe) >= 5.0:
+                                    s_last_probe = now_m_peer
+                                    peer_motd = _find_peer_fleet_motd(cm.logs_path, ch_id, exclude_file=fp)
+                                    if peer_motd is not None:
+                                        tagged = _retag_motd_for_listener(peer_motd, slot.name, ch_id)
+                                        if gen is None:
+                                            self._on_fleet_motd(tagged, filepath=fp, from_old_log=False)
+                                        else:
+                                            self._on_fleet_motd(tagged, filepath=fp, from_old_log=False, gen=gen)
+                                    prev_by_slot[slot.key] = (fp, cur_size, s_last_probe)
                             if s_prev_fp != fp:
                                 prev_by_slot[slot.key] = (fp, cur_size, 0.0)
                             elif s_prev_size >= 0 and cur_size > s_prev_size:
@@ -3450,7 +3564,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     str(getattr(motd, "text", "") or ""),
                     prefix=slot.motd_linker.prefix,
                 )
+                slot.motd_state = "has_code" if extracted else "no_code"
                 if not extracted:
+                    changed_any = True
                     snap_fn = getattr(slot.beacon, "status_snapshot", None)
                     if callable(snap_fn) and str(snap_fn().get("state") or "") == "invalid_code":
                         clear_fn = getattr(slot.beacon, "clear_invalid_code", None)

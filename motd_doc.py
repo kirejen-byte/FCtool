@@ -532,7 +532,7 @@ def resolve(doc: Doc, ctx: ResolveContext, compact: bool = False) -> ResolvedMot
         return ResolvedMotd(markup="", warnings=warnings, unresolved=unresolved)
     code = str(getattr(ctx, "hub_member_code", "") or "").strip().upper()
     if code and code not in body.upper():
-        body = f"{body}{LINE_BREAK}{_escape(code)}"
+        body = f"{body}{LINE_BREAK} {_escape(code)} "
     return ResolvedMotd(markup=f"{_ENVELOPE_HEAD}{body}{_ENVELOPE_TAIL}",
                         warnings=warnings, unresolved=unresolved)
 

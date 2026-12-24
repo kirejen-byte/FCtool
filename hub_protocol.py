@@ -261,9 +261,17 @@ def extract_member_code(
         rf"[{CROCKFORD_ALPHABET}]{{{length}}}(?![A-Za-z0-9])"
     )
     matches = pattern.findall(plain)
-    if not matches:
-        return None
-    return matches[-1]
+    if matches:
+        return matches[-1]
+    # Part 11a: EVE drops <br> line breaks when writing MOTDs to chat logs, so a
+    # code at the end can stick to the preceding word or digit
+    # (e.g. "SomewhereMC7K4Q9P" or "+9MC7K4Q9P"). Fall back to matching at the
+    # very end of the stripped MOTD text.
+    tail_pattern = re.compile(
+        rf"{re.escape(clean_prefix)}[{CROCKFORD_ALPHABET}]{{{length}}}\s*$"
+    )
+    m_tail = tail_pattern.search(plain)
+    return m_tail.group(0).strip() if m_tail else None
 
 
 def compute_adaptive_interval_ms(active_pilots: int, tidi: float = 1.0) -> int:

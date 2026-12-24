@@ -73,7 +73,7 @@ def embed_hub_code_in_motd(existing_motd: str, code: str, prefix: str = "MC") ->
     plain_all = _MOTD_TAG_RE.sub(" ", _MOTD_BR_SPLIT_RE.sub("\n", raw))
     visible_all = "".join(ch for ch in plain_all if not ch.isspace())
     if not visible_all:
-        return (target, True)
+        return (f" {target} ", True)
 
     token_re = re.compile(r"(?<![A-Za-z0-9])" + re.escape(target) + r"(?![A-Za-z0-9])", re.IGNORECASE)
     if token_re.search(plain_all):
@@ -119,9 +119,9 @@ def embed_hub_code_in_motd(existing_motd: str, code: str, prefix: str = "MC") ->
         if ppos >= 0 and (ppos + len(plain_line) - 1) < len(plain_spans):
             raw_start = plain_spans[ppos][1]
             raw_end = plain_spans[ppos + len(plain_line) - 1][1] + 1
-            rebuilt.append(orig[:raw_start])
-            rebuilt.append(target)
-            rebuilt.append(orig[raw_end:])
+            rebuilt.append(orig[:raw_start].rstrip(" "))
+            rebuilt.append(f" {target} ")
+            rebuilt.append(orig[raw_end:].lstrip(" "))
             split_sublines[si][sj] = "".join(rebuilt)
             replaced = True
     if replaced:
@@ -131,8 +131,8 @@ def embed_hub_code_in_motd(existing_motd: str, code: str, prefix: str = "MC") ->
     m_close = _TRAILING_COLOR_CLOSE_RE.search(raw)
     if m_close:
         idx = m_close.start()
-        return (f"{raw[:idx]}<br>{target}{raw[idx:]}", True)
-    return (f"{raw}<br>{target}", True)
+        return (f"{raw[:idx]}<br> {target} {raw[idx:]}", True)
+    return (f"{raw}<br> {target} ", True)
 _HUB_INIT_LOCK = threading.Lock()
 DEFAULTS: dict[str, Any] = {
     "url": "",
