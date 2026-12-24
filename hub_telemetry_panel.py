@@ -6,6 +6,7 @@ click-to-switch stays responsive while this window is open.
 from __future__ import annotations
 
 import math
+import time
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import ttk
@@ -137,6 +138,8 @@ class HubTelemetryPanel:
         self._deferred_conflicts: Any = None
         self._conflict_hover_override: bool | None = None
         self._conflict_hover_after: str | None = None
+        self._active_cynos: dict[str, dict[str, Any]] = {}
+        self._cyno_tick_after: str | None = None
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -173,6 +176,12 @@ class HubTelemetryPanel:
             pass
 
     def close(self) -> None:
+        if self._cyno_tick_after is not None:
+            try:
+                self.win.after_cancel(self._cyno_tick_after)
+            except tk.TclError:
+                pass
+            self._cyno_tick_after = None
         if self._conflict_hover_after is not None:
             try:
                 self.win.after_cancel(self._conflict_hover_after)
@@ -380,6 +389,12 @@ class HubTelemetryPanel:
              ("neut", "Neut", 55), ("nos", "Nos", 55), ("gjs", "GJ/s", 70)),
             height=7,
         )
+        self._lbl_ewar_note = tk.Label(
+            t_ewar,
+            text="EVE does not log webs, painters, damps or disruptors, so they are not shown.",
+            font=_FONT, fg=FG_DIM, bg=BG_DARK, anchor="w",
+        )
+        self._lbl_ewar_note.pack(fill=tk.X, padx=8, pady=(4, 6))
 
         # 3. Beacons & Conformity
         t_beacons = tk.Frame(nb, bg=BG_DARK)
@@ -408,6 +423,10 @@ class HubTelemetryPanel:
         # 4. Scout & Events
         t_events = tk.Frame(nb, bg=BG_DARK)
         nb.add(t_events, text="Scout & Events")
+        self._cyno_frame = tk.Frame(
+            t_events, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=FG_ORANGE, highlightthickness=1,
+        )
         self._txt_events = tk.Text(
             t_events, bg=BG_ENTRY, fg=FG_TEXT, font=_FONT, wrap=tk.WORD,
             state=tk.DISABLED, relief=tk.RIDGE, bd=1,
@@ -760,6 +779,86 @@ class HubTelemetryPanel:
         self._lbl_fcs.configure(text="FCs: 0")
         self._lbl_interval.configure(text="Cadence: --")
         self._update_conflict_bar([])
+        self.clear_all_cynos()
+
+    # -- lit cynos pinned at top of Scout & Events --------------------------
+
+    @staticmethod
+    def _format_cyno_age(age_s: float) -> str:
+        secs = max(0, int(age_s))
+        if secs < 60:
+            return f"{secs}s ago"
+        mins, rem = divmod(secs, 60)
+        return f"{mins}m {rem:02d}s ago"
+
+    def set_cyno_active(
+        self,
+        pilot: str,
+        system: str = "",
+        generator: str = "",
+        age_s: float = 0.0,
+        lit_mono: float | None = None,
+    ) -> None:
+        key = (pilot or "").strip().casefold()
+        if not key or not self.exists():
+            return
+        start_mono = float(lit_mono) if lit_mono is not None else (time.monotonic() - max(0.0, float(age_s or 0.0)))
+        self._active_cynos[key] = {
+            "pilot": (pilot or "").strip(),
+            "system": (system or "").strip(),
+            "generator": (generator or "").strip(),
+            "lit_mono": start_mono,
+        }
+        self._refresh_cyno_banner()
+
+    def clear_cyno(self, pilot: str) -> None:
+        key = (pilot or "").strip().casefold()
+        if key in self._active_cynos:
+            del self._active_cynos[key]
+            self._refresh_cyno_banner()
+
+    def clear_all_cynos(self) -> None:
+        self._active_cynos.clear()
+        self._refresh_cyno_banner()
+
+    def _refresh_cyno_banner(self) -> None:
+        if not self.exists():
+            return
+        now = time.monotonic()
+        expired = [k for k, v in self._active_cynos.items() if (now - float(v["lit_mono"])) >= 600.0]
+        for k in expired:
+            del self._active_cynos[k]
+        for w in self._cyno_frame.winfo_children():
+            w.destroy()
+        if not self._active_cynos:
+            if self._cyno_frame.winfo_manager():
+                self._cyno_frame.pack_forget()
+            if self._cyno_tick_after is not None:
+                try:
+                    self.win.after_cancel(self._cyno_tick_after)
+                except tk.TclError:
+                    pass
+                self._cyno_tick_after = None
+            return
+        entries = sorted(self._active_cynos.values(), key=lambda v: float(v["lit_mono"]), reverse=True)
+        for item in entries:
+            age_txt = self._format_cyno_age(now - float(item["lit_mono"]))
+            sys_part = f" — {item['system']}" if item["system"] else ""
+            tk.Label(
+                self._cyno_frame,
+                text=f"CYNO LIT: {item['pilot']}{sys_part} ({age_txt})",
+                font=_FONT_BOLD, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
+            ).pack(fill=tk.X, padx=8, pady=2)
+        if not self._cyno_frame.winfo_manager():
+            self._cyno_frame.pack(fill=tk.X, padx=8, pady=(8, 0), before=self._txt_events)
+        if self._cyno_tick_after is None:
+            self._cyno_tick_after = self.win.after(1000, self._on_cyno_tick)
+
+    def _on_cyno_tick(self) -> None:
+        self._cyno_tick_after = None
+        if not self.exists():
+            return
+        self._refresh_cyno_banner()
 
     # -- updates ------------------------------------------------------------
 

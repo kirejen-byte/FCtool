@@ -18,6 +18,7 @@ Preserves:
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 # S28: set Pilot instance scope and log filename BEFORE importing app_log/app_path/single_instance.
@@ -97,6 +98,53 @@ PILOT_CMD_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("fcmap", "Map"),
     ("intel", "Intel"),
 )
+
+
+_LOCAL_SYSTEM_RE = re.compile(
+    r"Channel changed to Local\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _detect_pilot_system(logs_path: str, pilot_name: str | None) -> str:
+    """Read the tail of ``pilot_name``'s newest Local chatlog for their system.
+
+    Pure log read (no ESI, no memory/screen inspection). Returns ``""`` on any
+    missing file or unreadable log.
+    """
+    if not logs_path or not os.path.isdir(logs_path):
+        return ""
+    target = (pilot_name or "").strip() or None
+    try:
+        fp = chat_monitor.find_current_session_file(
+            logs_path,
+            "Local",
+            target,
+            exact_channel="Local",
+            require_listener=bool(target),
+        )
+    except Exception:
+        return ""
+    if not fp or not os.path.isfile(fp):
+        return ""
+    try:
+        size = os.path.getsize(fp)
+        read_len = min(size, 32_768)
+        with open(fp, "rb") as fh:
+            if size > read_len:
+                fh.seek(size - read_len)
+            raw = fh.read()
+        try:
+            text = raw.decode("utf-16" if size <= read_len else "utf-16-le", errors="ignore")
+        except Exception:
+            text = raw.decode("utf-8", errors="ignore")
+        for line in reversed(text.splitlines()):
+            m = _LOCAL_SYSTEM_RE.search(line)
+            if m:
+                return m.group(1).strip()
+    except Exception:
+        return ""
+    return ""
 
 
 def _fleet_log_is_active(filepath: str, max_idle_s: float = _FLEET_LOG_MAX_IDLE_S) -> bool:
@@ -474,6 +522,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._last_scout_delivered_seq: int = 0
         self._last_scout_dropped_seq: int = 0
         self._last_scout_expired_count: int = 0
+        self._cyno_is_up: bool = False
+        self._cyno_reset_after: str | None = None
 
         # Overview scan mixin init (reuses v7.9.0 local PP-OCRv6 pipeline)
         self._ovscan_init()
@@ -750,6 +800,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                    command=self._on_manual_link).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(r2, text="Unlink", style="Dark.TButton",
                    command=self._on_manual_unlink).pack(side=tk.LEFT, padx=(0, 10))
+        self._btn_cyno = ttk.Button(r2, text="Cyno up", style="Dark.TButton",
+                                    command=self._on_cyno_toggle)
+        self._btn_cyno.pack(side=tk.LEFT, padx=(0, 10))
         ttk.Button(r2, text="Inspect Outbound Data...", style="Dark.TButton",
                    command=self._open_inspector).pack(side=tk.RIGHT)
 
@@ -1927,7 +1980,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 logs_dir=gamelogs_path,
                 state_path=os.path.join(app_path.app_dir(), "pilot_gamelog_state.json"),
                 on_decloak=lambda ev: self.collector.observe_decloak(ev, ""),
-                on_cyno_active=lambda ev: self.collector.observe_cyno_active(ev, ""),
+                on_cyno_active=lambda ev: self.collector.observe_cyno_active(
+                    ev,
+                    _detect_pilot_system(
+                        str(self.config.get("eve_logs_path", "") or ""),
+                        getattr(ev, "character_name", "") or tracked,
+                    ),
+                ),
                 on_ewar=self.collector.observe_ewar_in,
                 on_damage_out=self.collector.observe_damage_out,
                 on_miss=self.collector.observe_miss,
@@ -2238,6 +2297,49 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     def _preview_cfg(self) -> dict[str, Any]:
         return self.config.setdefault("preview", {})
 
+    def _on_cyno_toggle(self) -> None:
+        if getattr(self, "_cyno_is_up", False):
+            self._set_cyno_state(False)
+        else:
+            self._set_cyno_state(True)
+
+    def _set_cyno_state(self, up: bool, *, emit_event: bool = True) -> None:
+        after_id = getattr(self, "_cyno_reset_after", None)
+        root = getattr(self, "root", None)
+        if after_id is not None and root is not None:
+            try:
+                root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._cyno_reset_after = None
+
+        self._cyno_is_up = bool(up)
+        btn = getattr(self, "_btn_cyno", None)
+        if btn is not None:
+            try:
+                btn.configure(text="Cyno down" if self._cyno_is_up else "Cyno up")
+            except Exception:
+                pass
+
+        if emit_event:
+            logs_path = str(self.config.get("eve_logs_path", "") or "")
+            pilot_name = str(self.config.get("tracked_character", "") or "").strip()
+            sys_name = _detect_pilot_system(logs_path, pilot_name) or str(
+                getattr(self, "_current_system_name", "") or ""
+            )
+            col = getattr(self, "collector", None)
+            if col is not None and hasattr(col, "observe_manual_cyno"):
+                col.observe_manual_cyno(self._cyno_is_up, system=sys_name)
+            wake = getattr(getattr(self, "beacon", None), "trigger_flush", None)
+            if callable(wake):
+                wake()
+
+        if self._cyno_is_up and root is not None:
+            self._cyno_reset_after = root.after(
+                int(telemetry_collector.CYNO_DEDUPE_WINDOW_S * 1000),
+                lambda: self._set_cyno_state(False, emit_event=True),
+            )
+
     def _reset_xup(self) -> None:
         self._xup_counter.reset()
         self._refresh_xup_ui(self._xup_counter.state)
@@ -2419,6 +2521,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     @single_instance.guard_close
     def _on_close(self) -> None:
+        after_id = getattr(self, "_cyno_reset_after", None)
+        if after_id is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._cyno_reset_after = None
         self.shutdown()
 
     def run(self) -> None:

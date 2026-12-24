@@ -96,6 +96,7 @@ PILOT_FILES: tuple[str, ...] = (
     "map_data.py",
     "map_overlays.py",
     "monitor_pin.py",
+    "ozone_watch.py",
     "preview_band.py",
     "preview_ewar_band.py",
     "preview_layout.py",

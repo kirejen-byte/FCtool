@@ -15,7 +15,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 import hub_protocol as hp
+import ozone_watch
 from ewar_parse import parse_peer_fields
+
+CYNO_DEDUPE_WINDOW_S = 600.0
 
 _MAX_UNCOMPRESSED_BYTES = hp.MAX_INGEST_BYTES - 1024
 _MAX_EWAR_AMOUNT = 10_000_000
@@ -103,6 +106,7 @@ class TelemetryCollector:
         self._scout_intel: deque[dict[str, Any]] = deque()
         self._scout_episodes: deque[dict[str, Any]] = deque()
         self._scout_expired_count = 0
+        self._last_cyno_mono: float | None = None
 
     # -- lifecycle / filtering ---------------------------------------------
 
@@ -140,6 +144,7 @@ class TelemetryCollector:
         self._combat_in.clear()
         self._ewar.clear()
         self._events.clear()
+        self._last_cyno_mono = None
         if not keep_scout:
             self._scout_intel.clear()
             self._scout_episodes.clear()
@@ -510,23 +515,68 @@ class TelemetryCollector:
 
     # -- discrete events ----------------------------------------------------
 
-    def observe_cyno_active(self, ev: Any, system: str = "") -> None:
+    def observe_cyno_active(self, ev: Any, system: str = "", *, now_mono: float | None = None) -> bool:
+        """Record a cyno-active gamelog hint after filtering non-generator modules
+        and coalescing repeated hints for ``CYNO_DEDUPE_WINDOW_S`` (10 min).
+
+        Returns True when a new ``cyno_active`` event was queued, False otherwise.
+        """
         if ev is None:
-            return
+            return False
         gen = _clip(getattr(ev, "generator_name", ""), hp.MAX_NAME_LEN)
-        if not gen:
-            return
+        if not gen or not ozone_watch.is_generator_name(gen):
+            return False
+        cur = time.monotonic() if now_mono is None else float(now_mono)
         with self._lock:
             if not self._active or not self.send_events or not self._pilot_allowed_locked(ev):
-                return
+                return False
+            if self._last_cyno_mono is not None and (cur - self._last_cyno_mono) < CYNO_DEDUPE_WINDOW_S:
+                return False
+            self._last_cyno_mono = cur
             self._events.append({
-                "_mono": time.monotonic(),
+                "_mono": cur,
                 "kind": "cyno_active",
                 "generator": gen,
                 "cause": "",
                 "system": _clip(system, hp.MAX_NAME_LEN),
                 "detail": "",
             })
+            return True
+
+    def observe_manual_cyno(
+        self,
+        up: bool,
+        *,
+        system: str = "",
+        generator: str = "Cynosural Field Generator",
+        now_mono: float | None = None,
+    ) -> bool:
+        """Record an explicit manual Cyno up / Cyno down toggle event."""
+        cur = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            if not self._active or not self.send_events:
+                return False
+            if up:
+                self._last_cyno_mono = cur
+                self._events.append({
+                    "_mono": cur,
+                    "kind": "cyno_active",
+                    "generator": _clip(generator or "Cynosural Field Generator", hp.MAX_NAME_LEN),
+                    "cause": "",
+                    "system": _clip(system, hp.MAX_NAME_LEN),
+                    "detail": "manual",
+                })
+            else:
+                self._last_cyno_mono = None
+                self._events.append({
+                    "_mono": cur,
+                    "kind": "cyno_down",
+                    "generator": _clip(generator or "Cynosural Field Generator", hp.MAX_NAME_LEN),
+                    "cause": "",
+                    "system": _clip(system, hp.MAX_NAME_LEN),
+                    "detail": "manual",
+                })
+            return True
 
     def observe_decloak(self, ev: Any, system: str = "") -> None:
         if ev is None:

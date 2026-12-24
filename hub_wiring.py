@@ -832,6 +832,19 @@ class HubWiringMixin:
         self._hub_panel = HubTelemetryPanel(self.root, cbs)
         if self._hub_room:
             self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
+        cynos = getattr(self, "_hub_active_cynos", None)
+        if isinstance(cynos, dict):
+            now_m = time.monotonic()
+            for key, info in list(cynos.items()):
+                if (now_m - float(info["lit_mono"])) >= 600.0:
+                    del cynos[key]
+                else:
+                    self._hub_panel.set_cyno_active(
+                        info["pilot"],
+                        system=info.get("system", ""),
+                        generator=info.get("generator", ""),
+                        lit_mono=info["lit_mono"],
+                    )
         snap_at = getattr(self, "_hub_snapshot_at", None)
         if (
             self._hub_latest_snapshot
@@ -1415,6 +1428,7 @@ class HubWiringMixin:
                 return
         self._hub_motd_embed_next_at = 0.0
         self._hub_motd_embed_last_code = ""
+        self._hub_active_cynos = {}
         self._hub_room = None
         self._hub_room_token_override = ""
         self._hub_latest_snapshot = None
@@ -1601,11 +1615,39 @@ class HubWiringMixin:
     def _hub_on_discrete_event(self, ev: dict[str, Any], expected_room_id: str | None = None) -> None:
         if not self._hub_matches_room(expected_room_id):
             return
+        pilot = str(ev.get("pilot") or "?")
+        kind = str(ev.get("kind") or "event")
+        detail = str(ev.get("generator") or ev.get("cause") or ev.get("detail") or "")
+        sys_name = str(ev.get("system") or "")
+        cynos = getattr(self, "_hub_active_cynos", None)
+        if not isinstance(cynos, dict):
+            cynos = {}
+            self._hub_active_cynos = cynos
+        pkey = pilot.strip().casefold()
+        if kind == "cyno_active" and pkey and pkey != "?":
+            try:
+                ev_age = max(0.0, float(ev.get("age_s") or 0.0))
+            except (TypeError, ValueError):
+                ev_age = 0.0
+            lit_mono = time.monotonic() - ev_age
+            cynos[pkey] = {
+                "pilot": pilot,
+                "system": sys_name,
+                "generator": str(ev.get("generator") or ""),
+                "lit_mono": lit_mono,
+            }
+            if self._hub_panel and self._hub_panel.exists():
+                self._hub_panel.set_cyno_active(
+                    pilot,
+                    system=sys_name,
+                    generator=str(ev.get("generator") or ""),
+                    lit_mono=lit_mono,
+                )
+        elif kind == "cyno_down" and pkey:
+            cynos.pop(pkey, None)
+            if self._hub_panel and self._hub_panel.exists():
+                self._hub_panel.clear_cyno(pilot)
         if self._hub_panel and self._hub_panel.exists():
-            pilot = str(ev.get("pilot") or "?")
-            kind = str(ev.get("kind") or "event")
-            detail = str(ev.get("generator") or ev.get("cause") or ev.get("detail") or "")
-            sys_name = str(ev.get("system") or "")
             line = f"[{kind}] {pilot}"
             if sys_name:
                 line += f" ({sys_name})"
