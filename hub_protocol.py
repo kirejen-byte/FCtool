@@ -42,13 +42,26 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports")
 WEAPON_CLASSES: tuple[str, ...] = ("gun", "drone", "area", "other")
 WeaponClass = Literal["gun", "drone", "area", "other"]
 ACCEPT_MESSAGES_HEADER = "X-FCT-Accept-Messages"
 ACCEPT_ROLES_HEADER = "X-FCT-Accept-Roles"
+ACCEPT_INTEL_ACKS_HEADER = "X-FCT-Accept-Intel-Acks"
 ROLE_REV_HEADER = "X-FCT-Role-Rev"
 IDLE_INTERVAL_HEADER = "X-FCT-Idle-Interval-Ms"
+MAX_INTEL_REPORT_ID_LEN = 40
+MAX_INTEL_REPORT_NOTE_LEN = 120
+MAX_INTEL_LOCAL_PART_NAMES = 500
+MAX_INTEL_LOCAL_MAX_NAMES = 3000
+MAX_INTEL_LOCAL_PARTS = 6
+MAX_INTEL_DSCAN_TYPES = 200
+MAX_INTEL_REPORTS_PER_ROOM = 100
+INTEL_REPORT_TTL_S = 1800.0
+INTEL_REPORT_PART_TIMEOUT_S = 20.0
+INTEL_REPORT_RATE_WINDOW_S = 10.0
+INTEL_REPORT_RATE_BURST = 3
+MAX_INTEL_ACKS = 20
 BUILTIN_ROLE_KEYS: tuple[str, ...] = (
     "cyno",
     "dictor",
@@ -194,6 +207,110 @@ def sanitize_intel_rows(rows: Any) -> list[dict[str, Any]]:
                 clean_row[k] = sanitize_text(raw_v, MAX_INTEL_VAL_STR_LEN, allow_newline=False)
         if clean_row:
             out.append(clean_row)
+    return out
+
+
+def sanitize_intel_report_part(raw: Any) -> dict[str, Any] | None:
+    """Validate and sanitize a single ``intel_report`` wire dict (zero Pydantic)."""
+    if not isinstance(raw, dict):
+        return None
+    rid = sanitize_text(raw.get("report_id"), MAX_INTEL_REPORT_ID_LEN, allow_newline=False)
+    if not rid:
+        return None
+    system = sanitize_text(raw.get("system"), MAX_NAME_LEN, allow_newline=False)
+    sys_from = str(raw.get("system_from") or "").strip().lower()
+    if sys_from not in ("log", "dscan", "typed", ""):
+        sys_from = ""
+    raw_age = raw.get("age_s", 0.0)
+    try:
+        age_s = 0.0 if isinstance(raw_age, bool) else float(raw_age)
+        if not math.isfinite(age_s) or age_s < 0.0:
+            age_s = 0.0
+        age_s = min(86_400.0, age_s)
+    except (TypeError, ValueError):
+        age_s = 0.0
+    note = sanitize_text(raw.get("note"), MAX_INTEL_REPORT_NOTE_LEN, allow_newline=False)
+    local_out: list[str] = []
+    for n in raw.get("local") or ():
+        if len(local_out) >= MAX_INTEL_LOCAL_PART_NAMES:
+            break
+        clean_n = sanitize_text(n, MAX_NAME_LEN, allow_newline=False)
+        if clean_n:
+            local_out.append(clean_n)
+    try:
+        local_parts = int(raw.get("local_parts", 0) or 0)
+        local_part = int(raw.get("local_part", 1) or 1)
+    except (TypeError, ValueError):
+        local_parts, local_part = 0, 1
+    local_parts = max(0, min(MAX_INTEL_LOCAL_PARTS, local_parts))
+    local_part = max(1, min(MAX_INTEL_LOCAL_PARTS, local_part))
+    if local_parts > 0 and local_part > local_parts:
+        local_part = local_parts
+    dscan_out: dict[str, Any] | None = None
+    raw_ds = raw.get("dscan")
+    if isinstance(raw_ds, dict):
+        ships_out: list[dict[str, Any]] = []
+        for entry in raw_ds.get("ships") or ():
+            if len(ships_out) >= MAX_INTEL_DSCAN_TYPES or not isinstance(entry, dict):
+                continue
+            ship_name = sanitize_text(entry.get("ship"), MAX_NAME_LEN, allow_newline=False)
+            if not ship_name:
+                continue
+            try:
+                cnt = int(entry.get("count", 0))
+            except (TypeError, ValueError):
+                continue
+            if cnt <= 0 or isinstance(entry.get("count"), bool):
+                continue
+            try:
+                tid = int(entry.get("type_id", 0) or 0)
+                if tid < 0 or isinstance(entry.get("type_id"), bool):
+                    tid = 0
+            except (TypeError, ValueError):
+                tid = 0
+            ships_out.append({
+                "ship": ship_name,
+                "count": min(10_000, cnt),
+                "type_id": min(MAX_INT64, tid),
+                "is_capsule": bool(entry.get("is_capsule", False)),
+            })
+        try:
+            omitted = max(0, min(100_000, int(raw_ds.get("omitted", 0) or 0)))
+        except (TypeError, ValueError):
+            omitted = 0
+        dscan_out = {"ships": ships_out, "omitted": omitted}
+    cap_out = raw.get("capture") if isinstance(raw.get("capture"), dict) else None
+    if not ((local_out and local_parts >= 1) or dscan_out is not None or cap_out is not None):
+        return None
+    out: dict[str, Any] = {
+        "report_id": rid,
+        "system": system,
+        "system_from": sys_from,
+        "age_s": round(age_s, 3),
+        "note": note,
+        "local": local_out,
+        "local_part": local_part,
+        "local_parts": local_parts,
+    }
+    if dscan_out is not None:
+        out["dscan"] = dscan_out
+    if cap_out is not None:
+        out["capture"] = cap_out
+    return out
+
+
+def parse_intel_acks(raw: Any) -> list[dict[str, str]]:
+    """Parse bounded ``intel_acks`` from hub 200 JSON responses."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw[:MAX_INTEL_ACKS]:
+        if not isinstance(item, dict):
+            continue
+        rid = sanitize_text(item.get("report_id"), MAX_INTEL_REPORT_ID_LEN, allow_newline=False)
+        st = str(item.get("status") or "").strip().lower()
+        if rid and st in ("hub", "fc", "rate_limited"):
+            out.append({"report_id": rid, "status": st})
     return out
 
 

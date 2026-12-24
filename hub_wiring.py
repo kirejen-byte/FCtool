@@ -2250,6 +2250,7 @@ class HubWiringMixin:
             on_snapshot=lambda s, _rid=rid: self._post_ui(self._hub_apply_snapshot, s, _rid),
             on_scout_intel=lambda i, _rid=rid: self._post_ui(self._hub_on_scout_intel, i, _rid),
             on_scout_episode=lambda e, _rid=rid: self._hub_on_scout_episode(e, _rid),
+            on_intel_report=lambda r, _rid=rid: self._post_ui(self._hub_on_intel_report, r, _rid),
             on_discrete_event=lambda ev, _rid=rid: self._post_ui(self._hub_on_discrete_event, ev, _rid),
             on_room_closed=lambda c, _rid=rid: self._post_ui(self._hub_on_room_closed, c, _rid),
             on_secret_rotated=lambda d, _rid=rid: self._post_ui(self._hub_on_secret_rotated, d, _rid),
@@ -4917,6 +4918,10 @@ class HubWiringMixin:
         if store is None:
             import hub_intel_reports
             store = hub_intel_reports.FleetIntelReportStore()
+            try:
+                store.load_state(self._hub_intel_state_path())
+            except Exception:
+                pass
             self._hub_intel_reports_store = store
         return store
 
@@ -4961,6 +4966,130 @@ class HubWiringMixin:
                 except Exception:
                     pass
 
+    def _hub_intel_state_path(self) -> str:
+        import app_path
+        return os.path.join(app_path.app_dir(), "intel_reports_state.json")
+
+    def _hub_ensure_intel_aff_resolver(self):
+        resolver = getattr(self, "_hub_intel_aff_resolver", None)
+        if resolver is not None:
+            return resolver
+        import hub_intel_reports
+
+        def _resolve_batch(names: list[str]) -> dict[str, dict[str, Any]]:
+            # Direct public ESI batch POSTs (NO recursive bisection; raises on non-200
+            # or network failure so BoundedAffiliationResolver's circuit breaker trips
+            # cleanly after 3 failures and keeps ESI calls < 10/min when ESI is down).
+            import requests
+
+            esi_base = "https://esi.evetech.net/latest"
+            r_ids = requests.post(
+                f"{esi_base}/universe/ids/",
+                json=names[:500],
+                timeout=6.0,
+            )
+            if r_ids.status_code != 200:
+                raise RuntimeError(f"ESI universe/ids HTTP {r_ids.status_code}")
+            chars = (r_ids.json() or {}).get("characters") or []
+            name_to_id: dict[str, int] = {}
+            for entry in chars:
+                if isinstance(entry, dict) and entry.get("name") and entry.get("id"):
+                    name_to_id[str(entry["name"])] = int(entry["id"])
+            if not name_to_id:
+                return {}
+
+            ids = list(dict.fromkeys(name_to_id.values()))
+            r_aff = requests.post(
+                f"{esi_base}/characters/affiliation/",
+                json=ids[:1000],
+                timeout=6.0,
+            )
+            if r_aff.status_code != 200:
+                raise RuntimeError(f"ESI characters/affiliation HTTP {r_aff.status_code}")
+            aff_rows = r_aff.json() or []
+            by_cid = {
+                int(r["character_id"]): r
+                for r in aff_rows
+                if isinstance(r, dict) and r.get("character_id")
+            }
+
+            org_cache = getattr(self, "_hub_intel_org_names", None)
+            if not isinstance(org_cache, dict):
+                org_cache = {}
+                self._hub_intel_org_names = org_cache
+            missing_org_ids: list[int] = []
+            seen_org: set[int] = set()
+            for row in by_cid.values():
+                for key_id in ("corporation_id", "alliance_id"):
+                    oid = int(row.get(key_id, 0) or 0)
+                    if oid > 0 and oid not in org_cache and oid not in seen_org:
+                        seen_org.add(oid)
+                        missing_org_ids.append(oid)
+            if missing_org_ids:
+                r_names = requests.post(
+                    f"{esi_base}/universe/names/",
+                    json=missing_org_ids[:1000],
+                    timeout=6.0,
+                )
+                if r_names.status_code == 200:
+                    for item in r_names.json() or []:
+                        if isinstance(item, dict) and item.get("id") and item.get("name"):
+                            org_cache[int(item["id"])] = str(item["name"])
+
+            out: dict[str, dict[str, Any]] = {}
+            for nm, cid in name_to_id.items():
+                row = by_cid.get(int(cid))
+                if row:
+                    corp_id = int(row.get("corporation_id", 0) or 0)
+                    ally_id = int(row.get("alliance_id", 0) or 0)
+                    out[nm.casefold()] = {
+                        "character_id": int(cid),
+                        "corporation_id": corp_id,
+                        "alliance_id": ally_id,
+                        "corporation_name": org_cache.get(corp_id, ""),
+                        "alliance_name": org_cache.get(ally_id, ""),
+                    }
+            return out
+
+        def _on_resolved(aff_map: dict[str, dict[str, Any]]) -> None:
+            def _apply() -> None:
+                store = self._hub_get_intel_reports_store()
+                if store.update_affiliations(aff_map):
+                    store.save_state(self._hub_intel_state_path())
+                    panel = getattr(self, "_hub_intel_reports_panel", None)
+                    if panel is not None:
+                        panel.schedule_refresh()
+            self._post_ui(_apply)
+
+        resolver = hub_intel_reports.BoundedAffiliationResolver(
+            resolve_batch_fn=_resolve_batch,
+            on_resolved=_on_resolved,
+        )
+        self._hub_intel_aff_resolver = resolver
+        return resolver
+
+    def _hub_on_intel_report(
+        self, item: dict[str, Any], expected_room_id: str | None = None
+    ) -> None:
+        """Ingest a structured Step 4 ``intel_report`` (never via chat text search)."""
+        if not self._hub_matches_room(expected_room_id):
+            return
+        if not isinstance(item, dict):
+            return
+        store = self._hub_get_intel_reports_store()
+        if expected_room_id:
+            store.set_room_id(str(expected_room_id))
+        rep, is_new = store.add_intel_report(item)
+        if rep is not None:
+            local_names = rep.extra.get("local_names") or []
+            if local_names:
+                try:
+                    self._hub_ensure_intel_aff_resolver().enqueue(local_names)
+                except Exception as exc:
+                    log.debug("[hub] affiliation enqueue skipped: %s", exc)
+            store.save_state(self._hub_intel_state_path())
+            self._hub_after_intel_report(is_new)
+
     def _hub_ingest_snapshot_intel(self, snap: dict[str, Any]) -> None:
         panel = getattr(self, "_hub_intel_reports_panel", None)
         if panel is not None:
@@ -4970,7 +5099,8 @@ class HubWiringMixin:
                 pass
         raw_intel = snap.get("recent_scout_intel")
         raw_eps = snap.get("recent_episodes")
-        if not raw_intel and not raw_eps:
+        raw_reports = snap.get("recent_intel_reports")
+        if not raw_intel and not raw_eps and not raw_reports:
             return
         store = self._hub_get_intel_reports_store()
         room = getattr(self, "_hub_room", None)
@@ -4989,11 +5119,25 @@ class HubWiringMixin:
                     _rep, is_new = store.add_recent_episode_stub(item)
                     if is_new:
                         added_any = True
-        if added_any and panel is not None:
-            try:
-                panel.schedule_refresh()
-            except Exception:
-                pass
+        if isinstance(raw_reports, (list, tuple)):
+            for item in raw_reports:
+                if isinstance(item, dict):
+                    rep, is_new = store.add_intel_report(item)
+                    if is_new:
+                        added_any = True
+                        local_names = rep.extra.get("local_names") or [] if rep else []
+                        if local_names:
+                            try:
+                                self._hub_ensure_intel_aff_resolver().enqueue(local_names)
+                            except Exception:
+                                pass
+        if added_any:
+            store.save_state(self._hub_intel_state_path())
+            if panel is not None:
+                try:
+                    panel.schedule_refresh()
+                except Exception:
+                    pass
 
     def _hub_on_scout_intel(
         self, item: dict[str, Any], expected_room_id: str | None = None

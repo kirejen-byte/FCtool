@@ -122,6 +122,8 @@ class TelemetryCollector:
         self._scout_requeue_overflow = 20
         self._scout_intel: deque[dict[str, Any]] = deque()
         self._scout_episodes: deque[dict[str, Any]] = deque()
+        self._intel_report_parts: deque[dict[str, Any]] = deque()
+        self._max_intel_report_parts = 30
         self._scout_expired_count = 0
         self._last_cyno_mono: float | None = None
 
@@ -165,6 +167,7 @@ class TelemetryCollector:
         if not keep_scout:
             self._scout_intel.clear()
             self._scout_episodes.clear()
+            self._intel_report_parts.clear()
 
     def _drop_stale_combat_locked(self, now_mono: float | None = None) -> bool:
         cur = time.monotonic() if now_mono is None else float(now_mono)
@@ -218,6 +221,13 @@ class TelemetryCollector:
             if diff_e > 0:
                 self._scout_episodes = deque(kept_e)
                 self._scout_expired_count += diff_e
+                dropped = True
+        if self._intel_report_parts:
+            kept_r = [rp for rp in self._intel_report_parts if (cur - float(rp.get("_mono", cur))) <= MAX_SCOUT_AGE_S]
+            diff_r = len(self._intel_report_parts) - len(kept_r)
+            if diff_r > 0:
+                self._intel_report_parts = deque(kept_r)
+                self._scout_expired_count += diff_r
                 dropped = True
         return dropped
 
@@ -707,6 +717,25 @@ class TelemetryCollector:
             })
             return True
 
+    def queue_intel_report_parts(self, parts: list[dict[str, Any]]) -> bool:
+        """Queue sanitized multi-part ``intel_report`` dicts atomically if active."""
+        clean_parts = [hp.sanitize_intel_report_part(p) for p in (parts or ())]
+        valid = [p for p in clean_parts if p is not None]
+        if not valid:
+            return False
+        with self._lock:
+            if not self._active:
+                return False
+            now_mono = time.monotonic()
+            self._drop_stale_scout_locked(now_mono)
+            if len(self._intel_report_parts) + len(valid) > self._max_intel_report_parts:
+                return False
+            for part in valid:
+                entry = dict(part)
+                entry["_mono"] = now_mono
+                self._intel_report_parts.append(entry)
+            return True
+
     def queue_scout_episode(self, episode_dict: dict[str, Any]) -> bool:
         """Queue a serialized ``ScoutEpisodePayload`` dict (FIFO) if active and not full."""
         if not isinstance(episode_dict, dict):
@@ -932,6 +961,17 @@ class TelemetryCollector:
                         entry["_mono"] = now_mono - (ep_age if ep_age is not None else 0.0)
                         self._scout_episodes.appendleft(entry)
 
+            ir = payload.get("intel_report")
+            if isinstance(ir, dict):
+                ir_age = _parse_age_s(ir.get("age_s"))
+                if ir_age is None or ir_age <= MAX_SCOUT_AGE_S:
+                    ir_cap = self._max_intel_report_parts + self._scout_requeue_overflow
+                    if len(self._intel_report_parts) < ir_cap:
+                        entry = _strip_mono(ir)
+                        entry.pop("age_s", None)
+                        entry["_mono"] = now_mono - (ir_age if ir_age is not None else 0.0)
+                        self._intel_report_parts.appendleft(entry)
+
     # -- payload drain ------------------------------------------------------
 
     def has_activity(self) -> bool:
@@ -948,6 +988,7 @@ class TelemetryCollector:
                 or self._events
                 or self._scout_intel
                 or self._scout_episodes
+                or self._intel_report_parts
             )
 
     def has_pending_episodes(self) -> bool:
@@ -958,7 +999,7 @@ class TelemetryCollector:
     def has_pending_intel_or_episodes(self) -> bool:
         with self._lock:
             self._drop_stale_scout_locked()
-            return bool(self._scout_intel or self._scout_episodes)
+            return bool(self._scout_intel or self._scout_episodes or self._intel_report_parts)
 
     def pop_payload(
         self,
@@ -1015,7 +1056,7 @@ class TelemetryCollector:
                 or self._combat_in
                 or self._ewar
                 or self._events
-                or (allow_scout_intel and (self._scout_intel or self._scout_episodes))
+                or (allow_scout_intel and (self._scout_intel or self._scout_episodes or self._intel_report_parts))
             )
             if not has_data and not force_heartbeat:
                 return None
@@ -1142,6 +1183,21 @@ class TelemetryCollector:
 
             if event_ages:
                 base["events_age_s"] = round(max(event_ages), 3)
+
+            # Drain at most one structured intel_report part per packet.
+            if allow_scout_intel and self._intel_report_parts:
+                raw_ir = self._intel_report_parts[0]
+                ir_mono = float(raw_ir.get("_mono", now_mono))
+                ir_wire = _strip_mono(raw_ir)
+                ir_wire["age_s"] = round(max(0.0, now_mono - ir_mono), 3)
+                base["intel_report"] = ir_wire
+                if _json_len(base) <= _MAX_UNCOMPRESSED_BYTES:
+                    self._intel_report_parts.popleft()
+                    added_any = True
+                else:
+                    base.pop("intel_report", None)
+                    # Drop unsendable oversized part rather than wedging the queue forever.
+                    self._intel_report_parts.popleft()
 
             # Drain scout_intel
             while allow_scout_intel and self._scout_intel and len(base["scout_intel"]) < 20:

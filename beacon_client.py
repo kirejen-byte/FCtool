@@ -226,7 +226,7 @@ def _parse_fc_messages_body(resp: Any) -> tuple[list[dict[str, Any]], int | None
 def _parse_ingest_json_body(
     resp: Any,
 ) -> tuple[list[dict[str, Any]], int | None, dict[str, Any] | None]:
-    """Parse a 200 OK ingest JSON reply containing messages and/or ``role_state``."""
+    """Parse a 200 OK ingest JSON reply containing messages, ``role_state``, and ``intel_acks``."""
     try:
         raw, exceeded = _read_bounded_response_bytes(resp, _MAX_INGEST_REPLY_BYTES)
         if exceeded:
@@ -250,6 +250,9 @@ def _parse_ingest_json_body(
                     out.append(clean)
         raw_rs = data.get("role_state")
         role_state = raw_rs if isinstance(raw_rs, dict) else None
+        raw_acks = data.get("intel_acks")
+        if raw_acks and isinstance(resp, object):
+            setattr(resp, "_parsed_intel_acks", hp.parse_intel_acks(raw_acks))
         return out, idle_ms, role_state
     except Exception:
         log.warning("[beacon] ignored malformed ingest reply body")
@@ -300,7 +303,11 @@ def _parse_age_s(raw: Any) -> float | None:
 def _payload_has_scout(payload: dict[str, Any] | None) -> bool:
     if not isinstance(payload, dict):
         return False
-    return bool(payload.get("scout_intel") or isinstance(payload.get("scout_episode"), dict))
+    return bool(
+        payload.get("scout_intel")
+        or isinstance(payload.get("scout_episode"), dict)
+        or isinstance(payload.get("intel_report"), dict)
+    )
 
 
 def _count_payload_scout(payload: dict[str, Any] | None) -> tuple[int, int]:
@@ -308,6 +315,8 @@ def _count_payload_scout(payload: dict[str, Any] | None) -> tuple[int, int]:
         return (0, 0)
     raw_i = payload.get("scout_intel") or ()
     intel_n = sum(1 for it in raw_i if isinstance(it, dict)) if isinstance(raw_i, (list, tuple)) else 0
+    if isinstance(payload.get("intel_report"), dict):
+        intel_n += 1
     ep_n = 1 if isinstance(payload.get("scout_episode"), dict) else 0
     return (intel_n, ep_n)
 
@@ -321,6 +330,8 @@ def _extract_scout_only(payload: dict[str, Any] | None) -> dict[str, Any] | None
         out["scout_intel"] = list(payload["scout_intel"])
     if isinstance(payload.get("scout_episode"), dict):
         out["scout_episode"] = dict(payload["scout_episode"])
+    if isinstance(payload.get("intel_report"), dict):
+        out["intel_report"] = dict(payload["intel_report"])
     return out
 
 
@@ -428,6 +439,14 @@ def _prepare_retry_payload(
         else:
             trimmed["scout_episode"] = adv_ep
 
+    if isinstance(trimmed.get("intel_report"), dict):
+        adv_ir = _advance_item_age(trimmed["intel_report"], elapsed, hp.MAX_SCOUT_AGE_S, 0.0)
+        if adv_ir is None:
+            trimmed.pop("intel_report", None)
+            expired_scout += 1
+        else:
+            trimmed["intel_report"] = adv_ir
+
     if expired_out is not None and expired_scout > 0:
         expired_out.append(expired_scout)
 
@@ -438,6 +457,7 @@ def _prepare_retry_payload(
         or trimmed.get("events")
         or trimmed.get("scout_intel")
         or trimmed.get("scout_episode")
+        or trimmed.get("intel_report")
         or trimmed.get("heartbeat")
     )
     return trimmed if has_other else None
@@ -457,6 +477,7 @@ class BeaconClient:
         on_fc_message: Callable[[dict[str, Any]], None] | None = None,
         on_role_state: Callable[[dict[str, Any]], None] | None = None,
         on_role_ops_accepted: Callable[[list[tuple[str, int]]], None] | None = None,
+        on_intel_acks: Callable[[list[dict[str, str]]], None] | None = None,
         accept_messages: bool = True,
         token_store_path: str | None = None,
         token_store_lock: threading.Lock | None = None,
@@ -474,6 +495,7 @@ class BeaconClient:
         self._on_fc_message = on_fc_message
         self._on_role_state = on_role_state
         self._on_role_ops_accepted = on_role_ops_accepted
+        self._on_intel_acks = on_intel_acks
         self._accept_messages = bool(accept_messages)
         self._token_store_path = str(token_store_path) if token_store_path else None
         self._token_store_lock = (
@@ -1205,6 +1227,7 @@ class BeaconClient:
         if accept_messages:
             headers[hp.ACCEPT_MESSAGES_HEADER] = "1"
         headers[hp.ACCEPT_ROLES_HEADER] = "1"
+        headers[hp.ACCEPT_INTEL_ACKS_HEADER] = "1"
         headers[hp.ROLE_REV_HEADER] = str(role_rev_to_send)
         if (not beacon_token or is_conflict_state) and claim_nonce:
             headers["X-FCT-Claim-Nonce"] = claim_nonce
@@ -1236,6 +1259,7 @@ class BeaconClient:
         parsed_features: frozenset[str] = frozenset()
         received_messages: list[dict[str, Any]] = []
         received_role_state: dict[str, Any] | None = None
+        received_intel_acks: list[dict[str, str]] = []
         transient = False
         is_conflict = False
         in_fleet: bool | None = None
@@ -1291,6 +1315,7 @@ class BeaconClient:
                             log.warning("[beacon] ignored malformed client header from hub")
                     if status == 200:
                         received_messages, body_idle_ms, received_role_state = _parse_ingest_json_body(resp)
+                        received_intel_acks = list(getattr(resp, "_parsed_intel_acks", ()) or ())
                         if not accept_messages:
                             received_messages = []
                         if parsed_idle_ms is None and body_idle_ms is not None:
@@ -1645,6 +1670,14 @@ class BeaconClient:
                     cb_rs(dict(received_role_state))
                 except Exception:
                     log.warning("[beacon] on_role_state callback raised", exc_info=True)
+
+        if received_intel_acks and not off_target and is_success:
+            cb_ia = getattr(self, "_on_intel_acks", None)
+            if cb_ia is not None:
+                try:
+                    cb_ia(list(received_intel_acks))
+                except Exception:
+                    log.warning("[beacon] on_intel_acks callback raised", exc_info=True)
 
         if should_emit:
             self._emit_status()

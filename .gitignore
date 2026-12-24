@@ -43,6 +43,8 @@ org_tickers_cache.json
 # pre-import backups and exported group files. All user data, never source.
 ui_palette.json
 group_config_state.json
+# Step 4 fleet intel reports (may contain character names, 24h local persistence)
+intel_reports_state.json
 group_import_pending.json
 group_import_applying.json
 backups/

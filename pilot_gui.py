@@ -69,6 +69,7 @@ import hotkey_service
 import hub_protocol
 import implant_reminder
 import intel_episodes as ie
+import intel_report_builder
 import motd_autolink
 import overview_scan_wiring
 import ozone_watch
@@ -1544,6 +1545,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             on_fc_message=lambda msg, _k=key, _n=clean: self._post_ui(self._on_fc_message_received, _k, _n, msg),
             on_role_state=lambda rs, _k=key, _n=clean: self._post_ui(self._on_role_state_received, _k, _n, rs),
             on_role_ops_accepted=lambda ops, _k=key: self._post_ui(self._on_role_ops_accepted, _k, ops),
+            on_intel_acks=lambda acks, _k=key: self._post_ui(self._on_intel_acks_received, _k, acks),
             accept_messages=bool(hub_cfg.get("show_fc_messages", True)),
             token_store_path=self._token_store_path,
             token_store_lock=self._token_store_lock,
@@ -3306,7 +3308,69 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ttk.Button(qr, text="Send Intel to FC", style="Dark.TButton",
                    command=self._send_quick_intel).pack(side=tk.RIGHT)
 
-        # Local Paste Intel summary (uses intel_paste)
+        # Structured Send Intel panel (Step 4: Local / D-scan / Capture -> FC)
+        sibox = tk.LabelFrame(parent, text="Send intel", font=("Consolas", 10, "bold"),
+                              fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        sibox.pack(fill=tk.X, padx=10, pady=(0, 6))
+        self._intel_draft = intel_report_builder.IntelReportDraft()
+        self._intel_report_status_by_id: dict[str, str] = {}
+
+        sir_btns = tk.Frame(sibox, bg=BG_PANEL)
+        sir_btns.pack(fill=tk.X, padx=8, pady=(6, 4))
+        ttk.Button(sir_btns, text="Paste from clipboard", style="Dark.TButton",
+                   command=self._on_intel_paste_clipboard).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(sir_btns, text="New capture", style="Dark.TButton",
+                   command=self._ovscan_capture).pack(side=tk.LEFT)
+        self._lbl_intel_report_status = tk.Label(
+            sir_btns, text="", font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="e"
+        )
+        self._lbl_intel_report_status.pack(side=tk.RIGHT)
+
+        self._intel_draft_rows = tk.Frame(sibox, bg=BG_PANEL)
+        self._intel_draft_rows.pack(fill=tk.X, padx=8, pady=(0, 4))
+
+        sir_sys = tk.Frame(sibox, bg=BG_PANEL)
+        sir_sys.pack(fill=tk.X, padx=8, pady=(0, 4))
+        tk.Label(sir_sys, text="System:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._intel_rep_sys_var = tk.StringVar()
+        self._intel_rep_sys_entry = autocomplete.AutocompleteEntry(
+            sir_sys,
+            completions=sys_names,
+            textvariable=self._intel_rep_sys_var,
+            font=("Consolas", 9),
+            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+            width=16, relief=tk.RIDGE, bd=1,
+        )
+        self._intel_rep_sys_entry.pack(side=tk.LEFT, padx=(4, 8))
+        self._lbl_intel_sys_src = tk.Label(
+            sir_sys, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL
+        )
+        self._lbl_intel_sys_src.pack(side=tk.LEFT)
+        self._btn_use_dscan_sys = ttk.Button(
+            sir_sys, text="", style="Dark.TButton",
+            command=self._use_dscan_detected_system,
+        )
+
+        sir_note = tk.Frame(sibox, bg=BG_PANEL)
+        sir_note.pack(fill=tk.X, padx=8, pady=(0, 4))
+        tk.Label(sir_note, text="Note:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._intel_rep_note_var = tk.StringVar()
+        tk.Entry(
+            sir_note, textvariable=self._intel_rep_note_var, font=("Consolas", 9),
+            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+            relief=tk.RIDGE, bd=1,
+        ).pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
+        ttk.Button(sir_note, text="Send to FC", style="Dark.TButton",
+                   command=self._send_intel_report).pack(side=tk.RIGHT)
+
+        tk.Label(
+            sibox,
+            text="The whole Local list goes to your FC, including friends.",
+            font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        ).pack(anchor="w", padx=8, pady=(0, 6))
+        self._refresh_intel_draft_ui()
+
+        # Local Paste Intel summary (kept for legacy hubs without intel_reports)
         pbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         pbox.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
         tk.Label(pbox, text="Local Paste / D-Scan Note", font=("Consolas", 10, "bold"),
@@ -5012,7 +5076,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 status=ep.status,
                 note=ep.note,
             )
-        payload = hub_protocol.serialize_episode(ep_to_send, system="")
+        sys_detected = _detect_pilot_system(
+            str(self.config.get("eve_logs_path", "") or ""),
+            getattr(slot, "name", None),
+        )
+        payload = hub_protocol.serialize_episode(ep_to_send, system=sys_detected)
         lbl = getattr(self, "_lbl_intel_send", None)
         slot = FCToolPilotGUI._primary_scout_slot(self)
         col = slot.collector if slot is not None else self.collector
@@ -5097,6 +5165,167 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._pending_paste_truncation = trunc
         bcn.trigger_flush()
         FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
+
+    # -- Step 4: structured intel reports -----------------------------------
+
+    def _refresh_intel_draft_ui(self) -> None:
+        container = getattr(self, "_intel_draft_rows", None)
+        if container is None:
+            return
+        for child in list(container.winfo_children()):
+            try:
+                child.destroy()
+            except tk.TclError:
+                pass
+        draft = getattr(self, "_intel_draft", None)
+        if draft is None:
+            return
+
+        def _add_row(label: str, detail: str, kind: str) -> None:
+            row = tk.Frame(container, bg=BG_PANEL)
+            row.pack(fill=tk.X, pady=1)
+            tk.Label(row, text=label, font=("Consolas", 9, "bold"),
+                     fg=FG_ACCENT, bg=BG_PANEL, width=8, anchor="w").pack(side=tk.LEFT)
+            tk.Label(row, text=detail, font=("Consolas", 9),
+                     fg=FG_TEXT, bg=BG_PANEL, anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+            tk.Button(
+                row, text="x", font=("Consolas", 8, "bold"),
+                bg=BG_ENTRY, fg=FG_DIM, relief=tk.RIDGE, bd=1, padx=4, pady=0,
+                command=lambda _k=kind: (draft.clear_part(_k), self._refresh_intel_draft_ui()),
+            ).pack(side=tk.RIGHT)
+
+        if draft.local_names:
+            _add_row("Local", f"{len(draft.local_names)} names", "local")
+        if draft.dscan is not None:
+            _add_row("D-scan", intel_report_builder.format_dscan_preview(draft.dscan), "dscan")
+        if draft.capture is not None:
+            pcnt = len(draft.capture.get("pilots") or ())
+            _add_row("Capture", f"{pcnt} pilot(s)", "capture")
+
+        btn_ds = getattr(self, "_btn_use_dscan_sys", None)
+        if btn_ds is not None:
+            ds_sys = str(draft.dscan_detected_system or "").strip()
+            cur_sys = str(self._intel_rep_sys_var.get() or "").strip()
+            if ds_sys and ds_sys.casefold() != cur_sys.casefold():
+                btn_ds.configure(text=f"D-scan looks like {ds_sys}")
+                if not btn_ds.winfo_manager():
+                    btn_ds.pack(side=tk.RIGHT)
+            elif btn_ds.winfo_manager():
+                btn_ds.pack_forget()
+
+    def _use_dscan_detected_system(self) -> None:
+        draft = getattr(self, "_intel_draft", None)
+        if draft is None or not draft.dscan_detected_system:
+            return
+        self._intel_rep_sys_var.set(draft.dscan_detected_system)
+        draft.system = draft.dscan_detected_system
+        draft.system_from = "dscan"
+        lbl = getattr(self, "_lbl_intel_sys_src", None)
+        if lbl is not None:
+            lbl.configure(text="from D-scan")
+        self._refresh_intel_draft_ui()
+
+    def _on_intel_paste_clipboard(self) -> None:
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            text = ""
+        self._ingest_intel_paste_text(text)
+
+    def _ingest_intel_paste_text(self, text: str) -> bool:
+        _names, canon = self._pilot_system_names()
+        catalog = None
+        try:
+            import type_catalog
+            catalog = getattr(self, "_type_catalog", None) or type_catalog.TypeCatalog()
+            self._type_catalog = catalog
+        except Exception:
+            catalog = None
+        parsed = intel_report_builder.parse_clipboard_intel(
+            text, catalog=catalog, kspace_canon=canon
+        )
+        lbl = getattr(self, "_lbl_intel_report_status", None)
+        if not parsed.ok:
+            if lbl is not None:
+                lbl.configure(text=parsed.error, fg=FG_ORANGE)
+            return False
+        draft = getattr(self, "_intel_draft", None)
+        if draft is None:
+            draft = intel_report_builder.IntelReportDraft()
+            self._intel_draft = draft
+        draft.apply_paste(parsed)
+        if not str(self._intel_rep_sys_var.get() or "").strip():
+            sys_name, src_lbl = intel_report_builder.detect_best_system(
+                str(self.config.get("eve_logs_path", "") or ""),
+                self._configured_pilots(),
+                _detect_pilot_system,
+                last_focused_char=str(getattr(self, "_preview_last_key", "") or ""),
+            )
+            if sys_name:
+                self._intel_rep_sys_var.set(sys_name)
+                draft.system = sys_name
+                draft.system_from = "log"
+                src_w = getattr(self, "_lbl_intel_sys_src", None)
+                if src_w is not None:
+                    src_w.configure(text=src_lbl)
+        if lbl is not None:
+            lbl.configure(text=f"Added {parsed.kind}", fg=FG_DIM)
+        self._refresh_intel_draft_ui()
+        return True
+
+    def _send_intel_report(self) -> None:
+        draft = getattr(self, "_intel_draft", None)
+        lbl = getattr(self, "_lbl_intel_report_status", None)
+        if draft is None or not draft.has_content():
+            if lbl is not None:
+                lbl.configure(text="Paste a Local or D-scan first", fg=FG_ORANGE)
+            return
+        slot = FCToolPilotGUI._primary_scout_slot(self)
+        col = slot.collector if slot is not None else self.collector
+        bcn = slot.beacon if slot is not None else self.beacon
+        snap = bcn.status_snapshot()
+        feats = snap.get("hub_features") or ()
+        if feats and "intel_reports" not in feats:
+            if lbl is not None:
+                lbl.configure(text="Hub does not support intel reports yet", fg=FG_ORANGE)
+            return
+        raw_sys = str(self._intel_rep_sys_var.get() or "").strip()
+        canon_sys = self._canonicalize_system_name(raw_sys)
+        if canon_sys != draft.system:
+            draft.system = canon_sys
+            draft.system_from = "typed" if canon_sys else ""
+        draft.note = str(self._intel_rep_note_var.get() or "").strip()[: hub_protocol.MAX_INTEL_REPORT_NOTE_LEN]
+        parts = draft.build_wire_parts()
+        if not parts:
+            return
+        if not col.queue_intel_report_parts(parts):
+            if lbl is not None:
+                lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+            return
+        rid = parts[0]["report_id"]
+        self._intel_report_status_by_id[rid] = "sending"
+        draft.clear()
+        self._intel_rep_note_var.set("")
+        self._refresh_intel_draft_ui()
+        if lbl is not None:
+            lbl.configure(text="Sending...", fg=FG_DIM)
+        bcn.trigger_flush()
+
+    def _on_intel_acks_received(self, _pilot_key: str, acks: list[dict[str, str]]) -> None:
+        lbl = getattr(self, "_lbl_intel_report_status", None)
+        for ack in acks or ():
+            rid = str(ack.get("report_id") or "")
+            st = str(ack.get("status") or "")
+            if not rid or not st:
+                continue
+            self._intel_report_status_by_id[rid] = st
+            if lbl is not None:
+                if st == "fc":
+                    lbl.configure(text="The FC has it", fg=FG_GREEN)
+                elif st == "hub":
+                    lbl.configure(text="Sent", fg=FG_ACCENT)
+                elif st == "rate_limited":
+                    lbl.configure(text="Wait a moment", fg=FG_ORANGE)
 
     # -- monitors & event handlers ------------------------------------------
 
