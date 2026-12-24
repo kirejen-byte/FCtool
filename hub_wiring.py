@@ -9,6 +9,7 @@ normalized per key here.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -31,7 +32,18 @@ import intel_episodes as ie
 import intel_stream
 import role_presets
 import role_signup
-from ui_theme import FG_ACCENT, FG_DIM, FG_GREEN, FG_ORANGE, FG_RED, FG_YELLOW
+from ui_theme import (
+    BG_DARK,
+    BG_ENTRY,
+    BG_PANEL,
+    FG_ACCENT,
+    FG_DIM,
+    FG_GREEN,
+    FG_ORANGE,
+    FG_RED,
+    FG_TEXT,
+    FG_YELLOW,
+)
 
 log = logging.getLogger(__name__)
 
@@ -4208,13 +4220,26 @@ class HubWiringMixin:
         # Toast plumbing ONLY (empty rule registry by default).
         self._hub_toasts.evaluate(snap)
 
-    def _hub_schedule_doctrine_fits_push(self, delay_ms: int = 2000) -> None:
-        """AP6: Debounce doctrine/refit/library edits into one upload per 2 s."""
+    def _hub_schedule_doctrine_fits_push(self, delay_ms: int = 2000, *, rev_key: tuple[int, str] | None = None) -> None:
+        """AP6/AQ4: Debounce doctrine/refit/library edits into one upload per 2 s.
+
+        Never cancels an already-pending timer for the SAME ``(revision, doc_id)``
+        so 1 Hz snapshots do not starve the upload indefinitely.
+        """
         root = getattr(self, "root", None)
         if root is None:
             self._hub_push_doctrine_fits()
             return
+        if rev_key is None:
+            doc_fn = getattr(self, "_active_fleet_doctrine", None)
+            fittings = getattr(self, "fittings", None)
+            doc = doc_fn() if callable(doc_fn) else None
+            cur_rev = fittings.revision() if (fittings is not None and callable(getattr(fittings, "revision", None))) else 0
+            cur_doc_id = str(getattr(doc, "id", "") or "") if doc is not None else ""
+            rev_key = (cur_rev, cur_doc_id)
         prev = getattr(self, "_hub_doc_fits_debounce_after", None)
+        if prev is not None and getattr(self, "_hub_doc_fits_debounce_key", None) == rev_key:
+            return
         if prev is not None:
             try:
                 root.after_cancel(prev)
@@ -4224,21 +4249,22 @@ class HubWiringMixin:
 
         def _fire() -> None:
             self._hub_doc_fits_debounce_after = None
+            self._hub_doc_fits_debounce_key = None
             self._hub_push_doctrine_fits()
 
         try:
+            self._hub_doc_fits_debounce_key = rev_key
             self._hub_doc_fits_debounce_after = root.after(int(delay_ms), _fire)
         except Exception:
             self._hub_doc_fits_debounce_after = None
+            self._hub_doc_fits_debounce_key = None
 
     def _hub_push_doctrine_fits(self, *, force: bool = False) -> None:
-        """Step 5 / AP5 / AP6: Upload sanitized active doctrine fits when fit_check is advertised.
+        """Step 5 / AP5 / AP6 / AQ1 / AQ6: Upload sanitized active doctrine fits when fit_check is advertised.
 
         - Clears hub fits (uploads ``hulls: {}``) when "No doctrine" is selected.
-        - Re-uploads only when content hash changes OR ``force=True`` (e.g. hub restarted to v0).
+        - Stores last-synced hash/rev/doc_id ONLY after upload succeeds so failures retry (AQ6).
         """
-        import hashlib
-
         room = getattr(self, "_hub_room", None)
         client = getattr(self, "_hub_client", None)
         if not room or client is None:
@@ -4283,24 +4309,29 @@ class HubWiringMixin:
         canon = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
         digest = hashlib.sha256(canon).hexdigest()
         now_m = time.monotonic()
-        self._hub_doc_fits_last_rev = cur_rev
-        self._hub_doc_fits_last_doc_id = cur_doc_id
         rid = str(room.get("room_id") or "")
         if not rid:
             return
+        last_try = float(getattr(self, "_hub_doc_fits_last_try_mono", 0.0) or 0.0)
         if not force and digest == getattr(self, "_hub_doc_fits_last_hash", "") and rid == getattr(self, "_hub_doc_fits_last_room", ""):
+            self._hub_doc_fits_last_rev = cur_rev
+            self._hub_doc_fits_last_doc_id = cur_doc_id
             return
-        if force and (now_m - float(getattr(self, "_hub_doc_fits_last_try_mono", 0.0) or 0.0)) < 30.0:
+        if force and last_try > 0.0 and (now_m - last_try) < 30.0:
             return
         self._hub_doc_fits_last_try_mono = now_m
+        self._hub_doc_fits_pending_hash = digest
         self._hub_doctrine_fits_payload = payload if doc is not None else None
 
         def _upload() -> None:
             try:
                 res = client.push_doctrine_fits(rid, payload)
                 ver = int((res or {}).get("version", 0) or 0)
+                # AQ6: Mark synced ONLY after successful upload.
                 self._hub_doc_fits_last_hash = digest
                 self._hub_doc_fits_last_room = rid
+                self._hub_doc_fits_last_rev = cur_rev
+                self._hub_doc_fits_last_doc_id = cur_doc_id
                 if ver > 0 and isinstance(getattr(self, "_hub_doctrine_fits_payload", None), dict):
                     self._hub_doctrine_fits_payload["version"] = ver
             except Exception as exc:
@@ -4309,7 +4340,7 @@ class HubWiringMixin:
         threading.Thread(target=_upload, daemon=True, name="hub-doc-fits").start()
 
     def _hub_update_fit_compliance(self, snap: dict[str, Any]) -> None:
-        """Step 5 / AP5 / AP6 / AP11: Aggregate pilot fit_checks and update Hub panel + Fleet tab."""
+        """Step 5 / AP5 / AP6 / AP11 / AQ4 / AQ6: Aggregate pilot fit_checks and update displays."""
         import fit_compliance
         import fleet_guidance
 
@@ -4338,17 +4369,23 @@ class HubWiringMixin:
             doc = doc_fn() if callable(doc_fn) else None
             cur_rev = fittings.revision() if (fittings is not None and callable(getattr(fittings, "revision", None))) else 0
             cur_doc_id = str(getattr(doc, "id", "") or "") if doc is not None else ""
+            now_m = time.monotonic()
+            last_try = float(getattr(self, "_hub_doc_fits_last_try_mono", 0.0) or 0.0)
+            pending_hash = getattr(self, "_hub_doc_fits_pending_hash", "")
+            last_hash = getattr(self, "_hub_doc_fits_last_hash", "")
             # AP5: Hub restarted (d_ver == 0) -> re-upload after 30 s cooldown.
             if d_ver == 0 and doc is not None:
-                now_m = time.monotonic()
-                if (now_m - float(getattr(self, "_hub_doc_fits_last_try_mono", 0.0) or 0.0)) >= 30.0:
+                if last_try == 0.0 or (now_m - last_try) >= 30.0:
                     self._hub_push_doctrine_fits(force=True)
-            # AP6: Doctrine/refit/library changed -> debounced upload.
+            # AQ6: Previous upload failed (pending_hash != last_hash) -> retry after 30 s.
+            elif pending_hash and pending_hash != last_hash and (now_m - last_try) >= 30.0:
+                self._hub_push_doctrine_fits(force=True)
+            # AP6/AQ4: Doctrine/refit/library changed -> debounced upload (keeps existing timer!).
             elif (cur_rev, cur_doc_id) != (
                 getattr(self, "_hub_doc_fits_last_rev", None),
                 getattr(self, "_hub_doc_fits_last_doc_id", None),
             ):
-                self._hub_schedule_doctrine_fits_push(2000)
+                self._hub_schedule_doctrine_fits_push(2000, rev_key=(cur_rev, cur_doc_id))
 
         doc_payload = getattr(self, "_hub_doctrine_fits_payload", None)
         # AP11: Co-FC without the active doctrine payload must hide the readout
@@ -4395,7 +4432,10 @@ class HubWiringMixin:
                 pass
 
     def _hub_show_fit_mismatches(self) -> None:
-        """Step 5: Non-grab popup listing mismatched ships, missing doctrine modules, and age."""
+        """Step 5 / AQ3: Non-grab popup listing mismatched ships, missing doctrine modules, and age."""
+        import tkinter as tk
+        from tkinter import ttk
+
         agg = getattr(self, "_hub_last_fit_compliance", None)
         if not isinstance(agg, dict):
             return

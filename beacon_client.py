@@ -799,6 +799,22 @@ class BeaconClient:
         self._role_rev = 0
         self._pending_role_ops.clear()
         self._accepted_role_ops.clear()
+
+    def _clear_doctrine_state_locked(self) -> bool:
+        had = (self._hub_doctrine_version > 0 or self._doctrine_fits_version > 0)
+        self._hub_doctrine_version = 0
+        self._doctrine_fits_version = 0
+        self._doctrine_retry_at = 0.0
+        self._doctrine_retry_step = 0
+        return had
+
+    def _emit_doctrine_cleared(self) -> None:
+        cb_dv = getattr(self, "_on_doctrine_version", None)
+        if cb_dv is not None:
+            try:
+                cb_dv(0)
+            except Exception:
+                log.warning("[beacon] on_doctrine_version(0) callback raised", exc_info=True)
         self._role_state = None
 
     def set_accept_messages(self, enabled: bool) -> None:
@@ -840,6 +856,7 @@ class BeaconClient:
             url_ok, url_err = hp.is_valid_hub_url(clean_url)
 
         clear_collector = False
+        cleared_doctrine = False
         with self._lock:
             old_url = self._hub_url
             old_pilot = self._pilot_name
@@ -860,9 +877,13 @@ class BeaconClient:
                 if clean_url != old_url:
                     self._hub_features = frozenset()
                     self._clear_role_state_locked()
+                    if self._clear_doctrine_state_locked():
+                        cleared_doctrine = True
                 if changed_identity:
                     self._in_fleet = None
                     self._clear_role_state_locked()
+                    if self._clear_doctrine_state_locked():
+                        cleared_doctrine = True
 
             changed = (
                 clean_url != old_url
@@ -890,6 +911,8 @@ class BeaconClient:
 
         self.collector.set_pilot_filter(clean_pilot)
         self._sync_collector_active(ready, clear_now=clear_collector)
+        if cleared_doctrine:
+            self._emit_doctrine_cleared()
         self._wake.set()
         self._emit_status()
 
@@ -912,7 +935,10 @@ class BeaconClient:
                 self._in_fleet = None
                 self._hub_features = frozenset()
                 self._clear_role_state_locked()
+                cleared_doc_bad = self._clear_doctrine_state_locked()
             self._sync_collector_active(False, clear_now=True)
+            if cleared_doc_bad:
+                self._emit_doctrine_cleared()
             cb_invalid = self._on_invalid_code
             if cb_invalid is not None:
                 try:
@@ -966,9 +992,11 @@ class BeaconClient:
                 self._idle_interval_override_s = None
                 self._hub_features = frozenset()
                 self._clear_role_state_locked()
+                cleared_doc_sw = self._clear_doctrine_state_locked()
                 self._fleet_channel_id = ch_id
                 self._last_closed_channel_id = ""
             else:
+                cleared_doc_sw = False
                 if ch_id:
                     self._fleet_channel_id = ch_id
                 self._last_closed_channel_id = ""
@@ -985,6 +1013,8 @@ class BeaconClient:
         if switching and not keep_scout:
             had_col_scout = self.collector.has_pending_intel_or_episodes()
         self._sync_collector_active(ready, clear_now=clear_collector, keep_scout=keep_scout)
+        if cleared_doc_sw:
+            self._emit_doctrine_cleared()
         if salvage_scout is not None:
             self.collector.requeue_payload(salvage_scout, force_scout=True)
         if switching and not keep_scout and (had_retry_scout or had_col_scout):
@@ -1008,12 +1038,15 @@ class BeaconClient:
             self._idle_interval_override_s = None
             self._hub_features = frozenset()
             self._clear_role_state_locked()
+            cleared_doc_ul = self._clear_doctrine_state_locked()
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
             self._backoff_idx = 0
             self.last_error = ""
             self.last_http_status = None
         self._sync_collector_active(False, clear_now=True)
+        if cleared_doc_ul:
+            self._emit_doctrine_cleared()
         self._wake.set()
         self._emit_status()
 
@@ -1202,7 +1235,10 @@ class BeaconClient:
                 self._in_fleet = None
                 self._hub_features = frozenset()
                 self._clear_role_state_locked()
+                cleared_doc_bad = self._clear_doctrine_state_locked()
             self._sync_collector_active(False, clear_now=True)
+            if cleared_doc_bad:
+                self._emit_doctrine_cleared()
             self._emit_status()
             return 401
 
@@ -1320,6 +1356,7 @@ class BeaconClient:
         received_role_state: dict[str, Any] | None = None
         received_intel_acks: list[dict[str, str]] = []
         new_doctrine_ver: int | None = None
+        cleared_doctrine_resp = False
         transient = False
         is_conflict = False
         in_fleet: bool | None = None
@@ -1619,6 +1656,8 @@ class BeaconClient:
                         self._idle_interval_override_s = None
                         self._hub_features = frozenset()
                         self._clear_role_state_locked()
+                        if self._clear_doctrine_state_locked():
+                            cleared_doctrine_resp = True
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
                         if has_scout_in_flight:
                             requeue_scout = _extract_scout_only(send_payload)
@@ -1637,6 +1676,8 @@ class BeaconClient:
                         self._idle_interval_override_s = None
                         self._hub_features = frozenset()
                         self._clear_role_state_locked()
+                        if self._clear_doctrine_state_locked():
+                            cleared_doctrine_resp = True
                     elif is_conflict:
                         was_conflict = self._conflict
                         sent_nonce = "X-FCT-Claim-Nonce" in headers
@@ -1773,6 +1814,9 @@ class BeaconClient:
                     cb_dv(int(new_doctrine_ver))
                 except Exception:
                     log.warning("[beacon] on_doctrine_version callback raised", exc_info=True)
+
+        if cleared_doctrine_resp:
+            self._emit_doctrine_cleared()
 
         if should_emit:
             self._emit_status()

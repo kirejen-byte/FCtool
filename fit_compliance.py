@@ -10,12 +10,25 @@ matched fit name. Raw fitted module lists never leave the pilot's PC.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections import Counter
 from typing import Any, Callable
 
+log = logging.getLogger(__name__)
+
 _VP_CACHE: tuple[dict[int, int], frozenset[int]] | None = None
+# AQ2: fit_models uses SLOT_MED = "med", while fit_compliance/hub protocol use "mid".
+_SLOT_ALIASES: dict[str, str] = {
+    "high": "high",
+    "mid": "mid",
+    "med": "mid",
+    "middle": "mid",
+    "low": "low",
+    "rig": "rig",
+    "subsystem": "subsystem",
+}
 
 
 def load_variation_parents(path: str | None = None) -> tuple[dict[int, int], frozenset[int]]:
@@ -312,8 +325,12 @@ def build_doctrine_payload(
             hull_name = str(getattr(fit, "hull_name", "") or getattr(parsed, "ship_name", "") or "")
             slot_counts: dict[str, Counter[tuple[int, str, str]]] = {s: Counter() for s in SLOT_BUCKETS}
             for mod in getattr(parsed, "modules", ()) or ():
-                sl = str(getattr(mod, "slot", "") or "").lower()
-                if sl not in slot_counts:
+                raw_sl = str(getattr(mod, "slot", "") or "").strip().lower()
+                if raw_sl == "service":
+                    continue
+                sl = _SLOT_ALIASES.get(raw_sl)
+                if sl is None:
+                    log.warning("[fit_compliance] unknown slot %r on fit %s", raw_sl, fid)
                     continue
                 mtid = int(getattr(mod, "type_id", 0) or 0)
                 mname = str(getattr(mod, "name", "") or "")
@@ -393,12 +410,17 @@ def compare_ship_to_doctrine(
         }
 
     # AP1: Keep both type_id counts (exact match FIRST, even when unknown to catalog)
-    # and variation-family Counters per slot bucket.
+    # and variation-family Counters per slot bucket. Normalize "med" -> "mid" (AQ2).
+    fitted_norm: dict[str, list[dict[str, Any] | int]] = {s: [] for s in SLOT_BUCKETS}
+    for raw_k, vals in (fitted_by_slot or {}).items():
+        nk = _SLOT_ALIASES.get(str(raw_k or "").strip().lower())
+        if nk is not None and vals:
+            fitted_norm[nk].extend(vals)
     fitted_tids: dict[str, Counter[int]] = {s: Counter() for s in SLOT_BUCKETS}
     fitted_entries: dict[str, list[tuple[int, str, str | None]]] = {s: [] for s in SLOT_BUCKETS}
     total_fitted = 0
     for sl in SLOT_BUCKETS:
-        for entry in fitted_by_slot.get(sl) or ():
+        for entry in fitted_norm[sl]:
             if isinstance(entry, dict):
                 mtid = int(entry.get("type_id", 0) or 0)
                 mname = str(entry.get("name") or "")
@@ -435,7 +457,12 @@ def compare_ship_to_doctrine(
     for fit_spec in candidates:
         missing: list[str] = []
         unk_covered = 0
-        slots_spec = fit_spec.get("slots") or {}
+        raw_slots_spec = fit_spec.get("slots") or {}
+        slots_spec: dict[str, list[dict[str, Any]]] = {s: [] for s in SLOT_BUCKETS}
+        for raw_sk, sl_list in raw_slots_spec.items():
+            nsk = _SLOT_ALIASES.get(str(raw_sk or "").strip().lower())
+            if nsk is not None and sl_list:
+                slots_spec[nsk].extend(sl_list)
         for sl in SLOT_BUCKETS:
             # Pass 1: consume exact type_id matches FIRST (works even for unknown type_ids!).
             avail_tids = Counter(fitted_tids[sl])
