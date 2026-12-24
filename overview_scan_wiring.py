@@ -379,6 +379,9 @@ class OverviewScanMixin(IntelFlowMixin):
                 win.show()
             if box is None:
                 self._ovscan_status("Region pick cancelled.")
+                cancel_cb = getattr(self, "_on_ovscan_capture_cancelled", None)
+                if callable(cancel_cb):
+                    cancel_cb()
                 return
             self._ovscan_cfg()["region"] = list(box)
             self._save_config()
@@ -416,11 +419,17 @@ class OverviewScanMixin(IntelFlowMixin):
             w, h, pixels = grab(*region)
         except CaptureError as exc:
             self._ovscan_busy = False
+            cancel_cb = getattr(self, "_on_ovscan_capture_cancelled", None)
+            if callable(cancel_cb):
+                cancel_cb()
             self._ovscan_after_capture(reshow, from_hotkey)
             self._ovscan_status(str(exc), "#ff4444")
             return
         except Exception as exc:   # ctypes/OS surprises: never kill the Tk loop
             self._ovscan_busy = False
+            cancel_cb = getattr(self, "_on_ovscan_capture_cancelled", None)
+            if callable(cancel_cb):
+                cancel_cb()
             log.warning("[ovscan] capture failed: %s", _where(exc))
             self._ovscan_after_capture(reshow, from_hotkey)
             self._ovscan_status("Screen capture failed (see fctool.log).", "#ff4444")

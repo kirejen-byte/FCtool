@@ -148,6 +148,14 @@ def parse_clipboard_intel(
         )
 
     if isinstance(parsed, intel_paste.LocalScan):
+        # AN7: EVE character names have at most 3 words and 37 characters.
+        # Refuse the list if any non-blank line violates that bound.
+        for raw_ln in raw.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if len(ln) > 37 or len(ln.split()) > 3:
+                return ParsedClipboardIntel(ok=False, error="This is not a D-scan or a Local list")
         deduped: list[str] = []
         seen_cf: set[str] = set()
         item_hits = 0

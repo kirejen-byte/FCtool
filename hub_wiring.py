@@ -4931,10 +4931,18 @@ class HubWiringMixin:
             import hub_intel_reports
             store = hub_intel_reports.FleetIntelReportStore()
             try:
-                store.load_state(self._hub_intel_state_path())
+                loaded = store.load_state(self._hub_intel_state_path())
             except Exception:
-                pass
+                loaded = 0
             self._hub_intel_reports_store = store
+            # AN5: Retry unresolved names from persisted reports after loading state.
+            if loaded:
+                try:
+                    missing = store.unresolved_local_names()
+                    if missing:
+                        self._hub_ensure_intel_aff_resolver().enqueue(missing)
+                except Exception:
+                    pass
         return store
 
     def _hub_build_intel_reports_panel(self, parent):

@@ -3365,6 +3365,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._intel_report_status_by_id: dict[str, str] = {}
         self._intel_sys_typed = False
         self._pending_intel_report_id = ""
+        self._intel_draft_report_id = ""
+        self._intel_last_sent_sig: tuple[Any, ...] | None = None
+        self._intel_in_flight: dict[str, Any] | None = None
         self._intel_send_timeout_after: str | None = None
         self._intel_capture_for_draft = False
 
@@ -5283,20 +5286,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._refresh_intel_draft_ui()
 
     def _start_capture_for_intel_draft(self) -> None:
-        """AM11: Start an overview capture and attach the finished episode to draft.capture."""
+        """AM11/AN6: Start an overview capture and attach the finished episode to draft.capture."""
         if not getattr(self, "_ovscan_busy", False):
             self._intel_capture_for_draft = True
         self._ovscan_capture()
 
+    def _on_ovscan_capture_cancelled(self) -> None:
+        """AN6: Clear draft-capture flag if region picking was cancelled or screen grab failed."""
+        self._intel_capture_for_draft = False
+
     def _refresh_intel_send_box_visibility(self) -> None:
-        """AM12: Show legacy Local Paste box only when connected to an old hub lacking intel_reports."""
+        """AM12/AN1: Show legacy Local Paste box only when connected to an old hub lacking intel_reports."""
         pbox = getattr(self, "_legacy_paste_box", None)
         if pbox is None:
             return
         slot = FCToolPilotGUI._primary_scout_slot(self)
         bcn = slot.beacon if slot is not None else getattr(self, "beacon", None)
-        hub_feats_fn = getattr(bcn, "hub_features", None)
-        feats = hub_feats_fn() if callable(hub_feats_fn) else frozenset()
+        feats = getattr(bcn, "hub_features", frozenset()) or frozenset()
         show_legacy = bool(feats) and ("intel_reports" not in feats)
         try:
             mapped = bool(pbox.winfo_manager())
@@ -5387,8 +5393,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         return True
 
     def _send_intel_report(self) -> None:
+        import json as _json
+        import secrets as _secrets
+
         draft = getattr(self, "_intel_draft", None)
         lbl = getattr(self, "_lbl_intel_report_status", None)
+        # AN2: Ignore repeat clicks while a report is currently in flight.
+        if getattr(self, "_pending_intel_report_id", ""):
+            return
         if draft is None or not draft.has_content():
             if lbl is not None:
                 lbl.configure(text="Paste a Local or D-scan first", fg=FG_ORANGE)
@@ -5396,9 +5408,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         slot = FCToolPilotGUI._primary_scout_slot(self)
         col = slot.collector if slot is not None else self.collector
         bcn = slot.beacon if slot is not None else self.beacon
-        # AM4: Read real BeaconClient.hub_features() method; unknown or missing blocks send!
-        hub_feats_fn = getattr(bcn, "hub_features", None)
-        feats = hub_feats_fn() if callable(hub_feats_fn) else frozenset()
+        # AM4/AN1: BeaconClient.hub_features is a property returning frozenset[str].
+        feats = getattr(bcn, "hub_features", frozenset()) or frozenset()
         if "intel_reports" not in feats:
             if lbl is not None:
                 msg = (
@@ -5413,16 +5424,40 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if canon_sys != draft.system:
             draft.system = canon_sys
             draft.system_from = "typed" if canon_sys else ""
-        draft.note = str(self._intel_rep_note_var.get() or "").strip()[: hub_protocol.MAX_INTEL_REPORT_NOTE_LEN]
-        parts = draft.build_wire_parts()
+        note_txt = str(self._intel_rep_note_var.get() or "").strip()[: hub_protocol.MAX_INTEL_REPORT_NOTE_LEN]
+        draft.note = note_txt
+        # AN3: Reuse the same report_id if the draft is unchanged since a timeout/rate-limit,
+        # so retries and late arrivals dedupe cleanly at the hub.
+        sig = (
+            tuple(draft.local_names),
+            _json.dumps(draft.dscan, sort_keys=True) if draft.dscan is not None else "",
+            _json.dumps(draft.capture, sort_keys=True) if draft.capture is not None else "",
+            draft.system,
+            draft.note,
+        )
+        prev_rid = getattr(self, "_intel_draft_report_id", "")
+        if prev_rid and sig == getattr(self, "_intel_last_sent_sig", None):
+            rid = prev_rid
+        else:
+            rid = _secrets.token_hex(8)
+        parts = draft.build_wire_parts(report_id=rid)
         if not parts:
             return
         if not col.queue_intel_report_parts(parts):
             if lbl is not None:
                 lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
             return
-        # AM8: KEEP the draft until the hub confirms receipt via intel_acks!
-        rid = parts[0]["report_id"]
+        # AN2/AM8: Snapshot EXACT sent payload so ack clears ONLY what was sent.
+        self._intel_draft_report_id = rid
+        self._intel_last_sent_sig = sig
+        self._intel_in_flight = {
+            "report_id": rid,
+            "local_names": list(draft.local_names),
+            "dscan": _json.loads(_json.dumps(draft.dscan)) if draft.dscan is not None else None,
+            "capture": _json.loads(_json.dumps(draft.capture)) if draft.capture is not None else None,
+            "system": draft.system,
+            "note": draft.note,
+        }
         self._intel_report_status_by_id[rid] = "sending"
         self._pending_intel_report_id = rid
         self._cancel_intel_send_timeout()
@@ -5438,6 +5473,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _on_intel_acks_received(self, _pilot_key: str, acks: list[dict[str, str]]) -> None:
         lbl = getattr(self, "_lbl_intel_report_status", None)
         pending_rid = getattr(self, "_pending_intel_report_id", "")
+        in_flight = getattr(self, "_intel_in_flight", None)
         for ack in acks or ():
             rid = str(ack.get("report_id") or "")
             st = str(ack.get("status") or "")
@@ -5445,22 +5481,43 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 continue
             self._intel_report_status_by_id[rid] = st
             if st in ("hub", "fc"):
-                if rid == pending_rid:
-                    self._cancel_intel_send_timeout()
-                    self._pending_intel_report_id = ""
-                    pending_rid = ""
+                # AN2/AN3: Clear ONLY the sent parts (works for both timely and late acks).
+                if isinstance(in_flight, dict) and rid == in_flight.get("report_id"):
+                    if rid == pending_rid:
+                        self._cancel_intel_send_timeout()
+                        self._pending_intel_report_id = ""
+                        pending_rid = ""
                     draft = getattr(self, "_intel_draft", None)
                     if draft is not None:
-                        draft.clear()
-                    # AM3: Clear system & source label so next report re-detects!
-                    self._intel_sys_typed = False
-                    if hasattr(self, "_intel_rep_note_var"):
-                        self._intel_rep_note_var.set("")
-                    if hasattr(self, "_intel_rep_sys_var"):
-                        self._intel_rep_sys_var.set("")
-                    src_w = getattr(self, "_lbl_intel_sys_src", None)
-                    if src_w is not None:
-                        src_w.configure(text="")
+                        if draft.local_names == in_flight.get("local_names"):
+                            draft.local_names = []
+                        if draft.dscan == in_flight.get("dscan"):
+                            draft.dscan = None
+                            draft.dscan_detected_system = ""
+                        if draft.capture == in_flight.get("capture"):
+                            draft.capture = None
+                        if (
+                            hasattr(self, "_intel_rep_note_var")
+                            and str(self._intel_rep_note_var.get() or "").strip() == in_flight.get("note", "")
+                        ):
+                            self._intel_rep_note_var.set("")
+                            draft.note = ""
+                        # AM3: Reset system & source label only if nothing new remains in draft.
+                        if not draft.has_content():
+                            cur_sys = str(self._intel_rep_sys_var.get() or "").strip() if hasattr(self, "_intel_rep_sys_var") else ""
+                            if cur_sys == str(in_flight.get("system") or ""):
+                                self._intel_sys_typed = False
+                                draft.system = ""
+                                draft.system_from = ""
+                                if hasattr(self, "_intel_rep_sys_var"):
+                                    self._intel_rep_sys_var.set("")
+                                src_w = getattr(self, "_lbl_intel_sys_src", None)
+                                if src_w is not None:
+                                    src_w.configure(text="")
+                    self._intel_in_flight = None
+                    self._intel_draft_report_id = ""
+                    self._intel_last_sent_sig = None
+                    in_flight = None
                     self._refresh_intel_draft_ui()
                 if lbl is not None:
                     if st == "fc":

@@ -141,8 +141,8 @@ class FleetIntelReportStore:
         self._affiliations: dict[str, dict[str, Any]] = {}
         self._room_id: str = ""
         self._rev: int = 0
-        self._merged_cache_key: Any = None
-        self._merged_cache_val: list[dict[str, Any]] | None = None
+        self._aff_rev: int = 0
+        self._sys_cache: dict[tuple[str, float | None], tuple[tuple[Any, ...], dict[str, Any]]] = {}
         self._save_lock = threading.Lock()
         self._save_timer: threading.Timer | None = None
         self._save_path: str = ""
@@ -417,7 +417,10 @@ class FleetIntelReportStore:
             if isinstance(inline_aff, dict):
                 for k, v in inline_aff.items():
                     if k and isinstance(v, dict):
-                        self._affiliations[str(k).strip().casefold()] = dict(v)
+                        cf = str(k).strip().casefold()
+                        if self._affiliations.get(cf) != v:
+                            self._affiliations[cf] = dict(v)
+                            self._aff_rev += 1
             if key in self._by_key:
                 existing = self._by_key[key]
                 # Only overwrite incomplete -> complete or keep richer payload.
@@ -448,6 +451,7 @@ class FleetIntelReportStore:
                     updated += 1
             if updated:
                 self._rev += 1
+                self._aff_rev += 1
         return updated
 
     def unresolved_local_names(self, now: float | None = None) -> list[str]:
@@ -495,24 +499,15 @@ class FleetIntelReportStore:
         fleet_ships_cf = tuple(sorted(
             (str(k).strip().casefold(), max(0, int(v))) for k, v in (fleet_ship_counts or {}).items()
         ))
-        cache_key = (f_ids, own_alliance_id, fleet_cf, fleet_sys_cf, fleet_ships_cf, id(catalog), max_age_s)
+        cache_key = (f_ids, own_alliance_id, fleet_cf, fleet_sys_cf, fleet_ships_cf, id(catalog))
 
         with self._lock:
             self._prune_locked(now_ts)
-            if (
-                self._merged_cache_val is not None
-                and self._merged_cache_key == (self._rev, cache_key)
-                and max_age_s is None
-            ):
-                # Refresh only age_s in shallow copies so callers always see current age.
-                return [
-                    {**m, "age_s": max(0.0, now_ts - float(m["ts"]))}
-                    for m in self._merged_cache_val
-                ]
             structured = [r for r in self._by_key.values() if r.kind == "intel_report"]
             if max_age_s is not None:
                 cutoff = now_ts - max(0.0, float(max_age_s))
                 structured = [r for r in structured if r.ts >= cutoff]
+            aff_rev = self._aff_rev
             aff_snapshot = dict(self._affiliations)
             rev_snapshot = self._rev
 
@@ -522,9 +517,26 @@ class FleetIntelReportStore:
             by_sys[sys_key].append(rec)
 
         merged: list[dict[str, Any]] = []
-        for reps in by_sys.values():
+        live_cache_keys: set[tuple[str, float | None]] = set()
+        for sys_key, reps in by_sys.items():
             reps.sort(key=lambda r: r.ts, reverse=True)
             newest = reps[0]
+            ck = (sys_key, max_age_s)
+            live_cache_keys.add(ck)
+            # AN4: Per-system cache keyed by in-window report tuple + context + aff rev.
+            # Works identically with max_age_s=1800 (map) and max_age_s=None (tab).
+            sig = (
+                tuple((r.key, r.ts, bool(r.extra.get("incomplete", False))) for r in reps),
+                cache_key,
+                aff_rev,
+            )
+            with self._lock:
+                cached = self._sys_cache.get(ck)
+            if cached is not None and cached[0] == sig:
+                entry = cached[1]
+                merged.append({**entry, "age_s": max(0.0, now_ts - float(entry["ts"]))})
+                continue
+
             sys_name = newest.system or "(unknown)"
 
             # Confirmation window: distinct scouts within 180 s of newest report.
@@ -569,7 +581,7 @@ class FleetIntelReportStore:
                     catalog=catalog,
                 )
 
-            merged.append({
+            entry = {
                 "system": sys_name,
                 "ts": newest.ts,
                 "age_s": max(0.0, now_ts - newest.ts),
@@ -583,14 +595,21 @@ class FleetIntelReportStore:
                 "prev_local_count": prev_local_count,
                 "prev_local_age_s": prev_local_age_s,
                 "latest_report_key": newest.key,
-            })
-
-        merged.sort(key=lambda m: m["ts"], reverse=True)
-        if max_age_s is None:
+                "local_ts": newest_local.ts if newest_local is not None else None,
+                "dscan_ts": newest_dscan.ts if newest_dscan is not None else None,
+            }
             with self._lock:
                 if self._rev == rev_snapshot:
-                    self._merged_cache_key = (rev_snapshot, cache_key)
-                    self._merged_cache_val = merged
+                    self._sys_cache[ck] = (sig, entry)
+            merged.append(entry)
+
+        # Prune stale cache keys for this max_age_s window.
+        with self._lock:
+            stale_ck = [k for k in self._sys_cache if k[1] == max_age_s and k not in live_cache_keys]
+            for k in stale_ck:
+                del self._sys_cache[k]
+
+        merged.sort(key=lambda m: m["ts"], reverse=True)
         return merged
 
     def _build_state_snapshot(self, now_ts: float) -> dict[str, Any]:
@@ -942,7 +961,11 @@ class BoundedAffiliationResolver:
     def _schedule_retry_locked(self) -> None:
         if self._retry_timer is not None or not self._pending_retry:
             return
-        delay = max(1.0, self._open_until - self._clock())
+        now = self._clock()
+        if now < self._open_until:
+            delay = max(1.0, self._open_until - now)
+        else:
+            delay = min(15.0, self._breaker_cooldown_s)
 
         def _fire() -> None:
             with self._lock:
@@ -1050,7 +1073,8 @@ class BoundedAffiliationResolver:
                     if self._failures >= self._breaker_threshold:
                         self._open_until = self._clock() + self._breaker_cooldown_s
                         self._failures = 0
-                        self._schedule_retry_locked()
+                    # AN5: Schedule a retry after EVERY failure, not only when breaker opens.
+                    self._schedule_retry_locked()
                 continue
             ts_done = self._clock()
             with self._lock:
