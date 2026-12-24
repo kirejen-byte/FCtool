@@ -3681,7 +3681,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 if slot is not None:
                     slot.linked_fleet_file = fp
                     slot.fleet_log_is_old = bool(fp_is_old)
-                    if slot.fleet_seen_mono is None:
+                    if not fp_is_old and slot.fleet_seen_mono is None:
                         slot.fleet_seen_mono = time.monotonic()
                 else:
                     self._linked_fleet_file = fp
@@ -3817,10 +3817,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             slot.current_fleet_channel_id = new_ch
                             fp_is_old = _is_old_fleet_log(fp)
                             slot.fleet_log_is_old = fp_is_old
-                            slot.last_chat_mono = time.monotonic() if not fp_is_old else 0.0
+                            slot.last_chat_mono = 0.0
                             if new_ch.lower().startswith("fleet_") and not fp_is_old:
                                 self._sync_active_chat_channel(trigger_slot=slot, from_backfill=False)
-                            slot.fleet_seen_mono = time.monotonic()
+                            if not fp_is_old:
+                                slot.fleet_seen_mono = time.monotonic()
                             slot.motd_state = "none"
                             prev_by_slot[slot.key] = (fp, cur_size, 0.0)
                             if ch_id and ch_id.startswith("fleet_"):
@@ -3873,10 +3874,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             if not slot.motd_linker.effective_code and refused_expired:
                                 latest = chat_monitor.read_latest_motd(fp)
                                 if latest is not None:
+                                    refused_is_old = _is_old_fleet_log(fp)
                                     if gen is None:
-                                        self._on_fleet_motd(latest, filepath=fp)
+                                        self._on_fleet_motd(latest, filepath=fp, from_old_log=refused_is_old)
                                     else:
-                                        self._on_fleet_motd(latest, filepath=fp, gen=gen)
+                                        self._on_fleet_motd(latest, filepath=fp, from_old_log=refused_is_old, gen=gen)
                                 prev_by_slot[slot.key] = (fp, cur_size, time.monotonic())
                     stop.wait(1.0)
                     continue
@@ -3934,10 +3936,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             last_motd_probe_at = time.monotonic()
                             latest = chat_monitor.read_latest_motd(fp)
                             if latest is not None:
+                                refused_is_old = _is_old_fleet_log(fp)
                                 if gen is None:
-                                    self._on_fleet_motd(latest, filepath=fp)
+                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=refused_is_old)
                                 else:
-                                    self._on_fleet_motd(latest, filepath=fp, gen=gen)
+                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=refused_is_old, gen=gen)
             except Exception:
                 log.warning("[pilot] chat poll failed", exc_info=True)
             stop.wait(1.0)
@@ -4092,21 +4095,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if bool(getattr(slot, "fleet_log_is_old", False)):
             return True
         now = time.monotonic() if now_mono is None else now_mono
-        last_seen = max(
-            float(getattr(slot, "last_chat_mono", 0.0) or 0.0),
-            float(getattr(slot, "fleet_seen_mono", 0.0) or 0.0),
-        )
-        if last_seen > 0.0 and (now - last_seen) > _QUIET_FLEET_LOG_S:
-            fp = getattr(slot, "linked_fleet_file", "")
+        last_chat = float(getattr(slot, "last_chat_mono", 0.0) or 0.0)
+        fp = getattr(slot, "linked_fleet_file", "")
+        if last_chat <= 0.0:
             if fp:
                 try:
-                    mtime_age = time.time() - os.path.getmtime(fp)
-                    if mtime_age > _QUIET_FLEET_LOG_S:
-                        return True
+                    return (time.time() - os.path.getmtime(fp)) > _QUIET_FLEET_LOG_S
+                except OSError:
+                    pass
+            fleet_seen = float(getattr(slot, "fleet_seen_mono", 0.0) or 0.0)
+            if fleet_seen > 0.0 and (now - fleet_seen) > _QUIET_FLEET_LOG_S:
+                return True
+            return False
+        if (now - last_chat) > _QUIET_FLEET_LOG_S:
+            if fp:
+                try:
+                    return (time.time() - os.path.getmtime(fp)) > _QUIET_FLEET_LOG_S
                 except OSError:
                     return True
-            else:
-                return True
+            return True
         return False
 
     def _sync_active_chat_channel(
@@ -4118,6 +4125,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         slots = getattr(self, "_pilot_slots", None)
         if not isinstance(slots, dict) or not slots:
             return str(getattr(self, "_active_chat_channel_id", "") or "")
+        if from_backfill:
+            cur_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+            cur_from_backfill = bool(getattr(self, "_active_chat_from_backfill", False))
+            if cur_ch and not cur_from_backfill:
+                return cur_ch
         for name in self._configured_pilots():
             slot = slots.get(name.strip().casefold())
             if slot is None:

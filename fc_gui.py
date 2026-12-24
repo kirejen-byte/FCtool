@@ -17643,18 +17643,43 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     return
                 push_markup = markup
                 if push_fid and callable(getattr(self, "_hub_motd_code", None)):
+                    hub_cfg = (
+                        self.config.get("hub")
+                        if isinstance(getattr(self, "config", None), dict)
+                        else None
+                    ) or {}
+                    hub_prefix = str(hub_cfg.get("motd_prefix") or "MC")
                     push_code = self._hub_motd_code(fleet_id=push_fid)
                     if push_code:
-                        hub_cfg = (
-                            self.config.get("hub")
-                            if isinstance(getattr(self, "config", None), dict)
-                            else None
-                        ) or {}
-                        push_markup, _ = hub_wiring.embed_hub_code_in_motd(
+                        embedded_markup, _ = hub_wiring.embed_hub_code_in_motd(
                             markup,
                             push_code,
-                            prefix=str(hub_cfg.get("motd_prefix") or "MC"),
+                            prefix=hub_prefix,
                         )
+                        if motd_builder.estimate_length(embedded_markup) <= budget:
+                            push_markup = embedded_markup
+                    else:
+                        room = getattr(self, "_hub_room", None)
+                        room_fid = room.get("eve_fleet_id") if isinstance(room, dict) else None
+                        room_code = (
+                            str(room.get("member_code") or "").strip().upper()
+                            if isinstance(room, dict)
+                            else ""
+                        )
+                        fid_changed = fleet_id is not None and str(push_fid) != str(fleet_id)
+                        other_room_code_present = bool(
+                            room_fid is not None
+                            and str(room_fid) != str(push_fid)
+                            and room_code
+                            and re.search(
+                                r"(?<![A-Za-z0-9])" + re.escape(room_code) + r"(?![A-Za-z0-9])",
+                                markup,
+                            )
+                        )
+                        if fid_changed or other_room_code_present:
+                            push_markup = hub_wiring.strip_hub_code_from_motd(
+                                markup, prefix=hub_prefix
+                            )
                 _ex = getattr(auth, "set_fleet_motd_ex", None)
                 _r = _ex(push_fid, push_markup) if _ex is not None else None
                 if isinstance(_r, tuple) and len(_r) == 3:
@@ -17834,10 +17859,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             markup, _ = self._motd_output_markup()
         except Exception:
             return
-        if motd_builder.estimate_length(markup) >= self._motd_budget():
+        budget = self._motd_budget()
+        if motd_builder.estimate_length(markup) >= budget:
             self._motd_link_state = "overbudget"
             self._motd_update_link_indicator()
             return
+        init_fid = getattr(self, "_motd_fleet_id", None)
         last_pushed = self._motd_last_pushed_markup
         unchanged = (markup == last_pushed)
         if not unchanged and last_pushed is not None:
@@ -17900,18 +17927,45 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     reason = "not_boss"
                 else:
                     if callable(getattr(self, "_hub_motd_code", None)):
+                        hub_cfg = (
+                            self.config.get("hub")
+                            if isinstance(getattr(self, "config", None), dict)
+                            else None
+                        ) or {}
+                        hub_prefix = str(hub_cfg.get("motd_prefix") or "MC")
                         push_code = self._hub_motd_code(fleet_id=fid)
                         if push_code:
-                            hub_cfg = (
-                                self.config.get("hub")
-                                if isinstance(getattr(self, "config", None), dict)
-                                else None
-                            ) or {}
-                            push_markup, _ = hub_wiring.embed_hub_code_in_motd(
+                            embedded_markup, _ = hub_wiring.embed_hub_code_in_motd(
                                 markup,
                                 push_code,
-                                prefix=str(hub_cfg.get("motd_prefix") or "MC"),
+                                prefix=hub_prefix,
                             )
+                            if motd_builder.estimate_length(embedded_markup) > budget:
+                                reason = "overbudget"
+                                return
+                            push_markup = embedded_markup
+                        else:
+                            room = getattr(self, "_hub_room", None)
+                            room_fid = room.get("eve_fleet_id") if isinstance(room, dict) else None
+                            room_code = (
+                                str(room.get("member_code") or "").strip().upper()
+                                if isinstance(room, dict)
+                                else ""
+                            )
+                            fid_changed = init_fid is not None and str(fid) != str(init_fid)
+                            other_room_code_present = bool(
+                                room_fid is not None
+                                and str(room_fid) != str(fid)
+                                and room_code
+                                and re.search(
+                                    r"(?<![A-Za-z0-9])" + re.escape(room_code) + r"(?![A-Za-z0-9])",
+                                    markup,
+                                )
+                            )
+                            if fid_changed or other_room_code_present:
+                                push_markup = hub_wiring.strip_hub_code_from_motd(
+                                    markup, prefix=hub_prefix
+                                )
                     ok, status, _detail = auth.set_fleet_motd_ex(fid, push_markup)
                     if not ok:
                         # ESI said no for good (not the boss / no such fleet):
@@ -17949,6 +18003,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 self._motd_autopush_failures = (
                     getattr(self, "_motd_autopush_failures", 0) + 1)
                 self._motd_link_state = "retrying"
+            elif reason == "overbudget":
+                self._motd_link_state = "overbudget"
             elif reason == "not_boss":
                 self._motd_link_state = "not_boss"   # keep linked, just can't push
             elif reason == "left_staging":
