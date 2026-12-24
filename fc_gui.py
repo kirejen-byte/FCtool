@@ -157,6 +157,7 @@ import motd_palette
 import pill_canvas
 # Discord ping ("Copy ping", MOTD builder): PingWiringMixin, a base of FCToolGUI.
 import ping_wiring
+import intel_assign_wiring
 import overview_scan_wiring
 import hub_wiring
 import preview_wiring
@@ -1327,6 +1328,7 @@ _MOTD_NO_INFO = object()   # "fleet could not be re-resolved" marker (set-MOTD p
 class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                fit_edit_wiring.FitEditWiringMixin,
                temp_fit_wiring.TempFitWiringMixin,
+               intel_assign_wiring.IntelAssignMixin,
                overview_scan_wiring.OverviewScanMixin,
                hub_wiring.HubWiringMixin,
                preview_wiring.PreviewWiringMixin):

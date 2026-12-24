@@ -42,6 +42,8 @@ a = Analysis(
         'market_esi', 'market_scanner', 'ping_wiring',
         'battle_ledger', 'battle_ledger_panel', 'infra_store', 'infra_scan',
         'disband_dialog', 'hub_client', 'hub_telemetry_panel', 'hub_wiring',
+        'intel_assign', 'intel_assign_ui', 'intel_assign_wiring',
+        'evemail_send', 'fleet_stats',
         # Unused Pillow / ML stack excludes (mirror of FCTool.spec)
         'PIL._avif', 'PIL.AvifImagePlugin', 'PIL._imagingcms',
         'PIL.ImageCms', 'PIL._imagingft', 'PIL.ImageFont',
