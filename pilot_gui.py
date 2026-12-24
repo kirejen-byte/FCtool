@@ -1558,7 +1558,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             win,
             text="Select tracked pilots (changes apply immediately):",
             font=("Consolas", 9, "bold"), fg=FG_ACCENT, bg=BG_PANEL,
-        ).pack(anchor="w", padx=10, pady=(10, 4))
+        ).pack(side=tk.TOP, anchor="w", padx=10, pady=(10, 4))
+
+        def _close_picker() -> None:
+            self._popup_picker = None
+            self._pilot_picker_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        # AG2: Pack bottom controls before expanding picker so Done is never squeezed.
+        ttk.Button(win, text="Done", style="Dark.TButton", command=_close_picker).pack(
+            side=tk.BOTTOM, pady=(0, 8)
+        )
+        tk.Label(
+            win,
+            text="EVE-authed characters appear first. Arbitrary names can be typed and added with Enter.",
+            font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, wraplength=320, justify=tk.LEFT,
+        ).pack(side=tk.BOTTOM, anchor="w", padx=10, pady=(0, 4))
         picker = _PilotChipPicker(
             win,
             get_selected=self._configured_pilots,
@@ -1569,20 +1587,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         )
         picker.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
         self._popup_picker = picker
-        tk.Label(
-            win,
-            text="EVE-authed characters appear first. Arbitrary names can be typed and added with Enter.",
-            font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, wraplength=390, justify=tk.LEFT,
-        ).pack(anchor="w", padx=10, pady=(0, 4))
-        def _close_picker() -> None:
-            self._popup_picker = None
-            self._pilot_picker_win = None
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-        ttk.Button(win, text="Done", style="Dark.TButton", command=_close_picker).pack(pady=(0, 8))
         win.bind("<Escape>", lambda _e: _close_picker())
         win.protocol("WM_DELETE_WINDOW", _close_picker)
         picker.entry.focus_set()
@@ -2525,6 +2529,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
         def _sync_signup_scroll(_event: Any = None) -> None:
             try:
+                canvas_w = int(self._role_signup_canvas.winfo_width() or 0)
+                target_wrap = max(180, canvas_w - 16) if canvas_w > 1 else 460
+                labels = getattr(self, "_role_status_labels", None)
+                if isinstance(labels, list):
+                    alive = []
+                    for lbl in labels:
+                        try:
+                            if not lbl.winfo_exists():
+                                continue
+                            alive.append(lbl)
+                            if int(lbl.cget("wraplength") or 0) != target_wrap:
+                                lbl.configure(wraplength=target_wrap)
+                        except Exception:
+                            continue
+                    self._role_status_labels = alive
                 req_h = max(24, int(self._role_signup_rows_frame.winfo_reqheight()))
                 vis_h = int(self._role_signup_canvas.winfo_height() or 0)
                 if vis_h <= 1:
@@ -5585,6 +5604,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
         for child in list(frame.winfo_children()):
             child.destroy()
+        self._role_status_labels = []
 
         if not per_pilot_state:
             tk.Label(
@@ -5592,6 +5612,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
             ).pack(fill=tk.X)
             return
+
+        canvas_widget = getattr(self, "_role_signup_canvas", None)
+        canvas_w = 0
+        if canvas_widget is not None:
+            try:
+                canvas_w = int(canvas_widget.winfo_width() or 0)
+            except Exception:
+                canvas_w = 0
+        initial_wrap = max(180, canvas_w - 16) if canvas_w > 1 else 460
 
         for pk, pname, linked, supports in per_pilot_state:
             p_block = tk.Frame(frame, bg=BG_PANEL)
@@ -5624,14 +5653,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 if rk not in title_by_key and (pk, rk) not in pending:
                     status_parts.append(role_signup.format_pilot_role_status(item, rk))
             if status_parts:
-                tk.Label(
-                    header_row,
+                # AG1: Wrap role status below the pilot name so long multi-role text
+                # never clips past the right edge of the sign-up pane.
+                status_lbl = tk.Label(
+                    p_block,
                     text="   ".join(status_parts),
                     font=("Consolas", 8),
                     fg=FG_GREEN if any(": you are up" in s for s in status_parts) else FG_ACCENT,
                     bg=BG_PANEL,
                     anchor="w",
-                ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+                    justify=tk.LEFT,
+                    wraplength=initial_wrap,
+                )
+                status_lbl.pack(fill=tk.X, pady=(0, 2))
+                self._role_status_labels.append(status_lbl)
 
             btn_grid = tk.Frame(p_block, bg=BG_PANEL)
             btn_grid.pack(fill=tk.X)
