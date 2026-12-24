@@ -7,8 +7,8 @@ Preserves:
   intel_episodes, intel_paste, cyno_check + 1-click & auto Send to FC)
 - Optional Navigation/Map tab (default OFF; strictly lazy-loaded so pygame is
   never imported when OFF)
-- Optional Characters tab (default OFF; strictly opt-in ESI — zero ESI needed
-  for previews, telemetry, or local OCR scout captures)
+- Optional EVE login in the top bar (identity-only, multi-character, zero ESI
+  needed for previews, telemetry, or local OCR scout captures)
 - Pilot Fleet Command Line (xup, range, help, fcmap, intel — excludes FC-only
   refit and form)
 - Unidirectional Hub Beacon (POST /v1/ingest, silent while idle, adaptive
@@ -401,11 +401,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._ui_q: queue.Queue = queue.Queue()
         self._running = True
 
-        # Optional ESI / identity login state (empty unless user opts in on Characters tab)
+        # Optional identity login state (always accessible from top bar, multi-character)
         self.esi_auth = None
         self._eve_identity_auth = None
+        self._eve_identity_accounts: dict[str, Any] = {}
         self._eve_auth_lock = threading.Lock()
         self._eve_sso_path = os.path.join(app_path.app_dir(), PILOT_EVE_SSO_NAME)
+        self._eve_login_status_text: str = ""
+        self._eve_login_status_color: str = FG_DIM
         self.esi_accounts: list = []
         self._standings_cache = None
         self.type_catalog = None
@@ -470,7 +473,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._last_scout_delivered_seq: int = 0
         self._last_scout_dropped_seq: int = 0
         self._last_scout_expired_count: int = 0
-        self._last_chars_signed_in: bool | None = None
 
         # Overview scan mixin init (reuses v7.9.0 local PP-OCRv6 pipeline)
         self._ovscan_init()
@@ -559,12 +561,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             now_utc = time.strftime("EVE %H:%M:%S", time.gmtime())
             self._lbl_clock.configure(text=now_utc)
             self._apply_beacon_status(self.beacon.status_snapshot())
-            if getattr(self, "_tab_chars", None) is not None:
-                auth = getattr(self, "_eve_identity_auth", None)
-                signed_in = bool(auth is not None and getattr(auth, "is_authenticated", False))
-                if signed_in != getattr(self, "_last_chars_signed_in", None):
-                    self._last_chars_signed_in = signed_in
-                    self._refresh_chars_status()
+            self._refresh_eve_login_button()
         except Exception:
             pass
         if self._running:
@@ -671,19 +668,32 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     def _build_header(self) -> None:
         bar = tk.Frame(self.root, bg=BG_DARK, pady=6)
         bar.pack(fill=tk.X, padx=12)
-        tk.Label(bar, text="FCToolPilot", font=("Consolas", 15, "bold"),
+        tk.Label(bar, text="FCToolPilot", font=("Consolas", 14, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
         self._lbl_pilot_hdr = tk.Label(
             bar, text=self.config.get("tracked_character") or "(no character set)",
-            font=("Consolas", 10), fg=FG_DIM, bg=BG_DARK,
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
         )
-        self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(12, 0))
-        self._lbl_clock = tk.Label(bar, text="EVE --:--:--", font=("Consolas", 11, "bold"),
+        self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(10, 8))
+
+        # Right side packed first so clock, HUB badge, and EVE login stay readable at 780x560.
+        self._lbl_clock = tk.Label(bar, text="EVE --:--:--", font=("Consolas", 10, "bold"),
                                    fg=FG_ACCENT, bg=BG_DARK)
         self._lbl_clock.pack(side=tk.RIGHT)
         self._lbl_hub_badge = tk.Label(bar, text="HUB: WAIT", font=("Consolas", 9, "bold"),
                                        fg=FG_DIM, bg=BG_DARK)
-        self._lbl_hub_badge.pack(side=tk.RIGHT, padx=(0, 14))
+        self._lbl_hub_badge.pack(side=tk.RIGHT, padx=(8, 12))
+        self._btn_eve_login = ttk.Button(
+            bar,
+            text="Log in with EVE",
+            style="Dark.TButton",
+            command=self._on_eve_login_button_clicked,
+        )
+        self._btn_eve_login.pack(side=tk.RIGHT, padx=(6, 4))
+        self._lbl_eve_login_status = tk.Label(
+            bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK,
+        )
+        self._refresh_eve_login_button()
 
     def _build_notebook(self) -> None:
         self._nb = ttk.Notebook(self.root)
@@ -696,7 +706,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
         self._tab_intel: tk.Frame | None = None
         self._tab_map: tk.Frame | None = None
-        self._tab_chars: tk.Frame | None = None
 
         self._tab_settings = tk.Frame(self._nb, bg=BG_DARK)
         self._nb.add(self._tab_settings, text="Settings")
@@ -877,136 +886,297 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         except Exception as exc:
             log.warning("[pilot] map tab visibility hook failed: %s", type(exc).__name__)
 
+    def _save_eve_sso_store(self) -> None:
+        """Persist all signed-in identity sessions encrypted via DPAPI (v2 multi-account)."""
+        import dpapi_helper
+        with self._eve_auth_lock:
+            entries = {}
+            for key, auth in list(self._eve_identity_accounts.items()):
+                if not getattr(auth, "is_authenticated", False):
+                    continue
+                rt = getattr(auth, "_refresh_token", None)
+                at = getattr(auth, "_access_token", None)
+                exp = getattr(auth, "_expires_at", None)
+                cid = getattr(auth, "_character_id", None)
+                cname = str(getattr(auth, "_character_name", "") or "").strip()
+                if not cname:
+                    continue
+                entries[key] = {
+                    "refresh_token": dpapi_helper.protect_secret(rt) if rt else None,
+                    "access_token": dpapi_helper.protect_secret(at) if at else None,
+                    "expires_at": exp.isoformat() if exp is not None else None,
+                    "character_id": cid,
+                    "character_name": cname,
+                }
+        parent = os.path.dirname(self._eve_sso_path)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        app_io.atomic_write_json(self._eve_sso_path, {"version": 2, "accounts": entries}, indent=2)
+
+    def _hydrate_eve_auth_from_record(self, rec: dict[str, Any]):
+        import dpapi_helper
+        auth = _make_pilot_eve_identity_auth(self.config.get("esi", {}), self._eve_sso_path)
+        auth._save_tokens = lambda: self._save_eve_sso_store()
+        raw_rt = rec.get("refresh_token")
+        raw_at = rec.get("access_token")
+        if isinstance(raw_rt, str) and raw_rt:
+            dec_rt, ok_rt = dpapi_helper.unprotect_secret_checked(raw_rt)
+            if not ok_rt:
+                log.warning("[pilot] could not decrypt saved EVE login credential")
+            auth._refresh_token = dec_rt or None
+        if isinstance(raw_at, str) and raw_at:
+            dec_at, ok_at = dpapi_helper.unprotect_secret_checked(raw_at)
+            if not ok_at:
+                log.warning("[pilot] could not decrypt saved EVE login credential")
+            auth._access_token = dec_at or None
+        raw_exp = rec.get("expires_at")
+        if isinstance(raw_exp, str) and raw_exp:
+            try:
+                dt = datetime.fromisoformat(raw_exp)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                auth._expires_at = dt
+            except ValueError:
+                auth._expires_at = None
+        auth._character_id = rec.get("character_id")
+        auth._character_name = rec.get("character_name")
+        return auth
+
+    def _load_eve_sso_store(self) -> None:
+        """Load multi-account v2 or legacy single-account pilot_eve_sso.json."""
+        if not os.path.exists(self._eve_sso_path):
+            return
+        try:
+            with open(self._eve_sso_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            log.warning("[pilot] failed to read saved EVE login store: %s", type(exc).__name__)
+            return
+        if not isinstance(data, dict):
+            return
+        raw_accounts = data.get("accounts")
+        records: list[dict[str, Any]] = []
+        legacy = False
+        if isinstance(raw_accounts, dict):
+            records = [v for v in raw_accounts.values() if isinstance(v, dict)]
+        elif data.get("refresh_token") or data.get("access_token"):
+            records = [data]
+            legacy = True
+
+        loaded: dict[str, Any] = {}
+        refreshed_any = False
+        for rec in records:
+            try:
+                auth = self._hydrate_eve_auth_from_record(rec)
+                # Defer disk writes until all accounts are hydrated so refreshing
+                # one entry never overwrites the other entries in the store.
+                auth._save_tokens = lambda: None
+                if auth._refresh_token:
+                    if auth._do_refresh():
+                        auth._decode_character_info()
+                        refreshed_any = True
+                elif auth._access_token and auth._expires_at and datetime.now(timezone.utc) < auth._expires_at:
+                    if not auth._character_name:
+                        auth._decode_character_info()
+                auth._save_tokens = self._save_eve_sso_store
+                if getattr(auth, "is_authenticated", False):
+                    cname = str(getattr(auth, "character_name", "") or "").strip()
+                    if cname:
+                        loaded[cname.casefold()] = auth
+            except Exception as exc:
+                log.warning("[pilot] failed to restore EVE login entry: %s", type(exc).__name__)
+        if loaded:
+            with self._eve_auth_lock:
+                self._eve_identity_accounts.update(loaded)
+                self._eve_identity_auth = next(iter(self._eve_identity_accounts.values()), None)
+            if legacy or refreshed_any:
+                self._save_eve_sso_store()
+
     def _init_eve_sso_async(self) -> None:
-        self._ensure_eve_identity_auth()
-        self._post_ui(self._refresh_chars_status)
+        self._load_eve_sso_store()
+        self._post_ui(self._refresh_eve_login_button)
 
     def _ensure_eve_identity_auth(self):
-        with self._eve_auth_lock:
-            existing = self._eve_identity_auth
-        if existing is not None:
-            return existing
         try:
             built = _make_pilot_eve_identity_auth(
                 self.config.get("esi", {}),
                 self._eve_sso_path,
             )
+            built._save_tokens = lambda: None
+            return built
         except Exception:
             log.warning("[pilot] optional EVE login helper unavailable", exc_info=True)
             return None
-        with self._eve_auth_lock:
-            if self._eve_identity_auth is None:
-                self._eve_identity_auth = built
-            return self._eve_identity_auth
 
-    def _get_eve_sso_jwt(self) -> str:
-        auth = self._eve_identity_auth
+    def _signed_in_eve_names(self) -> list[str]:
+        with self._eve_auth_lock:
+            names = [
+                str(getattr(a, "character_name", "") or "").strip()
+                for a in self._eve_identity_accounts.values()
+                if getattr(a, "is_authenticated", False)
+            ]
+            if not names:
+                single = self._eve_identity_auth
+                if single is not None and getattr(single, "is_authenticated", False):
+                    nm = str(getattr(single, "character_name", "") or "").strip()
+                    if nm:
+                        names.append(nm)
+        return sorted({n for n in names if n}, key=str.casefold)
+
+    def _get_eve_sso_jwt(self, pilot_name: str | None = None) -> str:
+        target = str(
+            pilot_name if pilot_name is not None else (self.config.get("tracked_character", "") or "")
+        ).strip()
+        if not target:
+            return ""
+        target_cf = target.casefold()
+        with self._eve_auth_lock:
+            auth = self._eve_identity_accounts.get(target_cf)
+            if auth is None:
+                single = self._eve_identity_auth
+                if single is not None and getattr(single, "is_authenticated", False):
+                    sname = str(getattr(single, "character_name", "") or "").strip()
+                    if sname.casefold() == target_cf:
+                        auth = single
         if auth is None or not getattr(auth, "is_authenticated", False):
             return ""
-        tracked = str(self.config.get("tracked_character", "") or "").strip()
         char_name = str(getattr(auth, "character_name", "") or "").strip()
-        if not tracked or not char_name or char_name.casefold() != tracked.casefold():
+        if not char_name or char_name.casefold() != target_cf:
             return ""
         tok = getattr(auth, "access_token", None)
         return tok if isinstance(tok, str) else ""
 
+    def _set_eve_login_status(self, text: str, color: str = FG_DIM) -> None:
+        self._eve_login_status_text = text
+        self._eve_login_status_color = color
+        lbl = getattr(self, "_lbl_eve_login_status", None)
+        if lbl is None:
+            return
+        try:
+            if text:
+                lbl.configure(text=text, fg=color)
+                if not lbl.winfo_manager():
+                    btn = getattr(self, "_btn_eve_login", None)
+                    if btn is not None and btn.winfo_manager() == "pack":
+                        lbl.pack(side=tk.RIGHT, padx=(4, 2), after=btn)
+                    else:
+                        lbl.pack(side=tk.RIGHT, padx=(4, 2))
+            else:
+                if lbl.winfo_manager():
+                    lbl.pack_forget()
+        except Exception:
+            pass
+
+    def _refresh_eve_login_button(self) -> None:
+        btn = getattr(self, "_btn_eve_login", None)
+        if btn is None:
+            return
+        names = self._signed_in_eve_names()
+        if not names:
+            label = "Log in with EVE"
+        elif len(names) == 1:
+            label = names[0]
+        else:
+            label = f"{names[0]} +{len(names) - 1}"
+        try:
+            btn.configure(text=label)
+        except Exception:
+            pass
+
+    def _on_eve_login_button_clicked(self) -> None:
+        names = self._signed_in_eve_names()
+        if not names:
+            self._on_eve_login_clicked()
+            return
+        btn = getattr(self, "_btn_eve_login", None)
+        menu = tk.Menu(self.root, tearoff=0, bg=BG_PANEL, fg=FG_TEXT,
+                       activebackground=BG_ENTRY, activeforeground=FG_WHITE)
+        menu.add_command(label="Add another character...", command=self._on_eve_login_clicked)
+        menu.add_separator()
+        for nm in names:
+            menu.add_command(
+                label=f"Sign out: {nm}",
+                command=lambda n=nm: self._on_eve_logout_clicked(n),
+            )
+        try:
+            if btn is not None and btn.winfo_exists():
+                x = btn.winfo_rootx()
+                y = btn.winfo_rooty() + btn.winfo_height()
+                menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
     def _on_eve_login_clicked(self) -> None:
         auth = self._ensure_eve_identity_auth()
         if auth is None:
-            if hasattr(self, "_lbl_chars_status"):
-                self._lbl_chars_status.configure(text="EVE login is unavailable.", fg=FG_ORANGE)
+            self._set_eve_login_status("EVE login unavailable", FG_ORANGE)
             return
-        if hasattr(self, "_lbl_chars_status"):
-            self._lbl_chars_status.configure(
-                text="Opening browser for EVE login...", fg=FG_YELLOW
-            )
-        auth.login(on_complete=lambda ok, msg: self._post_ui(self._on_eve_login_done, ok, msg))
+        self._set_eve_login_status("Opening browser...", FG_YELLOW)
+        auth.login(
+            on_complete=lambda ok, msg, _a=auth: self._post_ui(self._on_eve_login_done, ok, msg, _a)
+        )
 
-    def _on_eve_login_done(self, ok: bool, msg: str) -> None:
+    def _on_eve_login_done(self, ok: bool, msg: str, auth_obj: Any = None) -> None:
         if ok:
+            target_auth = auth_obj if auth_obj is not None else self._eve_identity_auth
+            cname = str(getattr(target_auth, "character_name", "") or msg or "").strip()
+            if target_auth is not None and cname:
+                target_auth._save_tokens = self._save_eve_sso_store
+                with self._eve_auth_lock:
+                    self._eve_identity_accounts[cname.casefold()] = target_auth
+                    self._eve_identity_auth = target_auth
+                try:
+                    self._save_eve_sso_store()
+                except Exception:
+                    log.warning("[pilot] failed to save EVE login store", exc_info=True)
             notify_fn = getattr(getattr(self, "beacon", None), "notify_eve_login", None)
             if callable(notify_fn):
                 notify_fn()
-        self._refresh_chars_status(extra_msg="" if ok else str(msg or "EVE login failed."))
+            self._set_eve_login_status("", FG_DIM)
+        else:
+            self._set_eve_login_status(str(msg or "EVE login failed"), FG_ORANGE)
+        self._refresh_eve_login_button()
 
-    def _on_eve_logout_clicked(self) -> None:
+    def _on_eve_logout_clicked(self, char_name: str | None = None) -> None:
         clear_fn = getattr(getattr(self, "beacon", None), "clear_eve_login_flag", None)
         if callable(clear_fn):
             clear_fn()
-        auth = self._eve_identity_auth
-        if auth is None:
-            self._refresh_chars_status()
-            return
+        with self._eve_auth_lock:
+            if char_name:
+                target_auth = self._eve_identity_accounts.pop(char_name.strip().casefold(), None)
+                if self._eve_identity_auth is target_auth:
+                    self._eve_identity_auth = next(iter(self._eve_identity_accounts.values()), None)
+                to_logout = [target_auth] if target_auth is not None else []
+            else:
+                to_logout = list(self._eve_identity_accounts.values())
+                if self._eve_identity_auth is not None and self._eve_identity_auth not in to_logout:
+                    to_logout.append(self._eve_identity_auth)
+                self._eve_identity_accounts.clear()
+                self._eve_identity_auth = None
+        self._refresh_eve_login_button()
+        self._set_eve_login_status("", FG_DIM)
 
         def _do_logout() -> None:
+            for a in to_logout:
+                try:
+                    a.logout()
+                except Exception:
+                    log.warning("[pilot] EVE sign-out failed", exc_info=True)
             try:
-                auth.logout()
+                self._save_eve_sso_store()
             except Exception:
-                log.warning("[pilot] EVE sign-out failed", exc_info=True)
-            self._post_ui(self._refresh_chars_status)
+                log.warning("[pilot] failed to update EVE login store", exc_info=True)
+            self._post_ui(self._refresh_eve_login_button)
 
         threading.Thread(
             target=_do_logout, daemon=True, name="pilot-eve-logout"
         ).start()
 
     def _refresh_chars_status(self, extra_msg: str = "") -> None:
-        lbl = getattr(self, "_lbl_chars_status", None)
-        if lbl is None:
-            return
-        auth = self._eve_identity_auth
-        signed_in = bool(auth is not None and getattr(auth, "is_authenticated", False))
-        self._last_chars_signed_in = signed_in
-        name = str(getattr(auth, "character_name", "") or "").strip() if signed_in else ""
-        tracked = str(self.config.get("tracked_character", "") or "").strip()
-        mismatch = bool(signed_in and tracked and name.casefold() != tracked.casefold())
+        """Backward-compatible seam redirecting to the top-bar EVE login button."""
         if extra_msg:
-            lbl.configure(text=extra_msg, fg=FG_ORANGE)
-        elif signed_in and mismatch:
-            lbl.configure(
-                text=f"Signed in as {name or 'EVE Character'}. Log in with the character you track ({tracked}).",
-                fg=FG_ORANGE,
-            )
-        elif signed_in:
-            lbl.configure(text=f"Signed in as: {name or 'EVE Character'}", fg=FG_GREEN)
-        else:
-            lbl.configure(text="Not signed in (optional)", fg=FG_TEXT)
-        btn_out = getattr(self, "_btn_eve_logout", None)
-        if btn_out is not None:
-            btn_out.configure(state=tk.NORMAL if signed_in else tk.DISABLED)
-
-    def _build_chars_tab(self, parent: tk.Frame) -> None:
-        box = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
-        box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        tk.Label(box, text="Characters (Optional EVE Login)", font=("Consolas", 11, "bold"),
-                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=10, pady=(10, 4))
-        tk.Label(
-            box,
-            text="No EVE login is required to join a fleet, send telemetry, or use scout captures.\n"
-                 "Sign in once (identity only, no game data access) if you want your character\n"
-                 "verified automatically when two clients claim the same pilot name.",
-            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, justify="left",
-        ).pack(anchor="w", padx=10, pady=(0, 8))
-        self._lbl_chars_status = tk.Label(
-            box, text="Not signed in (optional)", font=("Consolas", 10),
-            fg=FG_TEXT, bg=BG_PANEL,
-        )
-        self._lbl_chars_status.pack(anchor="w", padx=10, pady=4)
-        btn_row = tk.Frame(box, bg=BG_PANEL)
-        btn_row.pack(anchor="w", padx=10, pady=6)
-        ttk.Button(
-            btn_row,
-            text="Log in with EVE (optional)",
-            style="Dark.TButton",
-            command=self._on_eve_login_clicked,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        self._btn_eve_logout = ttk.Button(
-            btn_row,
-            text="Sign out",
-            style="Dark.TButton",
-            command=self._on_eve_logout_clicked,
-        )
-        self._btn_eve_logout.pack(side=tk.LEFT)
-        self._refresh_chars_status()
+            self._set_eve_login_status(extra_msg, FG_ORANGE)
+        self._refresh_eve_login_button()
 
     def _build_settings_tab(self, parent: tk.Frame) -> None:
         # 1. Paths & Character
@@ -1044,13 +1214,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         opt = self.config.get("optional_modules", {})
         self._opt_intel_var = tk.BooleanVar(value=bool(opt.get("intel", False)))
         self._opt_map_var = tk.BooleanVar(value=bool(opt.get("map", False)))
-        self._opt_chars_var = tk.BooleanVar(value=bool(opt.get("characters", False)))
         row_opt = tk.Frame(mbox, bg=BG_PANEL)
         row_opt.pack(fill=tk.X, padx=8, pady=(0, 6))
         for txt, var in (
             ("Intelligence tab (OCR + Scout)", self._opt_intel_var),
             ("Navigation & Star Map (lazy pygame)", self._opt_map_var),
-            ("Characters tab (Optional ESI)", self._opt_chars_var),
         ):
             tk.Checkbutton(
                 row_opt, text=txt, variable=var, command=self._on_optional_toggle,
@@ -1128,7 +1296,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         opt = self.config.get("optional_modules", {})
         want_intel = bool(opt.get("intel", False))
         want_map = bool(opt.get("map", False))
-        want_chars = bool(opt.get("characters", False))
         idx_settings = self._nb.index(self._tab_settings)
 
         if want_intel and self._tab_intel is None:
@@ -1152,7 +1319,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._tab_map = tk.Frame(self._nb, bg=BG_DARK)
             self._build_map_tab(self._tab_map)
             self._nb.insert(idx_settings, self._tab_map, text="Navigation & Map")
-            idx_settings = self._nb.index(self._tab_settings)
         elif not want_map and self._tab_map is not None:
             old_map = self._map_tab_obj
             self._map_tab_obj = None
@@ -1194,20 +1360,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     target=_cleanup_map, daemon=True, name="pilot-map-cleanup"
                 ).start()
 
-        if want_chars and self._tab_chars is None:
-            self._tab_chars = tk.Frame(self._nb, bg=BG_DARK)
-            self._build_chars_tab(self._tab_chars)
-            self._nb.insert(idx_settings, self._tab_chars, text="Characters")
-        elif not want_chars and self._tab_chars is not None:
-            self._nb.forget(self._tab_chars)
-            self._tab_chars.destroy()
-            self._tab_chars = None
-
     def _on_optional_toggle(self) -> None:
         self.config["optional_modules"] = {
             "intel": bool(self._opt_intel_var.get()),
             "map": bool(self._opt_map_var.get()),
-            "characters": bool(self._opt_chars_var.get()),
+            "characters": False,
         }
         self._sync_optional_tabs()
         self._save_config()
