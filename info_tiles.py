@@ -4319,6 +4319,29 @@ class InfoTileController:
                 return x, y
         return preview_layout.clamp_visible(x, y, w, h, screens[0])
 
+    def _default_tile_size(self, key) -> tuple[int, int]:
+        """Default ``(w, h)`` for *key*; scales ``calls`` with Tk scaling."""
+        w, h = TILE_SPECS[key]["default_size"]
+        if key == "calls":
+            scale = 1.0
+            root = self._root
+            if root is not None:
+                try:
+                    raw_scale = float(root.tk.call("tk", "scaling"))
+                    if math.isfinite(raw_scale):
+                        scale = max(1.0, min(2.0, raw_scale / (96.0 / 72.0)))
+                except Exception:
+                    scale = 1.0
+            w = int(round(w * scale))
+            h = int(round(h * scale))
+            _bx, _by, bw, bh = self._bounds()
+            floor_w, floor_h = tile_min_size(key)
+            max_w = max(floor_w, bw - 2 * _ARRANGE_MARGIN)
+            max_h = max(floor_h, bh - 2 * _ARRANGE_MARGIN)
+            w = min(max(w, floor_w), max_w)
+            h = min(max(h, floor_h), max_h)
+        return (int(w), int(h))
+
     def _grid_rects(self, keys):
         """Default placement for `keys`: preview_layout's own grid math, then
         mirrored so the block sits against the primary monitor's top-RIGHT
@@ -4327,7 +4350,7 @@ class InfoTileController:
         overlapping when the tiles differ in size."""
         bounds = self._bounds()
         bx, by, bw, _bh = bounds
-        sizes = [TILE_SPECS[k]["default_size"] for k in keys] or [(240, 150)]
+        sizes = [self._default_tile_size(k) for k in keys] or [(240, 150)]
         cell_w = max(w for w, _h in sizes)
         cell_h = max(h for _w, h in sizes)
         laid = preview_layout.grid_arrange(
@@ -4338,7 +4361,7 @@ class InfoTileController:
         origin_x = bx + _ARRANGE_MARGIN
         right_cell = bx + bw - _ARRANGE_MARGIN - cell_w
         for key, (x, y, _w, _h) in zip(keys, laid):
-            tile_w, tile_h = TILE_SPECS[key]["default_size"]
+            tile_w, tile_h = self._default_tile_size(key)
             # Mirror the column, then right-align the tile inside its cell, so
             # a narrow tile still ends flush with the block's right edge.
             cell_x = right_cell - (x - origin_x)

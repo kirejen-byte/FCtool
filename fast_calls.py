@@ -7,7 +7,9 @@ All config values live under ``config["hub"]`` (never top-level keys in
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import hotkey_service
@@ -24,7 +26,19 @@ DEFAULT_SAVED_CALLS: tuple[dict[str, Any], ...] = ()
 MAX_SAVED_CALLS = 8
 MAX_SAVED_CALL_LABEL_LEN = 40
 MAX_QUICK_TEXTS = 12
+MAX_PENDING_CALLS = 5
 FC_MESSAGE_RATE_LIMIT_S = float(hub_protocol.FC_MESSAGE_RATE_LIMIT_S)
+
+
+@dataclass(frozen=True)
+class PendingCall:
+    """One queued fast call waiting on cooldown or HTTP 429 retry."""
+
+    text: str
+    groups: tuple[str, ...]
+    hulls: tuple[str, ...]
+    room_id: str = ""
+    desc: str = ""
 
 _GROUP_REACH_NOUNS: dict[str, str] = {
     "everyone": "pilots",
@@ -250,6 +264,48 @@ def build_call_targets(
     return (group_items, hull_items)
 
 
+def canonicalize_hulls(
+    hulls: Iterable[str],
+    message_reach: Any,
+) -> list[str]:
+    """Map hull names case-insensitively to canonical fleet hull spelling."""
+    by_hull = message_reach.get("by_hull") if isinstance(message_reach, Mapping) else None
+    canon_map: dict[str, str] = {}
+    if isinstance(by_hull, Mapping):
+        for k in by_hull.keys():
+            ks = str(k or "").strip()
+            if ks:
+                canon_map.setdefault(ks.casefold(), ks)
+    out: list[str] = []
+    seen: set[str] = set()
+    for h in hulls or ():
+        hs = str(h or "").strip()
+        if not hs:
+            continue
+        hk = hs.casefold()
+        if hk in seen:
+            continue
+        seen.add(hk)
+        out.append(canon_map.get(hk, hs))
+    return out
+
+
+def resolve_group_token(raw_token: str) -> str | None:
+    """Resolve a group key, display label, or alias to its canonical group key."""
+    tok = str(raw_token or "").strip().casefold()
+    if not tok:
+        return None
+    if tok in _VALID_GROUPS:
+        return tok
+    for gk, label in hub_protocol.SHIP_MESSAGE_GROUP_LABELS.items():
+        if str(label or "").strip().casefold() == tok:
+            return gk
+    for gk, aliases in _GROUP_PREFIX_ALIASES.items():
+        if any(str(a or "").strip().casefold() == tok for a in aliases):
+            return gk
+    return None
+
+
 def _lookup_hull_entry(by_hull: Mapping[str, Any], hull_name: str) -> Any:
     if hull_name in by_hull:
         return by_hull[hull_name]
@@ -411,26 +467,41 @@ def stabilize_order(
 
 
 class CallSendQueue:
-    """Pure 2.0 s cooldown + bounded 429 retry-hold state machine holding 1 pending call."""
+    """Pure 2.0 s cooldown + bounded 429 retry-hold FIFO queue (up to 5 calls)."""
 
     def __init__(
         self,
         cooldown_s: float = FC_MESSAGE_RATE_LIMIT_S,
         max_retries: int = 3,
+        max_pending: int = MAX_PENDING_CALLS,
     ) -> None:
         self._cooldown_s = max(0.0, float(cooldown_s))
         self._max_retries = max(0, int(max_retries))
+        self._max_pending = max(1, int(max_pending))
         self._last_sent_at: float | None = None
         self._hold_until: float = 0.0
-        self._pending: tuple[str, list[str], list[str]] | None = None
+        self._pending: deque[PendingCall] = deque()
         self._retry_count: int = 0
+        self._last_dropped_count: int = 0
+        self._last_dropped_calls: tuple[PendingCall, ...] = ()
 
     @property
     def retry_count(self) -> int:
         return self._retry_count
 
+    @property
+    def last_dropped_count(self) -> int:
+        return self._last_dropped_count
+
+    @property
+    def last_dropped_calls(self) -> tuple[PendingCall, ...]:
+        return self._last_dropped_calls
+
     def reset_retries(self) -> None:
         self._retry_count = 0
+
+    def in_backoff(self, now: float) -> bool:
+        return self._retry_count > 0 or float(now) < self._hold_until
 
     def ready_at(self, now: float) -> float:
         t_sent = (
@@ -456,9 +527,11 @@ class CallSendQueue:
 
         Returns the monotonic ready timestamp if retries remain, or ``None``
         once ``max_retries`` consecutive 429 responses have been hit (clearing
-        the pending call so it cannot retry indefinitely).
+        pending calls so retries cannot spin indefinitely).
         """
         t = float(now)
+        self._last_dropped_count = 0
+        self._last_dropped_calls = ()
         if retry_after_s is None:
             wait = self._cooldown_s
         else:
@@ -470,9 +543,40 @@ class CallSendQueue:
         self._hold_until = max(self._hold_until, t + wait)
         self._retry_count += 1
         if self._retry_count > self._max_retries:
-            self._pending = None
+            self._last_dropped_calls = tuple(self._pending)
+            self._last_dropped_count = len(self._pending)
+            self._pending.clear()
             return None
         return self._hold_until
+
+    @staticmethod
+    def _build_pending_call(
+        text: str,
+        groups: Iterable[str],
+        hulls: Iterable[str],
+        *,
+        room_id: str = "",
+        desc: str = "",
+    ) -> PendingCall | None:
+        clean_text = hub_protocol.sanitize_fc_message_text(text)
+        clean_groups = tuple(
+            str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()
+        )
+        clean_hulls = tuple(
+            str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()
+        )
+        if not clean_text or (not clean_groups and not clean_hulls):
+            return None
+        clean_desc = str(desc or "").strip()
+        if not clean_desc:
+            clean_desc = f'{format_target_summary(clean_groups, clean_hulls)} "{clean_text}"'
+        return PendingCall(
+            text=clean_text,
+            groups=clean_groups,
+            hulls=clean_hulls,
+            room_id=str(room_id or ""),
+            desc=clean_desc,
+        )
 
     def enqueue(
         self,
@@ -480,26 +584,69 @@ class CallSendQueue:
         groups: Iterable[str],
         hulls: Iterable[str],
         now: float,
-    ) -> None:
-        clean_text = hub_protocol.sanitize_fc_message_text(text)
-        clean_groups = [str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()]
-        clean_hulls = [str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()]
-        if not clean_text or (not clean_groups and not clean_hulls):
-            return
-        self._pending = (clean_text, clean_groups, clean_hulls)
+        *,
+        room_id: str = "",
+        desc: str = "",
+    ) -> bool:
+        """Append a call to the FIFO queue. Returns ``False`` when invalid or full."""
+        _ = now
+        if len(self._pending) >= self._max_pending:
+            return False
+        item = self._build_pending_call(text, groups, hulls, room_id=room_id, desc=desc)
+        if item is None:
+            return False
+        self._pending.append(item)
+        return True
 
-    def pop_if_ready(self, now: float) -> tuple[str, list[str], list[str]] | None:
-        if self._pending is None or not self.can_send(now):
+    def requeue_front(
+        self,
+        text: str,
+        groups: Iterable[str],
+        hulls: Iterable[str],
+        *,
+        room_id: str = "",
+        desc: str = "",
+    ) -> bool:
+        """Re-insert a rate-limited call at the front of the FIFO queue."""
+        item = self._build_pending_call(text, groups, hulls, room_id=room_id, desc=desc)
+        if item is None:
+            return False
+        if self._pending:
+            head = self._pending[0]
+            if (
+                head.text == item.text
+                and head.groups == item.groups
+                and head.hulls == item.hulls
+                and head.room_id == item.room_id
+            ):
+                return True
+        if len(self._pending) >= self._max_pending:
+            return False
+        self._pending.appendleft(item)
+        return True
+
+    def pop_if_ready(self, now: float) -> PendingCall | None:
+        if not self._pending or not self.can_send(now):
             return None
-        item = self._pending
-        self._pending = None
-        return item
+        return self._pending.popleft()
+
+    def drop_other_rooms(self, room_id: str) -> int:
+        """Drop every queued call whose ``room_id`` differs from *room_id*."""
+        want = str(room_id or "")
+        before = len(self._pending)
+        if before == 0:
+            return 0
+        self._pending = deque(c for c in self._pending if c.room_id == want)
+        return before - len(self._pending)
+
+    def pending_count(self) -> int:
+        return len(self._pending)
 
     def has_pending(self) -> bool:
-        return self._pending is not None
+        return bool(self._pending)
 
     def is_waiting(self, now: float) -> bool:
-        return self._pending is not None and not self.can_send(now)
+        return bool(self._pending) and not self.can_send(now)
 
     def remaining_ms(self, now: float) -> int:
         rem = self.ready_at(now) - float(now)
@@ -508,14 +655,20 @@ class CallSendQueue:
         return int(math.ceil(rem * 1000.0))
 
     def clear(self) -> None:
-        self._pending = None
+        self._pending.clear()
         self._last_sent_at = None
         self._hold_until = 0.0
         self._retry_count = 0
+        self._last_dropped_count = 0
+        self._last_dropped_calls = ()
 
 
 def parse_quick_call_input(raw_text: str, message_reach: Any) -> dict[str, Any]:
     """Parse ``"<target_prefix> <message>"`` against active fleet targets.
+
+    Checks all active fleet hull names and class labels/aliases sorted
+    longest-first for a case-insensitive full-name prefix followed by
+    whitespace or end-of-string before falling back to first-word prefix match.
 
     Returns dict with keys: ``status``, ``groups``, ``hulls``, ``text``,
     ``matches``, ``label``. Status is one of ``"ok"``, ``"ambiguous"``,
@@ -531,9 +684,7 @@ def parse_quick_call_input(raw_text: str, message_reach: Any) -> dict[str, Any]:
             "matches": [],
             "label": "",
         }
-    parts = raw.split(None, 1)
-    token = parts[0].strip().casefold()
-    msg_text = hub_protocol.sanitize_fc_message_text(parts[1]) if len(parts) > 1 else ""
+    raw_cf = raw.casefold()
 
     group_items, hull_items = build_call_targets(message_reach)
     candidates: list[tuple[dict[str, Any], tuple[str, ...]]] = []
@@ -542,21 +693,52 @@ def parse_quick_call_input(raw_text: str, message_reach: Any) -> dict[str, Any]:
         aliases = set(_GROUP_PREFIX_ALIASES.get(gk, ()))
         aliases.add(gk.casefold())
         aliases.add(it["label"].casefold())
-        candidates.append((it, tuple(sorted(aliases))))
+        candidates.append((it, tuple(sorted(a.casefold() for a in aliases if a))))
     for it in hull_items:
-        candidates.append((it, (it["label"].casefold(), it["key"].casefold())))
+        aliases_h = tuple(sorted({it["label"].casefold(), it["key"].casefold()}))
+        candidates.append((it, aliases_h))
 
-    exact_matches = [
-        it for it, aliases in candidates
-        if any(token == a for a in aliases)
-    ]
-    if exact_matches:
-        matched = exact_matches
+    # Step 1: Longest full multi-word target name prefix followed by whitespace or EOS.
+    alias_pairs: list[tuple[str, dict[str, Any]]] = []
+    for it, aliases in candidates:
+        for a in aliases:
+            if a:
+                alias_pairs.append((a, it))
+    alias_pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    best_len = 0
+    full_matched: list[dict[str, Any]] = []
+    full_seen: set[tuple[str, str]] = set()
+    for alias, it in alias_pairs:
+        alen = len(alias)
+        if best_len and alen < best_len:
+            break
+        if raw_cf == alias or (raw_cf.startswith(alias) and raw[alen].isspace()):
+            best_len = alen
+            ident = (it["kind"], it["key"])
+            if ident not in full_seen:
+                full_seen.add(ident)
+                full_matched.append(it)
+
+    if full_matched:
+        msg_text = hub_protocol.sanitize_fc_message_text(raw[best_len:])
+        matched = full_matched
     else:
-        matched = [
+        # Step 2: Fall back to first-word exact or prefix match.
+        parts = raw.split(None, 1)
+        token = parts[0].strip().casefold()
+        msg_text = hub_protocol.sanitize_fc_message_text(parts[1]) if len(parts) > 1 else ""
+        exact_matches = [
             it for it, aliases in candidates
-            if any(a.startswith(token) for a in aliases)
+            if any(token == a for a in aliases)
         ]
+        if exact_matches:
+            matched = exact_matches
+        else:
+            matched = [
+                it for it, aliases in candidates
+                if any(a.startswith(token) for a in aliases)
+            ]
 
     if not matched:
         return {

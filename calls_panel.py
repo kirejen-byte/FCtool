@@ -6,6 +6,7 @@ Never imports ``fc_gui``. Never calls ``grab_set()``.
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
@@ -14,6 +15,7 @@ import fast_calls
 import hotkey_service
 import hub_protocol
 import ui_helpers
+import window_activator
 from ui_theme import (
     BG_DARK,
     BG_ENTRY,
@@ -49,9 +51,46 @@ _DEFAULT_PALETTE: dict[str, str] = {
 }
 
 
+_USER32 = None
+
+
+def _get_user32():
+    """Return a Win64-safe user32 handle with explicit HWND argtypes/restype."""
+    global _USER32
+    if _USER32 is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetAncestor.restype = wintypes.HWND
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.restype = wintypes.BOOL
+        _USER32 = u
+    return _USER32
+
+
 def _get_foreground_hwnd() -> int:
     try:
-        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        return int(_get_user32().GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _get_root_hwnd(hwnd: int) -> int:
+    if not hwnd:
+        return 0
+    try:
+        root = int(_get_user32().GetAncestor(int(hwnd), window_activator.GA_ROOT) or 0)
+        return root or int(hwnd)
+    except Exception:
+        return int(hwnd)
+
+
+def _get_popup_hwnd(win: tk.Misc) -> int:
+    try:
+        win.update_idletasks()
+        raw = int(win.winfo_id())
+        return _get_root_hwnd(raw) or raw
     except Exception:
         return 0
 
@@ -60,9 +99,29 @@ def _set_foreground_hwnd(hwnd: int) -> bool:
     if not hwnd:
         return False
     try:
-        return bool(ctypes.windll.user32.SetForegroundWindow(int(hwnd)))
+        return bool(_get_user32().SetForegroundWindow(int(hwnd)))
     except Exception:
         return False
+
+
+def _load_valid_ship_hulls(active_hulls: Any = None) -> dict[str, str]:
+    """Return ``{hull.casefold(): canonical_hull}`` offline via TypeCatalog(esi=None)."""
+    out: dict[str, str] = {}
+    for h in (active_hulls or ()):
+        hs = str(h or "").strip()
+        if hs:
+            out.setdefault(hs.casefold(), hs)
+    try:
+        from type_catalog import TypeCatalog
+
+        cat = TypeCatalog(esi=None)
+        for name in cat.ship_type_names(limit=10000):
+            ns = str(name or "").strip()
+            if ns:
+                out.setdefault(ns.casefold(), ns)
+    except Exception:
+        pass
+    return out
 
 
 class _FlowFrame(tk.Frame):
@@ -74,9 +133,44 @@ class _FlowFrame(tk.Frame):
         self._gap_y = gap_y
         self._items: list[tk.Widget] = []
         self._layout_key: tuple[tuple[int, ...], int, tuple[int, ...]] | None = None
+        self._frozen: bool = False
+        self._frozen_rects: dict[tk.Widget, tuple[int, int, int, int]] = {}
         self.bind("<Configure>", self._on_configure)
 
+    def set_frozen(self, frozen: bool) -> None:
+        want = bool(frozen)
+        if want == self._frozen:
+            return
+        self._frozen = want
+        if want:
+            rects: dict[tk.Widget, tuple[int, int, int, int]] = {}
+            for w in self._items:
+                try:
+                    if not w.winfo_exists():
+                        continue
+                    bx = int(w.winfo_x())
+                    by = int(w.winfo_y())
+                    bw = max(int(w.winfo_width()), int(w.winfo_reqwidth()))
+                    bh = max(int(w.winfo_height()), int(w.winfo_reqheight()))
+                    rects[w] = (bx, by, bw, bh)
+                    w.place(x=bx, y=by, width=bw, height=bh)
+                except tk.TclError:
+                    continue
+            self._frozen_rects = rects
+        else:
+            for w, (bx, by, _bw, _bh) in self._frozen_rects.items():
+                try:
+                    if w.winfo_exists():
+                        w.place(x=bx, y=by, width="", height="")
+                except tk.TclError:
+                    pass
+            self._frozen_rects.clear()
+            self._layout_key = None
+            self.reflow()
+
     def set_items(self, widgets: list[tk.Widget]) -> None:
+        if self._frozen:
+            return
         old = set(self._items)
         new_set = set(widgets)
         for gone in old - new_set:
@@ -95,16 +189,20 @@ class _FlowFrame(tk.Frame):
         self.reflow()
 
     def invalidate_and_reflow(self) -> None:
+        if self._frozen:
+            return
         self._layout_key = None
         self.reflow()
 
     def _on_configure(self, event: Any = None) -> None:
         if event is not None and event.widget is not self:
             return
+        if self._frozen:
+            return
         self.reflow()
 
     def reflow(self) -> None:
-        if not self._items:
+        if self._frozen or not self._items:
             return
         try:
             raw_w = int(self.winfo_width())
@@ -203,6 +301,8 @@ class CallsStrip(tk.Frame):
         self._hovered: bool = False
         self._hover_poll_id: str | None = None
         self._waiting: bool = False
+        self._queued_count: int = 0
+        self._status_is_error: bool = False
         self._last_status_text: str = ""
         self._last_status_color: str = pal["FG_DIM"]
         self._last_sent_msg_id: int | None = None
@@ -425,27 +525,63 @@ class CallsStrip(tk.Frame):
 
         if not self._hovered:
             active_g = {it["key"] for it in group_items}
-            active_h = {it["key"] for it in hull_items}
+            active_h_map = {it["key"].casefold(): it["key"] for it in hull_items}
             self._selected_groups.intersection_update(active_g)
-            self._selected_hulls.intersection_update(active_h)
+            self._selected_hulls = {
+                active_h_map[h.casefold()]
+                for h in self._selected_hulls
+                if h.casefold() in active_h_map
+            }
 
         self._sync_group_buttons(ordered_groups)
         self._sync_hull_buttons(ordered_hulls)
         self._refresh_action_row()
 
-    def set_last_status(self, text: str, color: str | None = None) -> None:
+    def set_last_status(
+        self, text: str, color: str | None = None, *, is_error: bool | None = None
+    ) -> None:
         self._last_status_text = str(text or "")
         self._last_status_color = color if color is not None else self._pal["FG_DIM"]
+        if is_error is not None:
+            self._status_is_error = bool(is_error)
+        elif color == self._pal["FG_RED"]:
+            self._status_is_error = True
         self._refresh_status_label()
 
-    def set_waiting(self, waiting: bool) -> None:
+    def set_waiting(self, waiting: bool, queued: int = 0) -> None:
         self._waiting = bool(waiting)
+        self._queued_count = max(0, int(queued or 0))
+        self._refresh_status_label()
+
+    def begin_send(self) -> None:
+        """Clear prior message tracking when starting a new send."""
+        self._last_sent_msg_id = None
+        self._last_sent_total = 0
+        self._last_call_desc = ""
+        self._status_is_error = False
+        self._last_status_text = ""
+        self._last_status_color = self._pal["FG_DIM"]
         self._refresh_status_label()
 
     def track_sent_message(
         self, msg_id: int | None, shown: int, total: int, desc: str = ""
     ) -> None:
-        self._last_sent_msg_id = msg_id
+        valid_id = (
+            msg_id
+            if isinstance(msg_id, int) and not isinstance(msg_id, bool) and msg_id > 0
+            else None
+        )
+        self._status_is_error = False
+        if valid_id is None:
+            self._last_sent_msg_id = None
+            self._last_sent_total = 0
+            self._last_call_desc = ""
+            shown_i = max(0, int(shown or 0))
+            total_i = max(0, int(total or 0))
+            col = self._pal["FG_GREEN"] if (total_i > 0 and shown_i >= total_i) else self._pal["FG_YELLOW"]
+            self.set_last_status(f"Last: shown to {shown_i} of {total_i}", col, is_error=False)
+            return
+        self._last_sent_msg_id = valid_id
         self._last_sent_total = max(0, int(total or 0))
         if desc:
             self._last_call_desc = desc
@@ -453,50 +589,37 @@ class CallsStrip(tk.Frame):
         total_i = max(0, int(total or 0))
         prefix = f"Last: {self._last_call_desc}, " if self._last_call_desc else "Last: "
         col = self._pal["FG_GREEN"] if (total_i > 0 and shown_i >= total_i) else self._pal["FG_YELLOW"]
-        self.set_last_status(f"{prefix}shown to {shown_i} of {total_i}", col)
+        self.set_last_status(f"{prefix}shown to {shown_i} of {total_i}", col, is_error=False)
 
     def update_status_from_snapshot(self, snap: dict[str, Any]) -> None:
         if not isinstance(snap, dict):
             return
+        # Never overwrite an active error status until the next send click.
+        if self._status_is_error:
+            return
+        # Never display another call's or another FC's status when we have no msg_id.
+        target_id = self._last_sent_msg_id
+        if target_id is None:
+            return
         status_obj = snap.get("fc_messages_status")
         if status_obj is None:
             return
-        target_id = self._last_sent_msg_id
         matched_entry: dict[str, Any] | None = None
         if isinstance(status_obj, dict):
-            if target_id is not None:
-                cand = status_obj.get(str(target_id))
-                if cand is None:
-                    cand = status_obj.get(target_id)
-                if isinstance(cand, dict):
-                    matched_entry = cand
-            elif any(k in status_obj for k in ("acked", "shown", "delivered", "targeted", "total")):
-                matched_entry = status_obj
-            else:
-                best_id = -1
-                for k, v in status_obj.items():
-                    if not isinstance(v, dict):
-                        continue
-                    try:
-                        kid = int(k)
-                    except (TypeError, ValueError):
-                        kid = 0
-                    if kid >= best_id:
-                        best_id = kid
-                        matched_entry = v
+            cand = status_obj.get(str(target_id))
+            if cand is None:
+                cand = status_obj.get(target_id)
+            if isinstance(cand, dict):
+                matched_entry = cand
         elif isinstance(status_obj, list) and status_obj:
-            if target_id is not None:
-                for item in status_obj:
-                    if isinstance(item, dict) and (
-                        item.get("id") == target_id or item.get("msg_id") == target_id
-                    ):
-                        matched_entry = item
-                        break
-            else:
-                for item in reversed(status_obj):
-                    if isinstance(item, dict):
-                        matched_entry = item
-                        break
+            for item in status_obj:
+                if isinstance(item, dict) and (
+                    item.get("id") == target_id
+                    or item.get("msg_id") == target_id
+                    or item.get("message_id") == target_id
+                ):
+                    matched_entry = item
+                    break
         if matched_entry is None:
             return
         pair = fast_calls.extract_msg_status_pair(matched_entry)
@@ -507,7 +630,38 @@ class CallsStrip(tk.Frame):
             total = self._last_sent_total
         prefix = f"Last: {self._last_call_desc}, " if self._last_call_desc else "Last: "
         col = self._pal["FG_GREEN"] if (total > 0 and shown >= total) else self._pal["FG_YELLOW"]
-        self.set_last_status(f"{prefix}shown to {shown} of {total}", col)
+        self.set_last_status(f"{prefix}shown to {shown} of {total}", col, is_error=False)
+
+    def restore_failed_call(
+        self,
+        text: str,
+        groups: list[str] | tuple[str, ...],
+        hulls: list[str] | tuple[str, ...],
+    ) -> bool:
+        """Restore a failed call's targets & text if nothing new is selected."""
+        if self._selected_groups or self._selected_hulls or self._selected_text:
+            return False
+        clean_text = hub_protocol.sanitize_fc_message_text(text)
+        clean_groups = {
+            str(g).strip().lower() for g in (groups or ()) if str(g).strip()
+        }
+        clean_hulls = set(fast_calls.canonicalize_hulls(hulls or (), self._message_reach))
+        if not clean_text or (not clean_groups and not clean_hulls):
+            return False
+        self._selected_groups = clean_groups
+        self._selected_hulls = clean_hulls
+        self._selected_text = clean_text
+        if not self._hovered:
+            self._sync_hull_buttons(
+                fast_calls.stabilize_order(
+                    self._hull_keys,
+                    fast_calls.build_call_targets(self._message_reach)[1],
+                    hovered=False,
+                )
+            )
+        self._update_button_highlights()
+        self._refresh_action_row()
+        return True
 
     def clear_after_send(self) -> None:
         if self._pinned:
@@ -523,6 +677,8 @@ class CallsStrip(tk.Frame):
         self._last_sent_total = 0
         self._last_call_desc = ""
         self._waiting = False
+        self._queued_count = 0
+        self._status_is_error = False
         self._last_status_text = ""
         self._selected_groups.clear()
         self._selected_hulls.clear()
@@ -549,11 +705,9 @@ class CallsStrip(tk.Frame):
             for g in (state.get("groups") or ())
             if str(g).strip()
         }
-        self._selected_hulls = {
-            str(h).strip()
-            for h in (state.get("hulls") or ())
-            if str(h).strip()
-        }
+        self._selected_hulls = set(
+            fast_calls.canonicalize_hulls(state.get("hulls") or (), self._message_reach)
+        )
         self._selected_text = hub_protocol.sanitize_fc_message_text(state.get("text"))
         self._pinned = bool(state.get("pinned", False))
         self._show_all_hulls = bool(state.get("show_all_hulls", False))
@@ -585,11 +739,15 @@ class CallsStrip(tk.Frame):
 
     def _on_enter(self, _event: Any = None) -> None:
         self._hovered = True
+        self._groups_flow.set_frozen(True)
+        self._hulls_flow.set_frozen(True)
         self._schedule_hover_poll()
 
     def _on_leave(self, _event: Any = None) -> None:
         if not self._pointer_inside():
             self._hovered = False
+            self._groups_flow.set_frozen(False)
+            self._hulls_flow.set_frozen(False)
             self._cancel_hover_poll()
             self.update_reach(self._message_reach)
 
@@ -618,6 +776,8 @@ class CallsStrip(tk.Frame):
             self._schedule_hover_poll()
         else:
             self._hovered = False
+            self._groups_flow.set_frozen(False)
+            self._hulls_flow.set_frozen(False)
             self.update_reach(self._message_reach)
 
     def _on_destroy(self, event: Any = None) -> None:
@@ -629,6 +789,16 @@ class CallsStrip(tk.Frame):
     def _sync_group_buttons(self, items: list[dict[str, Any]]) -> None:
         new_keys = [str(it["key"]) for it in items]
         self._group_items_cache = {str(it["key"]): dict(it) for it in items}
+
+        if self._hovered:
+            # AD8: While hovered, NEVER add/remove/resize buttons or call reflow().
+            self._groups_flow.set_frozen(True)
+            for it in items:
+                k = str(it["key"])
+                btn = self._group_btns.get(k)
+                if btn is not None:
+                    self._apply_target_btn_visual(btn, it, k in self._selected_groups)
+            return
 
         if not items:
             if self._group_keys:
@@ -683,8 +853,24 @@ class CallsStrip(tk.Frame):
     def _visible_hull_cap(self) -> int:
         return 4 if self._compact else 6
 
-    def _sync_hull_buttons(self, items: list[dict[str, Any]]) -> None:
+    def _sync_hull_buttons(
+        self, items: list[dict[str, Any]], *, force: bool = False
+    ) -> None:
         self._hull_items_cache = {str(it["key"]): dict(it) for it in items}
+        refreeze = False
+        if self._hovered and not force:
+            # AD8: While hovered, NEVER add/remove/resize buttons, pack/unpack rows, or reflow().
+            self._hulls_flow.set_frozen(True)
+            for it in items:
+                k = str(it["key"])
+                btn = self._hull_btns.get(k)
+                if btn is not None:
+                    self._apply_target_btn_visual(btn, it, self._is_hull_selected(k))
+            return
+        if self._hovered and force:
+            # Explicit user click (e.g. more.../less): unfreeze, rebuild, re-freeze.
+            self._hulls_flow.set_frozen(False)
+            refreeze = True
         if not items:
             if self._hull_keys:
                 for b in self._hull_btns.values():
@@ -710,7 +896,7 @@ class CallsStrip(tk.Frame):
             # Always keep any currently selected hull visible so FC can unmark it.
             shown_keys = {str(it["key"]) for it in shown_items}
             for it in items[cap:]:
-                if str(it["key"]) in self._selected_hulls and str(it["key"]) not in shown_keys:
+                if self._is_hull_selected(str(it["key"])) and str(it["key"]) not in shown_keys:
                     shown_items.append(it)
                     shown_keys.add(str(it["key"]))
 
@@ -740,7 +926,7 @@ class CallsStrip(tk.Frame):
                     self._hulls_flow,
                     text=self._fmt_target_btn_text(it),
                     command=lambda _k=k: self._toggle_hull(_k),
-                    **self._btn_opts(active=(k in self._selected_hulls)),
+                    **self._btn_opts(active=self._is_hull_selected(k)),
                 )
                 self._hull_btns[k] = btn
                 widgets.append(btn)
@@ -751,10 +937,20 @@ class CallsStrip(tk.Frame):
                 k = str(it["key"])
                 btn = self._hull_btns.get(k)
                 if btn is not None:
-                    if self._apply_target_btn_visual(btn, it, k in self._selected_hulls):
+                    if self._apply_target_btn_visual(btn, it, self._is_hull_selected(k)):
                         text_changed = True
             if text_changed:
                 self._hulls_flow.invalidate_and_reflow()
+        if refreeze and self._hovered:
+            try:
+                self._hulls_flow.update_idletasks()
+            except tk.TclError:
+                pass
+            self._hulls_flow.set_frozen(True)
+
+    def _is_hull_selected(self, key: str) -> bool:
+        want = str(key or "").strip().casefold()
+        return any(str(h).strip().casefold() == want for h in self._selected_hulls)
 
     @staticmethod
     def _fmt_target_btn_text(it: dict[str, Any]) -> str:
@@ -854,7 +1050,7 @@ class CallsStrip(tk.Frame):
             self._apply_target_btn_visual(btn, it, k in self._selected_groups)
         for k, btn in self._hull_btns.items():
             it = self._hull_items_cache.get(k, {"key": k, "label": k, "with_pilot": 0, "total": 0})
-            self._apply_target_btn_visual(btn, it, k in self._selected_hulls)
+            self._apply_target_btn_visual(btn, it, self._is_hull_selected(k))
         for txt, btn in self._quick_btns.items():
             active = (txt == self._selected_text)
             try:
@@ -905,10 +1101,17 @@ class CallsStrip(tk.Frame):
     def _refresh_status_label(self) -> None:
         pal = self._pal
         try:
-            if self._waiting:
+            if self._status_is_error and self._last_status_text:
                 self._lbl_status.configure(
-                    text="Waiting (rate limit)...", fg=pal["FG_ORANGE"]
+                    text=self._last_status_text, fg=self._last_status_color
                 )
+            elif self._waiting:
+                msg = (
+                    f"Waiting ({self._queued_count} queued)..."
+                    if self._queued_count >= 1
+                    else "Waiting..."
+                )
+                self._lbl_status.configure(text=msg, fg=pal["FG_ORANGE"])
             else:
                 self._lbl_status.configure(
                     text=self._last_status_text, fg=self._last_status_color
@@ -946,10 +1149,14 @@ class CallsStrip(tk.Frame):
         self._refresh_action_row()
 
     def _toggle_hull(self, key: str) -> None:
-        if key in self._selected_hulls:
-            self._selected_hulls.discard(key)
+        want = str(key or "").strip().casefold()
+        existing = [h for h in self._selected_hulls if h.casefold() == want]
+        if existing:
+            for h in existing:
+                self._selected_hulls.discard(h)
         else:
-            self._selected_hulls.add(key)
+            canon = fast_calls.canonicalize_hulls([key], self._message_reach)
+            self._selected_hulls.add(canon[0] if canon else key)
         self._update_button_highlights()
         self._refresh_action_row()
 
@@ -965,11 +1172,9 @@ class CallsStrip(tk.Frame):
             for g in (entry.get("groups") or ())
             if str(g).strip()
         }
-        self._selected_hulls = {
-            str(h).strip()
-            for h in (entry.get("hulls") or ())
-            if str(h).strip()
-        }
+        self._selected_hulls = set(
+            fast_calls.canonicalize_hulls(entry.get("hulls") or (), self._message_reach)
+        )
         self._selected_text = hub_protocol.sanitize_fc_message_text(entry.get("text"))
         self._sync_hull_buttons(
             fast_calls.stabilize_order(
@@ -995,7 +1200,7 @@ class CallsStrip(tk.Frame):
             hovered=self._hovered,
             prev_items=self._hull_items_cache,
         )
-        self._sync_hull_buttons(ordered)
+        self._sync_hull_buttons(ordered, force=True)
 
     def _on_edit_click(self) -> None:
         if self._on_open_editor_cb is not None:
@@ -1007,10 +1212,15 @@ class CallsStrip(tk.Frame):
         text = hub_protocol.sanitize_fc_message_text(self._selected_text)
         if (not groups and not hulls) or not text:
             return
-        self._last_call_desc = f'{fast_calls.format_target_summary(groups, hulls)} "{text}"'
+        desc = f'{fast_calls.format_target_summary(groups, hulls)} "{text}"'
+        # AD1: Clear prior delivery tracking on click; do NOT set _last_call_desc yet.
+        self.begin_send()
         accepted = True
         if self._on_send_cb is not None:
-            res = self._on_send_cb(text, groups, hulls)
+            try:
+                res = self._on_send_cb(text, groups, hulls, desc=desc)  # type: ignore[call-arg]
+            except TypeError:
+                res = self._on_send_cb(text, groups, hulls)
             if res is False:
                 accepted = False
         if accepted:
@@ -1027,15 +1237,23 @@ class CallsEditorDialog:
         quick_texts: list[str],
         saved_calls: list[dict[str, Any]],
         calls_hotkey: str,
-        on_save: Callable[[list[str], list[dict[str, Any]], str], None],
+        on_save: Callable[[list[str], list[dict[str, Any]], str], Any],
         on_close: Callable[[], None] | None = None,
+        active_hulls: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self._on_save = on_save
         self._on_close_cb = on_close
+        self._valid_hulls: dict[str, str] = _load_valid_ship_hulls(active_hulls)
         self._saved_calls: list[dict[str, Any]] = [
             dict(c) for c in fast_calls.sanitize_saved_calls(saved_calls)
         ]
         self._capturing_target: str | None = None  # "global" or "saved"
+
+        parent_iconic = False
+        try:
+            parent_iconic = str(parent.state() or "").lower() == "iconic"
+        except Exception:
+            parent_iconic = False
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -1043,10 +1261,12 @@ class CallsEditorDialog:
         win.geometry("620x520")
         win.minsize(520, 440)
         win.configure(bg=BG_DARK)
-        try:
-            win.transient(parent)
-        except tk.TclError:
-            pass
+        # AD12: Never attach transient(parent) when parent is minimized (Windows hides it).
+        if not parent_iconic:
+            try:
+                win.transient(parent)
+            except tk.TclError:
+                pass
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", self._on_escape)
 
@@ -1150,8 +1370,16 @@ class CallsEditorDialog:
                    command=lambda: self._start_capture("saved")).pack(side=tk.LEFT, padx=(0, 3))
         ttk.Button(hk_cell, text="Clear", style="Dark.TButton",
                    command=lambda: self._sc_hk_var.set("")).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(hk_cell, text="Add / Update", style="Dark.TButton",
-                   command=self._add_or_update_saved).pack(side=tk.RIGHT)
+        self._btn_update_saved = ttk.Button(
+            hk_cell, text="Update", style="Dark.TButton",
+            state=tk.DISABLED, command=self._update_saved,
+        )
+        self._btn_update_saved.pack(side=tk.RIGHT, padx=(4, 0))
+        self._btn_add_saved = ttk.Button(
+            hk_cell, text="Add", style="Dark.TButton",
+            command=self._add_saved,
+        )
+        self._btn_add_saved.pack(side=tk.RIGHT)
 
         form.columnconfigure(1, weight=1)
         form.columnconfigure(3, weight=1)
@@ -1169,7 +1397,20 @@ class CallsEditorDialog:
 
         self._refresh_saved_list()
         win.bind("<KeyPress>", self._on_capture_key)
-        ui_helpers.center_over(win, parent)
+        if parent_iconic:
+            try:
+                win.update_idletasks()
+                sw = int(win.winfo_screenwidth())
+                sh = int(win.winfo_screenheight())
+                ww = max(520, int(win.winfo_width() or 620))
+                wh = max(440, int(win.winfo_height() or 520))
+                win.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2)}")
+                win.deiconify()
+                win.lift()
+            except tk.TclError:
+                pass
+        else:
+            ui_helpers.center_over(win, parent)
 
     def exists(self) -> bool:
         try:
@@ -1243,12 +1484,23 @@ class CallsEditorDialog:
             self._sc_listbox.insert(tk.END, f"{entry['label']} ({target}){hk}")
         if select_idx is not None and 0 <= select_idx < len(self._saved_calls):
             self._sc_listbox.selection_set(select_idx)
+        self._sync_update_btn_state()
+
+    def _sync_update_btn_state(self) -> None:
+        has_sel = self._selected_idx() is not None
+        try:
+            self._btn_update_saved.configure(
+                state=(tk.NORMAL if has_sel else tk.DISABLED)
+            )
+        except tk.TclError:
+            pass
 
     def _selected_idx(self) -> int | None:
         sel = self._sc_listbox.curselection()
         return int(sel[0]) if sel else None
 
     def _on_select_saved(self, _event: Any = None) -> None:
+        self._sync_update_btn_state()
         idx = self._selected_idx()
         if idx is None or idx >= len(self._saved_calls):
             return
@@ -1259,9 +1511,30 @@ class CallsEditorDialog:
         self._sc_hulls_var.set(", ".join(entry.get("hulls", ())))
         self._sc_hk_var.set(entry.get("hotkey", ""))
 
-    def _add_or_update_saved(self) -> None:
-        groups = [g.strip().lower() for g in self._sc_groups_var.get().split(",") if g.strip()]
-        hulls = [h.strip() for h in self._sc_hulls_var.get().split(",") if h.strip()]
+    def _build_validated_entry(self) -> dict[str, Any] | None:
+        raw_groups = [g.strip() for g in self._sc_groups_var.get().split(",") if g.strip()]
+        raw_hulls = [h.strip() for h in self._sc_hulls_var.get().split(",") if h.strip()]
+        groups: list[str] = []
+        seen_g: set[str] = set()
+        for tok in raw_groups:
+            resolved = fast_calls.resolve_group_token(tok)
+            if resolved is None:
+                self._status_lbl.configure(text=f"Unknown target: {tok}", fg=FG_RED)
+                return None
+            if resolved not in seen_g:
+                seen_g.add(resolved)
+                groups.append(resolved)
+        hulls: list[str] = []
+        seen_h: set[str] = set()
+        for tok in raw_hulls:
+            canon = self._valid_hulls.get(tok.casefold())
+            if canon is None:
+                self._status_lbl.configure(text=f"Unknown target: {tok}", fg=FG_RED)
+                return None
+            ck = canon.casefold()
+            if ck not in seen_h:
+                seen_h.add(ck)
+                hulls.append(canon)
         text = self._sc_text_var.get().strip()
         label = self._sc_label_var.get().strip()
         hotkey = self._sc_hk_var.get().strip()
@@ -1276,21 +1549,41 @@ class CallsEditorDialog:
             self._status_lbl.configure(
                 text="Enter message text and at least one valid group or hull.", fg=FG_RED
             )
+            return None
+        return sanitized[0]
+
+    def _add_saved(self) -> None:
+        entry = self._build_validated_entry()
+        if entry is None:
             return
-        entry = sanitized[0]
+        if len(self._saved_calls) >= fast_calls.MAX_SAVED_CALLS:
+            self._status_lbl.configure(
+                text=f"Maximum {fast_calls.MAX_SAVED_CALLS} saved calls reached.", fg=FG_ORANGE
+            )
+            return
+        self._saved_calls.append(entry)
+        self._refresh_saved_list(len(self._saved_calls) - 1)
+        self._status_lbl.configure(text="Saved call added. Click Save to persist.", fg=FG_GREEN)
+
+    def _update_saved(self) -> None:
+        idx = self._selected_idx()
+        if idx is None or idx >= len(self._saved_calls):
+            self._sync_update_btn_state()
+            return
+        entry = self._build_validated_entry()
+        if entry is None:
+            return
+        self._saved_calls[idx] = entry
+        self._refresh_saved_list(idx)
+        self._status_lbl.configure(text="Saved call updated. Click Save to persist.", fg=FG_GREEN)
+
+    def _add_or_update_saved(self) -> None:
+        # Back-compat helper for direct callers/tests.
         idx = self._selected_idx()
         if idx is not None and idx < len(self._saved_calls):
-            self._saved_calls[idx] = entry
-            self._refresh_saved_list(idx)
+            self._update_saved()
         else:
-            if len(self._saved_calls) >= fast_calls.MAX_SAVED_CALLS:
-                self._status_lbl.configure(
-                    text=f"Maximum {fast_calls.MAX_SAVED_CALLS} saved calls reached.", fg=FG_ORANGE
-                )
-                return
-            self._saved_calls.append(entry)
-            self._refresh_saved_list(len(self._saved_calls) - 1)
-        self._status_lbl.configure(text="Saved call staged. Click Save to persist.", fg=FG_GREEN)
+            self._add_saved()
 
     def _remove_saved(self) -> None:
         idx = self._selected_idx()
@@ -1312,12 +1605,44 @@ class CallsEditorDialog:
         )
         self._refresh_saved_list(nxt)
 
+    def _find_internal_hotkey_conflict(
+        self, global_hk: str, saved_calls: list[dict[str, Any]]
+    ) -> str:
+        seen: dict[tuple[int, int], str] = {}
+        if global_hk:
+            try:
+                spec = hotkey_service.parse_hotkey(global_hk)
+                seen[spec] = "quick-call hotkey"
+            except ValueError:
+                return f"Invalid hotkey: {global_hk}"
+        for entry in saved_calls:
+            hk = str(entry.get("hotkey") or "").strip()
+            if not hk:
+                continue
+            try:
+                spec = hotkey_service.parse_hotkey(hk)
+            except ValueError:
+                return f"Invalid hotkey: {hk}"
+            if spec in seen:
+                return f"Hotkey conflict: {hk} is already used by {seen[spec]}."
+            seen[spec] = str(entry.get("label") or entry.get("text") or "saved call")
+        return ""
+
     def _save_all(self) -> None:
         lines = self._qt_text.get("1.0", tk.END).splitlines()
         qt = fast_calls.sanitize_quick_texts(lines)
         sc = fast_calls.sanitize_saved_calls(self._saved_calls)
         hk = fast_calls.sanitize_calls_hotkey(self._global_hk_var.get())
-        self._on_save(qt, sc, hk)
+        conflict = self._find_internal_hotkey_conflict(hk, sc)
+        if conflict:
+            self._status_lbl.configure(text=conflict, fg=FG_RED)
+            return
+        res = self._on_save(qt, sc, hk)
+        if isinstance(res, str) and res:
+            self._status_lbl.configure(text=res, fg=FG_RED)
+            return
+        if res is False:
+            return
         self.close()
 
 
@@ -1326,6 +1651,8 @@ class CallHotkeyPopup:
 
     Captures the foreground HWND before displaying and restores it on both
     ``<Return>`` (after sending when unambiguous) and ``<Escape>``.
+    Uses ``window_activator.activate`` and verifies foreground focus after
+    300 ms so typing can never leak into EVE.
     """
 
     def __init__(
@@ -1336,14 +1663,27 @@ class CallHotkeyPopup:
         on_send: Callable[[str, list[str], list[str]], None],
         prefill_call: dict[str, Any] | None = None,
         on_close: Callable[[], None] | None = None,
+        on_focus_failed: Callable[[str], None] | None = None,
         get_foreground_hwnd: Callable[[], int] = _get_foreground_hwnd,
         set_foreground_hwnd: Callable[[int], bool] = _set_foreground_hwnd,
+        fg_hwnd_fn: Callable[[], int] | None = None,
+        root_hwnd_fn: Callable[[int], int] = _get_root_hwnd,
+        popup_hwnd_fn: Callable[[tk.Misc], int] = _get_popup_hwnd,
+        activate_fn: Callable[[int], Any] | None = None,
+        focus_check_ms: int = 300,
     ) -> None:
         self._get_reach = get_reach
         self._on_send = on_send
         self._on_close_cb = on_close
+        self._on_focus_failed = on_focus_failed
+        self._fg_hwnd_fn = fg_hwnd_fn if fg_hwnd_fn is not None else get_foreground_hwnd
+        self._root_hwnd_fn = root_hwnd_fn
         self._set_fg = set_foreground_hwnd
-        self._prev_hwnd: int = int(get_foreground_hwnd() or 0)
+        self._activate_fn = activate_fn if activate_fn is not None else window_activator.activate
+        self._focus_check_ms = max(1, int(focus_check_ms))
+        self._focus_check_after: str | None = None
+        self._prev_hwnd: int = int(self._fg_hwnd_fn() or 0)
+        self._popup_hwnd: int = 0
         self._closed = False
         self._prefill_call: dict[str, Any] | None = dict(prefill_call) if isinstance(prefill_call, dict) else None
         self._prefill_groups: list[str] = []
@@ -1410,11 +1750,36 @@ class CallHotkeyPopup:
         try:
             win.deiconify()
             win.lift()
-            win.focus_force()
+            self._popup_hwnd = int(popup_hwnd_fn(win) or 0)
+            if self._popup_hwnd:
+                try:
+                    self._activate_fn(self._popup_hwnd)
+                except Exception:
+                    pass
             self._entry.focus_set()
             self._entry.icursor(tk.END)
+            self._focus_check_after = win.after(self._focus_check_ms, self._verify_focus)
         except tk.TclError:
             pass
+
+    def _verify_focus(self) -> None:
+        self._focus_check_after = None
+        if self._closed or not self.exists():
+            return
+        try:
+            fg = int(self._fg_hwnd_fn() or 0)
+        except Exception:
+            fg = 0
+        fg_root = self._root_hwnd_fn(fg) if fg else 0
+        pop_root = self._root_hwnd_fn(self._popup_hwnd) if self._popup_hwnd else 0
+        if not self._popup_hwnd or not fg or fg_root != pop_root:
+            # AD4: Focus denied — close cleanly WITHOUT stealing focus later.
+            self._close_internal(restore_fg=False)
+            if self._on_focus_failed is not None:
+                try:
+                    self._on_focus_failed("Could not take keyboard focus.")
+                except Exception:
+                    pass
 
     def exists(self) -> bool:
         if self._closed:
@@ -1494,15 +1859,25 @@ class CallHotkeyPopup:
         self._close_and_restore()
 
     def _close_and_restore(self) -> None:
+        self._close_internal(restore_fg=True)
+
+    def _close_internal(self, *, restore_fg: bool) -> None:
         if self._closed:
             return
         self._closed = True
+        aid = self._focus_check_after
+        self._focus_check_after = None
+        if aid is not None:
+            try:
+                self.win.after_cancel(aid)
+            except tk.TclError:
+                pass
         try:
             if self.win.winfo_exists():
                 self.win.destroy()
         except tk.TclError:
             pass
-        if self._prev_hwnd:
+        if restore_fg and self._prev_hwnd:
             try:
                 self._set_fg(self._prev_hwnd)
             except Exception:

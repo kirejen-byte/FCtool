@@ -1011,25 +1011,54 @@ class HubTabHost:
             p.append_event_line(line)
 
     def set_message_send_result(
-        self, text: str, *, is_error: bool = False, is_rate_limit: bool = False
+        self,
+        text: str,
+        *,
+        is_error: bool = False,
+        is_rate_limit: bool = False,
+        waiting_count: int = 0,
     ) -> None:
         p = self.active_panel
         if p is not None:
             p.set_message_send_result(
-                text, is_error=is_error, is_rate_limit=is_rate_limit
+                text,
+                is_error=is_error,
+                is_rate_limit=is_rate_limit,
+                waiting_count=waiting_count,
             )
 
     def track_sent_fc_message(
-        self, msg_id: int | None, shown: int, total: int, desc: str = ""
+        self,
+        msg_id: int | None,
+        shown: int,
+        total: int,
+        desc: str = "",
+        *,
+        waiting_count: int = 0,
     ) -> None:
         p = self.active_panel
         if p is not None:
-            p.track_sent_fc_message(msg_id, shown, total, desc=desc)
+            p.track_sent_fc_message(
+                msg_id, shown, total, desc=desc, waiting_count=waiting_count
+            )
 
-    def set_calls_waiting(self, waiting: bool) -> None:
+    def set_calls_waiting(self, waiting: bool, queued: int = 0) -> None:
         p = self.active_panel
         if p is not None:
-            p.set_calls_waiting(waiting)
+            p.set_calls_waiting(waiting, queued=queued)
+
+    def begin_calls_send(self) -> None:
+        p = self.active_panel
+        if p is not None:
+            p.begin_calls_send()
+
+    def restore_failed_call(
+        self, text: str, groups: list[str], hulls: list[str]
+    ) -> bool:
+        p = self.active_panel
+        if p is not None:
+            return bool(p.restore_failed_call(text, groups, hulls))
+        return False
 
     def set_calls_last_status(self, text: str, color: str = FG_DIM) -> None:
         p = self.active_panel
