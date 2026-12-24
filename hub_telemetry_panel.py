@@ -210,8 +210,13 @@ class HubTelemetryPanel:
         self._cyno_tick_after: str | None = None
         self._msg_group_vars: dict[str, tk.BooleanVar] = {}
         self._msg_hull_vars: dict[str, tk.BooleanVar] = {}
+        self._msg_hull_keys: tuple[str, ...] = ()
+        self._msg_hull_rebuild_count: int = 0
         self._msg_selected_hulls: set[str] = set()
         self._msg_reach: dict[str, Any] = {}
+        self._msg_collapsed: bool = False
+        self._msg_quick_buttons: list[ttk.Button] = []
+        self._msg_quick_layout_key: tuple[int, ...] = ()
         self._last_sent_msg_id: int | None = None
         self._last_sent_msg_total: int = 0
         self._quick_texts: list[str] = []
@@ -461,18 +466,34 @@ class HubTelemetryPanel:
         self._conflict_bar.bind("<Leave>", self._on_conflict_bar_leave)
 
     def _build_message_bar(self) -> None:
-        box = tk.LabelFrame(
-            self.win, text="Message pilots", font=_FONT_BOLD,
-            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+        box = tk.Frame(
+            self.win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=BORDER_COLOR, highlightthickness=1,
         )
         self._msg_bar = box
         box.pack(fill=tk.X, padx=10, pady=(0, 6))
 
+        # Collapsible header row
+        hdr = tk.Frame(box, bg=BG_PANEL)
+        hdr.pack(fill=tk.X, padx=6, pady=(3, 2))
+        tk.Label(
+            hdr, text="Message pilots", font=_FONT_BOLD,
+            fg=FG_ACCENT, bg=BG_PANEL, anchor="w",
+        ).pack(side=tk.LEFT)
+        self._btn_msg_toggle = ttk.Button(
+            hdr, text="Hide", style="Dark.TButton",
+            command=self._toggle_message_bar,
+        )
+        self._btn_msg_toggle.pack(side=tk.RIGHT)
+
+        body = tk.Frame(box, bg=BG_PANEL)
+        self._msg_body = body
+        body.pack(fill=tk.X)
+
         # Group checkboxes (two compact rows)
-        g_row1 = tk.Frame(box, bg=BG_PANEL)
-        g_row1.pack(fill=tk.X, padx=6, pady=(3, 0))
-        g_row2 = tk.Frame(box, bg=BG_PANEL)
+        g_row1 = tk.Frame(body, bg=BG_PANEL)
+        g_row1.pack(fill=tk.X, padx=6, pady=(2, 0))
+        g_row2 = tk.Frame(body, bg=BG_PANEL)
         g_row2.pack(fill=tk.X, padx=6, pady=(0, 2))
         groups = hub_protocol.SHIP_MESSAGE_GROUPS
         split = (len(groups) + 1) // 2
@@ -490,7 +511,7 @@ class HubTelemetryPanel:
             ).pack(side=tk.LEFT, padx=(0, 8))
 
         # Dynamic hulls row (dropdown menu with checkbuttons + selected summary)
-        h_row = tk.Frame(box, bg=BG_PANEL)
+        h_row = tk.Frame(body, bg=BG_PANEL)
         h_row.pack(fill=tk.X, padx=6, pady=(0, 3))
         self._msg_hull_mb = tk.Menubutton(
             h_row, text="Hulls (0)", font=("Consolas", 8),
@@ -511,9 +532,10 @@ class HubTelemetryPanel:
         )
         self._lbl_msg_hulls.pack(side=tk.LEFT, padx=(8, 0), fill=tk.X, expand=True)
 
-        # Quick texts row
-        self._msg_quick_row = tk.Frame(box, bg=BG_PANEL)
+        # Quick texts row (wraps onto multiple lines so buttons never clip at 760px / high DPI)
+        self._msg_quick_row = tk.Frame(body, bg=BG_PANEL)
         self._msg_quick_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        self._msg_quick_row.bind("<Configure>", self._on_quick_row_configure)
         initial_qt = (
             self._cb.get_quick_texts()
             if self._cb.get_quick_texts is not None
@@ -522,7 +544,7 @@ class HubTelemetryPanel:
         self._render_quick_texts(initial_qt)
 
         # Message input + Send button
-        in_row = tk.Frame(box, bg=BG_PANEL)
+        in_row = tk.Frame(body, bg=BG_PANEL)
         in_row.pack(fill=tk.X, padx=6, pady=(0, 3))
         self._msg_text_var = tk.StringVar()
         self._msg_text_var.trace_add("write", self._clamp_msg_text_len)
@@ -540,7 +562,7 @@ class HubTelemetryPanel:
         self._btn_msg_send.pack(side=tk.RIGHT)
 
         # Pre-send reach + post-send delivery status row
-        st_row = tk.Frame(box, bg=BG_PANEL)
+        st_row = tk.Frame(body, bg=BG_PANEL)
         st_row.pack(fill=tk.X, padx=6, pady=(0, 4))
         self._lbl_msg_reach = tk.Label(
             st_row, text="Select recipients above", font=("Consolas", 8),
@@ -553,10 +575,66 @@ class HubTelemetryPanel:
         )
         self._lbl_msg_delivery.pack(side=tk.RIGHT)
 
+    def _toggle_message_bar(self, collapsed: bool | None = None) -> None:
+        if collapsed is None:
+            new_state = not self._msg_collapsed
+        else:
+            new_state = bool(collapsed)
+        self._msg_collapsed = new_state
+        if new_state:
+            self._msg_body.pack_forget()
+            self._btn_msg_toggle.configure(text="Show")
+        else:
+            self._msg_body.pack(fill=tk.X)
+            self._btn_msg_toggle.configure(text="Hide")
+            self._reflow_quick_texts()
+
     def _clamp_msg_text_len(self, *_args: Any) -> None:
         val = self._msg_text_var.get()
         if len(val) > hub_protocol.MAX_FC_MESSAGE_LEN:
             self._msg_text_var.set(val[: hub_protocol.MAX_FC_MESSAGE_LEN])
+
+    def _on_quick_row_configure(self, _event: Any = None) -> None:
+        self._reflow_quick_texts()
+
+    def _reflow_quick_texts(self) -> None:
+        container = getattr(self, "_msg_quick_btns_frame", None)
+        if container is None or not container.winfo_exists():
+            return
+        btns = getattr(self, "_msg_quick_buttons", None) or []
+        if not btns:
+            return
+        try:
+            avail_w = int(self._msg_quick_row.winfo_width())
+            label_w = int(self._msg_quick_label.winfo_reqwidth()) + 4
+            edit_w = int(self._msg_quick_edit_btn.winfo_reqwidth()) + 8
+        except tk.TclError:
+            return
+        inner_w = avail_w - label_w - edit_w
+        if inner_w <= 40:
+            inner_w = 560
+        rows: list[list[ttk.Button]] = [[]]
+        cur_w = 0
+        for btn in btns:
+            try:
+                bw = int(btn.winfo_reqwidth()) + 3
+            except tk.TclError:
+                bw = 80
+            if rows[-1] and (cur_w + bw) > inner_w:
+                rows.append([btn])
+                cur_w = bw
+            else:
+                rows[-1].append(btn)
+                cur_w += bw
+        layout_key = tuple(len(r) for r in rows)
+        if layout_key == self._msg_quick_layout_key:
+            return
+        self._msg_quick_layout_key = layout_key
+        for child in container.winfo_children():
+            child.grid_forget()
+        for r_idx, row_btns in enumerate(rows):
+            for c_idx, btn in enumerate(row_btns):
+                btn.grid(row=r_idx, column=c_idx, padx=(0, 3), pady=(0, 2), sticky="w")
 
     def _render_quick_texts(self, texts: list[str]) -> None:
         clean_list = []
@@ -567,20 +645,29 @@ class HubTelemetryPanel:
         self._quick_texts = clean_list or list(_DEFAULT_QUICK_TEXTS)
         for w in self._msg_quick_row.winfo_children():
             w.destroy()
-        tk.Label(
+        self._msg_quick_label = tk.Label(
             self._msg_quick_row, text="Quick:", font=("Consolas", 8),
             fg=FG_DIM, bg=BG_PANEL,
-        ).pack(side=tk.LEFT, padx=(0, 4))
+        )
+        self._msg_quick_label.pack(side=tk.LEFT, anchor="n", padx=(0, 4), pady=(2, 0))
         # Pack Edit... before quick-text buttons so it never clips at minsize 760.
-        ttk.Button(
+        self._msg_quick_edit_btn = ttk.Button(
             self._msg_quick_row, text="Edit...", style="Dark.TButton",
             command=self._open_quick_text_editor,
-        ).pack(side=tk.RIGHT, padx=(4, 0))
+        )
+        self._msg_quick_edit_btn.pack(side=tk.RIGHT, anchor="n", padx=(4, 0))
+        btns_frame = tk.Frame(self._msg_quick_row, bg=BG_PANEL)
+        btns_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._msg_quick_btns_frame = btns_frame
+        self._msg_quick_buttons = []
+        self._msg_quick_layout_key = ()
         for txt in self._quick_texts:
-            ttk.Button(
-                self._msg_quick_row, text=txt, style="Dark.TButton",
+            btn = ttk.Button(
+                btns_frame, text=txt, style="Dark.TButton",
                 command=lambda _t=txt: self._fill_quick_text(_t),
-            ).pack(side=tk.LEFT, padx=(0, 3))
+            )
+            self._msg_quick_buttons.append(btn)
+        self._reflow_quick_texts()
 
     def _fill_quick_text(self, text: str) -> None:
         clean = hub_protocol.sanitize_fc_message_text(text)
@@ -686,22 +773,26 @@ class HubTelemetryPanel:
             )
         # Prune disappeared hulls from selection so stale hulls aren't sent.
         hull_set = set(hull_names)
+        hull_keys = tuple(hull_names)
         self._msg_selected_hulls.intersection_update(hull_set)
-        # Preserve checked state across snapshot refreshes.
-        new_vars: dict[str, tk.BooleanVar] = {}
-        self._msg_hull_menu.delete(0, tk.END)
-        for hull in hull_names:
-            old_var = self._msg_hull_vars.get(hull)
-            checked = bool(old_var.get()) if old_var is not None else (hull in self._msg_selected_hulls)
-            var = old_var if old_var is not None else tk.BooleanVar(value=checked)
-            if var.get() != checked:
-                var.set(checked)
-            new_vars[hull] = var
-            self._msg_hull_menu.add_checkbutton(
-                label=hull, variable=var,
-                command=lambda _h=hull: self._on_msg_hull_toggled(_h),
-            )
-        self._msg_hull_vars = new_vars
+        # Rebuild the Hulls menu ONLY when the hull key set changes (Y23).
+        if hull_keys != self._msg_hull_keys:
+            self._msg_hull_keys = hull_keys
+            self._msg_hull_rebuild_count += 1
+            new_vars: dict[str, tk.BooleanVar] = {}
+            self._msg_hull_menu.delete(0, tk.END)
+            for hull in hull_names:
+                old_var = self._msg_hull_vars.get(hull)
+                checked = bool(old_var.get()) if old_var is not None else (hull in self._msg_selected_hulls)
+                var = old_var if old_var is not None else tk.BooleanVar(value=checked)
+                if var.get() != checked:
+                    var.set(checked)
+                new_vars[hull] = var
+                self._msg_hull_menu.add_checkbutton(
+                    label=hull, variable=var,
+                    command=lambda _h=hull: self._on_msg_hull_toggled(_h),
+                )
+            self._msg_hull_vars = new_vars
         self._update_msg_hull_summary()
         self._update_msg_reach_label()
 

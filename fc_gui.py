@@ -3620,6 +3620,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # re-fitted. The handler is a single attribute test while nothing is
         # showing, which is the overwhelmingly common case.
         title_frame.bind("<Configure>", self._on_title_bar_configure, add="+")
+        self._status_frame.bind("<Configure>", self._on_title_bar_configure, add="+")
         return title_frame
 
     def _update_eve_clock(self):
@@ -3827,16 +3828,61 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._update_link_fitting = False
 
     def _on_title_bar_configure(self, event=None):
-        """Re-fit the notice after the title row's width changes.
+        """Re-fit the notice (or yield subtitle before CHAT/ZKILL) on width change.
 
         Deferred and coalesced: a window drag raises <Configure> on every pixel
         and a fit costs a layout pass. Re-entrant by construction otherwise --
         the fit's own update_idletasks can raise <Configure> again -- hence the
         _update_link_fitting guard.
         """
+        if getattr(self, "_update_link_fitting", False):
+            return
         if not getattr(self, "_update_link_text", ""):
-            return          # nothing showing: one attribute test and out
-        if self._update_link_fitting or self._update_link_fit_after is not None:
+            # No update notice showing: still yield the static subtitle before
+            # CHAT/ZKILL when the title row narrows (Y24). Pure reqwidth math,
+            # no update_idletasks(), so no re-entrancy strobe.
+            row = getattr(self, "_title_frame", None)
+            sub = getattr(self, "_title_subtitle", None)
+            sf = getattr(self, "_status_frame", None)
+            stg = getattr(self, "_staging_display", None)
+            if row is not None and sub is not None and sf is not None and stg is not None:
+                try:
+                    if row.winfo_ismapped():
+                        row_w = row.winfo_width()
+                        if row_w > 100:
+                            fixed = (
+                                (self._title_logo.winfo_reqwidth() + 30
+                                 if getattr(self, "_title_logo", None) is not None else 0)
+                                + stg.winfo_reqwidth() + 40
+                                + (self._current_system_display.winfo_reqwidth() + 20
+                                   if getattr(self, "_current_system_display", None) is not None else 0)
+                                + (self._eve_clock.winfo_reqwidth() + 23
+                                   if getattr(self, "_eve_clock", None) is not None else 0)
+                                + (self._hub_status.winfo_reqwidth() + 12
+                                   if getattr(self, "_hub_status", None) is not None
+                                   and self._hub_status.winfo_manager() == "pack" else 0)
+                                + sf.winfo_reqwidth() + 30
+                            )
+                            needed_with_sub = fixed + sub.winfo_reqwidth() + 10
+                            status_clipped = (
+                                sf.winfo_ismapped()
+                                and sf.winfo_width() > 1
+                                and sf.winfo_width() < sf.winfo_reqwidth()
+                            )
+                            self._update_link_fitting = True
+                            try:
+                                if row_w < needed_with_sub or status_clipped:
+                                    if sub.winfo_manager() == "pack":
+                                        sub.pack_forget()
+                                else:
+                                    if not sub.winfo_manager():
+                                        sub.pack(side=tk.LEFT, padx=5, before=stg)
+                            finally:
+                                self._update_link_fitting = False
+                except (tk.TclError, AttributeError):
+                    pass
+            return
+        if self._update_link_fit_after is not None:
             return
         try:
             self._update_link_fit_after = self.root.after(
@@ -3891,7 +3937,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """
         if not self._update_link_text:
             self._update_link_fit_state = None
-            return              # nothing showing: nothing to keep fitted
+            self._on_title_bar_configure()
+            return              # nothing showing: keep subtitle yield accurate
         key, slack = self._update_link_fit_snapshot()
         previous = self._update_link_fit_state
         self._update_link_fit_state = (key, slack)
