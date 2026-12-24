@@ -1241,7 +1241,8 @@ class MapTab:
                  telemetry: bool = False, route_fn=None, ambient_fetch=None,
                  sov_fetch=None, names_fetch=None, characters_fetch=None,
                  infra_type_index=None, compact: bool = False,
-                 margin: int = MARGIN, topmost_tooltips: bool = False) -> None:
+                 margin: int = MARGIN, topmost_tooltips: bool = False,
+                 available_overlays: set[str] | frozenset[str] | None = None) -> None:
         # fcmap popup knobs (all default to the Map tab's behaviour, unchanged):
         # compact -> no toolbar row; a place()d +/-/Fit-region strip and status
         # label sit over the canvas instead (screen-anchored WIDGETS, never canvas
@@ -1249,9 +1250,14 @@ class MapTab:
         # OVERLAY_TAGS). margin -> the worker's per-side render border (MARGIN).
         # topmost_tooltips -> the hover tip joins the topmost band so it can show
         # above a topmost host window.
+        # available_overlays -> optional allowlist of overlay keys (None = all,
+        # preserving FCTool's default behaviour unchanged).
         self._compact = bool(compact)
         self._margin = max(0, int(margin))
         self._topmost_tooltips = bool(topmost_tooltips)
+        self._available_overlays: frozenset[str] | None = (
+            None if available_overlays is None else frozenset(available_overlays)
+        )
         self.cfg = cfg or {}
         self.save_cfg = save_cfg or (lambda d: None)
         self.callbacks = callbacks or {}
@@ -1780,6 +1786,8 @@ class MapTab:
                             ("intel", "Intel"), ("kill_pings", "Pings"),
                             ("sov", "Sov"), ("infra", "Infra"),
                             ("chars", "Chars")):
+            if not self._overlay_available(_key):
+                continue
             _cb = tk.Checkbutton(bar, text=_text, variable=self._layer_vars[_key],
                                  bg=t["bg"], fg=t["fg"], selectcolor=t["panel"],
                                  activebackground=t["bg"], activeforeground=t["accent"],
@@ -3953,7 +3961,13 @@ class MapTab:
                 pass
             self._tooltip = None
 
+    def _overlay_available(self, key: str) -> bool:
+        avail = getattr(self, "_available_overlays", None)
+        return avail is None or key in avail
+
     def _layer_on(self, key: str) -> bool:
+        if not self._overlay_available(key):
+            return False
         # Most layers default ON when cfg omits the key; sov (and any future
         # off-by-default layer) defaults OFF -- see _LAYERS_OFF_BY_DEFAULT.
         default = key not in _LAYERS_OFF_BY_DEFAULT
@@ -5666,47 +5680,47 @@ class MapTab:
                              command=self._on_bloom_toggle)
         menu.add_checkbutton(label="Zoom animation", variable=self._zoom_anim_var,
                              command=self._on_zoom_anim_toggle)
-        menu.add_separator()
-        menu.add_checkbutton(label="Threat projection",
-                             variable=self._layer_vars["threat"],
-                             command=lambda: self._on_layer_toggle("threat"))
-        # The old "Threat ship" cascade was the discoverability failure (owner
-        # 2026-07-12): replace it with a single opener for the in-tab drawer,
-        # which owns the ship-class picker AND per-staging selection. One source
-        # of truth -- the drawer's master checkbutton shares _layer_vars["threat"]
-        # with the "Threat projection" item above, and the ship radios drive the
-        # same _threat_var/cfg["threat_ship"] the cascade did.
-        menu.add_command(label="Threat settings…",
-                         command=self._open_threat_drawer)
-        menu.add_separator()
-        menu.add_checkbutton(label="Fleet", variable=self._layer_vars["fleet"],
-                             command=lambda: self._on_layer_toggle("fleet"))
-        menu.add_checkbutton(label="Staging", variable=self._layer_vars["staging"],
-                             command=lambda: self._on_layer_toggle("staging"))
-        menu.add_checkbutton(label="Bridges", variable=self._layer_vars["bridges"],
-                             command=lambda: self._on_layer_toggle("bridges"))
-        menu.add_checkbutton(label="Route", variable=self._layer_vars["route"],
-                             command=lambda: self._on_layer_toggle("route"))
-        # Wormholes (2026-08-15): live EVE-Scout endpoints + the hub-hidden
-        # shortcut route (its gold gate legs included -- they ride THIS layer, not
-        # Route). ON by default. Same "WH" label as the toolbar toggle, and the
-        # same var, so the two halves of every layer control read as one.
-        menu.add_checkbutton(label="WH", variable=self._layer_vars["wormholes"],
-                             command=lambda: self._on_layer_toggle("wormholes"))
-        menu.add_checkbutton(label="Intel", variable=self._layer_vars["intel"],
-                             command=lambda: self._on_layer_toggle("intel"))
-        # Kill pings (Task 36): discrete zkill-alert radar bursts; ON by default.
-        menu.add_checkbutton(label="Pings", variable=self._layer_vars["kill_pings"],
-                             command=lambda: self._on_layer_toggle("kill_pings"))
-        # Sov tint (Task 33): OFF by default; enabling it kicks the lazy ESI fetch.
-        menu.add_checkbutton(label="Sov", variable=self._layer_vars["sov"],
-                             command=lambda: self._on_layer_toggle("sov"))
-        # Infra chips (Task 5): OFF by default; the toolbar "▾" hosts the filters.
-        menu.add_checkbutton(label="Infra", variable=self._layer_vars["infra"],
-                             command=lambda: self._on_layer_toggle("infra"))
-        # Characters overlay (owner ask): ON by default; magenta markers + hover.
-        menu.add_checkbutton(label="Chars", variable=self._layer_vars["chars"],
-                             command=lambda: self._on_layer_toggle("chars"))
+        if self._overlay_available("threat"):
+            menu.add_separator()
+            menu.add_checkbutton(label="Threat projection",
+                                 variable=self._layer_vars["threat"],
+                                 command=lambda: self._on_layer_toggle("threat"))
+            # The old "Threat ship" cascade was the discoverability failure (owner
+            # 2026-07-12): replace it with a single opener for the in-tab drawer,
+            # which owns the ship-class picker AND per-staging selection. One source
+            # of truth -- the drawer's master checkbutton shares _layer_vars["threat"]
+            # with the "Threat projection" item above, and the ship radios drive the
+            # same _threat_var/cfg["threat_ship"] the cascade did.
+            menu.add_command(label="Threat settings…",
+                             command=self._open_threat_drawer)
+        _empty_layers = (
+            ("fleet", "Fleet"),
+            ("staging", "Staging"),
+            ("bridges", "Bridges"),
+            ("route", "Route"),
+            # Wormholes (2026-08-15): live EVE-Scout endpoints + the hub-hidden
+            # shortcut route (its gold gate legs included -- they ride THIS layer, not
+            # Route). ON by default. Same "WH" label as the toolbar toggle, and the
+            # same var, so the two halves of every layer control read as one.
+            ("wormholes", "WH"),
+            ("intel", "Intel"),
+            # Kill pings (Task 36): discrete zkill-alert radar bursts; ON by default.
+            ("kill_pings", "Pings"),
+            # Sov tint (Task 33): OFF by default; enabling it kicks the lazy ESI fetch.
+            ("sov", "Sov"),
+            # Infra chips (Task 5): OFF by default; the toolbar "▾" hosts the filters.
+            ("infra", "Infra"),
+            # Characters overlay (owner ask): ON by default; magenta markers + hover.
+            ("chars", "Chars"),
+        )
+        _shown_layers = [
+            (_k, _lbl) for _k, _lbl in _empty_layers if self._overlay_available(_k)
+        ]
+        if _shown_layers:
+            menu.add_separator()
+            for _k, _lbl in _shown_layers:
+                menu.add_checkbutton(label=_lbl, variable=self._layer_vars[_k],
+                                     command=lambda k=_k: self._on_layer_toggle(k))
         if self._has_clearable_route():            # Task 35: drop the route overlay
             menu.add_command(label="Clear route", command=self.clear_route)
         # Manage infrastructure… (Task 5): open the manager for the whole DB.
@@ -6015,9 +6029,13 @@ class MapTab:
         names = sorted({systems[sid].name for sid in self.state.hostile_staging
                         if sid in systems})
         if not names:
-            tk.Label(rows,
-                     text="No hostile staging configured — right-click a system "
-                          "→ Add to hostile staging.",
+            hint = (
+                "No hostile staging configured — right-click a system "
+                "→ Add to hostile staging."
+                if self.callbacks.get("add_hostile_staging") is not None
+                else "No hostile staging configured."
+            )
+            tk.Label(rows, text=hint,
                      bg=t["panel"], fg=t["fg"], justify="left", wraplength=205,
                      font=("Segoe UI", 8)).pack(anchor="w")
             return
@@ -6083,9 +6101,13 @@ class MapTab:
         names = sorted({systems[sid].name for sid in self.state.friendly_staging
                         if sid in systems})
         if not names:
-            tk.Label(rows,
-                     text="No friendly staging configured — right-click a system "
-                          "→ Add to friendly staging.",
+            hint = (
+                "No friendly staging configured — right-click a system "
+                "→ Add to friendly staging."
+                if self.callbacks.get("add_friendly_staging") is not None
+                else "No friendly staging configured."
+            )
+            tk.Label(rows, text=hint,
                      bg=t["panel"], fg=t["fg"], justify="left", wraplength=205,
                      font=("Segoe UI", 8)).pack(anchor="w")
             return
