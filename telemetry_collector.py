@@ -17,6 +17,7 @@ from typing import Any
 import hub_protocol as hp
 import ozone_watch
 from ewar_parse import parse_peer_fields
+from weapon_class import classify_weapon
 
 CYNO_DEDUPE_WINDOW_S = 600.0
 
@@ -40,6 +41,22 @@ def _parse_age_s(raw: Any) -> float | None:
 
 def _strip_mono(entry: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in entry.items() if k != "_mono"}
+
+
+def _compact_wire_combat_row(entry: dict[str, Any]) -> dict[str, Any]:
+    out = _strip_mono(entry)
+    raw_q = out.get("q")
+    if isinstance(raw_q, dict):
+        nz_q = {k: v for k, v in raw_q.items() if v}
+        if nz_q:
+            out["q"] = nz_q
+        else:
+            out.pop("q", None)
+    if out.get("corp") == "":
+        out.pop("corp", None)
+    if out.get("wclass") is None:
+        out.pop("wclass", None)
+    return out
 
 
 def _combat_bucket(mono: float) -> int:
@@ -97,7 +114,7 @@ class TelemetryCollector:
         self.session_id: str = hp.generate_session_id()
         self._seq = 0
         self._combat_out: dict[tuple[int, str, str, str, str, str], dict[str, Any]] = {}
-        self._combat_in: dict[tuple[int, str, str, str], dict[str, Any]] = {}
+        self._combat_in: dict[tuple[int, str, str, str, str], dict[str, Any]] = {}
         self._ewar: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         self._events: deque[dict[str, Any]] = deque(maxlen=hp.MAX_LIST_ITEMS)
         self._max_scout_intel = 20
@@ -212,16 +229,20 @@ class TelemetryCollector:
         weapon: str,
         ammo: str,
         *,
+        wclass: str | None = None,
         row_mono: float | None = None,
     ) -> dict[str, Any] | None:
         """Return matching outgoing combat row inside its 5 s monotonic bucket (P13, T16).
 
         A miss (empty ``corp`` and ``ammo``) merges into an existing hit row
-        for the same ``(bucket, target, ship, weapon)``. Conversely, a hit
-        arriving after a miss-only row upgrades that row in place with
-        ``corp``/``ammo`` and re-keys it under the hit key so both produce a
-        single row.
+        for the same ``(bucket, target, ship, weapon)``, keeping the hit row's
+        weapon/wclass. Conversely, a hit arriving after a miss-only row
+        upgrades that row in place with ``corp``/``ammo``/``wclass`` and
+        re-keys it under the hit key so both produce a single row.
         """
+        eff_wclass = (
+            wclass if wclass in hp.WEAPON_CLASSES else classify_weapon(weapon)
+        )
         cur_mono = time.monotonic() if row_mono is None else float(row_mono)
         bucket = _combat_bucket(cur_mono)
         t_cf = target.casefold()
@@ -234,6 +255,8 @@ class TelemetryCollector:
         if row is not None:
             if cur_mono < float(row.get("_mono", cur_mono)):
                 row["_mono"] = cur_mono
+            if row.get("wclass") not in hp.WEAPON_CLASSES:
+                row["wclass"] = eff_wclass
             return row
 
         if not c_cf and not a_cf:
@@ -241,6 +264,8 @@ class TelemetryCollector:
                 if k[0] == bucket and k[1] == t_cf and k[2] == s_cf and k[4] == w_cf:
                     if cur_mono < float(existing.get("_mono", cur_mono)):
                         existing["_mono"] = cur_mono
+                    if existing.get("wclass") not in hp.WEAPON_CLASSES:
+                        existing["wclass"] = eff_wclass
                     return existing
         else:
             miss_key = (bucket, t_cf, s_cf, "", w_cf, "")
@@ -250,6 +275,8 @@ class TelemetryCollector:
                     miss_row["corp"] = corp
                 if not miss_row["ammo"]:
                     miss_row["ammo"] = ammo
+                if weapon or miss_row.get("wclass") not in hp.WEAPON_CLASSES:
+                    miss_row["wclass"] = eff_wclass
                 if cur_mono < float(miss_row.get("_mono", cur_mono)):
                     miss_row["_mono"] = cur_mono
                 self._combat_out[exact_key] = miss_row
@@ -266,6 +293,7 @@ class TelemetryCollector:
             "corp": corp,
             "weapon": weapon,
             "ammo": ammo,
+            "wclass": eff_wclass,
             "dmg": 0,
             "shots": 0,
             "misses": 0,
@@ -323,9 +351,10 @@ class TelemetryCollector:
             amount = _clamp_int(getattr(ev, "amount", 0), hp.MAX_COMBAT_DMG)
             quality = str(getattr(ev, "quality", "") or "").strip().lower()
 
+            wclass = classify_weapon(weapon)
             now_mono = time.monotonic()
             row = self._get_or_create_combat_out_locked(
-                target, ship, corp, weapon, ammo, row_mono=now_mono
+                target, ship, corp, weapon, ammo, wclass=wclass, row_mono=now_mono
             )
             if row is None:
                 return
@@ -344,9 +373,13 @@ class TelemetryCollector:
         if source not in ("player", "unknown"):
             source = "unknown"
         attacker_raw = str(getattr(ev, "attacker", "") or "")
-        name, _corp, ship = parse_peer_fields(attacker_raw)
+        name, corp, ship = parse_peer_fields(attacker_raw)
         name = _clip(name, hp.MAX_NAME_LEN)
+        corp = _clip(corp, 32)
         ship = _clip(ship, hp.MAX_NAME_LEN)
+        weapon = _clip(getattr(ev, "weapon", ""), hp.MAX_NAME_LEN)
+        wclass = classify_weapon(weapon)
+        quality = str(getattr(ev, "quality", "") or "").strip().lower()
         amount = _clamp_int(getattr(ev, "amount", 0), hp.MAX_COMBAT_DMG)
 
         with self._lock:
@@ -354,7 +387,7 @@ class TelemetryCollector:
                 return
             now_mono = time.monotonic()
             bucket = _combat_bucket(now_mono)
-            key = (bucket, name.casefold(), ship.casefold(), source)
+            key = (bucket, name.casefold(), ship.casefold(), source, wclass)
             row = self._combat_in.get(key)
             if row is None:
                 if len(self._combat_in) >= hp.MAX_LIST_ITEMS:
@@ -364,20 +397,28 @@ class TelemetryCollector:
                 row = {
                     "_mono": now_mono,
                     "attacker": name,
+                    "corp": corp,
                     "ship": ship,
+                    "wclass": wclass,
                     "source": source,
                     "dmg": 0,
                     "shots": 0,
                     "misses": 0,
+                    "q": {k: 0 for k in hp.QUALITY_KEYS},
                 }
                 self._combat_in[key] = row
-            elif now_mono < float(row.get("_mono", now_mono)):
-                row["_mono"] = now_mono
+            else:
+                if not row.get("corp") and corp:
+                    row["corp"] = corp
+                if now_mono < float(row.get("_mono", now_mono)):
+                    row["_mono"] = now_mono
             row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + amount)
             row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
+            if quality in row["q"]:
+                row["q"][quality] = min(hp.MAX_COMBAT_SHOTS, row["q"][quality] + 1)
 
     def observe_miss(self, ev: Any) -> None:
-        """Record a ``CombatMissEvent`` (outgoing or player/unknown incoming)."""
+        """Record a ``CombatMissEvent`` (outgoing or player/unknown/bare incoming)."""
         if ev is None:
             return
         direction = str(getattr(ev, "direction", "") or "").lower()
@@ -392,21 +433,31 @@ class TelemetryCollector:
             if direction == "out":
                 if not peer:
                     return
+                wclass = classify_weapon(weapon)
                 row = self._get_or_create_combat_out_locked(
-                    peer, ship, "", weapon, "", row_mono=now_mono
+                    peer, ship, "", weapon, "", wclass=wclass, row_mono=now_mono
                 )
                 if row is None:
                     return
                 row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + 1)
                 row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + 1)
             elif direction == "in":
+                if not peer:
+                    return
                 source = str(getattr(ev, "source", "unknown") or "unknown").lower()
                 if source == "npc":
-                    return
-                if source not in ("player", "unknown"):
+                    # EVE incoming miss lines omit weapon & ship, so a bare name
+                    # may belong to a hostile player seen bracketed by another
+                    # fleet member. Forward as "unknown" so the Hub filters
+                    # NPC misses against its room-wide known_players set.
+                    if ship:
+                        return
                     source = "unknown"
+                elif source != "player":
+                    source = "unknown"
+                wclass = "gun"
                 bucket = _combat_bucket(now_mono)
-                key = (bucket, peer.casefold(), ship.casefold(), source)
+                key = (bucket, peer.casefold(), ship.casefold(), source, wclass)
                 row = self._combat_in.get(key)
                 if row is None:
                     if len(self._combat_in) >= hp.MAX_LIST_ITEMS:
@@ -416,11 +467,14 @@ class TelemetryCollector:
                     row = {
                         "_mono": now_mono,
                         "attacker": peer,
+                        "corp": "",
                         "ship": ship,
+                        "wclass": wclass,
                         "source": source,
                         "dmg": 0,
                         "shots": 0,
                         "misses": 0,
+                        "q": {k: 0 for k in hp.QUALITY_KEYS},
                     }
                     self._combat_in[key] = row
                 elif now_mono < float(row.get("_mono", now_mono)):
@@ -705,9 +759,11 @@ class TelemetryCollector:
                     corp = _clip(item.get("corp", ""), 32)
                     weapon = _clip(item.get("weapon", ""), hp.MAX_NAME_LEN)
                     ammo = _clip(item.get("ammo", ""), hp.MAX_NAME_LEN)
+                    raw_wc = item.get("wclass")
+                    wclass = raw_wc if raw_wc in hp.WEAPON_CLASSES else None
                     item_mono = now_mono - (item_age if item_age is not None else 0.0)
                     row = self._get_or_create_combat_out_locked(
-                        target, ship, corp, weapon, ammo, row_mono=item_mono
+                        target, ship, corp, weapon, ammo, wclass=wclass, row_mono=item_mono
                     )
                     if row is None:
                         continue
@@ -731,15 +787,18 @@ class TelemetryCollector:
                     if item_age is not None and item_age > MAX_COMBAT_AGE_S:
                         continue
                     attacker = _clip(item.get("attacker", ""), hp.MAX_NAME_LEN)
+                    corp = _clip(item.get("corp", ""), 32)
                     ship = _clip(item.get("ship", ""), hp.MAX_NAME_LEN)
                     source = str(item.get("source", "unknown") or "unknown").lower()
                     if source == "npc":
                         continue
                     if source not in ("player", "unknown"):
                         source = "unknown"
+                    raw_wc = item.get("wclass")
+                    wclass = raw_wc if raw_wc in hp.WEAPON_CLASSES else ""
                     item_mono = now_mono - (item_age if item_age is not None else 0.0)
                     bucket = _combat_bucket(item_mono)
-                    key = (bucket, attacker.casefold(), ship.casefold(), source)
+                    key = (bucket, attacker.casefold(), ship.casefold(), source, wclass)
                     row = self._combat_in.get(key)
                     if row is None:
                         if len(self._combat_in) >= hp.MAX_LIST_ITEMS:
@@ -749,18 +808,32 @@ class TelemetryCollector:
                         row = {
                             "_mono": item_mono,
                             "attacker": attacker,
+                            "corp": corp,
                             "ship": ship,
+                            "wclass": wclass or None,
                             "source": source,
                             "dmg": 0,
                             "shots": 0,
                             "misses": 0,
+                            "q": {k: 0 for k in hp.QUALITY_KEYS},
                         }
                         self._combat_in[key] = row
-                    elif item_mono < float(row.get("_mono", item_mono)):
-                        row["_mono"] = item_mono
+                    else:
+                        if not row.get("corp") and corp:
+                            row["corp"] = corp
+                        if item_mono < float(row.get("_mono", item_mono)):
+                            row["_mono"] = item_mono
                     row["dmg"] = min(hp.MAX_COMBAT_DMG, row["dmg"] + _clamp_int(item.get("dmg", 0), hp.MAX_COMBAT_DMG))
                     row["shots"] = min(hp.MAX_COMBAT_SHOTS, row["shots"] + _clamp_int(item.get("shots", 0), hp.MAX_COMBAT_SHOTS))
                     row["misses"] = min(hp.MAX_COMBAT_MISSES, row["misses"] + _clamp_int(item.get("misses", 0), hp.MAX_COMBAT_MISSES))
+                    q_in = item.get("q")
+                    if isinstance(q_in, dict):
+                        row.setdefault("q", {k: 0 for k in hp.QUALITY_KEYS})
+                        for k in hp.QUALITY_KEYS:
+                            row["q"][k] = min(
+                                hp.MAX_COMBAT_SHOTS,
+                                row["q"][k] + _clamp_int(q_in.get(k, 0), hp.MAX_COMBAT_SHOTS),
+                            )
 
             if requeue_non_scout and self.send_ewar:
                 for item in payload.get("ewar") or ():
@@ -1011,7 +1084,7 @@ class TelemetryCollector:
                     break
                 raw_row = self._combat_out[key]
                 row_age = round(max(0.0, now_mono - float(raw_row.get("_mono", now_mono))), 3)
-                wire_row = _strip_mono(raw_row)
+                wire_row = _compact_wire_combat_row(raw_row)
                 wire_row["age_s"] = row_age
                 if not _try_append("combat_out", wire_row):
                     break
@@ -1025,7 +1098,7 @@ class TelemetryCollector:
                     break
                 raw_row = self._combat_in[key]
                 row_age = round(max(0.0, now_mono - float(raw_row.get("_mono", now_mono))), 3)
-                wire_row = _strip_mono(raw_row)
+                wire_row = _compact_wire_combat_row(raw_row)
                 wire_row["age_s"] = row_age
                 if not _try_append("combat_in", wire_row):
                     break

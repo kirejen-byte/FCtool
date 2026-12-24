@@ -218,6 +218,105 @@ def _format_pilots_label(active: Any, total: Any) -> str:
     return f"{a} pilots"
 
 
+_APP_TOOLTIP_DISCLAIMER = (
+    "Measures whether guns land (tracking & range), "
+    "not target resistances or tank."
+)
+_MIT_TOOLTIP_DISCLAIMER = (
+    "How well hostile guns hit us. Large slow ships often show red. "
+    "Does not show resistances or whether we hold."
+)
+_LIGHT_COLORS: dict[str, tuple[str, str]] = {
+    "green": ("GREEN", FG_GREEN),
+    "yellow": ("YELLOW", FG_YELLOW),
+    "red": ("RED", FG_RED),
+    "grey": ("GREY", FG_DIM),
+}
+_FOCUS_COLORS: dict[str, str] = {
+    "FOCUSED": FG_GREEN,
+    "SPLIT": FG_ORANGE,
+    "AREA": FG_ACCENT,
+}
+
+
+def _safe_readout_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        f = float(value)
+        if not math.isfinite(f):
+            return default
+        return max(0, int(round(f)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _format_light_label(data: Any) -> tuple[str, str, str]:
+    """Return ``(light_key, display_text, fg_color)`` for application/mitigation."""
+    if not isinstance(data, dict):
+        return "grey", "GREY --", FG_DIM
+    light = str(data.get("light") or "grey").strip().lower()
+    if light not in _LIGHT_COLORS:
+        light = "grey"
+    word, color = _LIGHT_COLORS[light]
+    score = data.get("score_pct")
+    if light == "grey" or score is None or isinstance(score, bool):
+        return "grey", "GREY --", FG_DIM
+    try:
+        pct = max(0, int(round(float(score))))
+    except (TypeError, ValueError, OverflowError):
+        return "grey", "GREY --", FG_DIM
+    return light, f"{word} {pct}%", color
+
+
+def _format_readout_tooltip(kind: str, data: Any) -> str:
+    """Build hover tooltip text for Application or Mitigation lights."""
+    disclaimer = _APP_TOOLTIP_DISCLAIMER if kind == "app" else _MIT_TOOLTIP_DISCLAIMER
+    title = "Application" if kind == "app" else "Mitigation"
+    if not isinstance(data, dict):
+        return f"{title}: no data yet\n{disclaimer}"
+    light, text, _color = _format_light_label(data)
+    shots = _safe_readout_int(data.get("shots"))
+    pilots = _safe_readout_int(data.get("pilots"))
+    misses = _safe_readout_int(data.get("misses"))
+    q = data.get("quality") if isinstance(data.get("quality"), dict) else {}
+    lines = [
+        f"{title}: {text} ({shots} shots, {pilots} pilots)",
+        (
+            f"Graze {_safe_readout_int(q.get('graze'))} · "
+            f"Glance {_safe_readout_int(q.get('glance'))} · "
+            f"Hit {_safe_readout_int(q.get('hit'))} · "
+            f"Pen {_safe_readout_int(q.get('pen'))} · "
+            f"Smash {_safe_readout_int(q.get('smash'))} · "
+            f"Wreck {_safe_readout_int(q.get('wreck'))} · "
+            f"Miss {misses}"
+        ),
+    ]
+    note = str(data.get("note") or "").strip()
+    if note:
+        lines.append(f"Note: {note}")
+    if light == "grey" and not note:
+        lines.append("Not enough gun shots for a verdict.")
+    lines.append(disclaimer)
+    return "\n".join(lines)
+
+
+def _format_measured_line(snap: dict[str, Any], combat: dict[str, Any]) -> str:
+    measured = _safe_readout_int(combat.get("measured_pilots", snap.get("active_beacons", 0)))
+    fleet = _safe_readout_int(combat.get("fleet_pilots")) if "fleet_pilots" in combat else _safe_readout_int(snap.get("total_beacons", 0))
+    base = f"based on {measured} of {fleet} pilots" if fleet > 0 else f"based on {measured} pilots"
+    notes: list[str] = []
+    for key in ("application", "mitigation"):
+        sub = combat.get(key)
+        if isinstance(sub, dict):
+            n = str(sub.get("note") or "").strip()
+            if n and n not in notes:
+                notes.append(n)
+    if notes:
+        return f"{base} · {'; '.join(notes)}"
+    return base
+
+
 class HubTelemetryPanel:
     """Compact live telemetry panel for the Hub tab, pop-out, or standalone window."""
 
@@ -600,23 +699,81 @@ class HubTelemetryPanel:
             dps_row, text="OUT  --", font=("Consolas", 10, "bold"),
             fg=FG_GREEN, bg=BG_PANEL, anchor="w",
         )
-        self._lbl_out_dps.pack(side=tk.LEFT, padx=(0, 10))
-        self._lbl_in_dps = tk.Label(
-            dps_row, text="IN  --", font=("Consolas", 10, "bold"),
-            fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
-        )
-        self._lbl_in_dps.pack(side=tk.LEFT, padx=(0, 10))
+        self._lbl_out_dps.pack(side=tk.LEFT, padx=(0, 8))
         self._lbl_focus_pct = tk.Label(
             dps_row, text="Focus --", font=_FONT_BOLD,
             fg=FG_TEXT, bg=BG_PANEL, anchor="w",
         )
-        self._lbl_focus_pct.pack(side=tk.LEFT)
+        self._lbl_focus_pct.pack(side=tk.LEFT, padx=(0, 10))
+        self._lbl_in_dps = tk.Label(
+            dps_row, text="IN  --", font=("Consolas", 10, "bold"),
+            fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_in_dps.pack(side=tk.LEFT)
 
         self._lbl_combat_head = tk.Label(
             box, text="Waiting for room snapshot...", font=("Consolas", 8),
             fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=340,
         )
         self._lbl_combat_head.pack(fill=tk.X, padx=6, pady=(0, 1))
+
+        # Step 1b status lights slot (packed before meta_row only when fc_readouts is advertised).
+        # Stack Application and Mitigation vertically so col0 stays within 343 px
+        # even at 1000x700 with tk scaling 1.5 / 2.0 (Windows 150% DPI).
+        self._summary_lights_slot = tk.Frame(box, bg=BG_PANEL)
+        lights_row = tk.Frame(self._summary_lights_slot, bg=BG_PANEL)
+        lights_row.pack(fill=tk.X, pady=(0, 1))
+
+        self._app_frame = tk.Frame(lights_row, bg=BG_PANEL)
+        self._app_frame.pack(side=tk.TOP, anchor="w")
+        self._lbl_app_title = tk.Label(
+            self._app_frame, text="Application ", font=("Consolas", 8),
+            fg=FG_TEXT, bg=BG_PANEL, bd=0, padx=0, pady=0,
+        )
+        self._lbl_app_title.pack(side=tk.LEFT)
+        self._lbl_app_dot = tk.Label(
+            self._app_frame, text="\u25cf", font=("Consolas", 9, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, bd=0, padx=0, pady=0,
+        )
+        self._lbl_app_dot.pack(side=tk.LEFT, padx=(0, 2))
+        self._lbl_app_val = tk.Label(
+            self._app_frame, text="GREY --", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, bd=0, padx=0, pady=0,
+        )
+        self._lbl_app_val.pack(side=tk.LEFT)
+
+        self._mit_frame = tk.Frame(lights_row, bg=BG_PANEL)
+        self._mit_frame.pack(side=tk.TOP, anchor="w")
+        self._lbl_mit_title = tk.Label(
+            self._mit_frame, text="Mitigation ", font=("Consolas", 8),
+            fg=FG_TEXT, bg=BG_PANEL, bd=0, padx=0, pady=0,
+        )
+        self._lbl_mit_title.pack(side=tk.LEFT)
+        self._lbl_mit_dot = tk.Label(
+            self._mit_frame, text="\u25cf", font=("Consolas", 9, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, bd=0, padx=0, pady=0,
+        )
+        self._lbl_mit_dot.pack(side=tk.LEFT, padx=(0, 2))
+        self._lbl_mit_val = tk.Label(
+            self._mit_frame, text="GREY --", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, bd=0, padx=0, pady=0,
+        )
+        self._lbl_mit_val.pack(side=tk.LEFT)
+
+        self._lbl_measured_pilots = tk.Label(
+            self._summary_lights_slot, text="", font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=330,
+        )
+        self._lbl_measured_pilots.pack(fill=tk.X, pady=(0, 1))
+
+        self._app_tip_widgets = (self._lbl_app_title, self._lbl_app_dot, self._lbl_app_val)
+        self._mit_tip_widgets = (self._lbl_mit_title, self._lbl_mit_dot, self._lbl_mit_val)
+        app_default_tip = _format_readout_tooltip("app", None)
+        mit_default_tip = _format_readout_tooltip("mit", None)
+        for w in self._app_tip_widgets:
+            ui_helpers.attach_tooltip(w, app_default_tip)
+        for w in self._mit_tip_widgets:
+            ui_helpers.attach_tooltip(w, mit_default_tip)
 
         meta_row = tk.Frame(box, bg=BG_PANEL)
         self._summary_meta_row = meta_row
@@ -629,9 +786,6 @@ class HubTelemetryPanel:
             meta_row, text="Cadence: --", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
         )
         self._lbl_interval.pack(side=tk.LEFT)
-
-        # Reserved container for Step 1b status lights (empty in Step 1a).
-        self._summary_lights_slot = tk.Frame(box, bg=BG_PANEL)
 
     def _build_message_bar_contents(self, box: tk.Frame) -> None:
         # Collapsible header row
@@ -777,12 +931,14 @@ class HubTelemetryPanel:
                 self._summary_box.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=0)
                 self._msg_bar.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=0)
                 self._lbl_combat_head.configure(wraplength=310)
+                self._lbl_measured_pilots.configure(wraplength=330)
             else:
                 self._middle_frame.columnconfigure(0, weight=1, uniform="")
                 self._middle_frame.columnconfigure(1, weight=0, uniform="")
                 self._summary_box.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 4))
                 self._msg_bar.grid(row=1, column=0, sticky="ew", padx=0, pady=0)
                 self._lbl_combat_head.configure(wraplength=700)
+                self._lbl_measured_pilots.configure(wraplength=700)
         except tk.TclError:
             pass
         self._reflow_quick_texts()
@@ -1213,6 +1369,10 @@ class HubTelemetryPanel:
             height=4,
             grid_row=1,
         )
+        self._tree_targets.tag_configure("app_green", foreground=FG_GREEN)
+        self._tree_targets.tag_configure("app_yellow", foreground=FG_YELLOW)
+        self._tree_targets.tag_configure("app_red", foreground=FG_RED)
+        self._tree_targets.tag_configure("app_grey", foreground=FG_DIM)
         tk.Label(t_combat, text="Top Friendly Incoming Damage", font=("Consolas", 8, "bold"),
                  fg=FG_ORANGE, bg=BG_DARK, anchor="w").grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
         self._tree_incoming = self._make_tree(
@@ -1636,9 +1796,11 @@ class HubTelemetryPanel:
             self._tree_beacons,
         ):
             tree.delete(*tree.get_children())
-        self._lbl_out_dps.configure(text="OUT  --")
-        self._lbl_in_dps.configure(text="IN  --")
-        self._lbl_focus_pct.configure(text="Focus --")
+        self._lbl_out_dps.configure(text="OUT  --", fg=FG_GREEN)
+        self._lbl_in_dps.configure(text="IN  --", fg=FG_ORANGE)
+        self._lbl_focus_pct.configure(text="Focus --", fg=FG_TEXT)
+        self._reset_readout_lights()
+        self._tree_targets.heading("qual", text="G / H / W")
         self._lbl_combat_head.configure(text=banner)
         if banner:
             try:
@@ -1798,6 +1960,48 @@ class HubTelemetryPanel:
             self._txt_events.delete("201.0", tk.END)
         self._txt_events.configure(state=tk.DISABLED)
 
+    def _reset_readout_lights(self) -> None:
+        self._lbl_app_dot.configure(fg=FG_DIM)
+        self._lbl_app_val.configure(text="GREY --", fg=FG_DIM)
+        self._lbl_mit_dot.configure(fg=FG_DIM)
+        self._lbl_mit_val.configure(text="GREY --", fg=FG_DIM)
+        self._lbl_measured_pilots.configure(text="")
+        app_tip = _format_readout_tooltip("app", None)
+        mit_tip = _format_readout_tooltip("mit", None)
+        for w in self._app_tip_widgets:
+            ui_helpers.update_tooltip(w, app_tip)
+        for w in self._mit_tip_widgets:
+            ui_helpers.update_tooltip(w, mit_tip)
+        try:
+            if self._summary_lights_slot.winfo_manager():
+                self._summary_lights_slot.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _apply_readout_lights(self, snap: dict[str, Any], combat: dict[str, Any]) -> None:
+        app_data = combat.get("application")
+        mit_data = combat.get("mitigation")
+        _al, app_txt, app_col = _format_light_label(app_data)
+        _ml, mit_txt, mit_col = _format_light_label(mit_data)
+        self._lbl_app_dot.configure(fg=app_col)
+        self._lbl_app_val.configure(text=app_txt, fg=app_col)
+        self._lbl_mit_dot.configure(fg=mit_col)
+        self._lbl_mit_val.configure(text=mit_txt, fg=mit_col)
+        self._lbl_measured_pilots.configure(text=_format_measured_line(snap, combat))
+        app_tip = _format_readout_tooltip("app", app_data)
+        mit_tip = _format_readout_tooltip("mit", mit_data)
+        for w in self._app_tip_widgets:
+            ui_helpers.update_tooltip(w, app_tip)
+        for w in self._mit_tip_widgets:
+            ui_helpers.update_tooltip(w, mit_tip)
+        try:
+            if not self._summary_lights_slot.winfo_manager():
+                self._summary_lights_slot.pack(
+                    fill=tk.X, padx=6, pady=(0, 1), before=self._summary_meta_row
+                )
+        except tk.TclError:
+            pass
+
     @staticmethod
     def _replace_rows(tree: ttk.Treeview, rows: list[tuple[Any, ...]]) -> None:
         tree.delete(*tree.get_children())
@@ -1853,16 +2057,32 @@ class HubTelemetryPanel:
         if snap.get("tidi") is not None and self._setup_dlg is not None and self._setup_dlg.exists():
             self._setup_dlg.set_tidi(snap["tidi"])
 
-        combat = snap.get("combat") or {}
+        raw_combat = snap.get("combat")
+        combat = raw_combat if isinstance(raw_combat, dict) else {}
+        raw_features = snap.get("features")
+        has_readouts = (
+            isinstance(raw_features, (list, tuple, set, frozenset))
+            and "fc_readouts" in raw_features
+        )
         self._lbl_out_dps.configure(
-            text=f"OUT  {_fmt_dps(combat.get('applied_dps_10s', 0))}"
+            text=f"OUT  {_fmt_dps(combat.get('applied_dps_10s', 0))}", fg=FG_GREEN
         )
         self._lbl_in_dps.configure(
-            text=f"IN  {_fmt_dps(combat.get('incoming_dps_10s', 0))}"
+            text=f"IN  {_fmt_dps(combat.get('incoming_dps_10s', 0))}", fg=FG_ORANGE
         )
-        self._lbl_focus_pct.configure(
-            text=f"Focus {combat.get('primary_focus_pct', 0):.0f}%"
-        )
+        if has_readouts:
+            fstate = str(combat.get("focus_state") or "").strip().upper()
+            self._lbl_focus_pct.configure(
+                text=fstate,
+                fg=_FOCUS_COLORS.get(fstate, FG_DIM),
+            )
+            self._apply_readout_lights(snap, combat)
+        else:
+            self._lbl_focus_pct.configure(
+                text=f"Focus {combat.get('primary_focus_pct', 0):.0f}%",
+                fg=FG_TEXT,
+            )
+            self._reset_readout_lights()
         # Hide the redundant grey summary line during live snapshots to give
         # more vertical room to the Combat/EWAR/Pilots tables.
         self._lbl_combat_head.configure(text="")
@@ -1871,19 +2091,47 @@ class HubTelemetryPanel:
                 self._lbl_combat_head.pack_forget()
             except tk.TclError:
                 pass
-        target_rows = []
-        for t in combat.get("top_targets") or ():
-            q = t.get("quality") or {}
-            g = q.get("graze", 0) + q.get("glance", 0)
-            h = q.get("hit", 0) + q.get("pen", 0)
-            w = q.get("smash", 0) + q.get("wreck", 0)
-            target_rows.append((
-                t.get("target", ""), t.get("ship", ""),
-                f"{t.get('dps_10s', 0):.0f}", f"{t.get('dps_30s', 0):.0f}",
-                f"{t.get('share_pct', 0):.0f}%", f"{t.get('miss_pct', 0):.0f}%",
-                f"{g}/{h}/{w}",
-            ))
-        self._replace_rows(self._tree_targets, target_rows)
+        if has_readouts:
+            self._tree_targets.heading("qual", text="Application")
+            self._tree_targets.delete(*self._tree_targets.get_children())
+            for t in combat.get("top_targets") or ():
+                if not isinstance(t, dict):
+                    continue
+                app_light = str(t.get("application_light") or "grey").strip().lower()
+                if app_light not in _LIGHT_COLORS:
+                    app_light = "grey"
+                app_score = t.get("application_score_pct")
+                if app_light != "grey" and app_score is not None and not isinstance(app_score, bool):
+                    try:
+                        app_txt = f"{max(0, int(round(float(app_score))))}%"
+                    except (TypeError, ValueError, OverflowError):
+                        app_txt = "--"
+                        app_light = "grey"
+                else:
+                    app_txt = "--"
+                    app_light = "grey"
+                vals = (
+                    t.get("target", ""), t.get("ship", ""),
+                    f"{t.get('dps_10s', 0):.0f}", f"{t.get('dps_30s', 0):.0f}",
+                    f"{t.get('share_pct', 0):.0f}%", f"{t.get('miss_pct', 0):.0f}%",
+                    app_txt,
+                )
+                self._tree_targets.insert("", tk.END, values=vals, tags=(f"app_{app_light}",))
+        else:
+            self._tree_targets.heading("qual", text="G / H / W")
+            target_rows = []
+            for t in combat.get("top_targets") or ():
+                q = t.get("quality") or {}
+                g = q.get("graze", 0) + q.get("glance", 0)
+                h = q.get("hit", 0) + q.get("pen", 0)
+                w = q.get("smash", 0) + q.get("wreck", 0)
+                target_rows.append((
+                    t.get("target", ""), t.get("ship", ""),
+                    f"{t.get('dps_10s', 0):.0f}", f"{t.get('dps_30s', 0):.0f}",
+                    f"{t.get('share_pct', 0):.0f}%", f"{t.get('miss_pct', 0):.0f}%",
+                    f"{g}/{h}/{w}",
+                ))
+            self._replace_rows(self._tree_targets, target_rows)
 
         inc_rows = [
             (v.get("pilot", ""), v.get("ship", ""), v.get("role", ""),

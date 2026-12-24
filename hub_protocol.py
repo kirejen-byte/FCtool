@@ -12,7 +12,7 @@ import json
 import math
 import re
 import secrets
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 PROTO_VERSION = 1
@@ -41,6 +41,10 @@ DEFAULT_MOTD_PREFIX = "MC"
 MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
+FEATURES_HEADER = "X-FCT-Features"
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts",)
+WEAPON_CLASSES: tuple[str, ...] = ("gun", "drone", "area", "other")
+WeaponClass = Literal["gun", "drone", "area", "other"]
 ACCEPT_MESSAGES_HEADER = "X-FCT-Accept-Messages"
 IDLE_INTERVAL_HEADER = "X-FCT-Idle-Interval-Ms"
 MAX_FC_MESSAGE_LEN = 120
