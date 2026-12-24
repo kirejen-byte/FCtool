@@ -100,9 +100,29 @@ def embed_hub_code_in_motd(existing_motd: str, code: str, prefix: str = "MC") ->
         si, sj = last_code_slot
         orig = split_sublines[si][sj]
         plain_line = _MOTD_TAG_RE.sub("", orig).strip()
-        pos = orig.upper().find(plain_line.upper())
-        if pos >= 0:
-            split_sublines[si][sj] = orig[:pos] + target + orig[pos + len(plain_line):]
+        target_up = plain_line.upper()
+        # Locate plain_line only outside <...> tags so hex color digits never match.
+        rebuilt: list[str] = []
+        plain_buf: list[str] = []
+        plain_spans: list[tuple[int, int]] = []  # (plain_idx -> raw_idx)
+        in_tag = False
+        for idx_ch, ch in enumerate(orig):
+            if ch == "<":
+                in_tag = True
+            elif ch == ">":
+                in_tag = False
+            elif not in_tag:
+                plain_spans.append((len(plain_buf), idx_ch))
+                plain_buf.append(ch)
+        plain_full = "".join(plain_buf)
+        ppos = plain_full.upper().find(target_up)
+        if ppos >= 0 and (ppos + len(plain_line) - 1) < len(plain_spans):
+            raw_start = plain_spans[ppos][1]
+            raw_end = plain_spans[ppos + len(plain_line) - 1][1] + 1
+            rebuilt.append(orig[:raw_start])
+            rebuilt.append(target)
+            rebuilt.append(orig[raw_end:])
+            split_sublines[si][sj] = "".join(rebuilt)
             replaced = True
     if replaced:
         out = "".join("".join(subs) for subs in split_sublines)
@@ -667,6 +687,7 @@ class HubWiringMixin:
             or getattr(self, "_motd_quiet_inflight", False)
             or getattr(self, "_motd_refit_inflight", False)
             or getattr(self, "_motd_manual_inflight", False)
+            or getattr(getattr(self, "_form_controller", None), "push_inflight", False)
         ):
             return True
         df = getattr(self, "_disband_flow", None)
@@ -703,7 +724,8 @@ class HubWiringMixin:
         next_at = float(getattr(self, "_hub_motd_embed_next_at", 0.0) or 0.0)
         if not (force and code != last_code) and now < next_at:
             return
-        auth = getattr(self, "esi_auth", None)
+        sel_fn = getattr(self, "_motd_selected_fc_auth", None)
+        auth = (sel_fn() if callable(sel_fn) else None) or getattr(self, "esi_auth", None)
         if auth is None or not getattr(auth, "is_authenticated", False):
             return
         get_fleet_fn = getattr(auth, "get_fleet", None)
@@ -784,7 +806,11 @@ class HubWiringMixin:
             finally:
                 self._post_ui(lambda: setattr(self, "_hub_motd_embed_inflight", False))
 
-        threading.Thread(target=_work, daemon=True, name="hub-motd-embed").start()
+        try:
+            threading.Thread(target=_work, daemon=True, name="hub-motd-embed").start()
+        except Exception as exc:
+            self._hub_motd_embed_inflight = False
+            log.warning("[hub] failed to start auto-embed MOTD thread: %s", exc)
 
     def _hub_refresh_motd_preview(self) -> None:
         fn = getattr(self, "_rebuild_motd_preview", None)
@@ -1495,6 +1521,7 @@ class HubWiringMixin:
             self._hub_last_error_color = FG_DIM
             self._hub_restore_normal_badge()
         elif state == "auth_error":
+            self._hub_active_cynos = {}
             if bool(room.get("is_cofc_secret")):
                 self._hub_last_error_msg = "Ask your FC for the new code."
                 self._hub_last_error_color = FG_RED

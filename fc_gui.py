@@ -17864,7 +17864,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # success becomes the baseline; the next tick compares against it).
         # Likewise a chat refit push until its _done.
         if getattr(self, "_motd_quiet_inflight", False) or \
-                getattr(self, "_motd_refit_inflight", False):
+                getattr(self, "_motd_refit_inflight", False) or \
+                getattr(self, "_hub_motd_embed_inflight", False) or \
+                getattr(self, "_motd_manual_inflight", False):
             return
         auth = self._motd_selected_fc_auth() or self.esi_auth
         if auth is None or not auth.is_authenticated:
@@ -27201,7 +27203,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # autopush PUT already dispatched may still land. Never this
             # push's own _motd_refit_inflight (it would wait on itself).
             return bool(getattr(self, "_motd_quiet_inflight", False)
-                        or getattr(self, "_motd_autopush_inflight", False))
+                        or getattr(self, "_motd_autopush_inflight", False)
+                        or getattr(self, "_hub_motd_embed_inflight", False)
+                        or getattr(self, "_motd_manual_inflight", False))
 
         def worker():
             ok = False
@@ -37748,7 +37752,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             disarm_link=self._motd_disarm_link,
             inflight=lambda: (getattr(self, "_motd_autopush_inflight", False)
                               or getattr(self, "_motd_quiet_inflight", False)
-                              or getattr(self, "_motd_refit_inflight", False)),
+                              or getattr(self, "_motd_refit_inflight", False)
+                              or getattr(self, "_hub_motd_embed_inflight", False)
+                              or getattr(self, "_motd_manual_inflight", False)),
             on_motd_set=self._motd_record_manual_push,   # the new baseline
             on_done=lambda res: (
                 temp_fit_wiring.notify(self, "disband", res),

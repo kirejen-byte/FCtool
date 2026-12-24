@@ -129,19 +129,26 @@ def _detect_pilot_system(logs_path: str, pilot_name: str | None) -> str:
         return ""
     try:
         size = os.path.getsize(fp)
-        read_len = min(size, 32_768)
         with open(fp, "rb") as fh:
-            if size > read_len:
-                fh.seek(size - read_len)
-            raw = fh.read()
-        try:
-            text = raw.decode("utf-16" if size <= read_len else "utf-16-le", errors="ignore")
-        except Exception:
-            text = raw.decode("utf-8", errors="ignore")
-        for line in reversed(text.splitlines()):
-            m = _LOCAL_SYSTEM_RE.search(line)
-            if m:
-                return m.group(1).strip()
+            for max_tail in (32_768, 262_144):
+                read_len = min(size, max_tail)
+                offset = max(0, size - read_len)
+                if offset > 0:
+                    # Keep UTF-16LE code units aligned on a 2-byte boundary.
+                    offset &= ~1
+                fh.seek(offset)
+                raw = fh.read()
+                enc = "utf-16" if offset == 0 else "utf-16-le"
+                try:
+                    text = raw.decode(enc, errors="ignore")
+                except Exception:
+                    text = raw.decode("utf-8", errors="ignore")
+                for line in reversed(text.splitlines()):
+                    m = _LOCAL_SYSTEM_RE.search(line)
+                    if m:
+                        return m.group(1).strip()
+                if offset == 0:
+                    break
     except Exception:
         return ""
     return ""
@@ -182,6 +189,18 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
         def _migrate_to_per_character_path(self):
             # Keep strictly in pilot_eve_sso.json; never touch FCTool's esi_tokens_*.json.
             return
+
+        def logout(self):
+            """Clear in-memory credentials without deleting the shared multi-account SSO file."""
+            with getattr(self, "_refresh_lock", threading.Lock()):
+                self._access_token = None
+                self._refresh_token = None
+                self._expires_at = None
+                self._character_id = None
+                self._character_name = None
+                self._code_verifier = None
+                if hasattr(self, "_clear_refresh_backoff"):
+                    self._clear_refresh_backoff()
 
         def _exchange_code(self, code: str) -> bool:
             """Exchange PKCE auth code; accept missing refresh_token for empty scope (S18)."""
@@ -454,7 +473,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self.esi_auth = None
         self._eve_identity_auth = None
         self._eve_identity_accounts: dict[str, Any] = {}
+        self._eve_sso_unreadable_entries: dict[str, dict[str, Any]] = {}
         self._eve_auth_lock = threading.Lock()
+        self._eve_store_lock = threading.Lock()
         self._eve_sso_path = os.path.join(app_path.app_dir(), PILOT_EVE_SSO_NAME)
         self._eve_login_status_text: str = ""
         self._eve_login_status_color: str = FG_DIM
@@ -748,6 +769,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._btn_eve_login.pack(side=tk.RIGHT, padx=(6, 4))
         self._lbl_eve_login_status = tk.Label(
             bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK,
+            wraplength=200, justify="right",
         )
         self._refresh_eve_login_button()
 
@@ -947,44 +969,56 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     def _save_eve_sso_store(self) -> None:
         """Persist all signed-in identity sessions encrypted via DPAPI (v2 multi-account)."""
         import dpapi_helper
-        with self._eve_auth_lock:
-            entries = {}
-            for key, auth in list(self._eve_identity_accounts.items()):
-                if not getattr(auth, "is_authenticated", False):
-                    continue
-                rt = getattr(auth, "_refresh_token", None)
-                at = getattr(auth, "_access_token", None)
-                exp = getattr(auth, "_expires_at", None)
-                cid = getattr(auth, "_character_id", None)
-                cname = str(getattr(auth, "_character_name", "") or "").strip()
-                if not cname:
-                    continue
-                entries[key] = {
-                    "refresh_token": dpapi_helper.protect_secret(rt) if rt else None,
-                    "access_token": dpapi_helper.protect_secret(at) if at else None,
-                    "expires_at": exp.isoformat() if exp is not None else None,
-                    "character_id": cid,
-                    "character_name": cname,
+        store_lock = getattr(self, "_eve_store_lock", None)
+        if store_lock is None:
+            store_lock = threading.Lock()
+            self._eve_store_lock = store_lock
+        with store_lock:
+            with self._eve_auth_lock:
+                entries: dict[str, dict[str, Any]] = {
+                    k: dict(v)
+                    for k, v in getattr(self, "_eve_sso_unreadable_entries", {}).items()
+                    if isinstance(v, dict)
                 }
-        parent = os.path.dirname(self._eve_sso_path)
-        if parent and not os.path.isdir(parent):
-            os.makedirs(parent, exist_ok=True)
-        app_io.atomic_write_json(self._eve_sso_path, {"version": 2, "accounts": entries}, indent=2)
+                for key, auth in list(self._eve_identity_accounts.items()):
+                    if not getattr(auth, "is_authenticated", False):
+                        continue
+                    rt = getattr(auth, "_refresh_token", None)
+                    at = getattr(auth, "_access_token", None)
+                    exp = getattr(auth, "_expires_at", None)
+                    cid = getattr(auth, "_character_id", None)
+                    cname = str(getattr(auth, "_character_name", "") or "").strip()
+                    if not cname:
+                        continue
+                    entries[key] = {
+                        "refresh_token": dpapi_helper.protect_secret(rt) if rt else None,
+                        "access_token": dpapi_helper.protect_secret(at) if at else None,
+                        "expires_at": exp.isoformat() if exp is not None else None,
+                        "character_id": cid,
+                        "character_name": cname,
+                    }
+            parent = os.path.dirname(self._eve_sso_path)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            app_io.atomic_write_json(self._eve_sso_path, {"version": 2, "accounts": entries}, indent=2)
 
-    def _hydrate_eve_auth_from_record(self, rec: dict[str, Any]):
+    def _hydrate_eve_auth_from_record(self, rec: dict[str, Any]) -> tuple[Any, bool]:
         import dpapi_helper
         auth = _make_pilot_eve_identity_auth(self.config.get("esi", {}), self._eve_sso_path)
         auth._save_tokens = lambda: self._save_eve_sso_store()
+        decrypt_failed = False
         raw_rt = rec.get("refresh_token")
         raw_at = rec.get("access_token")
         if isinstance(raw_rt, str) and raw_rt:
             dec_rt, ok_rt = dpapi_helper.unprotect_secret_checked(raw_rt)
             if not ok_rt:
+                decrypt_failed = True
                 log.warning("[pilot] could not decrypt saved EVE login credential")
             auth._refresh_token = dec_rt or None
         if isinstance(raw_at, str) and raw_at:
             dec_at, ok_at = dpapi_helper.unprotect_secret_checked(raw_at)
             if not ok_at:
+                decrypt_failed = True
                 log.warning("[pilot] could not decrypt saved EVE login credential")
             auth._access_token = dec_at or None
         raw_exp = rec.get("expires_at")
@@ -998,7 +1032,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 auth._expires_at = None
         auth._character_id = rec.get("character_id")
         auth._character_name = rec.get("character_name")
-        return auth
+        return auth, decrypt_failed
 
     def _load_eve_sso_store(self) -> None:
         """Load multi-account v2 or legacy single-account pilot_eve_sso.json."""
@@ -1013,19 +1047,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if not isinstance(data, dict):
             return
         raw_accounts = data.get("accounts")
-        records: list[dict[str, Any]] = []
+        items: list[tuple[str, dict[str, Any]]] = []
         legacy = False
         if isinstance(raw_accounts, dict):
-            records = [v for v in raw_accounts.values() if isinstance(v, dict)]
+            items = [(str(k), v) for k, v in raw_accounts.items() if isinstance(v, dict)]
         elif data.get("refresh_token") or data.get("access_token"):
-            records = [data]
+            cname_hint = str(data.get("character_name") or "legacy").strip().casefold() or "legacy"
+            items = [(cname_hint, data)]
             legacy = True
 
         loaded: dict[str, Any] = {}
+        unreadable: dict[str, dict[str, Any]] = {}
         refreshed_any = False
-        for rec in records:
+        for raw_key, rec in items:
             try:
-                auth = self._hydrate_eve_auth_from_record(rec)
+                auth, decrypt_failed = self._hydrate_eve_auth_from_record(rec)
+                if decrypt_failed:
+                    unreadable[raw_key] = dict(rec)
+                    continue
                 # Defer disk writes until all accounts are hydrated so refreshing
                 # one entry never overwrites the other entries in the store.
                 auth._save_tokens = lambda: None
@@ -1043,11 +1082,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         loaded[cname.casefold()] = auth
             except Exception as exc:
                 log.warning("[pilot] failed to restore EVE login entry: %s", type(exc).__name__)
-        if loaded:
+        if unreadable or loaded:
             with self._eve_auth_lock:
-                self._eve_identity_accounts.update(loaded)
-                self._eve_identity_auth = next(iter(self._eve_identity_accounts.values()), None)
-            if legacy or refreshed_any:
+                if unreadable:
+                    store_unr = getattr(self, "_eve_sso_unreadable_entries", None)
+                    if not isinstance(store_unr, dict):
+                        store_unr = {}
+                        self._eve_sso_unreadable_entries = store_unr
+                    store_unr.update(unreadable)
+                if loaded:
+                    self._eve_identity_accounts.update(loaded)
+                    self._eve_identity_auth = next(iter(self._eve_identity_accounts.values()), None)
+            if loaded and (legacy or refreshed_any):
                 self._save_eve_sso_store()
 
     def _init_eve_sso_async(self) -> None:
@@ -1177,31 +1223,43 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
     def _on_eve_login_done(self, ok: bool, msg: str, auth_obj: Any = None) -> None:
         if ok:
             target_auth = auth_obj if auth_obj is not None else self._eve_identity_auth
-            cname = str(getattr(target_auth, "character_name", "") or msg or "").strip()
-            if target_auth is not None and cname:
-                target_auth._save_tokens = self._save_eve_sso_store
-                with self._eve_auth_lock:
-                    self._eve_identity_accounts[cname.casefold()] = target_auth
-                    self._eve_identity_auth = target_auth
-                try:
-                    self._save_eve_sso_store()
-                except Exception:
-                    log.warning("[pilot] failed to save EVE login store", exc_info=True)
+            cname = str(getattr(target_auth, "character_name", "") or "").strip()
+            if target_auth is None or not cname:
+                self._set_eve_login_status("EVE login failed (no character name)", FG_ORANGE)
+                self._refresh_eve_login_button()
+                return
+            target_auth._save_tokens = self._save_eve_sso_store
+            with self._eve_auth_lock:
+                self._eve_identity_accounts[cname.casefold()] = target_auth
+                self._eve_identity_auth = target_auth
+                unr = getattr(self, "_eve_sso_unreadable_entries", None)
+                if isinstance(unr, dict):
+                    unr.pop(cname.casefold(), None)
+            try:
+                self._save_eve_sso_store()
+            except Exception:
+                log.warning("[pilot] failed to save EVE login store", exc_info=True)
             notify_fn = getattr(getattr(self, "beacon", None), "notify_eve_login", None)
             if callable(notify_fn):
                 notify_fn()
             self._set_eve_login_status("", FG_DIM)
         else:
-            self._set_eve_login_status(str(msg or "EVE login failed"), FG_ORANGE)
+            short_msg = str(msg or "EVE login failed").strip()
+            if len(short_msg) > 48:
+                short_msg = short_msg[:45] + "..."
+            self._set_eve_login_status(short_msg, FG_ORANGE)
         self._refresh_eve_login_button()
 
     def _on_eve_logout_clicked(self, char_name: str | None = None) -> None:
-        clear_fn = getattr(getattr(self, "beacon", None), "clear_eve_login_flag", None)
-        if callable(clear_fn):
-            clear_fn()
+        tracked_cf = str(getattr(self, "config", {}).get("tracked_character", "") or "").strip().casefold()
+        target_cf = char_name.strip().casefold() if char_name else ""
+        if not target_cf or (tracked_cf and target_cf == tracked_cf):
+            clear_fn = getattr(getattr(self, "beacon", None), "clear_eve_login_flag", None)
+            if callable(clear_fn):
+                clear_fn()
         with self._eve_auth_lock:
-            if char_name:
-                target_auth = self._eve_identity_accounts.pop(char_name.strip().casefold(), None)
+            if target_cf:
+                target_auth = self._eve_identity_accounts.pop(target_cf, None)
                 if self._eve_identity_auth is target_auth:
                     self._eve_identity_auth = next(iter(self._eve_identity_accounts.values()), None)
                 to_logout = [target_auth] if target_auth is not None else []
@@ -1980,12 +2038,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 logs_dir=gamelogs_path,
                 state_path=os.path.join(app_path.app_dir(), "pilot_gamelog_state.json"),
                 on_decloak=lambda ev: self.collector.observe_decloak(ev, ""),
-                on_cyno_active=lambda ev: self.collector.observe_cyno_active(
+                on_cyno_active=lambda ev, _lp=logs_path, _tr=tracked: self.collector.observe_cyno_active(
                     ev,
-                    _detect_pilot_system(
-                        str(self.config.get("eve_logs_path", "") or ""),
-                        getattr(ev, "character_name", "") or tracked,
-                    ),
+                    _detect_pilot_system(_lp, getattr(ev, "character_name", "") or _tr),
                 ),
                 on_ewar=self.collector.observe_ewar_in,
                 on_damage_out=self.collector.observe_damage_out,
@@ -2322,23 +2377,61 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 pass
 
         if emit_event:
+            col = getattr(self, "collector", None)
+            if col is not None and not col.is_active():
+                self._cyno_is_up = False
+                if btn is not None:
+                    try:
+                        btn.configure(text="Cyno up")
+                    except Exception:
+                        pass
+                return
             logs_path = str(self.config.get("eve_logs_path", "") or "")
             pilot_name = str(self.config.get("tracked_character", "") or "").strip()
-            sys_name = _detect_pilot_system(logs_path, pilot_name) or str(
-                getattr(self, "_current_system_name", "") or ""
-            )
-            col = getattr(self, "collector", None)
-            if col is not None and hasattr(col, "observe_manual_cyno"):
-                col.observe_manual_cyno(self._cyno_is_up, system=sys_name)
-            wake = getattr(getattr(self, "beacon", None), "trigger_flush", None)
-            if callable(wake):
-                wake()
+            fallback_sys = str(getattr(self, "_current_system_name", "") or "")
+            want_up = self._cyno_is_up
+
+            def _emit_cyno() -> None:
+                sys_name = _detect_pilot_system(logs_path, pilot_name) or fallback_sys
+                queued = False
+                if col is not None and hasattr(col, "observe_manual_cyno"):
+                    queued = bool(col.observe_manual_cyno(want_up, system=sys_name))
+                if queued:
+                    wake = getattr(getattr(self, "beacon", None), "trigger_flush", None)
+                    if callable(wake):
+                        wake()
+                elif want_up:
+                    self._post_ui(self._revert_cyno_button)
+
+            if root is not None:
+                threading.Thread(
+                    target=_emit_cyno, daemon=True, name="pilot-cyno-toggle"
+                ).start()
+            else:
+                _emit_cyno()
 
         if self._cyno_is_up and root is not None:
             self._cyno_reset_after = root.after(
                 int(telemetry_collector.CYNO_DEDUPE_WINDOW_S * 1000),
                 lambda: self._set_cyno_state(False, emit_event=True),
             )
+
+    def _revert_cyno_button(self) -> None:
+        after_id = getattr(self, "_cyno_reset_after", None)
+        root = getattr(self, "root", None)
+        if after_id is not None and root is not None:
+            try:
+                root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._cyno_reset_after = None
+        self._cyno_is_up = False
+        btn = getattr(self, "_btn_cyno", None)
+        if btn is not None:
+            try:
+                btn.configure(text="Cyno up")
+            except Exception:
+                pass
 
     def _reset_xup(self) -> None:
         self._xup_counter.reset()
