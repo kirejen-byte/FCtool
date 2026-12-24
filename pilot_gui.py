@@ -90,6 +90,16 @@ PILOT_BEACON_TOKENS_NAME = "pilot_beacon_tokens.json"
 PILOT_EVE_SSO_NAME = "pilot_eve_sso.json"
 _FLEET_LOG_MAX_IDLE_S = 2 * 3600
 _OLD_LOG_AGE_S = 12.0 * 3600.0
+_QUIET_FLEET_LOG_S = 300.0
+
+
+def _is_old_fleet_log(fp: str | None) -> bool:
+    if not fp:
+        return False
+    try:
+        return (time.time() - os.path.getmtime(fp)) > _OLD_LOG_AGE_S
+    except OSError:
+        return False
 _MOTD_MISSING_HELP_AFTER_S = 30.0
 _MOTD_MISSING_HELP_TEXT = (
     "EVE hasn't logged the MOTD yet. Type the code below, or ask your FC to set the MOTD again."
@@ -677,6 +687,8 @@ class _PilotSlot:
     last_scout_expired_count: int = 0
     fleet_seen_mono: float | None = None
     motd_state: str = "none"
+    fleet_log_is_old: bool = False
+    last_chat_mono: float = 0.0
 
 
 class _PilotChipPicker(tk.Frame):
@@ -1858,7 +1870,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 cfg=mcfg,
                 save_cfg=_save_map_cfg,
                 callbacks=callbacks,
-                available_overlays={"sov", "staging", "threat"},
+                available_overlays={"sov", "staging", "threat", "range", "heat"},
                 theme={
                     "bg": BG_DARK,
                     "panel": BG_PANEL,
@@ -2237,6 +2249,72 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._set_eve_login_status(extra_msg, FG_ORANGE)
         self._refresh_eve_login_button()
 
+    def _register_scroll_canvas(self, canvas: tk.Canvas) -> None:
+        canvases = getattr(self, "_scroll_canvases", None)
+        if canvases is None:
+            canvases = []
+            self._scroll_canvases = canvases
+        if canvas not in canvases:
+            canvases.append(canvas)
+        self._bind_scroll_wheel()
+
+    def _bind_scroll_wheel(self) -> None:
+        if getattr(self, "_scroll_wheel_bound", False):
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind_all(seq, self._on_global_mousewheel, add="+")
+        self._scroll_wheel_bound = True
+
+    def _on_global_mousewheel(self, event) -> None:
+        canvases = getattr(self, "_scroll_canvases", None)
+        if not canvases:
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            widget = root.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            widget = getattr(event, "widget", None)
+        if widget is None:
+            return
+        cur = widget
+        target = None
+        ignored_classes = {"Listbox", "Text", "Treeview", "TCombobox"}
+        while cur is not None:
+            try:
+                if cur.winfo_class() in ignored_classes:
+                    return
+            except Exception:
+                pass
+            if cur in canvases:
+                target = cur
+                break
+            cur = getattr(cur, "master", None)
+        if target is None:
+            return
+        try:
+            if not target.winfo_exists() or not target.winfo_viewable():
+                return
+        except Exception:
+            return
+        num = getattr(event, "num", None)
+        if num == 4:
+            units = -1
+        elif num == 5:
+            units = 1
+        else:
+            delta = int(getattr(event, "delta", 0) or 0)
+            if delta == 0:
+                return
+            units = -int(delta / 120)
+            if units == 0:
+                units = -1 if delta > 0 else 1
+        target.yview_scroll(units, "units")
+
     def _build_settings_tab(self, parent: tk.Frame) -> None:
         # Bottom action bar packed FIRST with side=BOTTOM so "Save & Apply Settings"
         # stays visible at 780x560 and at elevated tk scaling (e.g. 1.51).
@@ -2263,6 +2341,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             "<Configure>",
             lambda e: canvas.itemconfigure(win_id, width=e.width),
         )
+        self._register_scroll_canvas(canvas)
 
         # 1. Paths & Character
         pbox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
@@ -3598,12 +3677,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             if _stale():
                 return
             if fp:
-                try:
-                    fp_is_old = (time.time() - os.path.getmtime(fp)) > _OLD_LOG_AGE_S
-                except OSError:
-                    fp_is_old = False
+                fp_is_old = _is_old_fleet_log(fp)
                 if slot is not None:
                     slot.linked_fleet_file = fp
+                    slot.fleet_log_is_old = bool(fp_is_old)
                     if slot.fleet_seen_mono is None:
                         slot.fleet_seen_mono = time.monotonic()
                 else:
@@ -3647,6 +3724,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         if _stale():
             return
         try:
+            if (
+                fp
+                and slot is not None
+                and str(slot.current_fleet_channel_id or "").lower().startswith("fleet_")
+                and not fp_is_old
+            ):
+                self._sync_active_chat_channel(trigger_slot=slot, from_backfill=True)
             active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
             active_ln = str(getattr(self, "_active_chat_listener", "") or "").strip().casefold()
             tracked_cf = str(tracked or "").strip().casefold()
@@ -3659,10 +3743,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         should_backfill_links = False
                 elif active_ln and tracked_cf and tracked_cf != active_ln:
                     should_backfill_links = False
-            elif fp and slot is not None and slot.current_fleet_channel_id and tracked_cf and not fp_is_old:
-                self._active_chat_listener = tracked_cf
-                self._active_chat_channel_id = slot.current_fleet_channel_id
-                self._active_chat_from_backfill = True
             if should_backfill_links:
                 if use_prefetched:
                     if fp:
@@ -3735,20 +3815,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             slot.linked_fleet_file = fp
                             new_ch = str(ch_id or "").strip()
                             slot.current_fleet_channel_id = new_ch
-                            active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
-                            if (
-                                new_ch
-                                and new_ch.lower().startswith("fleet_")
-                                and active_ch
-                                and active_ch != new_ch
-                                and not any(
-                                    str(getattr(s, "current_fleet_channel_id", "") or "").strip() == active_ch
-                                    for s in slots.values()
-                                )
-                            ):
-                                self._active_chat_channel_id = new_ch
-                                self._active_chat_listener = slot.key
-                                self._active_chat_from_backfill = False
+                            fp_is_old = _is_old_fleet_log(fp)
+                            slot.fleet_log_is_old = fp_is_old
+                            slot.last_chat_mono = time.monotonic() if not fp_is_old else 0.0
+                            if new_ch.lower().startswith("fleet_") and not fp_is_old:
+                                self._sync_active_chat_channel(trigger_slot=slot, from_backfill=False)
                             slot.fleet_seen_mono = time.monotonic()
                             slot.motd_state = "none"
                             prev_by_slot[slot.key] = (fp, cur_size, 0.0)
@@ -3760,9 +3831,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                                         latest = _retag_motd_for_listener(peer_motd, slot.name, ch_id)
                                 if latest is not None:
                                     if gen is None:
-                                        self._on_fleet_motd(latest, filepath=fp, from_old_log=False)
+                                        self._on_fleet_motd(latest, filepath=fp, from_old_log=fp_is_old)
                                     else:
-                                        self._on_fleet_motd(latest, filepath=fp, from_old_log=False, gen=gen)
+                                        self._on_fleet_motd(latest, filepath=fp, from_old_log=fp_is_old, gen=gen)
                                 elif old_fp and slot.motd_linker.source == "motd":
                                     log.info("[pilot] new Fleet session without code (%s); auto-unlinking", slot.name)
                                     slot.motd_linker.clear_auto()
@@ -3778,10 +3849,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                                     peer_motd = _find_peer_fleet_motd(cm.logs_path, ch_id, exclude_file=fp)
                                     if peer_motd is not None:
                                         tagged = _retag_motd_for_listener(peer_motd, slot.name, ch_id)
+                                        peer_is_old = _is_old_fleet_log(fp)
                                         if gen is None:
-                                            self._on_fleet_motd(tagged, filepath=fp, from_old_log=False)
+                                            self._on_fleet_motd(tagged, filepath=fp, from_old_log=peer_is_old)
                                         else:
-                                            self._on_fleet_motd(tagged, filepath=fp, from_old_log=False, gen=gen)
+                                            self._on_fleet_motd(tagged, filepath=fp, from_old_log=peer_is_old, gen=gen)
                                     prev_by_slot[slot.key] = (fp, cur_size, s_last_probe)
                             if s_prev_fp != fp:
                                 prev_by_slot[slot.key] = (fp, cur_size, 0.0)
@@ -3828,10 +3900,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                         if ch_id and ch_id.startswith("fleet_"):
                             latest = chat_monitor.read_latest_motd(fp)
                             if latest is not None:
+                                fp_is_old = _is_old_fleet_log(fp)
                                 if gen is None:
-                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=False)
+                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=fp_is_old)
                                 else:
-                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=False, gen=gen)
+                                    self._on_fleet_motd(latest, filepath=fp, from_old_log=fp_is_old, gen=gen)
                             elif old_fp and self.motd_linker.source == "motd":
                                 log.info("[pilot] new Fleet session without code; auto-unlinking")
                                 self.motd_linker.clear_auto()
@@ -4012,6 +4085,62 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             log.info("[pilot] MOTD auto-unlink")
             self.beacon.unlink()
 
+    def _slot_fleet_is_quiet(self, slot: _PilotSlot, now_mono: float | None = None) -> bool:
+        ch = str(getattr(slot, "current_fleet_channel_id", "") or "").strip()
+        if not ch or not ch.lower().startswith("fleet_"):
+            return True
+        if bool(getattr(slot, "fleet_log_is_old", False)):
+            return True
+        now = time.monotonic() if now_mono is None else now_mono
+        last_seen = max(
+            float(getattr(slot, "last_chat_mono", 0.0) or 0.0),
+            float(getattr(slot, "fleet_seen_mono", 0.0) or 0.0),
+        )
+        if last_seen > 0.0 and (now - last_seen) > _QUIET_FLEET_LOG_S:
+            fp = getattr(slot, "linked_fleet_file", "")
+            if fp:
+                try:
+                    mtime_age = time.time() - os.path.getmtime(fp)
+                    if mtime_age > _QUIET_FLEET_LOG_S:
+                        return True
+                except OSError:
+                    return True
+            else:
+                return True
+        return False
+
+    def _sync_active_chat_channel(
+        self,
+        trigger_slot: _PilotSlot | None = None,
+        *,
+        from_backfill: bool = False,
+    ) -> str:
+        slots = getattr(self, "_pilot_slots", None)
+        if not isinstance(slots, dict) or not slots:
+            return str(getattr(self, "_active_chat_channel_id", "") or "")
+        for name in self._configured_pilots():
+            slot = slots.get(name.strip().casefold())
+            if slot is None:
+                continue
+            slot_ch = str(getattr(slot, "current_fleet_channel_id", "") or "").strip()
+            if slot_ch.lower().startswith("fleet_") and not self._slot_fleet_is_quiet(slot):
+                cur_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+                if slot_ch != cur_ch:
+                    self._active_chat_from_backfill = bool(from_backfill)
+                elif not from_backfill:
+                    self._active_chat_from_backfill = False
+                self._active_chat_channel_id = slot_ch
+                self._active_chat_listener = slot.key
+                return self._active_chat_channel_id
+        if trigger_slot is not None:
+            trig_ch = str(getattr(trigger_slot, "current_fleet_channel_id", "") or "").strip()
+            if trig_ch.lower().startswith("fleet_"):
+                self._active_chat_channel_id = trig_ch
+                self._active_chat_listener = trigger_slot.key
+                self._active_chat_from_backfill = bool(from_backfill)
+                return self._active_chat_channel_id
+        return str(getattr(self, "_active_chat_channel_id", "") or "")
+
     def _on_fleet_chat(self, msg: chat_monitor.ChatMessage) -> None:
         if msg.sender.strip().lower() == "eve system":
             return
@@ -4025,7 +4154,38 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         listener_cf = str(getattr(msg, "listener", "") or "").strip().casefold()
         if slots is not None and listener_cf and listener_cf not in slots:
             return
-        if ch_id:
+        if slots is not None:
+            src_slot = slots.get(listener_cf)
+            if src_slot is not None:
+                src_slot.last_chat_mono = time.monotonic()
+                src_slot.fleet_log_is_old = False
+                if ch_id and not str(getattr(src_slot, "current_fleet_channel_id", "") or "").strip():
+                    src_slot.current_fleet_channel_id = ch_id
+            configured = self._configured_pilots()
+            p1_handled = False
+            if configured:
+                p1_slot = slots.get(configured[0].strip().casefold())
+                if p1_slot is not None:
+                    p1_ch = str(getattr(p1_slot, "current_fleet_channel_id", "") or "").strip()
+                    if p1_ch.lower().startswith("fleet_") and not self._slot_fleet_is_quiet(p1_slot):
+                        if ch_id and ch_id != p1_ch:
+                            self._active_chat_channel_id = p1_ch
+                            self._active_chat_listener = p1_slot.key
+                            self._active_chat_from_backfill = False
+                            return
+                        if ch_id == p1_ch:
+                            self._active_chat_channel_id = p1_ch
+                            self._active_chat_listener = p1_slot.key
+                            self._active_chat_from_backfill = False
+                            p1_handled = True
+            if ch_id and not p1_handled:
+                target_ch = self._sync_active_chat_channel(
+                    trigger_slot=src_slot,
+                    from_backfill=False,
+                )
+                if target_ch and ch_id != target_ch:
+                    return
+        elif ch_id:
             active_ch = str(getattr(self, "_active_chat_channel_id", "") or "")
             from_backfill = bool(getattr(self, "_active_chat_from_backfill", False))
             if not active_ch or from_backfill:
