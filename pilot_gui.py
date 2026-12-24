@@ -73,6 +73,8 @@ import motd_autolink
 import overview_scan_wiring
 import ozone_watch
 import pilot_char_checks
+import preview_layout
+import preview_tile
 import preview_wiring
 import range_check
 import role_presets
@@ -2071,19 +2073,28 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._preview_status = ""
         self._preview_status_label = None
         self._preview_shown_summary_lbl = None
+        self._preview_summary_keys_last = None
         self._btn_preview_toggle = None
         self._preview_var_shadow = {}
 
     def _virtual_screen_bounds(self) -> tuple[int, int, int, int]:
+        """Return (x0, y0, x1, y1) of the virtual desktop across all monitors."""
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                u = ctypes.windll.user32
+                x0 = int(u.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+                y0 = int(u.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
+                w = int(u.GetSystemMetrics(78))    # SM_CXVIRTUALSCREEN
+                h = int(u.GetSystemMetrics(79))    # SM_CYVIRTUALSCREEN
+                if w > 0 and h > 0:
+                    return (x0, y0, x0 + w, y0 + h)
+            except Exception:
+                pass
         root = getattr(self, "root", None)
         if root is not None:
             try:
-                x = int(root.winfo_vrootx())
-                y = int(root.winfo_vrooty())
-                w = int(root.winfo_vrootwidth())
-                h = int(root.winfo_vrootheight())
-                if w > 0 and h > 0:
-                    return (x, y, w, h)
+                return (0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight()))
             except Exception:
                 pass
         return (0, 0, 1920, 1080)
@@ -2130,6 +2141,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _preview_cancel_fast_drain(self) -> None:
         return None
+
+    def _preview_sync_native_widgets(self) -> None:
+        spin_h = getattr(self, "_preview_tileh_spin", None)
+        if spin_h is not None:
+            try:
+                fit_on = bool(self._preview_cfg().get("fit_height", True))
+                spin_h.configure(state="disabled" if fit_on else "normal")
+            except tk.TclError:
+                pass
 
     def _preview_set_mode(self, new_mode: str):
         super()._preview_set_mode(new_mode)
@@ -2213,21 +2233,41 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         sz.pack(fill=tk.X, padx=10, pady=(0, 6))
         sr1 = tk.Frame(sz, bg=BG_PANEL)
         sr1.pack(fill=tk.X, padx=8, pady=(6, 4))
-        self._preview_tilew_var = tk.IntVar(value=int(cfg.get("tile_w", 320)))
-        self._preview_tileh_var = tk.IntVar(value=int(cfg.get("tile_body_h", 180)))
+        self._preview_tilew_var = tk.IntVar(
+            value=preview_layout.clamp_size(
+                cfg.get("tile_w", 384), preview_layout.MIN_TILE_BODY_H
+            )[0]
+        )
+        self._preview_tileh_var = tk.IntVar(
+            value=preview_layout.full_h(
+                cfg.get("tile_body_h", 216), preview_tile.STRIP_H
+            )
+        )
         self._preview_uniform_var = tk.BooleanVar(value=bool(cfg.get("uniform_size", True)))
         self._preview_fit_height_var = tk.BooleanVar(value=bool(cfg.get("fit_height", True)))
         self._preview_opacity_var = tk.DoubleVar(value=float(cfg.get("opacity_inactive", 0.92)))
 
         tk.Label(sr1, text="Width:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
-        tk.Spinbox(sr1, from_=120, to=960, increment=10, width=5,
-                   textvariable=self._preview_tilew_var, font=("Consolas", 9),
-                   bg=BG_ENTRY, fg=FG_WHITE, command=self._preview_apply_native_state).pack(side=tk.LEFT, padx=(4, 12))
+        self._preview_tilew_spin = tk.Spinbox(
+            sr1, from_=160, to=960, increment=16, width=5,
+            textvariable=self._preview_tilew_var, font=("Consolas", 9),
+            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+            command=self._preview_apply_native_state,
+        )
+        self._preview_tilew_spin.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state())
+        self._preview_tilew_spin.pack(side=tk.LEFT, padx=(4, 12))
         tk.Label(sr1, text="Height:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._preview_tileh_spin = tk.Spinbox(
-            sr1, from_=80, to=640, increment=10, width=5,
+            sr1,
+            from_=preview_layout.full_h(preview_layout.MIN_TILE_BODY_H, preview_tile.STRIP_H),
+            to=1600, increment=8, width=5,
             textvariable=self._preview_tileh_var, font=("Consolas", 9),
-            bg=BG_ENTRY, fg=FG_WHITE, command=self._preview_apply_native_state,
+            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+            command=self._preview_apply_native_state,
+        )
+        self._preview_tileh_spin.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state())
+        self._preview_tileh_spin.configure(
+            state="disabled" if self._preview_fit_height_var.get() else "normal"
         )
         self._preview_tileh_spin.pack(side=tk.LEFT, padx=(4, 12))
         tk.Checkbutton(sr1, text="Same size for all", variable=self._preview_uniform_var,

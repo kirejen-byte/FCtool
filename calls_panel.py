@@ -327,6 +327,7 @@ class CallsStrip(tk.Frame):
         self._saved_scrollbar: ttk.Scrollbar | None = None
         self._saved_canvas_win: int | None = None
         self._saved_max_h: int = 56 if self._compact else 84
+        self._last_strip_h: int = 0
 
         self._group_keys: list[str] = []
         self._group_btns: dict[str, tk.Button] = {}
@@ -545,8 +546,8 @@ class CallsStrip(tk.Frame):
             fg=pal["FG_DIM"], bg=bg, bd=0, padx=0, pady=0,
         ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
         saved_wrap = tk.Frame(self._row_saved, bg=bg, bd=0, highlightthickness=0)
-        saved_wrap.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._saved_wrap = saved_wrap
+        saved_wrap.pack(side=tk.LEFT, fill=tk.BOTH if self._compact else tk.X, expand=True)
         self._saved_canvas = tk.Canvas(
             saved_wrap, bg=bg, bd=0, highlightthickness=0, height=22
         )
@@ -558,11 +559,13 @@ class CallsStrip(tk.Frame):
         self._saved_canvas_win = self._saved_canvas.create_window(
             (0, 0), window=self._saved_flow, anchor="nw"
         )
-        self._saved_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._saved_canvas.pack(side=tk.LEFT, fill=tk.BOTH if self._compact else tk.X, expand=True)
         self._saved_canvas.bind("<Configure>", self._on_saved_canvas_configure)
         self._saved_flow.bind("<Configure>", self._on_saved_flow_configure)
         self._saved_canvas.bind("<MouseWheel>", self._on_saved_wheel)
         self._saved_flow.bind("<MouseWheel>", self._on_saved_wheel)
+        if self._compact:
+            self.bind("<Configure>", self._on_strip_configure)
         self._saved_empty_lbl = tk.Label(
             self._saved_flow,
             text="Type a message and press Save to keep it here.",
@@ -1252,6 +1255,38 @@ class CallsStrip(tk.Frame):
     def _on_saved_flow_configure(self, _event: Any = None) -> None:
         self._sync_saved_scroll()
 
+    def _on_strip_configure(self, event: Any = None) -> None:
+        if not self._compact:
+            return
+        try:
+            h = int(event.height if event is not None else self.winfo_height())
+        except (tk.TclError, ValueError, TypeError):
+            return
+        if h > 1 and h != self._last_strip_h:
+            self._last_strip_h = h
+            self._sync_saved_scroll()
+
+    def _saved_available_max_h(self) -> int:
+        if not self._compact:
+            return self._saved_max_h
+        try:
+            strip_h = int(self.winfo_height())
+        except (tk.TclError, ValueError):
+            return self._saved_max_h
+        if strip_h <= 40:
+            return self._saved_max_h
+        used_h = 6
+        for row in (self._row_status, self._row_action, self._row_groups, self._row_hulls):
+            if row is not None and row.winfo_manager():
+                try:
+                    rh = int(row.winfo_height())
+                    if rh <= 1:
+                        rh = int(row.winfo_reqheight())
+                    used_h += rh + 2
+                except (tk.TclError, ValueError):
+                    pass
+        return max(24, strip_h - used_h)
+
     def _sync_saved_scroll(self) -> None:
         canvas = self._saved_canvas
         sb = self._saved_scrollbar
@@ -1259,8 +1294,9 @@ class CallsStrip(tk.Frame):
         if canvas is None or sb is None:
             return
         try:
+            max_h = self._saved_available_max_h()
             req_h = max(20, int(self._saved_flow.cget("height") or 20))
-            need_sb = req_h > self._saved_max_h
+            need_sb = req_h > max_h
             sb_shown = bool(sb.winfo_manager())
             if need_sb and not sb_shown:
                 sb.pack(side=tk.RIGHT, fill=tk.Y, before=canvas)
@@ -1286,7 +1322,7 @@ class CallsStrip(tk.Frame):
                     self._saved_flow.configure(width=inner_w)
                     self._saved_flow.invalidate_and_reflow()
                     req_h = max(20, int(self._saved_flow.cget("height") or 20))
-            vis_h = min(req_h, self._saved_max_h)
+            vis_h = min(req_h, max_h)
             canvas.configure(
                 height=vis_h,
                 scrollregion=(0, 0, max(1, inner_w or canvas_w), req_h),
@@ -1341,7 +1377,9 @@ class CallsStrip(tk.Frame):
 
         if not self._row_saved.winfo_manager():
             pack_kw = {
-                "side": tk.TOP, "fill": tk.X,
+                "side": tk.TOP,
+                "fill": tk.BOTH if self._compact else tk.X,
+                "expand": self._compact,
                 "padx": 3 if self._compact else 5,
                 "pady": (1 if self._compact else 2, 0),
             }

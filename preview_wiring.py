@@ -3659,6 +3659,13 @@ class PreviewWiringMixin:
             # by key needs the just-diffed `cur`, not the previous tick's set).
             self._preview_clients = cur
             self._preview_diff_stale = False       # the diff base is fresh again
+            _summary_keys = frozenset(
+                c.key for c in cur.values() if not getattr(c, "is_login", False)
+            )
+            if (added or retitled or removed
+                    or _summary_keys != getattr(self, "_preview_summary_keys_last", None)):
+                self._preview_summary_keys_last = _summary_keys
+                self._preview_update_shown_summary()
             # "Hotkeys only while EVE is focused": suspend/resume the global
             # registrations on the FOREGROUND edge, reusing the fg_info sampled
             # above. Sitting here is LOCALITY, not a dependency — it reads no
@@ -4044,6 +4051,7 @@ class PreviewWiringMixin:
         self._preview_diff_stale = False
         self._preview_retire_all_tiles()
         self._preview_clients = {}
+        self._preview_summary_keys_last = None
         # The active-highlight anchor is an HWND, i.e. session state: hwnds do
         # not survive a mode bounce, and a stale one could only ever match a
         # recycled window. _preview_last_key deliberately survives (it is the
@@ -7398,6 +7406,9 @@ class PreviewWiringMixin:
             return
         try:
             known = self._preview_all_known_chars()
+            if not known:
+                lbl.config(text="")
+                return
             shown = self._preview_shown_chars(
                 known, self._preview_cfg().get("disabled_chars", []))
             lbl.config(text=f"({len(shown)} of {len(known)} shown)")
