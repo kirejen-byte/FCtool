@@ -51,6 +51,7 @@ sys.setswitchinterval(0.0005)
 import app_io
 import app_log
 import app_path
+import autocomplete
 import beacon_client
 import burst_ui
 import charge_tracker
@@ -1946,14 +1947,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             fg=FG_TEXT, bg=BG_PANEL,
         ).pack(side=tk.LEFT, padx=(4, 4))
         self._implant_staging_var = tk.StringVar(value=cur_staging)
-        self._implant_staging_entry = tk.Entry(
-            r2, textvariable=self._implant_staging_var,
+        sys_names, _sys_canon = self._pilot_system_names()
+        self._implant_staging_entry = autocomplete.AutocompleteEntry(
+            r2,
+            completions=sys_names,
+            on_select=self._on_implant_staging_apply,
+            textvariable=self._implant_staging_var,
             font=("Consolas", 9), bg=BG_ENTRY, fg=FG_WHITE,
             insertbackground=FG_WHITE, width=18, relief=tk.RIDGE, bd=1,
         )
         self._implant_staging_entry.pack(side=tk.LEFT, padx=(0, 4))
-        self._implant_staging_entry.bind("<Return>", self._on_implant_staging_apply)
-        self._implant_staging_entry.bind("<FocusOut>", self._on_implant_staging_apply)
+        self._implant_staging_entry.bind("<Return>", self._on_implant_staging_apply, add="+")
+        self._implant_staging_entry.bind("<FocusOut>", self._on_implant_staging_apply, add="+")
         ttk.Button(
             r2, text="Set", style="Dark.TButton",
             command=self._on_implant_staging_apply,
@@ -2628,13 +2633,27 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         qr = tk.Frame(qbox, bg=BG_PANEL)
         qr.pack(fill=tk.X, padx=8, pady=(0, 6))
         tk.Label(qr, text="System:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        sys_names, _sys_canon = self._pilot_system_names()
         self._scout_sys_var = tk.StringVar()
-        tk.Entry(qr, textvariable=self._scout_sys_var, font=("Consolas", 9),
-                 bg=BG_ENTRY, fg=FG_WHITE, width=16, relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 10))
+        self._scout_sys_entry = autocomplete.AutocompleteEntry(
+            qr,
+            completions=sys_names,
+            on_select=self._on_scout_sys_selected,
+            textvariable=self._scout_sys_var,
+            font=("Consolas", 9),
+            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+            width=16, relief=tk.RIDGE, bd=1,
+        )
+        self._scout_sys_entry.pack(side=tk.LEFT, padx=(4, 10))
         tk.Label(qr, text="Intel:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._scout_msg_var = tk.StringVar()
-        tk.Entry(qr, textvariable=self._scout_msg_var, font=("Consolas", 9),
-                 bg=BG_ENTRY, fg=FG_WHITE, width=42, relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
+        self._scout_msg_entry = tk.Entry(
+            qr, textvariable=self._scout_msg_var, font=("Consolas", 9),
+            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+            width=42, relief=tk.RIDGE, bd=1,
+        )
+        self._scout_msg_entry.pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
+        self._scout_msg_entry.bind("<Return>", self._on_scout_msg_return)
         ttk.Button(qr, text="Send Intel to FC", style="Dark.TButton",
                    command=self._send_quick_intel).pack(side=tk.RIGHT)
 
@@ -2737,6 +2756,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 save_cfg=_save_map_cfg,
                 callbacks=callbacks,
                 available_overlays={"sov", "staging", "threat", "range", "heat"},
+                autocomplete_cls=autocomplete.AutocompleteEntry,
                 theme={
                     "bg": BG_DARK,
                     "panel": BG_PANEL,
@@ -2746,6 +2766,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     "border": BORDER_COLOR,
                 },
             )
+            try:
+                sys_names, _sys_canon = self._pilot_system_names()
+                uc = getattr(getattr(self._map_tab_obj, "search_entry", None), "update_completions", None)
+                if callable(uc) and sys_names:
+                    uc(sys_names)
+            except Exception:
+                pass
             self._map_tab_obj.frame.pack(fill="both", expand=True)
             self._push_staging_to_map()
         except Exception as exc:
@@ -2756,7 +2783,65 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 font=("Consolas", 10), fg=FG_ORANGE, bg=BG_DARK,
             ).pack(padx=20, pady=20)
 
+    def _pilot_system_names(self) -> tuple[list[str], dict[str, str]]:
+        """Load and cache sorted K-space system names once for all 3 autocomplete fields."""
+        cached = getattr(self, "_pilot_kspace_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2:
+            return cached
+        names: list[str] = []
+        canon: dict[str, str] = {}
+        try:
+            import system_coords
+            name_map = system_coords.get_kspace_name_to_id() or {}
+            names = sorted(str(n) for n in name_map.keys() if str(n).strip())
+            canon = {n.casefold(): n for n in names}
+        except Exception as exc:
+            log.warning("[pilot] failed to load system names: %s", exc)
+        res = (names, canon)
+        self._pilot_kspace_cache = res
+        return res
+
+    def _canonicalize_system_name(self, raw: str) -> str:
+        """Return canonical K-space spelling if known; otherwise keep free text unchanged."""
+        clean = str(raw or "").strip()
+        if not clean:
+            return ""
+        _names, canon = self._pilot_system_names()
+        return canon.get(clean.casefold(), clean)
+
+    def _on_scout_sys_selected(self) -> None:
+        """After picking a system suggestion, move focus to Intel: (never send)."""
+        msg_entry = getattr(self, "_scout_msg_entry", None)
+        if msg_entry is not None:
+            try:
+                msg_entry.focus_set()
+                msg_entry.icursor(tk.END)
+            except tk.TclError:
+                pass
+
+    def _on_scout_msg_return(self, _event=None) -> str:
+        self._send_quick_intel()
+        return "break"
+
+    def _close_autocomplete_dropdowns(self) -> None:
+        map_tab = getattr(self, "_map_tab_obj", None)
+        map_entry = getattr(map_tab, "search_entry", None) if map_tab is not None else None
+        for entry in (
+            getattr(self, "_implant_staging_entry", None),
+            getattr(self, "_scout_sys_entry", None),
+            map_entry,
+        ):
+            if entry is None:
+                continue
+            closer = getattr(entry, "_close_dropdown", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
     def _on_tab_changed(self, _event=None) -> None:
+        self._close_autocomplete_dropdowns()
         if self._map_tab_obj is None or self._tab_map is None:
             return
         try:
@@ -4295,7 +4380,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._send_episode_to_fc(ep)
 
     def _send_quick_intel(self) -> None:
-        sys_name = self._scout_sys_var.get().strip()
+        sys_name = self._canonicalize_system_name(self._scout_sys_var.get())
         summary = self._scout_msg_var.get().strip()
         if not sys_name and not summary:
             return
@@ -4319,7 +4404,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         raw = self._txt_paste.get("1.0", tk.END).strip()
         if not raw:
             return
-        sys_name = self._scout_sys_var.get().strip()
+        sys_name = self._canonicalize_system_name(self._scout_sys_var.get())
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         summary = f"Paste intel ({len(lines)} lines): " + "; ".join(lines[:4])
         lbl = getattr(self, "_lbl_intel_send", None)
@@ -6465,6 +6550,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     def shutdown(self) -> None:
         self._running = False
+        self._close_autocomplete_dropdowns()
         cc = getattr(self, "_char_checks", None)
         if cc is not None:
             try:

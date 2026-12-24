@@ -30,6 +30,7 @@ PILOT_FILES: tuple[str, ...] = (
     "app_io.py",
     "app_log.py",
     "app_path.py",
+    "autocomplete.py",
     "dpapi_helper.py",
     "single_instance.py",
     "ui_theme.py",
