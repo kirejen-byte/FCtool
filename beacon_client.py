@@ -119,6 +119,29 @@ def _clamp_idle_interval_ms(raw: Any) -> int | None:
     return max(_IDLE_INTERVAL_MIN_MS, min(_IDLE_INTERVAL_MAX_MS, val))
 
 
+def _parse_features_header(resp_headers: Any) -> frozenset[str]:
+    """Parse comma-separated capability tokens from ``X-FCT-Features``."""
+    if not resp_headers:
+        return frozenset()
+    target = hp.FEATURES_HEADER.lower()
+    raw: Any = None
+    try:
+        raw = resp_headers.get(hp.FEATURES_HEADER)
+    except Exception:
+        raw = None
+    if raw is None:
+        try:
+            for k, v in resp_headers.items():
+                if str(k).lower() == target:
+                    raw = v
+                    break
+        except Exception:
+            return frozenset()
+    if not isinstance(raw, str) or not raw.strip():
+        return frozenset()
+    return frozenset(tok.strip() for tok in raw.split(",") if tok.strip())
+
+
 def _read_bounded_response_bytes(resp: Any, limit: int) -> tuple[bytes, bool]:
     """Read up to ``limit + 1`` bytes from *resp*. Returns ``(data, exceeded)``."""
     iter_content = getattr(resp, "iter_content", None)
@@ -482,6 +505,7 @@ class BeaconClient:
         self._seen_msg_ids: OrderedDict[int, float] = OrderedDict()
         self._pending_ack_ids: OrderedDict[int, float] = OrderedDict()
         self._idle_interval_override_s: float | None = None
+        self._hub_features: frozenset[str] = frozenset()
 
         self.adaptive_interval_ms: int = 1500
         self.packets_sent: int = 0
@@ -620,6 +644,12 @@ class BeaconClient:
         with self._lock:
             self._force_send_eve_jwt = False
 
+    @property
+    def hub_features(self) -> frozenset[str]:
+        """Feature flags advertised by the connected hub via ``X-FCT-Features``."""
+        with self._lock:
+            return self._hub_features
+
     def set_accept_messages(self, enabled: bool) -> None:
         """Enable or disable accepting FC messages on ingest responses."""
         with self._lock:
@@ -676,6 +706,8 @@ class BeaconClient:
                 self._seen_msg_ids.clear()
                 self._pending_ack_ids.clear()
                 self._idle_interval_override_s = None
+                if clean_url != old_url:
+                    self._hub_features = frozenset()
                 if changed_identity:
                     self._in_fleet = None
 
@@ -725,6 +757,7 @@ class BeaconClient:
                 self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
+                self._hub_features = frozenset()
             self._sync_collector_active(False, clear_now=True)
             cb_invalid = self._on_invalid_code
             if cb_invalid is not None:
@@ -777,6 +810,7 @@ class BeaconClient:
                 self._seen_msg_ids.clear()
                 self._pending_ack_ids.clear()
                 self._idle_interval_override_s = None
+                self._hub_features = frozenset()
                 self._fleet_channel_id = ch_id
                 self._last_closed_channel_id = ""
             else:
@@ -817,6 +851,7 @@ class BeaconClient:
             self._seen_msg_ids.clear()
             self._pending_ack_ids.clear()
             self._idle_interval_override_s = None
+            self._hub_features = frozenset()
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
             self._backoff_idx = 0
@@ -1003,6 +1038,7 @@ class BeaconClient:
                 self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
+                self._hub_features = frozenset()
             self._sync_collector_active(False, clear_now=True)
             self._emit_status()
             return 401
@@ -1110,6 +1146,7 @@ class BeaconClient:
         new_token = ""
         parsed_interval_ms: int | None = None
         parsed_idle_ms: int | None = None
+        parsed_features: frozenset[str] = frozenset()
         received_messages: list[dict[str, Any]] = []
         transient = False
         is_conflict = False
@@ -1142,6 +1179,7 @@ class BeaconClient:
                 )
                 is_success = (status == 204) or is_valid_200
                 if is_success:
+                    parsed_features = _parse_features_header(resp_headers)
                     raw_interval = resp_headers.get("X-FCT-Interval-Ms")
                     if raw_interval:
                         try:
@@ -1296,6 +1334,7 @@ class BeaconClient:
                     self.last_error = err
                     if is_success:
                         self.packets_sent += 1
+                        self._hub_features = parsed_features
                         if parsed_interval_ms is not None:
                             self.adaptive_interval_ms = parsed_interval_ms
                         if parsed_idle_ms is not None:
@@ -1360,6 +1399,7 @@ class BeaconClient:
                         self._seen_msg_ids.clear()
                         self._pending_ack_ids.clear()
                         self._idle_interval_override_s = None
+                        self._hub_features = frozenset()
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
                         if has_scout_in_flight:
                             requeue_scout = _extract_scout_only(send_payload)
@@ -1376,6 +1416,7 @@ class BeaconClient:
                         self._seen_msg_ids.clear()
                         self._pending_ack_ids.clear()
                         self._idle_interval_override_s = None
+                        self._hub_features = frozenset()
                     elif is_conflict:
                         was_conflict = self._conflict
                         sent_nonce = "X-FCT-Claim-Nonce" in headers

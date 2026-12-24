@@ -271,6 +271,8 @@ class DamageEvent:
     amount: int
     attacker: str           # raw "Name[CORP](Ship)" blob, may be "" via fallback
     source: str = "unknown"  # "player" | "npc" | "unknown"
+    weapon: str = ""
+    quality: str = ""       # wreck | smash | pen | hit | glance | graze | ""
 
 
 @dataclass(frozen=True)
@@ -340,8 +342,8 @@ class EwarOutgoingEvent:
     hit: EwarOutgoingHit
 
 
-def _weapon_of(tail: str) -> str:
-    """The weapon named by the text after the attacker's closing ``</b>``.
+def _weapon_and_quality_of(tail: str) -> tuple[str, str]:
+    """Return ``(weapon, quality_key)`` from text after the attacker's ``</b>``.
 
     Tags are stripped (the measured tail is ``<font size=10><color=…>TEXT``),
     the text is split on ``" - "`` into stripped non-empty segments, and the
@@ -349,12 +351,48 @@ def _weapon_of(tail: str) -> str:
     re-joined with ``" - "`` (a weapon name may itself contain one) — ``""``
     when nothing remains, which is how an NPC turret hit reads. An unrecognised
     final word is kept AS the weapon: the fail-safe direction (see
-    classify_damage_source rule 4)."""
+    classify_damage_source rule 4). ``quality_key`` is normalized via
+    ``_QUALITY_KEY_MAP`` (``wreck|smash|pen|hit|glance|graze|""``)."""
     segments = [s.strip() for s in _TAG_RE.sub("", tail).split(" - ")]
     segments = [s for s in segments if s]
+    quality = ""
     if segments and segments[-1].casefold() in _HIT_QUALITIES_CF:
-        segments.pop()
-    return " - ".join(segments)
+        last = segments.pop()
+        quality = _QUALITY_KEY_MAP.get(last.casefold(), "")
+    return (" - ".join(segments), quality)
+
+
+def _weapon_of(tail: str) -> str:
+    """The weapon named by the text after the attacker's closing ``</b>``."""
+    return _weapon_and_quality_of(tail)[0]
+
+
+def parse_damage_in_detail(line: str) -> tuple[int, str, str, str] | None:
+    """Return ``(dmg:int, attacker:str, weapon:str, quality:str)`` for an
+    INCOMING combat line, else None.
+
+    ``weapon`` is ``""`` when the line names none (NPC turrets) and ``quality``
+    is normalized to ``wreck|smash|pen|hit|glance|graze|""``. The fallback
+    regex knows none of them: ``(dmg, "", "", "")``. Outgoing ('to'), mining,
+    notify, and malformed lines all yield None.
+    """
+    if not line or "(combat)" not in line:
+        return None
+    m = DAMAGE_IN_RE.search(line)
+    if m:
+        try:
+            dmg = int(m.group("dmg"))
+        except (TypeError, ValueError):
+            return None
+        weapon, quality = _weapon_and_quality_of(line[m.end():])
+        return (dmg, m.group("attacker").strip(), weapon, quality)
+    m = DAMAGE_IN_FALLBACK_RE.search(line)
+    if m:
+        try:
+            return (int(m.group("dmg")), "", "", "")
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def parse_damage_detail(line: str):
@@ -366,22 +404,8 @@ def parse_damage_detail(line: str):
     0 hits in the measured archive) knows neither party: ``(dmg, "", "")``.
     Outgoing ('to'), mining, notify, and malformed lines all yield None.
     """
-    if not line or "(combat)" not in line:
-        return None
-    m = DAMAGE_IN_RE.search(line)
-    if m:
-        try:
-            dmg = int(m.group("dmg"))
-        except (TypeError, ValueError):
-            return None
-        return (dmg, m.group("attacker").strip(), _weapon_of(line[m.end():]))
-    m = DAMAGE_IN_FALLBACK_RE.search(line)
-    if m:
-        try:
-            return (int(m.group("dmg")), "", "")
-        except (TypeError, ValueError):
-            return None
-    return None
+    hit = parse_damage_in_detail(line)
+    return None if hit is None else hit[:3]
 
 
 def parse_damage_line(line: str):
@@ -1371,9 +1395,9 @@ class GamelogMonitor:
         miss_sink = self._on_miss if live_ok else None
         ewar_out_sink = self._on_ewar_out if live_ok else None
         for ln in lines:
-            hit = parse_damage_detail(ln)
+            hit = parse_damage_in_detail(ln)
             if hit is not None:
-                dmg, attacker, weapon = hit
+                dmg, attacker, weapon, quality = hit
                 # Learn a bracket-confirmed player BEFORE classifying, so the
                 # memory is current for this line and every later one — on this
                 # file and on every other tailed character's.
@@ -1386,7 +1410,8 @@ class GamelogMonitor:
                     event_sink(DamageEvent(timestamp=_ts_of(ln),
                                            character_name=listener,
                                            amount=dmg, attacker=attacker,
-                                           source=source))
+                                           source=source,
+                                           weapon=weapon, quality=quality))
             # Decloak notify (same pass; short-circuited inside parse_decloak_line
             # so it's ~free on the overwhelming majority of lines).
             if decloak_sink is not None:

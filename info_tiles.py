@@ -2832,6 +2832,17 @@ class CombatTileModel:
     targets: tuple = ()    # tuple[(label, dps_txt, share_txt), ...]
     incoming: tuple = ()   # tuple[(label, dps_txt, att_txt), ...]
     dim: bool = False
+    has_readouts: bool = False
+    focus_state: str = ""          # "FOCUSED" | "SPLIT" | "AREA" | ""
+    out_text: str = ""             # "OUT 41.2k"
+    in_text: str = ""              # "IN 12.8k"
+    app_light: str = "grey"        # "green" | "yellow" | "red" | "grey"
+    app_score_pct: int | None = None
+    mit_light: str = "grey"        # "green" | "yellow" | "red" | "grey"
+    mit_score_pct: int | None = None
+    measured_line: str = ""        # "based on 34 of 80 pilots" (+ concise note)
+    app_tooltip: str = ""
+    mit_tooltip: str = ""
 
 
 @dataclass(frozen=True)
@@ -2928,6 +2939,71 @@ def _hub_stale_status(snap: dict) -> str:
     return _hub_stale_info(snap)[0]
 
 
+_COMBAT_APP_DISCLAIMER = (
+    "Measures whether guns land (tracking & range), "
+    "not target resistances or tank."
+)
+_COMBAT_MIT_DISCLAIMER = (
+    "How well hostile guns hit us. Large slow ships often show red. "
+    "Does not show resistances or whether we hold."
+)
+_COMBAT_DPS_LAG_NOTE = (
+    "Live DPS trails steady fire by ~6-14% while the newest packets are in flight."
+)
+_COMBAT_VALID_LIGHTS = frozenset({"green", "yellow", "red", "grey"})
+
+
+def _parse_combat_light(data) -> tuple[str, int | None]:
+    if not isinstance(data, dict):
+        return "grey", None
+    light = str(data.get("light") or "grey").strip().lower()
+    if light not in _COMBAT_VALID_LIGHTS:
+        light = "grey"
+    raw_score = data.get("score_pct")
+    if light == "grey" or raw_score is None or isinstance(raw_score, bool):
+        return "grey", None
+    try:
+        val = float(raw_score)
+        if not math.isfinite(val):
+            return "grey", None
+        return light, max(0, int(round(val)))
+    except (TypeError, ValueError, OverflowError):
+        return "grey", None
+
+
+def _build_combat_tooltip(kind: str, data) -> str:
+    title = "Application" if kind == "app" else "Mitigation"
+    disclaimer = _COMBAT_APP_DISCLAIMER if kind == "app" else _COMBAT_MIT_DISCLAIMER
+    if not isinstance(data, dict):
+        return f"{title}: no data yet\n{_COMBAT_DPS_LAG_NOTE}\n{disclaimer}"
+    light, pct = _parse_combat_light(data)
+    pct_txt = f"{light.upper()} {pct}%" if (light != "grey" and pct is not None) else "GREY --"
+    shots = max(0, _safe_int(data.get("shots")))
+    pilots = max(0, _safe_int(data.get("pilots")))
+    misses = max(0, _safe_int(data.get("misses")))
+    q = data.get("quality") if isinstance(data.get("quality"), dict) else {}
+    lines = [
+        f"{title}: {pct_txt} ({shots} shots, {pilots} pilots)",
+        (
+            f"Graze {max(0, _safe_int(q.get('graze')))} · "
+            f"Glance {max(0, _safe_int(q.get('glance')))} · "
+            f"Hit {max(0, _safe_int(q.get('hit')))} · "
+            f"Pen {max(0, _safe_int(q.get('pen')))} · "
+            f"Smash {max(0, _safe_int(q.get('smash')))} · "
+            f"Wreck {max(0, _safe_int(q.get('wreck')))} · "
+            f"Miss {misses}"
+        ),
+    ]
+    note = str(data.get("note") or "").strip()
+    if note:
+        lines.append(f"Note: {note}")
+    if light == "grey" and not note:
+        lines.append("Not enough gun shots for a verdict.")
+    lines.append(_COMBAT_DPS_LAG_NOTE)
+    lines.append(disclaimer)
+    return "\n".join(lines)
+
+
 def build_combat_tile_model(snap) -> CombatTileModel:
     """Pure adapter turning a Hub snapshot dict into ``CombatTileModel``."""
     if not isinstance(snap, dict) or snap.get("status") != "open":
@@ -2938,20 +3014,75 @@ def build_combat_tile_model(snap) -> CombatTileModel:
     combat = snap.get("combat")
     if not isinstance(combat, dict):
         combat = {}
+    dps_out = _safe_finite_float(combat.get("applied_dps_10s"))
+    dps_in = _safe_finite_float(combat.get("incoming_dps_10s"))
+
+    def _fmt_k(v: float) -> str:
+        return f"{v / 1000.0:.1f}k" if v >= 1000.0 else f"{v:.0f}"
+
+    raw_features = snap.get("features")
+    has_readouts = (
+        isinstance(raw_features, (list, tuple, set, frozenset))
+        and "fc_readouts" in raw_features
+    )
+    if has_readouts:
+        fstate = str(combat.get("focus_state") or "").strip().upper()
+        if fstate not in ("FOCUSED", "SPLIT", "AREA"):
+            fstate = ""
+        app_data = combat.get("application")
+        mit_data = combat.get("mitigation")
+        app_light, app_pct = _parse_combat_light(app_data)
+        mit_light, mit_pct = _parse_combat_light(mit_data)
+        measured = max(0, _safe_int(combat.get("measured_pilots", snap.get("active_beacons"))))
+        fleet = (
+            max(0, _safe_int(combat.get("fleet_pilots")))
+            if "fleet_pilots" in combat
+            else max(0, _safe_int(snap.get("total_beacons")))
+        )
+        base_line = f"based on {measured} of {fleet} pilots" if fleet > 0 else f"based on {measured} pilots"
+        notes: list[str] = []
+        for sub in (app_data, mit_data):
+            if isinstance(sub, dict):
+                n = str(sub.get("note") or "").strip()
+                if n and n not in notes:
+                    notes.append(n)
+        measured_line = f"{base_line} · {'; '.join(notes)}" if notes else base_line
+        out_text = f"OUT {_fmt_k(dps_out)}"
+        in_text = f"IN {_fmt_k(dps_in)}"
+        app_val = f"{app_pct}%" if (app_light != "grey" and app_pct is not None) else "--"
+        mit_val = f"{mit_pct}%" if (mit_light != "grey" and mit_pct is not None) else "--"
+        dps_line = f"{out_text}  {fstate}    {in_text}" if fstate else f"{out_text}    {in_text}"
+        focus_line = f"App \u25cf {app_val}    Mit \u25cf {mit_val}"
+        return CombatTileModel(
+            status="",
+            dps_line=dps_line,
+            focus_line=focus_line,
+            track_line=measured_line,
+            targets=(),
+            incoming=(),
+            dim=dim,
+            has_readouts=True,
+            focus_state=fstate,
+            out_text=out_text,
+            in_text=in_text,
+            app_light=app_light,
+            app_score_pct=app_pct,
+            mit_light=mit_light,
+            mit_score_pct=mit_pct,
+            measured_line=measured_line,
+            app_tooltip=_build_combat_tooltip("app", app_data),
+            mit_tooltip=_build_combat_tooltip("mit", mit_data),
+        )
+
     track = combat.get("fleet_tracking")
     if not isinstance(track, dict):
         track = {}
-    dps_out = _safe_finite_float(combat.get("applied_dps_10s"))
-    dps_in = _safe_finite_float(combat.get("incoming_dps_10s"))
     focus = _safe_finite_float(combat.get("primary_focus_pct"))
     miss = _safe_finite_float(track.get("miss_pct"))
     graze = _safe_finite_float(track.get("graze_glance_pct"))
     hit = _safe_finite_float(track.get("hit_pen_pct"))
     wreck = _safe_finite_float(track.get("smash_wreck_pct"))
     beacons = _safe_int(snap.get("active_beacons"))
-
-    def _fmt_k(v: float) -> str:
-        return f"{v / 1000.0:.1f}k" if v >= 1000.0 else f"{v:.0f}"
 
     targets = []
     for t in (combat.get("top_targets") or ())[:4]:
@@ -3027,6 +3158,9 @@ class CombatRenderer(_TileRenderer):
         acc = self._palette.get("FG_ACCENT", ui_theme.FG_ACCENT)
         red = self._palette.get("FG_RED", ui_theme.FG_RED)
         self._fg, self._dim, self._acc, self._red = fg, dim, acc, red
+        self._green = self._palette.get("FG_GREEN", ui_theme.FG_GREEN)
+        self._yellow = self._palette.get("FG_YELLOW", ui_theme.FG_YELLOW)
+        self._orange = self._palette.get("FG_ORANGE", ui_theme.FG_ORANGE)
         self._font = ("Consolas", self._FONT_PX)
         self._font_b = ("Consolas", self._FONT_PX, "bold")
         self._grid = tk.Frame(self.frame, bg=bg)
@@ -3034,6 +3168,58 @@ class CombatRenderer(_TileRenderer):
         self._grid.columnconfigure(0, weight=2, uniform="cb")
         self._grid.columnconfigure(1, weight=1, uniform="cb")
         self._grid.columnconfigure(2, weight=1, uniform="cb")
+
+        # Step 1b compact 3-line readout layout (shown when fc_readouts is active).
+        self._readout_frame = tk.Frame(self.frame, bg=bg)
+        r0 = tk.Frame(self._readout_frame, bg=bg)
+        r0.pack(fill="x", pady=(0, 2))
+        self._ro_out = tk.Label(r0, text="", bg=bg, fg=self._green,
+                                font=self._font_b, anchor="w", **_FLEET_TIGHT)
+        self._ro_out.pack(side="left", padx=(0, 6))
+        self._ro_focus = tk.Label(r0, text="", bg=bg, fg=self._green,
+                                  font=self._font_b, anchor="w", **_FLEET_TIGHT)
+        self._ro_focus.pack(side="left")
+        self._ro_in = tk.Label(r0, text="", bg=bg, fg=self._orange,
+                               font=self._font_b, anchor="e", **_FLEET_TIGHT)
+        self._ro_in.pack(side="right")
+
+        r1 = tk.Frame(self._readout_frame, bg=bg)
+        r1.pack(fill="x", pady=(0, 2))
+        self._ro_app_frame = tk.Frame(r1, bg=bg)
+        self._ro_app_frame.pack(side="left", padx=(0, 10))
+        self._ro_app_lbl = tk.Label(self._ro_app_frame, text="App ", bg=bg, fg=fg,
+                                    font=self._font, **_FLEET_TIGHT)
+        self._ro_app_lbl.pack(side="left")
+        self._ro_app_dot = tk.Label(self._ro_app_frame, text="\u25cf", bg=bg, fg=dim,
+                                    font=self._font_b, **_FLEET_TIGHT)
+        self._ro_app_dot.pack(side="left", padx=(0, 2))
+        self._ro_app_val = tk.Label(self._ro_app_frame, text="--", bg=bg, fg=dim,
+                                    font=self._font_b, **_FLEET_TIGHT)
+        self._ro_app_val.pack(side="left")
+
+        self._ro_mit_frame = tk.Frame(r1, bg=bg)
+        self._ro_mit_frame.pack(side="left")
+        self._ro_mit_lbl = tk.Label(self._ro_mit_frame, text="Mit ", bg=bg, fg=fg,
+                                    font=self._font, **_FLEET_TIGHT)
+        self._ro_mit_lbl.pack(side="left")
+        self._ro_mit_dot = tk.Label(self._ro_mit_frame, text="\u25cf", bg=bg, fg=dim,
+                                    font=self._font_b, **_FLEET_TIGHT)
+        self._ro_mit_dot.pack(side="left", padx=(0, 2))
+        self._ro_mit_val = tk.Label(self._ro_mit_frame, text="--", bg=bg, fg=dim,
+                                    font=self._font_b, **_FLEET_TIGHT)
+        self._ro_mit_val.pack(side="left")
+
+        self._ro_measured = tk.Label(self._readout_frame, text="", bg=bg, fg=dim,
+                                     font=self._font, anchor="w", justify="left",
+                                     wraplength=248, **_FLEET_TIGHT)
+        self._ro_measured.pack(fill="x")
+
+        self._ro_app_tip_widgets = (self._ro_app_lbl, self._ro_app_dot, self._ro_app_val)
+        self._ro_mit_tip_widgets = (self._ro_mit_lbl, self._ro_mit_dot, self._ro_mit_val)
+        for w in self._ro_app_tip_widgets:
+            attach_tooltip(w, _build_combat_tooltip("app", None), topmost=True)
+        for w in self._ro_mit_tip_widgets:
+            attach_tooltip(w, _build_combat_tooltip("mit", None), topmost=True)
 
         self._lbl_dps = tk.Label(self._grid, text="", bg=bg, fg=acc,
                                  font=self._font_b, anchor="w", **_FLEET_TIGHT)
@@ -3045,7 +3231,7 @@ class CombatRenderer(_TileRenderer):
                                    font=self._font, anchor="w", **_FLEET_TIGHT)
         self._lbl_track.grid(row=2, column=0, columnspan=3, sticky="ew")
         attach_tooltip(self._lbl_dps,
-                       "Live applied/incoming DPS from FCToolHub beacons",
+                       f"Live applied/incoming DPS from FCToolHub beacons\n{_COMBAT_DPS_LAG_NOTE}",
                        topmost=True)
 
         self._t_rows = []
@@ -3079,11 +3265,79 @@ class CombatRenderer(_TileRenderer):
     def _key(self, model):
         return (model, self._frame_size())
 
+    def _light_color(self, light: str, dim: bool) -> str:
+        if dim:
+            return self._dim
+        return {
+            "green": self._green,
+            "yellow": self._yellow,
+            "red": self._red,
+        }.get(light, self._dim)
+
     def _draw(self, model: CombatTileModel):
         d = model.dim
         c_acc = self._dim if d else self._acc
         c_fg = self._dim if d else self._fg
         c_red = self._dim if d else self._red
+        c_green = self._dim if d else self._green
+        c_orange = self._dim if d else self._orange
+
+        if model.has_readouts and not model.status:
+            if self._grid.winfo_manager():
+                self._grid.pack_forget()
+            if not self._readout_frame.winfo_manager():
+                self._readout_frame.pack(fill="both", expand=True, padx=3, pady=2)
+            # Clear legacy target/incoming rows so nothing stale remains.
+            for lbls in self._t_rows:
+                for w in lbls:
+                    w.configure(text="")
+            for lbls in self._i_rows:
+                for w in lbls:
+                    w.configure(text="")
+            f_col = {
+                "FOCUSED": c_green,
+                "SPLIT": c_orange,
+                "AREA": c_acc,
+            }.get(model.focus_state, self._dim)
+            self._ro_out.configure(text=model.out_text, fg=c_green)
+            self._ro_focus.configure(text=model.focus_state, fg=f_col)
+            self._ro_in.configure(text=model.in_text, fg=c_orange)
+
+            app_col = self._light_color(model.app_light, d)
+            app_val = f"{model.app_score_pct}%" if (model.app_light != "grey" and model.app_score_pct is not None) else "--"
+            self._ro_app_lbl.configure(fg=c_fg)
+            self._ro_app_dot.configure(fg=app_col)
+            self._ro_app_val.configure(text=app_val, fg=app_col)
+
+            mit_col = self._light_color(model.mit_light, d)
+            mit_val = f"{model.mit_score_pct}%" if (model.mit_light != "grey" and model.mit_score_pct is not None) else "--"
+            self._ro_mit_lbl.configure(fg=c_fg)
+            self._ro_mit_dot.configure(fg=mit_col)
+            self._ro_mit_val.configure(text=mit_val, fg=mit_col)
+
+            fw, _fh = self._frame_size()
+            if fw > 20:
+                self._ro_measured.configure(wraplength=max(80, fw - 8))
+            self._ro_measured.configure(text=model.measured_line, fg=self._dim)
+            for w in self._ro_app_tip_widgets:
+                update_tooltip(w, model.app_tooltip or _build_combat_tooltip("app", None))
+            for w in self._ro_mit_tip_widgets:
+                update_tooltip(w, model.mit_tooltip or _build_combat_tooltip("mit", None))
+            return
+
+        if self._readout_frame.winfo_manager():
+            self._readout_frame.pack_forget()
+        if not self._grid.winfo_manager():
+            self._grid.pack(fill="both", expand=True, padx=3, pady=2)
+        self._ro_out.configure(text="")
+        self._ro_focus.configure(text="")
+        self._ro_in.configure(text="")
+        self._ro_app_dot.configure(fg=self._dim)
+        self._ro_app_val.configure(text="--", fg=self._dim)
+        self._ro_mit_dot.configure(fg=self._dim)
+        self._ro_mit_val.configure(text="--", fg=self._dim)
+        self._ro_measured.configure(text="")
+
         if model.status:
             self._lbl_dps.configure(text=model.status, fg=self._acc)
             self._lbl_focus.configure(text="", fg=self._fg)

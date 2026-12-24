@@ -22,6 +22,7 @@ PILOT_FILES: tuple[str, ...] = (
     "requirements.txt",
     # Hub telemetry & MOTD auto-link
     "hub_protocol.py",
+    "weapon_class.py",
     "telemetry_collector.py",
     "motd_autolink.py",
     "beacon_client.py",
