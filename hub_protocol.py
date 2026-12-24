@@ -453,6 +453,7 @@ def encode_ingest_gzip(payload: dict[str, Any]) -> bytes:
 def sanitize_fc_message_text(text: Any) -> str:
     """Return clean single-line plain text capped at ``MAX_FC_MESSAGE_LEN`` chars."""
     raw = str(text or "")
+    raw = raw.encode("utf-8", errors="ignore").decode("utf-8")
     cleaned = _BIDI_RE.sub("", raw)
     cleaned = _CTRL_RE.sub(" ", cleaned)
     return " ".join(cleaned.split())[:MAX_FC_MESSAGE_LEN].strip()

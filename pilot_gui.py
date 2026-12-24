@@ -11,9 +11,9 @@ Preserves:
   needed for previews, telemetry, or local OCR scout captures)
 - Pilot Fleet Command Line (xup, range, help, fcmap, intel — excludes FC-only
   refit and form)
-- Unidirectional Hub Beacon (POST /v1/ingest, silent while idle, adaptive
+- Hub Beacon (POST /v1/ingest, silent while idle, adaptive
   cadence, automatic multi-line MOTD MC... code detection, manual code fallback,
-  and live Outbound Data Inspector)
+  and live Outbound Data Inspector). It also shows short messages from your FC.
 """
 from __future__ import annotations
 
@@ -29,10 +29,11 @@ if __name__ == "__main__":
 import json
 import logging
 import queue
+import textwrap
 import threading
 import time
 import tkinter as tk
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -49,6 +50,7 @@ import beacon_client
 import burst_ui
 import charge_tracker
 import chat_monitor
+import client_toast
 import command_bursts
 import eve_paths
 import fcmap_command
@@ -93,6 +95,9 @@ _MOTD_MISSING_HELP_TEXT = (
     "EVE hasn't logged the MOTD yet. Type the code below, or ask your FC to set the MOTD again."
 )
 _MOTD_NO_CODE_TEXT = "No code in the Fleet MOTD."
+_MAX_SEEN_EVERYONE_MSG_IDS = 256
+_MAX_FC_MESSAGE_HISTORY = 10
+_FC_MESSAGE_TOAST_SECONDS = 10.0
 
 
 _PEER_MOTD_EMPTY_CACHE: dict[str, tuple[int, float]] = {}
@@ -866,6 +871,7 @@ def default_pilot_config() -> dict[str, Any]:
             "send_combat": True,
             "send_ewar": True,
             "send_events": True,
+            "show_fc_messages": True,
         },
         "preview": {
             "enabled": False,
@@ -961,6 +967,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         self._pilot_picker_win: tk.Toplevel | None = None
         self._cyno_up_by_pilot: dict[str, str] = {}
         self._cyno_reset_afters: dict[str, str] = {}
+        self._seen_everyone_msg_ids: OrderedDict[tuple[str, str, int], float] = OrderedDict()
+        self._fc_messages_history: deque[dict[str, Any]] = deque(maxlen=_MAX_FC_MESSAGE_HISTORY)
+        self._active_fc_msg_toasts: list[Any] = []
 
         # Idle fallback objects so single-pilot references stay valid with 0 tracked pilots.
         self._idle_collector = telemetry_collector.TelemetryCollector(
@@ -1157,6 +1166,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             on_status=lambda st, _k=key: self._post_ui(self._on_slot_beacon_status, _k, st),
             on_room_closed=lambda code, _k=key: self._post_ui(self._on_beacon_room_closed, code, _k),
             on_invalid_code=lambda code, _k=key: self._post_ui(self._on_beacon_invalid_code, code, _k),
+            on_fc_message=lambda msg, _k=key, _n=clean: self._post_ui(self._on_fc_message_received, _k, _n, msg),
+            accept_messages=bool(hub_cfg.get("show_fc_messages", True)),
             token_store_path=self._token_store_path,
             token_store_lock=self._token_store_lock,
             eve_jwt_provider=lambda _n=clean: self._get_eve_sso_jwt(_n),
@@ -1677,6 +1688,26 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._role_tree.heading(cid, text=label)
             self._role_tree.column(cid, width=width, anchor="w")
         self._role_tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+        # 4. Recent FC Messages (last 10)
+        msg_box = tk.LabelFrame(
+            parent, text="FC Messages", font=("Consolas", 9, "bold"),
+            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        msg_box.pack(fill=tk.X, padx=10, pady=(0, 10))
+        msg_wrap = tk.Frame(msg_box, bg=BG_PANEL)
+        msg_wrap.pack(fill=tk.X, padx=6, pady=4)
+        self._fc_messages_list = tk.Listbox(
+            msg_wrap, height=4, bg=BG_ENTRY, fg=FG_TEXT,
+            font=("Consolas", 8), relief=tk.FLAT, bd=0,
+            activestyle="none", highlightthickness=0,
+        )
+        msg_sb = ttk.Scrollbar(msg_wrap, orient=tk.VERTICAL, command=self._fc_messages_list.yview)
+        self._fc_messages_list.configure(yscrollcommand=msg_sb.set)
+        self._fc_messages_list.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        msg_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._refresh_fc_messages_ui()
 
     def _build_intel_tab(self, parent: tk.Frame) -> None:
         # Overview Scan (reuses v7.9.0 IntelFlowMixin panel!)
@@ -2214,6 +2245,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 activebackground=BG_PANEL, activeforeground=FG_TEXT,
             ).pack(side=tk.LEFT, padx=(0, 10))
 
+        hr3 = tk.Frame(hbox, bg=BG_PANEL)
+        hr3.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._show_fc_messages_var = tk.BooleanVar(
+            value=bool(hcfg.get("show_fc_messages", True))
+        )
+        tk.Checkbutton(
+            hr3, text="Show messages from the FC",
+            variable=self._show_fc_messages_var, command=self._on_privacy_toggle,
+            font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_TEXT,
+        ).pack(side=tk.LEFT)
+
         # 4. Pilot Fleet Command Line (excludes FC-only refit & form)
         cbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         cbox.pack(fill=tk.X, padx=10, pady=6)
@@ -2327,6 +2370,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         hcfg["send_combat"] = bool(self._priv_combat_var.get())
         hcfg["send_ewar"] = bool(self._priv_ewar_var.get())
         hcfg["send_events"] = bool(self._priv_events_var.get())
+        if hasattr(self, "_show_fc_messages_var"):
+            hcfg["show_fc_messages"] = bool(self._show_fc_messages_var.get())
         if hasattr(self, "_auto_send_ep_var"):
             hcfg["auto_send_episodes"] = bool(self._auto_send_ep_var.get())
         hub_url = str(hcfg.get("url") or "")
@@ -2348,8 +2393,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     pilot_name=slot.name,
                     enabled=hcfg["enabled"],
                 )
+                set_acc = getattr(slot.beacon, "set_accept_messages", None)
+                if callable(set_acc):
+                    set_acc(bool(hcfg.get("show_fc_messages", True)))
             if hasattr(self, "_idle_beacon"):
                 self._idle_beacon.configure(hub_url=hub_url, pilot_name="", enabled=hcfg["enabled"])
+                set_acc = getattr(self._idle_beacon, "set_accept_messages", None)
+                if callable(set_acc):
+                    set_acc(bool(hcfg.get("show_fc_messages", True)))
         else:
             self.collector.set_privacy(
                 send_combat=hcfg["send_combat"],
@@ -2727,7 +2778,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     reason = "Conflict - waiting for your FC."
                 elif state == "closed":
                     reason = "Room closed - waiting for new room."
-                elif last_http not in (None, 204) or last_err:
+                elif last_http not in (None, 204, 200) or last_err:
                     reason = "Hub unreachable - retrying."
                 elif in_fleet is not True:
                     reason = "Waiting for fleet list."
@@ -2752,7 +2803,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     text=f"Will send once you are on the fleet list ({pending_total} waiting).",
                     fg=FG_ORANGE,
                 )
-            elif last_http not in (None, 204) or last_err:
+            elif last_http not in (None, 204, 200) or last_err:
                 lbl.configure(
                     text=f"Retrying {pending_total} scout report(s)...",
                     fg=FG_ORANGE,
@@ -2820,7 +2871,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             and bool(st.get("room_code"))
             and st.get("in_fleet") is True
             and not st.get("last_error")
-            and st.get("last_http_status") in (None, 204)
+            and st.get("last_http_status") in (None, 204, 200)
         )
 
     @staticmethod
@@ -2835,7 +2886,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             if last_status == 429:
                 msg = last_err or "Rate limited by hub; retrying shortly."
                 return (f"{code} - {msg}", FG_ORANGE)
-            if last_err or (last_status is not None and last_status != 204):
+            if last_err or (last_status is not None and last_status not in (204, 200)):
                 return (f"error ({last_status or 'net'}): {last_err or 'retrying'}", FG_ORANGE)
             if st.get("in_fleet") is None:
                 return (f"connecting ({code})", FG_YELLOW)
@@ -2941,7 +2992,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         any_err = any(
             str(st.get("state") or "") in ("conflict", "insecure_url", "invalid_code")
             or bool(st.get("last_error"))
-            or (st.get("last_http_status") not in (None, 204))
+            or (st.get("last_http_status") not in (None, 204, 200))
             for _slot, st in snaps
         )
         badge_color = FG_GREEN if linked_n >= 1 else (FG_ORANGE if any_err else FG_YELLOW)
@@ -2976,7 +3027,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 fg=FG_ORANGE,
             )
         elif state == "linked" and code:
-            if last_err or (last_status is not None and last_status != 204):
+            if last_err or (last_status is not None and last_status not in (204, 200)):
                 detail = last_err or f"Temporary issue ({last_status})"
                 self._lbl_hub_badge.configure(text="HUB: ERR", fg=FG_ORANGE)
                 self._lbl_beacon_status.configure(
@@ -3997,6 +4048,204 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         y = min(max(0, getattr(event, "y_root", 0) + 16), max(0, sh - th - 4))
         tip.wm_geometry(f"+{x}+{y}")
 
+    def _refresh_fc_messages_ui(self) -> None:
+        lb = getattr(self, "_fc_messages_list", None)
+        if lb is None:
+            return
+        try:
+            lb.delete(0, tk.END)
+            history = getattr(self, "_fc_messages_history", None) or ()
+            if not history:
+                lb.insert(tk.END, "No FC messages yet.")
+                return
+            for entry in history:
+                stamp = str(entry.get("stamp") or "--:--:--")
+                sender = str(entry.get("sender") or "FC")
+                pilot = str(entry.get("pilot") or "")
+                text = str(entry.get("text") or "")
+                who = f"{sender} -> {pilot}" if pilot else sender
+                lb.insert(tk.END, f"[{stamp}] {who}: {text}")
+        except Exception:
+            pass
+
+    def _find_fc_toast_rect(
+        self, pilot_name: str
+    ) -> tuple[tuple[int, int, int, int] | None, bool, tuple[int, int] | None]:
+        """Locate physical-px rect for *pilot_name*'s EVE client window.
+
+        Returns ``(rect, is_fallback, fallback_xy)``.
+        """
+        target_key = (pilot_name or "").strip().casefold()
+        try:
+            import eve_client_tracker
+
+            clients = eve_client_tracker.find_clients()
+            if target_key:
+                for c in clients:
+                    if c.key == target_key and not c.is_iconic:
+                        r = tuple(int(v) for v in c.rect)
+                        if len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
+                            return r, False, None
+            # Minimized or not found -> try active (foreground) window.
+            try:
+                w32 = eve_client_tracker._real_win32()
+                fg = w32.get_foreground()
+                if fg and not w32.is_iconic(fg):
+                    r = tuple(int(v) for v in w32.get_rect(fg))
+                    if len(r) == 4 and (r[2] - r[0]) >= 200 and (r[3] - r[1]) >= 100:
+                        return r, True, None
+            except Exception:
+                pass
+            for c in clients:
+                if not c.is_iconic:
+                    r = tuple(int(v) for v in c.rect)
+                    if len(r) == 4 and (r[2] - r[0]) >= 200 and (r[3] - r[1]) >= 100:
+                        return r, True, None
+        except Exception:
+            pass
+        fallback_xy = None
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                sw = int(root.winfo_screenwidth())
+                sh = int(root.winfo_screenheight())
+                fallback_xy = (
+                    max(0, (sw - client_toast.DEFAULT_W) // 2),
+                    max(0, sh // 6),
+                )
+            except Exception:
+                fallback_xy = None
+        return None, True, fallback_xy
+
+    def _on_fc_message_received(
+        self, pilot_key: str, pilot_name: str, msg: dict[str, Any]
+    ) -> None:
+        """Tk-thread handler for validated FC messages pushed over BeaconClient."""
+        if not isinstance(msg, dict):
+            return
+        hub_cfg = self.config.get("hub", {}) if isinstance(getattr(self, "config", None), dict) else {}
+        if not bool(hub_cfg.get("show_fc_messages", True)):
+            return
+        msg_id = msg.get("id")
+        if not isinstance(msg_id, int) or isinstance(msg_id, bool) or msg_id < 1:
+            return
+        sender = hub_protocol.sanitize_text(msg.get("sender"), hub_protocol.MAX_NAME_LEN, allow_newline=False) or "FC"
+        text = hub_protocol.sanitize_fc_message_text(msg.get("text"))
+        if not text:
+            return
+        is_everyone = bool(msg.get("everyone", False))
+        if is_everyone:
+            seen = getattr(self, "_seen_everyone_msg_ids", None)
+            if seen is None:
+                seen = OrderedDict()
+                self._seen_everyone_msg_ids = seen
+            slot_url = ""
+            slot_code = ""
+            slots = getattr(self, "_pilot_slots", None)
+            slot_obj = slots.get(pilot_key) if isinstance(slots, dict) else None
+            if slot_obj is not None:
+                try:
+                    snap = slot_obj.beacon.status_snapshot()
+                    slot_url = str(snap.get("hub_url") or "")
+                    slot_code = str(snap.get("room_code") or "")
+                except Exception:
+                    pass
+            seen_key = (slot_url.strip().rstrip("/"), slot_code.strip().upper(), msg_id)
+            if seen_key in seen:
+                return
+            seen[seen_key] = time.monotonic()
+            while len(seen) > _MAX_SEEN_EVERYONE_MSG_IDS:
+                seen.popitem(last=False)
+
+        raw_ts = msg.get("ts")
+        try:
+            stamp = datetime.fromtimestamp(float(raw_ts)).strftime("%H:%M:%S")
+        except (TypeError, ValueError, OSError, OverflowError):
+            stamp = datetime.now().strftime("%H:%M:%S")
+
+        history = getattr(self, "_fc_messages_history", None)
+        if history is None:
+            history = deque(maxlen=_MAX_FC_MESSAGE_HISTORY)
+            self._fc_messages_history = history
+        show_pilot = (not is_everyone) and bool(pilot_name)
+        history.append({
+            "id": msg_id,
+            "stamp": stamp,
+            "sender": sender,
+            "pilot": pilot_name if show_pilot else "",
+            "text": text,
+            "everyone": is_everyone,
+        })
+        self._refresh_fc_messages_ui()
+
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        rect, is_fallback, fallback_xy = self._find_fc_toast_rect(pilot_name)
+        if is_fallback and not is_everyone and pilot_name:
+            title = f"{sender} ({pilot_name})"
+        else:
+            title = sender
+        wrapped_lines = textwrap.wrap(text, width=56) or [text]
+        wrapped_body = "\n".join(wrapped_lines)
+        toast_h = client_toast.height_for(len(wrapped_lines))
+
+        toasts = getattr(self, "_active_fc_msg_toasts", None)
+        if toasts is None:
+            toasts = []
+            self._active_fc_msg_toasts = toasts
+        target_key = rect if rect is not None else fallback_xy
+        same_target_count = sum(
+            1 for t in toasts if getattr(t, "_fc_target_key", None) == target_key
+        )
+        show_rect = rect
+        show_fallback = fallback_xy
+        if same_target_count > 0:
+            y_offset = same_target_count * (toast_h + 6)
+            if rect is not None:
+                base_xy = client_toast.place_over(rect, client_toast.DEFAULT_W, toast_h)
+                if base_xy is not None:
+                    sx = base_xy[0]
+                    sy = min(max(rect[1], base_xy[1] + y_offset), max(rect[1], rect[3] - toast_h))
+                    show_rect = (sx, sy, sx + client_toast.DEFAULT_W, sy + toast_h)
+                    show_fallback = (sx, sy)
+            elif fallback_xy is not None:
+                sh = 1080
+                try:
+                    sh = int(root.winfo_screenheight())
+                except Exception:
+                    pass
+                sx = fallback_xy[0]
+                sy = min(fallback_xy[1] + y_offset, max(0, sh - toast_h))
+                show_fallback = (sx, sy)
+
+        toast_ref: list[Any] = []
+
+        def _on_dismiss() -> None:
+            if toast_ref and toast_ref[0] in toasts:
+                try:
+                    toasts.remove(toast_ref[0])
+                except ValueError:
+                    pass
+
+        try:
+            toast = client_toast.ClientToast(
+                root,
+                title,
+                wrapped_body,
+                seconds=_FC_MESSAGE_TOAST_SECONDS,
+                height=toast_h,
+                accent=FG_ACCENT,
+                hint="click to dismiss",
+                on_dismiss=_on_dismiss,
+            )
+            toast._fc_target_key = target_key
+            toast_ref.append(toast)
+            toasts.append(toast)
+            toast.show(show_rect, fallback_xy=show_fallback)
+        except Exception:
+            log.warning("[pilot] failed to display FC message toast", exc_info=True)
+
     def _hide_tooltip(self) -> None:
         tip = getattr(self, "_tooltip", None)
         if tip is not None:
@@ -4132,6 +4381,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
 
     def shutdown(self) -> None:
         self._running = False
+        for toast in list(getattr(self, "_active_fc_msg_toasts", ()) or ()):
+            try:
+                toast.dismiss()
+            except Exception:
+                pass
+        if hasattr(self, "_active_fc_msg_toasts"):
+            self._active_fc_msg_toasts.clear()
         timers = getattr(self, "_cyno_reset_afters", None)
         if isinstance(timers, dict):
             for k in list(timers.keys()):

@@ -144,6 +144,14 @@ def embed_hub_code_in_motd(existing_motd: str, code: str, prefix: str = "MC") ->
         return (f"{raw[:idx]}<br> {target} {raw[idx:]}", True)
     return (f"{raw}<br> {target} ", True)
 _HUB_INIT_LOCK = threading.Lock()
+DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
+    "Cap up",
+    "Siege green",
+    "Siege red",
+    "Align out",
+    "Jump on contact",
+)
+_MAX_QUICK_TEXTS = 12
 DEFAULTS: dict[str, Any] = {
     "url": "",
     "fc_api_key": "",
@@ -151,6 +159,7 @@ DEFAULTS: dict[str, Any] = {
     "auto_create_room": True,
     "auto_embed_motd": True,
     "toasts_enabled": False,
+    "quick_texts": list(DEFAULT_QUICK_TEXTS),
 }
 
 
@@ -1530,6 +1539,9 @@ class HubWiringMixin:
             rotate_secret=self._hub_rotate_secret,
             leave_room=self._hub_leave_room,
             start_own_fleet=self._hub_start_own_fleet_room,
+            send_fc_message=self._hub_send_fc_message,
+            get_quick_texts=self._hub_get_quick_texts,
+            save_quick_texts=self._hub_save_quick_texts,
         )
         self._hub_panel = HubTelemetryPanel(self.root, cbs)
         if self._hub_room:
@@ -2210,6 +2222,106 @@ class HubWiringMixin:
             ),
             daemon=True, name="hub-mute",
         ).start()
+
+    def _hub_get_quick_texts(self) -> list[str]:
+        cfg = self._hub_cfg(create=False)
+        raw = cfg.get("quick_texts")
+        if not isinstance(raw, (list, tuple)):
+            return list(DEFAULT_QUICK_TEXTS)
+        out: list[str] = []
+        for item in raw:
+            clean = hub_protocol.sanitize_fc_message_text(item)
+            if clean:
+                out.append(clean)
+            if len(out) >= _MAX_QUICK_TEXTS:
+                break
+        return out if out else list(DEFAULT_QUICK_TEXTS)
+
+    def _hub_save_quick_texts(self, texts: list[str]) -> list[str]:
+        out: list[str] = []
+        for item in texts or ():
+            clean = hub_protocol.sanitize_fc_message_text(item)
+            if clean:
+                out.append(clean)
+            if len(out) >= _MAX_QUICK_TEXTS:
+                break
+        if not out:
+            out = list(DEFAULT_QUICK_TEXTS)
+        cfg = self._hub_cfg(create=True)
+        cfg["quick_texts"] = list(out)
+        try:
+            self._save_config()
+        except Exception:
+            log.warning("[hub] failed to save quick texts", exc_info=True)
+        return out
+
+    def _hub_send_fc_message(
+        self, text: str, groups: list[str], hulls: list[str]
+    ) -> None:
+        panel = getattr(self, "_hub_panel", None)
+        room = getattr(self, "_hub_room", None)
+        if not room:
+            if panel is not None and panel.exists():
+                panel.set_message_send_result("Open or join a room first.", is_error=True)
+            return
+        clean_text = hub_protocol.sanitize_fc_message_text(text)
+        if not clean_text:
+            if panel is not None and panel.exists():
+                panel.set_message_send_result("Enter a message first.", is_error=True)
+            return
+        clean_groups = [str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()]
+        clean_hulls = [str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()]
+        if not clean_groups and not clean_hulls:
+            if panel is not None and panel.exists():
+                panel.set_message_send_result("Select at least one group or hull.", is_error=True)
+            return
+        rid = str(room["room_id"])
+        tok_override = getattr(self, "_hub_room_token_override", "")
+
+        def _work() -> None:
+            ok, res = self._hub_client.send_fc_message(
+                rid, clean_text, clean_groups, clean_hulls, token_override=tok_override
+            )
+            self._post_ui(self._hub_on_fc_message_sent, rid, ok, res)
+
+        threading.Thread(target=_work, daemon=True, name="hub-fc-msg").start()
+
+    def _hub_on_fc_message_sent(
+        self, rid: str, ok: bool, result: dict[str, Any]
+    ) -> None:
+        if not self._hub_matches_room(rid):
+            return
+        panel = getattr(self, "_hub_panel", None)
+        if panel is None or not panel.exists():
+            return
+        data = result if isinstance(result, dict) else {}
+        if not ok:
+            err = str(data.get("error") or "Could not send message.")
+            status = int(data.get("status") or 0)
+            panel.set_message_send_result(err, is_error=True, is_rate_limit=(status == 429))
+            return
+        raw_id = data.get("id")
+        if raw_id is None:
+            raw_id = data.get("msg_id")
+        if raw_id is None:
+            raw_id = data.get("message_id")
+        msg_id: int | None = None
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+            msg_id = raw_id
+        shown = data.get("acked", data.get("shown", data.get("delivered", 0)))
+        total = data.get(
+            "targeted",
+            data.get("total", data.get("recipient_count", data.get("sent_to", 0))),
+        )
+        try:
+            shown_i = max(0, int(shown or 0))
+        except (TypeError, ValueError):
+            shown_i = 0
+        try:
+            total_i = max(0, int(total or 0))
+        except (TypeError, ValueError):
+            total_i = 0
+        panel.track_sent_fc_message(msg_id, shown_i, total_i)
 
     @staticmethod
     def _safe_rest(fn, *args, **kwargs) -> None:

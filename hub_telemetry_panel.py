@@ -98,6 +98,67 @@ def _state_banner(state: str, is_cofc: bool = False) -> str:
     }.get(state, "Waiting for Hub data...")
 
 
+_DEFAULT_QUICK_TEXTS: tuple[str, ...] = (
+    "Cap up",
+    "Siege green",
+    "Siege red",
+    "Align out",
+    "Jump on contact",
+)
+
+_GROUP_REACH_NOUNS: dict[str, str] = {
+    "everyone": "pilots",
+    "dreads": "dreads",
+    "carriers_supers": "carriers & supers",
+    "titans": "titans",
+    "fax": "FAX",
+    "blops": "Black Ops",
+    "logi": "logi",
+    "links": "links",
+    "dictors_hics": "dictors & HICs",
+    "webs": "webs",
+    "cyno": "cyno ships",
+}
+
+
+def _extract_reach_pair(entry: Any) -> tuple[int, int] | None:
+    """Extract ``(with_pilot, total)`` from a ``message_reach`` entry."""
+    if isinstance(entry, dict):
+        total = entry.get("total", entry.get("fleet", entry.get("count", 0)))
+        linked = entry.get(
+            "with_pilot",
+            entry.get(
+                "linked",
+                entry.get("with_beacon", entry.get("beacons", entry.get("reachable", 0))),
+            ),
+        )
+        try:
+            return (max(0, int(linked or 0)), max(0, int(total or 0)))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+        try:
+            return (max(0, int(entry[0] or 0)), max(0, int(entry[1] or 0)))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _extract_msg_status_pair(entry: Any) -> tuple[int, int] | None:
+    """Extract ``(shown, total)`` from an ``fc_messages_status`` entry."""
+    if not isinstance(entry, dict):
+        return None
+    shown = entry.get("acked", entry.get("shown", entry.get("delivered", entry.get("acked_count", 0))))
+    total = entry.get(
+        "targeted",
+        entry.get("total", entry.get("recipient_count", entry.get("sent_to", entry.get("targets", 0)))),
+    )
+    try:
+        return (max(0, int(shown or 0)), max(0, int(total or 0)))
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class HubPanelCallbacks:
     get_cfg: Callable[[], dict[str, Any]]
@@ -114,6 +175,9 @@ class HubPanelCallbacks:
     rotate_secret: Callable[[], None] | None = None
     leave_room: Callable[[], None] | None = None
     start_own_fleet: Callable[[], None] | None = None
+    send_fc_message: Callable[[str, list[str], list[str]], None] | None = None
+    get_quick_texts: Callable[[], list[str]] | None = None
+    save_quick_texts: Callable[[list[str]], None] | None = None
 
 
 _MAX_CONFLICT_ROWS = 8
@@ -141,12 +205,20 @@ class HubTelemetryPanel:
         self._conflict_hover_after: str | None = None
         self._active_cynos: dict[str, dict[str, Any]] = {}
         self._cyno_tick_after: str | None = None
+        self._msg_group_vars: dict[str, tk.BooleanVar] = {}
+        self._msg_hull_vars: dict[str, tk.BooleanVar] = {}
+        self._msg_selected_hulls: set[str] = set()
+        self._msg_reach: dict[str, Any] = {}
+        self._last_sent_msg_id: int | None = None
+        self._last_sent_msg_total: int = 0
+        self._quick_texts: list[str] = []
+        self._quick_edit_win: tk.Toplevel | None = None
 
         win = tk.Toplevel(parent)
         self.win = win
         win.title("FCTool Hub - Live Fleet Telemetry")
-        win.geometry("920x660")
-        win.minsize(760, 500)
+        win.geometry("920x740")
+        win.minsize(760, 560)
         win.configure(bg=BG_DARK)
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda e: self.close())
@@ -156,6 +228,7 @@ class HubTelemetryPanel:
         self._build_status_strip()
         self._build_own_fleet_bar()
         self._build_conflict_bar()
+        self._build_message_bar()
         self._build_tabs()
         self._apply_cfg_vars(cfg)
         self._apply_room_action_buttons(self._room_meta)
@@ -190,6 +263,13 @@ class HubTelemetryPanel:
             except tk.TclError:
                 pass
             self._conflict_hover_after = None
+        if self._quick_edit_win is not None:
+            try:
+                if self._quick_edit_win.winfo_exists():
+                    self._quick_edit_win.destroy()
+            except tk.TclError:
+                pass
+            self._quick_edit_win = None
         try:
             if self.exists():
                 self.win.destroy()
@@ -358,7 +438,7 @@ class HubTelemetryPanel:
                     target = (
                         self._conflict_bar
                         if self._conflict_bar.winfo_manager()
-                        else self._notebook
+                        else self._msg_bar
                     )
                     self._own_fleet_bar.pack(
                         fill=tk.X, padx=10, pady=(0, 6), before=target
@@ -376,6 +456,434 @@ class HubTelemetryPanel:
         )
         self._conflict_bar.bind("<Enter>", lambda _e: None)
         self._conflict_bar.bind("<Leave>", self._on_conflict_bar_leave)
+
+    def _build_message_bar(self) -> None:
+        box = tk.LabelFrame(
+            self.win, text="Message pilots", font=_FONT_BOLD,
+            fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        self._msg_bar = box
+        box.pack(fill=tk.X, padx=10, pady=(0, 6))
+
+        # Group checkboxes (two compact rows)
+        g_row1 = tk.Frame(box, bg=BG_PANEL)
+        g_row1.pack(fill=tk.X, padx=6, pady=(3, 0))
+        g_row2 = tk.Frame(box, bg=BG_PANEL)
+        g_row2.pack(fill=tk.X, padx=6, pady=(0, 2))
+        groups = hub_protocol.SHIP_MESSAGE_GROUPS
+        split = (len(groups) + 1) // 2
+        for idx, gkey in enumerate(groups):
+            var = tk.BooleanVar(value=False)
+            self._msg_group_vars[gkey] = var
+            parent_row = g_row1 if idx < split else g_row2
+            label = hub_protocol.SHIP_MESSAGE_GROUP_LABELS.get(gkey, gkey)
+            tk.Checkbutton(
+                parent_row, text=label, variable=var,
+                command=self._on_msg_target_changed,
+                font=("Consolas", 8), fg=FG_TEXT, bg=BG_PANEL,
+                selectcolor=BG_ENTRY, activebackground=BG_PANEL,
+                activeforeground=FG_TEXT,
+            ).pack(side=tk.LEFT, padx=(0, 8))
+
+        # Dynamic hulls row (dropdown menu with checkbuttons + selected summary)
+        h_row = tk.Frame(box, bg=BG_PANEL)
+        h_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        self._msg_hull_mb = tk.Menubutton(
+            h_row, text="Hulls (0)", font=("Consolas", 8),
+            fg=FG_TEXT, bg=BG_ENTRY, activebackground=BG_PANEL,
+            activeforeground=FG_ACCENT, relief=tk.RIDGE, bd=1,
+            indicatoron=True,
+        )
+        self._msg_hull_menu = tk.Menu(
+            self._msg_hull_mb, tearoff=False, bg=BG_ENTRY, fg=FG_TEXT,
+            activebackground=BG_PANEL, activeforeground=FG_ACCENT,
+            selectcolor=FG_ACCENT, font=("Consolas", 8),
+        )
+        self._msg_hull_mb.configure(menu=self._msg_hull_menu)
+        self._msg_hull_mb.pack(side=tk.LEFT)
+        self._lbl_msg_hulls = tk.Label(
+            h_row, text="No hulls in fleet yet", font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_msg_hulls.pack(side=tk.LEFT, padx=(8, 0), fill=tk.X, expand=True)
+
+        # Quick texts row
+        self._msg_quick_row = tk.Frame(box, bg=BG_PANEL)
+        self._msg_quick_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        initial_qt = (
+            self._cb.get_quick_texts()
+            if self._cb.get_quick_texts is not None
+            else list(_DEFAULT_QUICK_TEXTS)
+        )
+        self._render_quick_texts(initial_qt)
+
+        # Message input + Send button
+        in_row = tk.Frame(box, bg=BG_PANEL)
+        in_row.pack(fill=tk.X, padx=6, pady=(0, 3))
+        self._msg_text_var = tk.StringVar()
+        self._msg_text_var.trace_add("write", self._clamp_msg_text_len)
+        self._msg_entry = tk.Entry(
+            in_row, textvariable=self._msg_text_var, font=_FONT,
+            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+            relief=tk.RIDGE, bd=1,
+        )
+        self._msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._msg_entry.bind("<Return>", lambda _e: self._on_send_fc_message())
+        self._btn_msg_send = ttk.Button(
+            in_row, text="Send", style="Dark.TButton",
+            command=self._on_send_fc_message,
+        )
+        self._btn_msg_send.pack(side=tk.RIGHT)
+
+        # Pre-send reach + post-send delivery status row
+        st_row = tk.Frame(box, bg=BG_PANEL)
+        st_row.pack(fill=tk.X, padx=6, pady=(0, 4))
+        self._lbl_msg_reach = tk.Label(
+            st_row, text="Select recipients above", font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_msg_reach.pack(side=tk.LEFT)
+        self._lbl_msg_delivery = tk.Label(
+            st_row, text="", font=("Consolas", 8, "bold"),
+            fg=FG_DIM, bg=BG_PANEL, anchor="e",
+        )
+        self._lbl_msg_delivery.pack(side=tk.RIGHT)
+
+    def _clamp_msg_text_len(self, *_args: Any) -> None:
+        val = self._msg_text_var.get()
+        if len(val) > hub_protocol.MAX_FC_MESSAGE_LEN:
+            self._msg_text_var.set(val[: hub_protocol.MAX_FC_MESSAGE_LEN])
+
+    def _render_quick_texts(self, texts: list[str]) -> None:
+        clean_list = []
+        for t in texts or ():
+            c = hub_protocol.sanitize_fc_message_text(t)
+            if c:
+                clean_list.append(c)
+        self._quick_texts = clean_list or list(_DEFAULT_QUICK_TEXTS)
+        for w in self._msg_quick_row.winfo_children():
+            w.destroy()
+        tk.Label(
+            self._msg_quick_row, text="Quick:", font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        # Pack Edit... before quick-text buttons so it never clips at minsize 760.
+        ttk.Button(
+            self._msg_quick_row, text="Edit...", style="Dark.TButton",
+            command=self._open_quick_text_editor,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+        for txt in self._quick_texts:
+            ttk.Button(
+                self._msg_quick_row, text=txt, style="Dark.TButton",
+                command=lambda _t=txt: self._fill_quick_text(_t),
+            ).pack(side=tk.LEFT, padx=(0, 3))
+
+    def _fill_quick_text(self, text: str) -> None:
+        clean = hub_protocol.sanitize_fc_message_text(text)
+        self._msg_text_var.set(clean)
+        try:
+            self._msg_entry.focus_set()
+            self._msg_entry.icursor(tk.END)
+        except tk.TclError:
+            pass
+
+    def _open_quick_text_editor(self) -> None:
+        if self._quick_edit_win is not None:
+            try:
+                if self._quick_edit_win.winfo_exists():
+                    self._quick_edit_win.lift()
+                    self._quick_edit_win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        dlg = tk.Toplevel(self.win)
+        self._quick_edit_win = dlg
+        dlg.title("Edit Quick Texts")
+        dlg.geometry("360x260")
+        dlg.configure(bg=BG_DARK)
+        dlg.transient(self.win)
+        tk.Label(
+            dlg, text="One quick text per line (max 120 chars each):",
+            font=_FONT, fg=FG_TEXT, bg=BG_DARK, anchor="w",
+        ).pack(fill=tk.X, padx=10, pady=(10, 4))
+        tw = tk.Text(
+            dlg, font=_FONT, bg=BG_ENTRY, fg=FG_WHITE,
+            insertbackground=FG_WHITE, relief=tk.RIDGE, bd=1, height=8,
+        )
+        tw.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
+        tw.insert("1.0", "\n".join(self._quick_texts))
+
+        btn_row = tk.Frame(dlg, bg=BG_DARK)
+        btn_row.pack(fill=tk.X, padx=10, pady=(0, 10))
+
+        def _save_qt() -> None:
+            lines = tw.get("1.0", tk.END).splitlines()
+            cleaned = [
+                c for line in lines
+                if (c := hub_protocol.sanitize_fc_message_text(line))
+            ]
+            if self._cb.save_quick_texts is not None:
+                saved = self._cb.save_quick_texts(cleaned)
+                if isinstance(saved, list):
+                    cleaned = saved
+            self._render_quick_texts(cleaned)
+            dlg.destroy()
+            self._quick_edit_win = None
+
+        def _cancel_qt() -> None:
+            dlg.destroy()
+            self._quick_edit_win = None
+
+        dlg.protocol("WM_DELETE_WINDOW", _cancel_qt)
+        ttk.Button(btn_row, text="Save", style="Dark.TButton", command=_save_qt).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_row, text="Cancel", style="Dark.TButton", command=_cancel_qt).pack(side=tk.LEFT)
+        ui_helpers.center_over(dlg, self.win)
+
+    def _selected_msg_targets(self) -> tuple[list[str], list[str]]:
+        groups = [
+            g for g in hub_protocol.SHIP_MESSAGE_GROUPS
+            if self._msg_group_vars.get(g) is not None and self._msg_group_vars[g].get()
+        ]
+        hulls = sorted(self._msg_selected_hulls, key=str.casefold)
+        return groups, hulls
+
+    def _on_msg_target_changed(self) -> None:
+        self._update_msg_reach_label()
+
+    def _on_msg_hull_toggled(self, hull: str) -> None:
+        var = self._msg_hull_vars.get(hull)
+        if var is not None and var.get():
+            self._msg_selected_hulls.add(hull)
+        else:
+            self._msg_selected_hulls.discard(hull)
+        self._update_msg_hull_summary()
+        self._update_msg_reach_label()
+
+    def _update_msg_hull_summary(self) -> None:
+        sel = sorted(self._msg_selected_hulls, key=str.casefold)
+        self._msg_hull_mb.configure(text=f"Hulls ({len(sel)})")
+        if sel:
+            self._lbl_msg_hulls.configure(text="Selected: " + ", ".join(sel), fg=FG_TEXT)
+        elif self._msg_hull_vars:
+            self._lbl_msg_hulls.configure(
+                text=f"{len(self._msg_hull_vars)} hull(s) available", fg=FG_DIM
+            )
+        else:
+            self._lbl_msg_hulls.configure(text="No hulls in fleet yet", fg=FG_DIM)
+
+    def _refresh_message_reach(self, reach: Any) -> None:
+        self._msg_reach = dict(reach) if isinstance(reach, dict) else {}
+        by_hull = self._msg_reach.get("by_hull")
+        hull_names: list[str] = []
+        if isinstance(by_hull, dict):
+            hull_names = sorted(
+                (str(h).strip() for h in by_hull.keys() if str(h).strip()),
+                key=str.casefold,
+            )
+        # Prune disappeared hulls from selection so stale hulls aren't sent.
+        hull_set = set(hull_names)
+        self._msg_selected_hulls.intersection_update(hull_set)
+        # Preserve checked state across snapshot refreshes.
+        new_vars: dict[str, tk.BooleanVar] = {}
+        self._msg_hull_menu.delete(0, tk.END)
+        for hull in hull_names:
+            old_var = self._msg_hull_vars.get(hull)
+            checked = bool(old_var.get()) if old_var is not None else (hull in self._msg_selected_hulls)
+            var = old_var if old_var is not None else tk.BooleanVar(value=checked)
+            if var.get() != checked:
+                var.set(checked)
+            new_vars[hull] = var
+            self._msg_hull_menu.add_checkbutton(
+                label=hull, variable=var,
+                command=lambda _h=hull: self._on_msg_hull_toggled(_h),
+            )
+        self._msg_hull_vars = new_vars
+        self._update_msg_hull_summary()
+        self._update_msg_reach_label()
+
+    def _update_msg_reach_label(self) -> None:
+        groups, hulls = self._selected_msg_targets()
+        if not groups and not hulls:
+            self._lbl_msg_reach.configure(text="Select recipients above", fg=FG_DIM)
+            return
+        reach = self._msg_reach if isinstance(self._msg_reach, dict) else {}
+        by_group = reach.get("by_group") if isinstance(reach.get("by_group"), dict) else {}
+        by_hull = reach.get("by_hull") if isinstance(reach.get("by_hull"), dict) else {}
+
+        if "everyone" in groups:
+            pair = _extract_reach_pair(by_group.get("everyone")) or _extract_reach_pair(reach)
+            if pair is not None:
+                linked, total = pair
+                self._lbl_msg_reach.configure(
+                    text=f"{linked} of {total} pilots have FCPilot",
+                    fg=FG_TEXT if total > 0 else FG_DIM,
+                )
+            else:
+                self._lbl_msg_reach.configure(text="Reach: waiting for fleet list", fg=FG_DIM)
+            return
+
+        if len(groups) == 1 and not hulls:
+            g = groups[0]
+            pair = _extract_reach_pair(by_group.get(g))
+            if pair is not None:
+                linked, total = pair
+                noun = _GROUP_REACH_NOUNS.get(g, g)
+                self._lbl_msg_reach.configure(
+                    text=f"{linked} of {total} {noun} have FCPilot",
+                    fg=FG_TEXT if total > 0 else FG_DIM,
+                )
+            else:
+                self._lbl_msg_reach.configure(text="0 of 0 have FCPilot", fg=FG_DIM)
+            return
+
+        if not groups and len(hulls) == 1:
+            h = hulls[0]
+            pair = _extract_reach_pair(by_hull.get(h))
+            if pair is not None:
+                linked, total = pair
+                self._lbl_msg_reach.configure(
+                    text=f"{linked} of {total} {h} have FCPilot",
+                    fg=FG_TEXT if total > 0 else FG_DIM,
+                )
+            else:
+                self._lbl_msg_reach.configure(text=f"0 of 0 {h} have FCPilot", fg=FG_DIM)
+            return
+
+        # Multiple selections: compute exact union when total_ids/pilot_ids (or pilots/linked_pilots) are present.
+        linked_sum = 0
+        total_sum = 0
+        found_any = False
+        union_all: set[str] | None = set()
+        union_linked: set[str] | None = set()
+        for entry in [by_group.get(g) for g in groups] + [by_hull.get(h) for h in hulls]:
+            if isinstance(entry, dict) and union_all is not None:
+                raw_total_ids = entry.get("total_ids")
+                raw_pilot_ids = entry.get("pilot_ids")
+                if isinstance(raw_total_ids, (list, tuple, set)) and isinstance(raw_pilot_ids, (list, tuple, set)):
+                    union_all.update(str(p).casefold() for p in raw_total_ids)
+                    if union_linked is not None:
+                        union_linked.update(str(p).casefold() for p in raw_pilot_ids)
+                    found_any = True
+                    continue
+                if isinstance(entry.get("pilots"), (list, tuple, set)):
+                    union_all.update(str(p).casefold() for p in entry["pilots"])
+                    if isinstance(entry.get("linked_pilots"), (list, tuple, set)) and union_linked is not None:
+                        union_linked.update(str(p).casefold() for p in entry["linked_pilots"])
+                    else:
+                        union_linked = None
+                    found_any = True
+                    continue
+            union_all = None
+            union_linked = None
+            pair = _extract_reach_pair(entry)
+            if pair is not None:
+                linked_sum += pair[0]
+                total_sum += pair[1]
+                found_any = True
+        if not found_any:
+            self._lbl_msg_reach.configure(text="0 of 0 selected have FCPilot", fg=FG_DIM)
+            return
+        if union_all is not None and union_linked is not None:
+            linked_val, total_val = len(union_linked), len(union_all)
+        else:
+            ev_pair = _extract_reach_pair(by_group.get("everyone")) or _extract_reach_pair(reach)
+            if ev_pair is not None and ev_pair[1] > 0:
+                linked_val = min(linked_sum, ev_pair[0])
+                total_val = min(total_sum, ev_pair[1])
+            else:
+                linked_val, total_val = linked_sum, total_sum
+        self._lbl_msg_reach.configure(
+            text=f"{linked_val} of {total_val} selected have FCPilot",
+            fg=FG_TEXT if total_val > 0 else FG_DIM,
+        )
+
+    def _on_send_fc_message(self) -> None:
+        text = hub_protocol.sanitize_fc_message_text(self._msg_text_var.get())
+        groups, hulls = self._selected_msg_targets()
+        if not groups and not hulls:
+            self.set_message_send_result("Select at least one group or hull.", is_error=True)
+            return
+        if not text:
+            self.set_message_send_result("Enter a message first.", is_error=True)
+            return
+        self._lbl_msg_delivery.configure(text="Sending...", fg=FG_YELLOW)
+        if self._cb.send_fc_message is not None:
+            self._cb.send_fc_message(text, groups, hulls)
+
+    def set_message_send_result(
+        self, text: str, *, is_error: bool = False, is_rate_limit: bool = False
+    ) -> None:
+        if not self.exists():
+            return
+        color = FG_ORANGE if is_rate_limit else (FG_RED if is_error else FG_GREEN)
+        self._lbl_msg_delivery.configure(text=str(text or ""), fg=color)
+
+    def track_sent_fc_message(
+        self, msg_id: int | None, shown: int, total: int
+    ) -> None:
+        if not self.exists():
+            return
+        self._last_sent_msg_id = msg_id
+        self._last_sent_msg_total = max(0, int(total or 0))
+        color = FG_GREEN if shown >= total and total > 0 else FG_YELLOW
+        self._lbl_msg_delivery.configure(
+            text=f"Shown to {max(0, int(shown or 0))} of {max(0, int(total or 0))}",
+            fg=color,
+        )
+
+    def _refresh_message_delivery_from_snapshot(self, snap: dict[str, Any]) -> None:
+        status_obj = snap.get("fc_messages_status")
+        if status_obj is None:
+            return
+        target_id = self._last_sent_msg_id
+        matched_entry: dict[str, Any] | None = None
+        if isinstance(status_obj, dict):
+            if target_id is not None:
+                cand = status_obj.get(str(target_id))
+                if cand is None:
+                    cand = status_obj.get(target_id)
+                if isinstance(cand, dict):
+                    matched_entry = cand
+            elif any(k in status_obj for k in ("acked", "shown", "delivered", "targeted", "total")):
+                matched_entry = status_obj
+            else:
+                # Dict keyed by msg_id -> pick newest positive int key if none tracked yet
+                best_id = -1
+                for k, v in status_obj.items():
+                    if not isinstance(v, dict):
+                        continue
+                    try:
+                        kid = int(k)
+                    except (TypeError, ValueError):
+                        kid = 0
+                    if kid >= best_id:
+                        best_id = kid
+                        matched_entry = v
+        elif isinstance(status_obj, list) and status_obj:
+            if target_id is not None:
+                for item in status_obj:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("id") == target_id or item.get("msg_id") == target_id:
+                        matched_entry = item
+                        break
+            else:
+                # Use the last dict entry if none explicitly tracked
+                for item in reversed(status_obj):
+                    if isinstance(item, dict):
+                        matched_entry = item
+                        break
+        if matched_entry is None:
+            return
+        pair = _extract_msg_status_pair(matched_entry)
+        if pair is None:
+            return
+        shown, total = pair
+        if total == 0 and self._last_sent_msg_total > 0:
+            total = self._last_sent_msg_total
+        color = FG_GREEN if (total > 0 and shown >= total) else FG_YELLOW
+        self._lbl_msg_delivery.configure(text=f"Shown to {shown} of {total}", fg=color)
 
     def _build_tabs(self) -> None:
         nb = ttk.Notebook(self.win)
@@ -801,7 +1309,7 @@ class HubTelemetryPanel:
         try:
             if not self._conflict_bar.winfo_manager():
                 self._conflict_bar.pack(
-                    fill=tk.X, padx=10, pady=(0, 6), before=self._notebook
+                    fill=tk.X, padx=10, pady=(0, 6), before=self._msg_bar
                 )
         except tk.TclError:
             pass
@@ -822,6 +1330,16 @@ class HubTelemetryPanel:
         self._lbl_fcs.configure(text="FCs: 0")
         self._lbl_interval.configure(text="Cadence: --")
         self._update_conflict_bar([])
+        for var in self._msg_group_vars.values():
+            try:
+                var.set(False)
+            except tk.TclError:
+                pass
+        self._msg_selected_hulls.clear()
+        self._last_sent_msg_id = None
+        self._last_sent_msg_total = 0
+        self._lbl_msg_delivery.configure(text="", fg=FG_DIM)
+        self._refresh_message_reach({})
         self.clear_all_cynos()
 
     # -- lit cynos pinned at top of Scout & Events --------------------------
@@ -982,6 +1500,9 @@ class HubTelemetryPanel:
             self._room_meta["is_owner"] = snap["is_owner"]
         self._apply_room_action_buttons(self._room_meta)
         self._update_conflict_bar(snap.get("conflicts"))
+        if "message_reach" in snap:
+            self._refresh_message_reach(snap.get("message_reach"))
+        self._refresh_message_delivery_from_snapshot(snap)
 
         self._lbl_room.configure(text=f"Room: {snap.get('room_id', '--')}")
         self._lbl_code.configure(text=f"Code: {snap.get('member_code', '--')}")

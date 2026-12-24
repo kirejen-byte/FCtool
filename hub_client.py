@@ -502,6 +502,52 @@ class HubClient:
             "POST", f"/fc/v1/rooms/{rid}/rotate-secret", token_override=token_override
         )
 
+    def send_fc_message(
+        self,
+        room_id: str,
+        text: str,
+        groups: list[str] | tuple[str, ...],
+        hulls: list[str] | tuple[str, ...],
+        *,
+        token_override: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Send a short FC message to selected ship groups/hulls.
+
+        Returns ``(True, response_dict)`` on success or
+        ``(False, {"error": ..., "status": ..., "code": ...})`` on error
+        (429, 403, 404, 422, 5xx, network failure).
+        """
+        try:
+            rid = _validate_room_id(room_id)
+            body = {
+                "text": str(text or ""),
+                "groups": list(groups or ()),
+                "hulls": list(hulls or ()),
+            }
+            data = self._request_json(
+                "POST",
+                f"/fc/v1/rooms/{rid}/messages",
+                body=body,
+                token_override=token_override,
+            )
+            return True, data
+        except HubClientError as exc:
+            err_msg = str(exc)
+            if exc.status == 429 and "wait" not in err_msg.lower():
+                err_msg = "Too many messages sent. Wait a moment and try again."
+            return False, {
+                "error": err_msg,
+                "status": exc.status,
+                "code": exc.code,
+            }
+        except Exception as exc:
+            log.warning("[hub] send_fc_message failed: %s", exc)
+            return False, {
+                "error": "Could not reach the hub. Check your connection and try again.",
+                "status": 0,
+                "code": "",
+            }
+
     # -- SSE stream ---------------------------------------------------------
 
     def start_stream(

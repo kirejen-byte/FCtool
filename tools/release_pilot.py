@@ -86,6 +86,7 @@ PILOT_FILES: tuple[str, ...] = (
     "dogma_data.py",
     "dwm_thumbs.py",
     "esi_constants.py",
+    "eve_client_tracker.py",
     "evemail_send.py",
     "ewar_icons.py",
     "fit_models.py",

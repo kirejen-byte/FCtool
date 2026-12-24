@@ -22,7 +22,7 @@ import random
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -38,6 +38,10 @@ _BACKOFF_STEPS_S = (2.0, 4.0, 8.0, 10.0)
 _CONFLICT_BACKOFF_S = 5.0
 _CONFLICT_MSG = "Another client is already sending for this pilot. Your FC can switch it."
 _MAX_ERROR_BODY_BYTES = 65_536
+_MAX_SEEN_MSG_IDS = 256
+_MAX_FC_MESSAGES_PER_RESP = 20
+_IDLE_INTERVAL_MIN_MS = 5_000
+_IDLE_INTERVAL_MAX_MS = 60_000
 _JARGON_WORDS = (
     "token",
     "bearer",
@@ -98,6 +102,125 @@ def _is_valid_eve_jwt(raw: Any) -> bool:
         and raw.isascii()
         and all(33 <= ord(ch) <= 126 for ch in raw)
     )
+
+
+def _reject_json_constant(val: str) -> None:
+    raise ValueError(f"Non-finite JSON constant rejected: {val}")
+
+
+def _clamp_idle_interval_ms(raw: Any) -> int | None:
+    """Parse and clamp an idle poll interval header/value to [5000, 60000] ms."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return max(_IDLE_INTERVAL_MIN_MS, min(_IDLE_INTERVAL_MAX_MS, val))
+
+
+def _read_bounded_response_bytes(resp: Any, limit: int) -> tuple[bytes, bool]:
+    """Read up to ``limit + 1`` bytes from *resp*. Returns ``(data, exceeded)``."""
+    iter_content = getattr(resp, "iter_content", None)
+    if callable(iter_content):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in iter_content(chunk_size=2048):
+            if not chunk:
+                continue
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="replace")
+            total += len(chunk)
+            if total > limit:
+                return b"", True
+            chunks.append(chunk)
+        return b"".join(chunks), False
+    raw = getattr(resp, "content", b"")
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="replace")
+    elif not isinstance(raw, (bytes, bytearray)):
+        raw = b""
+    if len(raw) > limit:
+        return b"", True
+    return bytes(raw), False
+
+
+def _validate_fc_message(raw: Any) -> dict[str, Any] | None:
+    """Defensively validate and sanitize a single incoming FC message dict."""
+    if not isinstance(raw, dict):
+        return None
+    msg_id = raw.get("id")
+    if not isinstance(msg_id, int) or isinstance(msg_id, bool) or msg_id < 1 or msg_id > hp.MAX_INT64:
+        return None
+    raw_sender = raw.get("sender")
+    if not isinstance(raw_sender, str):
+        return None
+    sender = hp.sanitize_text(raw_sender, hp.MAX_NAME_LEN, allow_newline=False)
+    if not sender:
+        return None
+    raw_text = raw.get("text")
+    if not isinstance(raw_text, str):
+        return None
+    text = hp.sanitize_fc_message_text(raw_text)
+    if not text:
+        return None
+    raw_everyone = raw.get("everyone", False)
+    if not isinstance(raw_everyone, bool):
+        return None
+    raw_ts = raw.get("ts")
+    raw_exp = raw.get("expires_at")
+    if (
+        not isinstance(raw_ts, (int, float))
+        or isinstance(raw_ts, bool)
+        or not isinstance(raw_exp, (int, float))
+        or isinstance(raw_exp, bool)
+    ):
+        return None
+    ts_val = float(raw_ts)
+    exp_val = float(raw_exp)
+    if not (math.isfinite(ts_val) and ts_val >= 0.0 and math.isfinite(exp_val) and exp_val >= 0.0):
+        return None
+    return {
+        "id": int(msg_id),
+        "sender": sender,
+        "text": text,
+        "everyone": raw_everyone,
+        "ts": ts_val,
+        "expires_at": exp_val,
+    }
+
+
+def _parse_fc_messages_body(resp: Any) -> tuple[list[dict[str, Any]], int | None]:
+    """Parse and validate a 200 OK ingest response body safely.
+
+    Never raises; returns ``([], None)`` on oversized or malformed bodies.
+    """
+    try:
+        raw, exceeded = _read_bounded_response_bytes(resp, hp.MAX_FC_MESSAGE_BODY_BYTES)
+        if exceeded:
+            log.warning(
+                "[beacon] ignored oversized FC message body (> %d bytes)",
+                hp.MAX_FC_MESSAGE_BODY_BYTES,
+            )
+            return [], None
+        if not raw:
+            return [], None
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        if not isinstance(data, dict):
+            return [], None
+        idle_ms = _clamp_idle_interval_ms(data.get("idle_interval_ms"))
+        raw_msgs = data.get("messages")
+        if not isinstance(raw_msgs, list):
+            return [], idle_ms
+        out: list[dict[str, Any]] = []
+        for item in raw_msgs[:_MAX_FC_MESSAGES_PER_RESP]:
+            clean = _validate_fc_message(item)
+            if clean is not None:
+                out.append(clean)
+        return out, idle_ms
+    except Exception:
+        log.warning("[beacon] ignored malformed FC message body")
+        return [], None
 
 
 def _extract_error_detail(resp: Any) -> str:
@@ -298,6 +421,8 @@ class BeaconClient:
         on_status: Callable[[dict[str, Any]], None] | None = None,
         on_room_closed: Callable[[str], None] | None = None,
         on_invalid_code: Callable[[str], None] | None = None,
+        on_fc_message: Callable[[dict[str, Any]], None] | None = None,
+        accept_messages: bool = True,
         token_store_path: str | None = None,
         token_store_lock: threading.Lock | None = None,
         eve_jwt_provider: Callable[[], str] | None = None,
@@ -311,6 +436,8 @@ class BeaconClient:
         self._on_status = on_status
         self._on_room_closed = on_room_closed
         self._on_invalid_code = on_invalid_code
+        self._on_fc_message = on_fc_message
+        self._accept_messages = bool(accept_messages)
         self._token_store_path = str(token_store_path) if token_store_path else None
         self._token_store_lock = (
             token_store_lock
@@ -352,6 +479,9 @@ class BeaconClient:
         self._conflict: bool = False
         self._force_send_eve_jwt: bool = False
         self._in_fleet: bool | None = None
+        self._seen_msg_ids: OrderedDict[int, float] = OrderedDict()
+        self._pending_ack_ids: OrderedDict[int, float] = OrderedDict()
+        self._idle_interval_override_s: float | None = None
 
         self.adaptive_interval_ms: int = 1500
         self.packets_sent: int = 0
@@ -490,6 +620,17 @@ class BeaconClient:
         with self._lock:
             self._force_send_eve_jwt = False
 
+    def set_accept_messages(self, enabled: bool) -> None:
+        """Enable or disable accepting FC messages on ingest responses."""
+        with self._lock:
+            want = bool(enabled)
+            self._accept_messages = want
+            if not want:
+                self._pending_ack_ids.clear()
+                self._seen_msg_ids.clear()
+                self._idle_interval_override_s = None
+        self._wake.set()
+
     def clear_invalid_code(self) -> None:
         """Clear terminal invalid_code state (e.g., FC removed bad code from MOTD)."""
         emit = False
@@ -532,6 +673,9 @@ class BeaconClient:
                 self._retry_payload = None
                 self._retry_created_mono = 0.0
                 self._conflict = False
+                self._seen_msg_ids.clear()
+                self._pending_ack_ids.clear()
+                self._idle_interval_override_s = None
                 if changed_identity:
                     self._in_fleet = None
 
@@ -630,6 +774,9 @@ class BeaconClient:
                 self._retry_created_mono = 0.0
                 self._conflict = False
                 self._in_fleet = None
+                self._seen_msg_ids.clear()
+                self._pending_ack_ids.clear()
+                self._idle_interval_override_s = None
                 self._fleet_channel_id = ch_id
                 self._last_closed_channel_id = ""
             else:
@@ -667,6 +814,9 @@ class BeaconClient:
             self._retry_created_mono = 0.0
             self._conflict = False
             self._in_fleet = None
+            self._seen_msg_ids.clear()
+            self._pending_ack_ids.clear()
+            self._idle_interval_override_s = None
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
             self._backoff_idx = 0
@@ -834,6 +984,12 @@ class BeaconClient:
             held_payload = self._retry_payload
             held_created_mono = self._retry_created_mono
             in_fleet_state = self._in_fleet
+            accept_messages = self._accept_messages
+            ack_ids_to_send = (
+                list(self._pending_ack_ids.keys())[:hp.MAX_FC_MESSAGE_ACK_IDS]
+                if accept_messages and self._pending_ack_ids
+                else []
+            )
         if not (enabled and hub_url and room_code and pilot) or terminal:
             return None
 
@@ -899,7 +1055,12 @@ class BeaconClient:
             send_payload = fresh
             attempt_created_mono = time.monotonic()
 
-        body = hp.encode_ingest_gzip(send_payload)
+        wire_payload = send_payload
+        if accept_messages and ack_ids_to_send:
+            wire_payload = dict(send_payload)
+            wire_payload["ack_msg_ids"] = ack_ids_to_send
+
+        body = hp.encode_ingest_gzip(wire_payload)
         if len(body) > hp.MAX_INGEST_BYTES:
             log.warning("[beacon] gzipped payload exceeded %d bytes (%d); dropping",
                         hp.MAX_INGEST_BYTES, len(body))
@@ -920,6 +1081,8 @@ class BeaconClient:
         }
         if beacon_token:
             headers["X-FCT-Beacon-Token"] = beacon_token
+        if accept_messages:
+            headers[hp.ACCEPT_MESSAGES_HEADER] = "1"
         if (not beacon_token or is_conflict_state) and claim_nonce:
             headers["X-FCT-Claim-Nonce"] = claim_nonce
         if jwt_provider is not None and (not beacon_token or is_conflict_state or force_jwt):
@@ -946,10 +1109,13 @@ class BeaconClient:
         retry_after_s = 0.0
         new_token = ""
         parsed_interval_ms: int | None = None
+        parsed_idle_ms: int | None = None
+        received_messages: list[dict[str, Any]] = []
         transient = False
         is_conflict = False
         in_fleet: bool | None = None
         should_emit = True
+        is_success = False
         try:
             resp = None
             try:
@@ -962,25 +1128,50 @@ class BeaconClient:
                     stream=True,
                 )
                 status = resp.status_code
-                if status == 204:
-                    raw_interval = resp.headers.get("X-FCT-Interval-Ms")
+                resp_headers = resp.headers or {}
+                ct_low = str(resp_headers.get("Content-Type") or "").strip().lower()
+                has_proto = (
+                    resp_headers.get("X-FCT-Proto") is not None
+                    or any(str(k).lower() == "x-fct-proto" for k in resp_headers.keys())
+                )
+                is_valid_200 = (
+                    accept_messages
+                    and status == 200
+                    and ("application/json" in ct_low)
+                    and has_proto
+                )
+                is_success = (status == 204) or is_valid_200
+                if is_success:
+                    raw_interval = resp_headers.get("X-FCT-Interval-Ms")
                     if raw_interval:
                         try:
                             parsed_interval_ms = max(1000, min(10_000, int(raw_interval)))
                         except ValueError:
                             pass
-                    raw_in_fleet = resp.headers.get("X-FCT-In-Fleet")
+                    if accept_messages:
+                        parsed_idle_ms = _clamp_idle_interval_ms(
+                            resp_headers.get(hp.IDLE_INTERVAL_HEADER)
+                        )
+                    raw_in_fleet = resp_headers.get("X-FCT-In-Fleet")
                     if isinstance(raw_in_fleet, str) and raw_in_fleet.strip() == "0":
                         in_fleet = False
                     else:
                         in_fleet = True
-                    raw_tok = resp.headers.get("X-FCT-Beacon-Token")
+                    raw_tok = resp_headers.get("X-FCT-Beacon-Token")
                     if raw_tok and isinstance(raw_tok, str):
                         cand = raw_tok.strip()
                         if _is_valid_beacon_token(cand):
                             new_token = cand
                         else:
                             log.warning("[beacon] ignored malformed client header from hub")
+                    if status == 200 and accept_messages:
+                        received_messages, body_idle_ms = _parse_fc_messages_body(resp)
+                        if parsed_idle_ms is None and body_idle_ms is not None:
+                            parsed_idle_ms = body_idle_ms
+                elif status == 200:
+                    transient = True
+                    err = "Hub returned an unexpected response. Retrying shortly."
+                    log.warning("[beacon] rejected HTTP 200 without application/json and X-FCT-Proto")
                 elif 300 <= status < 400:
                     err = "Hub sent an unexpected redirect. Check the Hub URL in Settings."
                     log.warning("[beacon] hub returned redirect HTTP %d; refusing to follow", status)
@@ -1055,13 +1246,14 @@ class BeaconClient:
             off_target = False
             emit_off_target = False
             had_retry_scout_on_401 = False
+            new_fc_messages: list[dict[str, Any]] = []
             with self._lock:
                 self._inspector.append({
                     "utc": _utc_stamp(),
                     "ts": time.time(),
                     "status": status if status is not None else 0,
                     "bytes_gz": len(body),
-                    "payload": send_payload,
+                    "payload": wire_payload,
                 })
                 same_target = (
                     self._hub_url == hub_url
@@ -1071,7 +1263,7 @@ class BeaconClient:
                 if not same_target:
                     off_target = True
                     # Target changed while POST was in flight; never clobber the new room.
-                    if status == 204 and new_token:
+                    if is_success and new_token:
                         prev_entry = self._beacon_tokens.get(token_key) or {}
                         self._beacon_tokens[token_key] = {
                             "token": new_token,
@@ -1082,7 +1274,7 @@ class BeaconClient:
                         self._save_token_store_locked()
                     elif status == 410:
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
-                    if status == 204 and in_fleet is True:
+                    if is_success and in_fleet is True:
                         # Old room accepted it -> do NOT requeue (prevents double delivery).
                         if has_scout_in_flight:
                             self.scout_delivered_seq += 1
@@ -1102,13 +1294,32 @@ class BeaconClient:
                 else:
                     self.last_http_status = status
                     self.last_error = err
-                    if status == 204:
+                    if is_success:
                         self.packets_sent += 1
                         if parsed_interval_ms is not None:
                             self.adaptive_interval_ms = parsed_interval_ms
+                        if parsed_idle_ms is not None:
+                            self._idle_interval_override_s = parsed_idle_ms / 1000.0
+                        for ack_id in ack_ids_to_send:
+                            self._pending_ack_ids.pop(ack_id, None)
+                        if received_messages:
+                            for msg in received_messages:
+                                mid = int(msg["id"])
+                                # Always queue ack even if already seen so hub stops repeating it.
+                                self._pending_ack_ids[mid] = now
+                                self._pending_ack_ids.move_to_end(mid)
+                                while len(self._pending_ack_ids) > hp.MAX_FC_MESSAGE_ACK_IDS:
+                                    self._pending_ack_ids.popitem(last=False)
+                                if mid not in self._seen_msg_ids:
+                                    self._seen_msg_ids[mid] = now
+                                    while len(self._seen_msg_ids) > _MAX_SEEN_MSG_IDS:
+                                        self._seen_msg_ids.popitem(last=False)
+                                    new_fc_messages.append(msg)
                         self._backoff_idx = 0
                         self._last_send_at = now
                         self._next_send_at = now + (self.adaptive_interval_ms / 1000.0)
+                        if new_fc_messages:
+                            self._next_send_at = min(self._next_send_at, now + 0.1)
                         self._retry_payload = None
                         self._retry_created_mono = 0.0
                         self._conflict = False
@@ -1146,6 +1357,9 @@ class BeaconClient:
                         self._retry_created_mono = 0.0
                         self._conflict = False
                         self._in_fleet = None
+                        self._seen_msg_ids.clear()
+                        self._pending_ack_ids.clear()
+                        self._idle_interval_override_s = None
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
                         if has_scout_in_flight:
                             requeue_scout = _extract_scout_only(send_payload)
@@ -1159,6 +1373,9 @@ class BeaconClient:
                         self._retry_created_mono = 0.0
                         self._conflict = False
                         self._in_fleet = None
+                        self._seen_msg_ids.clear()
+                        self._pending_ack_ids.clear()
+                        self._idle_interval_override_s = None
                     elif is_conflict:
                         was_conflict = self._conflict
                         sent_nonce = "X-FCT-Claim-Nonce" in headers
@@ -1255,6 +1472,15 @@ class BeaconClient:
                         0, self._inflight_scout_count - (inflight_i + inflight_e)
                     )
 
+        if new_fc_messages:
+            cb_msg = self._on_fc_message
+            if cb_msg is not None:
+                for msg in new_fc_messages:
+                    try:
+                        cb_msg(msg)
+                    except Exception:
+                        log.warning("[beacon] on_fc_message callback raised", exc_info=True)
+
         if should_emit:
             self._emit_status()
         return status
@@ -1269,6 +1495,12 @@ class BeaconClient:
             has_retry = self._retry_payload is not None
             in_fleet_state = self._in_fleet
             force_jwt = self._force_send_eve_jwt
+            has_pending_acks = bool(self._accept_messages and self._pending_ack_ids)
+            effective_heartbeat_s = (
+                self._idle_interval_override_s
+                if (self._accept_messages and self._idle_interval_override_s is not None)
+                else self.heartbeat_interval_s
+            )
 
         if not ready:
             return 1.0
@@ -1283,14 +1515,19 @@ class BeaconClient:
             has_activity = has_retry
         else:
             has_activity = has_retry or self.collector.has_activity()
-        due_heartbeat = force_jwt or (last_at <= 0.0) or ((now - last_at) >= self.heartbeat_interval_s)
+        due_heartbeat = (
+            force_jwt
+            or has_pending_acks
+            or (last_at <= 0.0)
+            or ((now - last_at) >= effective_heartbeat_s)
+        )
         if not has_activity and not due_heartbeat:
-            return min(0.5, max(0.1, self.heartbeat_interval_s - (now - last_at)))
+            return min(0.5, max(0.1, effective_heartbeat_s - (now - last_at)))
 
         status = self.send_once(force_heartbeat=not has_activity and due_heartbeat)
         # P6/S16: fast-drain queued intel/episodes once confirmed on roster.
         if (
-            status == 204
+            ((status == 204) or (self._accept_messages and status == 200))
             and self._in_fleet is True
             and self.collector.has_pending_intel_or_episodes()
         ):
