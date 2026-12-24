@@ -3385,6 +3385,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         style.map("Dark.TButton",
                   background=[("active", BG_SELECT)],
                   foreground=[("active", FG_WHITE)])
+        # Compact preset style so all 8 built-ins (with waiting counts) fit on
+        # one row at 1000x700 scaling 1.5 (AE7).
+        _preset_font = tkfont.Font(family=_btn_family, size=max(7, self._btn_font.cget("size") - 2))
+        style.configure("Preset.TButton", background=BG_ENTRY, foreground=FG_TEXT,
+                         font=_preset_font, borderwidth=1, padding=(3, 2))
+        style.map("Preset.TButton",
+                  background=[("active", BG_SELECT)],
+                  foreground=[("active", FG_WHITE)])
         style.configure("Green.TButton", background="#006644", foreground=FG_WHITE,
                          font=self._btn_font_bold, padding=(8, 4))
         style.map("Green.TButton",
@@ -4654,7 +4662,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         preset_row1.pack(fill=tk.X)
         tk.Label(preset_row1, text="Presets:", font=("Consolas", 8),
                  fg=FG_DIM, bg=BG_DARK, width=_PRESET_LABEL_W, anchor=tk.W
-                 ).pack(side=tk.LEFT, padx=(0, 4))
+                 ).pack(side=tk.LEFT, padx=(0, 2))
 
         self._preset_row2 = tk.Frame(preset_container, bg=BG_DARK)
         # Row 2 only packed when custom presets exist
@@ -4665,15 +4673,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             getattr(self, "config", None), _ROLE_BUILTIN_PRESETS)
         self._preset_frame = preset_row1
         self._MAX_CUSTOM_PRESETS = 8
-        self._role_waiting_panel = role_waiting_ui.RoleWaitingPanel(
-            preset_container,
-            on_place=self._role_waiting_place,
-            on_move_up=self._role_waiting_move_up,
-            on_remove=self._role_waiting_remove,
-            on_clear=self._role_waiting_clear,
-        )
-        self._role_waiting_panel.pack(fill=tk.X, pady=(2, 0))
-        self._rebuild_preset_buttons()
 
         # Role tracker container — bounded height so it never displaces
         # Fleet Composition / Specialized Roles below. Scrolls if roles overflow.
@@ -4725,10 +4724,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._role_container.grid_columnconfigure(0, weight=1, uniform="role")
         self._role_container.grid_columnconfigure(1, weight=1, uniform="role")
 
+        # AE6: Waiting panel lives INSIDE _role_container (scrolled area) at
+        # row=0 and stays hidden (grid_remove) when 0 pilots are waiting so it
+        # takes 0 px from the Fleet tab ship list.
+        self._role_waiting_panel = role_waiting_ui.RoleWaitingPanel(
+            self._role_container,
+            on_place=self._role_waiting_place,
+            on_move_up=self._role_waiting_move_up,
+            on_remove=self._role_waiting_remove,
+            on_clear=self._role_waiting_clear,
+        )
+        self._role_waiting_panel.grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=(0, 2)
+        )
+        self._role_waiting_panel.grid_remove()
+
         # Mouse-wheel scrolling handled by the global router (_on_global_mousewheel).
         self._register_scroll_canvas(self._role_canvas)
 
         self._role_slots: list[dict] = []
+        self._rebuild_preset_buttons()
 
         # ── Fleet Loss Tracker (inline in status bar) ────────────────────────
         # No separate "LOSSES:" label: every writer of _loss_status_label
@@ -27790,11 +27805,173 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             })
         return out
 
+    def _resolve_slot_role_key(self, slot: dict) -> str:
+        """AE10: Resolve a slot's role key dynamically when ``custom_role`` or empty."""
+        raw_rk = str(slot.get("role_key") or "").strip()
+        if raw_rk and raw_rk.casefold() != "custom_role":
+            return raw_rk.casefold()
+        title_var = slot.get("title_var")
+        title = title_var.get().strip() if title_var is not None else ""
+        if title:
+            return role_presets.preset_role_key(title).casefold()
+        return raw_rk.casefold() if raw_rk else "custom_role"
+
+    def _export_role_slots_for_save(self) -> list[dict]:
+        """AE4: Serialize open role slots for persistence across FCTool restarts."""
+        out = []
+        for slot in getattr(self, "_role_slots", None) or ():
+            title = slot["title_var"].get().strip() if "title_var" in slot else ""
+            letter = slot["letter_var"].get().strip() if "letter_var" in slot else ""
+            rk = self._resolve_slot_role_key(slot)
+            cap = role_cap.effective_cap(
+                slot["cap_enabled_var"].get(), slot["cap_var"].get()
+            )
+            people = []
+            for sender, info in (slot.get("people") or {}).items():
+                ts_obj = info.get("timestamp")
+                ts_val = role_signup.utc_timestamp(ts_obj) if ts_obj is not None else time.time()
+                note_var = info.get("note_var")
+                raw_note = note_var.get() if note_var is not None else ""
+                note = "" if raw_note == "note..." else raw_note
+                people.append({
+                    "name": sender,
+                    "ts": float(ts_val),
+                    "note": note,
+                    "placed_by_chat": bool(info.get("placed_by_chat", False)),
+                })
+            out.append({
+                "title": title,
+                "letter": letter,
+                "role_key": rk,
+                "cap": cap,
+                "people": people,
+            })
+        return out
+
+    def _restore_role_slots_from_save(self, saved_slots: list[dict]) -> int:
+        """AE4: Restore persisted role slots when rejoining the same room_id."""
+        if getattr(self, "_role_slots", None) or not saved_slots:
+            return 0
+        restored = 0
+        for s in saved_slots:
+            if not isinstance(s, dict):
+                continue
+            self._add_role_slot(
+                letter=str(s.get("letter") or ""),
+                title=str(s.get("title") or ""),
+                cap=s.get("cap"),
+                role_key=str(s.get("role_key") or ""),
+            )
+            if not self._role_slots:
+                continue
+            slot = self._role_slots[-1]
+            for p in s.get("people") or ():
+                if not isinstance(p, dict):
+                    continue
+                nm = str(p.get("name") or "").strip()
+                if not nm:
+                    continue
+                ts_val = float(p.get("ts") or time.time())
+                ts_dt = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+                note = str(p.get("note") or "") or None
+                self._add_person_to_slot(
+                    slot,
+                    nm,
+                    ts_dt,
+                    note=note,
+                    placed_by_chat=bool(p.get("placed_by_chat", False)),
+                )
+            restored += 1
+        return restored
+
+    def _fill_open_role_slots_from_waiting(self, *, notify: bool = True) -> bool:
+        """AE2: Auto-fill open role slots from waiting list in FIFO order."""
+        wl = self._get_role_waiting()
+        wl.expire_stale()
+        filled = False
+        slots = getattr(self, "_role_slots", None) or ()
+        for slot in slots:
+            rk = self._resolve_slot_role_key(slot)
+            if not rk:
+                continue
+            cap = role_cap.effective_cap(
+                slot["cap_enabled_var"].get(), slot["cap_var"].get()
+            )
+            if cap is None:
+                remaining = None
+            else:
+                remaining = cap - len(slot["people"])
+                if remaining <= 0:
+                    continue
+            already_in_role = {
+                p.casefold()
+                for s2 in slots
+                if self._resolve_slot_role_key(s2) == rk
+                for p in s2["people"].keys()
+            }
+            popped = wl.pop_for_slot(rk, remaining, exclude_pilots=already_in_role)
+            for entry in popped:
+                ts_dt = datetime.fromtimestamp(float(entry["ts"]), tz=timezone.utc)
+                self._add_person_to_slot(slot, entry["pilot"], ts_dt)
+                filled = True
+        if filled and notify:
+            self._on_role_state_changed(save=True, publish=True)
+        return filled
+
+    def _remove_pilots_from_role_slots_for_leave(
+        self,
+        left_pairs: list[tuple[str, str]],
+        *,
+        notify: bool = False,
+    ) -> bool:
+        """AE1: Remove pilots who left via Hub from matching open slots.
+
+        Skips removal when the pilot was placed in the slot by a chat letter
+        strictly AFTER the leave's Hub ``received_ts``.
+        """
+        if not left_pairs:
+            return False
+        wl = self._get_role_waiting()
+        removed_any = False
+        slots = getattr(self, "_role_slots", None) or ()
+        for raw_rk, raw_pilot in left_pairs:
+            rk_cf = str(raw_rk or "").strip().casefold()
+            p_cf = str(raw_pilot or "").strip().casefold()
+            if not rk_cf or not p_cf:
+                continue
+            leave_ts = wl.applied_leave_ts(rk_cf, raw_pilot)
+            for slot in slots:
+                if self._resolve_slot_role_key(slot) != rk_cf:
+                    continue
+                match_key = next(
+                    (k for k in list(slot["people"].keys()) if k.casefold() == p_cf),
+                    None,
+                )
+                if match_key is None:
+                    continue
+                info = slot["people"][match_key]
+                ts_obj = info.get("timestamp")
+                placed_ts = role_signup.utc_timestamp(ts_obj) if ts_obj is not None else 0.0
+                if info.get("placed_by_chat") and leave_ts > 0.0 and placed_ts > leave_ts:
+                    continue
+                row = info.get("row")
+                if row is not None:
+                    try:
+                        row.destroy()
+                    except Exception:
+                        pass
+                del slot["people"][match_key]
+                self._update_role_count_label(slot)
+                removed_any = True
+        if removed_any and notify:
+            self._on_role_state_changed(save=True, publish=True)
+        return removed_any
+
     def _role_slots_data(self) -> list[dict]:
         out = []
         for slot in getattr(self, "_role_slots", None) or ():
             title = slot["title_var"].get().strip() or slot["letter_var"].get().strip().upper()
-            rk = str(slot.get("role_key") or "").strip() or role_presets.preset_role_key(title)
+            rk = self._resolve_slot_role_key(slot)
             cap = role_cap.effective_cap(
                 slot["cap_enabled_var"].get(), slot["cap_var"].get()
             )
@@ -27884,7 +28061,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             for btn, base_label, rk in getattr(self, "_role_preset_buttons", None) or ():
                 try:
                     cnt = len(waiting_by_role.get(str(rk).casefold(), ()))
-                    btn.config(text=f"{base_label} ({cnt})" if cnt > 0 else base_label)
+                    btn.config(text=self._format_preset_btn_text(base_label, rk, cnt))
                 except Exception:
                     pass
             panel = getattr(self, "_role_waiting_panel", None)
@@ -27896,6 +28073,24 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 ]
                 try:
                     panel.update_groups(groups, read_only=True)
+                    if groups:
+                        panel.grid(row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=(0, 2))
+                    else:
+                        panel.grid_remove()
+                        if not getattr(self, "_role_slots", None):
+                            container = getattr(self, "_role_container", None)
+                            canvas = getattr(self, "_role_canvas", None)
+                            if container is not None:
+                                try:
+                                    container.configure(height=1)
+                                except Exception:
+                                    pass
+                            if canvas is not None:
+                                try:
+                                    canvas.configure(scrollregion=(0, 0, 1, 1))
+                                    canvas.yview_moveto(0)
+                                except Exception:
+                                    pass
                 except Exception:
                     log.debug("Failed to update co-FC role waiting panel", exc_info=True)
             return
@@ -27904,7 +28099,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         for btn, base_label, rk in getattr(self, "_role_preset_buttons", None) or ():
             try:
                 cnt = wl.waiting_count(rk)
-                btn.config(text=f"{base_label} ({cnt})" if cnt > 0 else base_label)
+                btn.config(text=self._format_preset_btn_text(base_label, rk, cnt))
             except Exception:
                 pass
         panel = getattr(self, "_role_waiting_panel", None)
@@ -27929,6 +28124,25 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 groups.append((rk, rk, rows))
         try:
             panel.update_groups(groups, read_only=read_only)
+            if groups:
+                panel.grid(row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=(0, 2))
+            else:
+                panel.grid_remove()
+                if not getattr(self, "_role_slots", None):
+                    # AE6: Collapse _role_container & scrollregion when empty so no ghost scroll remains.
+                    container = getattr(self, "_role_container", None)
+                    canvas = getattr(self, "_role_canvas", None)
+                    if container is not None:
+                        try:
+                            container.configure(height=1)
+                        except Exception:
+                            pass
+                    if canvas is not None:
+                        try:
+                            canvas.configure(scrollregion=(0, 0, 1, 1))
+                            canvas.yview_moveto(0)
+                        except Exception:
+                            pass
         except Exception:
             log.debug("Failed to update role waiting panel", exc_info=True)
 
@@ -27937,12 +28151,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if callable(ro_fn) and not ro_fn():
             return
         wl = self._get_role_waiting()
+        rk_cf = str(role_key or "").strip().casefold()
         target = None
         for s in self._role_slots:
-            s_rk = str(s.get("role_key") or "").strip() or role_presets.preset_role_key(
-                s["title_var"].get().strip()
-            )
-            if s_rk != role_key:
+            if self._resolve_slot_role_key(s) != rk_cf:
                 continue
             s_cap = role_cap.effective_cap(s["cap_enabled_var"].get(), s["cap_var"].get())
             if role_cap.has_room(len(s["people"]), s_cap):
@@ -27950,7 +28162,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 break
         if target is None:
             # Open a matching slot from presets so [+] always works.
-            preset = next((p for p in self._role_presets_payload() if p["key"] == role_key), None)
+            preset = next((p for p in self._role_presets_payload() if p["key"].casefold() == rk_cf), None)
             if preset is None:
                 return
             self._add_role_preset(
@@ -27987,6 +28199,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if self._get_role_waiting().clear_waiting():
             self._on_role_state_changed()
 
+    @staticmethod
+    def _compact_preset_label(label: str, role_key: str) -> str:
+        """AE7: Compact button text for the 3 new built-ins so all 8 fit 1 row."""
+        short_map = {
+            "bridge_titan": "BT",
+            "conduit_carrier": "CA",
+            "conduit_command_carrier": "CC",
+        }
+        return short_map.get(str(role_key or "").strip().casefold(), label)
+
+    def _format_preset_btn_text(self, base_label: str, role_key: str, count: int) -> str:
+        short = self._compact_preset_label(base_label, role_key)
+        if count > 0:
+            return f"{short} {count}" if short != base_label else f"{base_label} ({count})"
+        return short
+
     def _rebuild_preset_buttons(self):
         """Rebuild preset buttons from defaults + saved custom presets."""
         # Clear existing buttons from row 1 (keep the "Presets:" label)
@@ -28000,19 +28228,30 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._preset_row2.pack_forget()
         self._role_preset_buttons = []
         wl = self._get_role_waiting()
+        full_tip_map = {
+            "bridge_titan": "BT-Bridge titan",
+            "conduit_carrier": "CA-Conduit carrier",
+            "conduit_command_carrier": "CC-Conduit command carrier",
+        }
 
         # Row 1: Default presets. Right-click = edit / restore menu.
         for idx, (label, letter, title, cap) in enumerate(self._default_presets):
             rk = role_presets.preset_role_key(title, index=idx)
             cnt = wl.waiting_count(rk)
-            disp_label = f"{label} ({cnt})" if cnt > 0 else label
+            disp_label = self._format_preset_btn_text(label, rk, cnt)
             btn = ttk.Button(
-                self._preset_frame, text=disp_label, style="Dark.TButton",
+                self._preset_frame, text=disp_label, style="Preset.TButton",
                 command=lambda l=letter, t=title, c=cap, k=rk: self._add_role_preset(l, t, c, role_key=k))
-            btn.pack(side=tk.LEFT, padx=2)
+            btn.pack(side=tk.LEFT, padx=1)
             btn.bind("<Button-3>",
                      lambda e, i=idx: self._show_default_preset_menu(e, i))
-            self._tip_widget(btn, "Right-click to edit or restore this preset")
+            tip_full = full_tip_map.get(rk)
+            tip_text = (
+                f"{tip_full}\nRight-click to edit or restore this preset"
+                if tip_full
+                else "Right-click to edit or restore this preset"
+            )
+            self._tip_widget(btn, tip_text)
             self._role_preset_buttons.append((btn, label, rk))
 
         # Row 2: Custom presets + Clear button
@@ -28095,7 +28334,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 return  # Matches a default
 
         custom_entry = {"label": label, "letter": letter, "title": title, "cap": cap}
-        slot_rk = str(slot.get("role_key") or "").strip()
+        slot_rk = self._resolve_slot_role_key(slot)
         if slot_rk:
             custom_entry["key"] = slot_rk
         custom.append(custom_entry)
@@ -28436,13 +28675,21 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._add_role_slot(letter=letter, title=numbered_title, cap=cap, role_key=rk)
         if fill_waiting and self._role_slots:
             new_slot = self._role_slots[-1]
-            popped = self._get_role_waiting().pop_for_slot(rk, cap)
+            already_in_role = {
+                p.casefold()
+                for s2 in self._role_slots
+                if s2 is not new_slot and self._resolve_slot_role_key(s2) == rk.casefold()
+                for p in s2["people"].keys()
+            }
+            popped = self._get_role_waiting().pop_for_slot(
+                rk, cap, exclude_pilots=already_in_role
+            )
             for entry in popped:
                 ts_dt = datetime.fromtimestamp(float(entry["ts"]), tz=timezone.utc)
                 self._add_person_to_slot(new_slot, entry["pilot"], ts_dt)
-            self._on_role_state_changed(save=bool(popped), publish=True)
+            self._on_role_state_changed(save=True, publish=True)
         else:
-            self._on_role_state_changed(save=False, publish=True)
+            self._on_role_state_changed(save=True, publish=True)
 
     def _add_role_slot(self, letter: str = "", title: str = "", cap: int | None = None, *, role_key: str = ""):
         """Add a new role tracking slot (letter + title + optional cap + per-person notes)."""
@@ -28534,7 +28781,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             slot_frame.destroy()
             self._role_slots = [s for s in self._role_slots if s["frame"] is not slot_frame]
             self._relayout_role_slots()
-            self._on_role_state_changed(save=False)
+            self._on_role_state_changed(save=True)
 
         def copy_people():
             title_txt = slot["title_var"].get() or slot["letter_var"].get().upper()
@@ -28596,7 +28843,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._relayout_role_slots()
 
     def _relayout_role_slots(self):
-        """Arrange role slots in the grid — 1 column when few slots, 2 when many."""
+        """Arrange role slots in the grid — 1 column when few slots, 2 when many.
+
+        Row 0 is reserved for ``self._role_waiting_panel`` (AE6), so slot cards
+        start at row 1.
+        """
         count = len(self._role_slots)
         use_two_cols = count >= self._ROLE_2COL_THRESHOLD
 
@@ -28606,6 +28857,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 continue
             if use_two_cols:
                 row, col = divmod(i, 2)
+                row += 1
                 # Span 2 columns if last odd slot has no neighbor
                 if i == count - 1 and count % 2 == 1:
                     frame.grid(row=row, column=0, columnspan=2,
@@ -28614,10 +28866,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     frame.grid(row=row, column=col, columnspan=1,
                                sticky="nsew", padx=2, pady=2)
             else:
-                frame.grid(row=i, column=0, columnspan=2,
+                frame.grid(row=i + 1, column=0, columnspan=2,
                            sticky="nsew", padx=2, pady=2)
 
-    def _add_person_to_slot(self, slot, sender, timestamp, note=None):
+    def _add_person_to_slot(
+        self, slot, sender, timestamp, note=None, *, placed_by_chat: bool = False
+    ):
         """Add a person row to a role slot with their own note field.
 
         ``note`` pre-fills the note field — used when `_apply_role_cap` moves a
@@ -28677,7 +28931,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 if _sender in _slot["people"]:
                     del _slot["people"][_sender]
                 self._update_role_count_label(_slot)
-                self._on_role_state_changed(save=False)
+                # AE13: Emit state="removed" so FCPilot notifies the pilot.
+                slot_rk = self._resolve_slot_role_key(_slot)
+                if slot_rk:
+                    self._get_role_waiting().mark_slot_removed(slot_rk, _sender)
+                self._on_role_state_changed(save=True, publish=True)
             except Exception:
                 log.exception("Failed to remove person %r from role slot", _sender)
         ttk.Button(row, text="X", style="Red.TButton", width=2,
@@ -28734,6 +28992,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             "note_var": note_var,
             "row": row,
             "location_label": location_label,
+            "placed_by_chat": bool(placed_by_chat),
         })
         slot["people"][sender] = info
         self._update_role_count_label(slot)
@@ -28868,10 +29127,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     if not any(t is dest for t in touched):
                         touched.append(dest)
                 if bumped_to_front:
-                    slot_rk = (
-                        str(slot.get("role_key") or "").strip()
-                        or role_presets.preset_role_key(title)
-                    )
+                    slot_rk = self._resolve_slot_role_key(slot)
                     ship_map_fn = getattr(self, "_hub_role_ship_map", None)
                     ships = ship_map_fn()[1] if callable(ship_map_fn) else {}
                     self._get_role_waiting().return_to_front(
@@ -28879,7 +29135,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     )
                     self._on_role_state_changed()
                 else:
-                    self._on_role_state_changed(save=False)
+                    self._on_role_state_changed(save=True)
             for s in touched:
                 self._update_role_count_label(s)
         except Exception:
@@ -29657,13 +29913,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             person_data["row"].destroy()
         slot["people"].clear()
         self._update_role_count_label(slot)
-        self._on_role_state_changed(save=False)
+        self._on_role_state_changed(save=True)
 
     def _reset_all_roles(self):
         """Clear all role slot player lists."""
         for slot in self._role_slots:
             self._clear_role_slot(slot)
-        self._on_role_state_changed(save=False)
+        self._on_role_state_changed(save=True)
 
     def _themed_modal(self, title, message, *,
                       buttons=(("OK", "Dark.TButton", None),), accent=FG_ACCENT,
@@ -30072,11 +30328,10 @@ $bmp.Dispose()
                     target = s
                     break
                 if target:
-                    self._add_person_to_slot(target, msg.sender, msg.timestamp)
-                    t_rk = (
-                        str(target.get("role_key") or "").strip()
-                        or role_presets.preset_role_key(target["title_var"].get().strip())
+                    self._add_person_to_slot(
+                        target, msg.sender, msg.timestamp, placed_by_chat=True
                     )
+                    t_rk = self._resolve_slot_role_key(target)
                     self._get_role_waiting().pop_one(t_rk, msg.sender)
                     self._on_role_state_changed()
                     title = target["title_var"].get() or letter.upper()
@@ -30087,11 +30342,8 @@ $bmp.Dispose()
                     # All slots full: treat ONLY exact letter match as a role call
                     # so normal chat ("d scan please") never logs "(ALL FULL)".
                     if role_signup.match_chat_role_letter(msg_text, letter, has_open_slot=False):
-                        s_rk = (
-                            str(slot.get("role_key") or "").strip()
-                            or role_presets.preset_role_key(slot["title_var"].get().strip())
-                        )
-                        ts_val = msg.timestamp.timestamp() if hasattr(msg.timestamp, "timestamp") else time.time()
+                        s_rk = self._resolve_slot_role_key(slot)
+                        ts_val = role_signup.utc_timestamp(msg.timestamp)
                         ship_map_fn = getattr(self, "_hub_role_ship_map", None)
                         ships = ship_map_fn()[1] if callable(ship_map_fn) else {}
                         ship = next((v for k, v in ships.items() if k.casefold() == msg.sender.casefold()), "")
@@ -30116,7 +30368,7 @@ $bmp.Dispose()
                 continue
             if role_signup.match_chat_role_letter(msg_text, p_letter, has_open_slot=False):
                 rk = str(p.get("key") or "") or role_presets.preset_role_key(p)
-                ts_val = msg.timestamp.timestamp() if hasattr(msg.timestamp, "timestamp") else time.time()
+                ts_val = role_signup.utc_timestamp(msg.timestamp)
                 ship_map_fn = getattr(self, "_hub_role_ship_map", None)
                 ships = ship_map_fn()[1] if callable(ship_map_fn) else {}
                 ship = next((v for k, v in ships.items() if k.casefold() == msg.sender.casefold()), "")

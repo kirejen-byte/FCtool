@@ -456,6 +456,7 @@ class BeaconClient:
         on_invalid_code: Callable[[str], None] | None = None,
         on_fc_message: Callable[[dict[str, Any]], None] | None = None,
         on_role_state: Callable[[dict[str, Any]], None] | None = None,
+        on_role_ops_accepted: Callable[[list[tuple[str, int]]], None] | None = None,
         accept_messages: bool = True,
         token_store_path: str | None = None,
         token_store_lock: threading.Lock | None = None,
@@ -472,6 +473,7 @@ class BeaconClient:
         self._on_invalid_code = on_invalid_code
         self._on_fc_message = on_fc_message
         self._on_role_state = on_role_state
+        self._on_role_ops_accepted = on_role_ops_accepted
         self._accept_messages = bool(accept_messages)
         self._token_store_path = str(token_store_path) if token_store_path else None
         self._token_store_lock = (
@@ -521,6 +523,7 @@ class BeaconClient:
         self._role_rev: int = 0
         self._role_op_seq: int = 0
         self._pending_role_ops: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._accepted_role_ops: dict[str, int] = {}
         self._role_state: dict[str, Any] | None = None
 
         self.adaptive_interval_ms: int = 1500
@@ -681,6 +684,11 @@ class BeaconClient:
         with self._lock:
             return {k: dict(v) for k, v in self._pending_role_ops.items()}
 
+    @property
+    def accepted_role_ops(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._accepted_role_ops)
+
     def enqueue_role_signup(self, role_key: str, action: str) -> int:
         """Queue a ``join`` or ``leave`` role sign-up op for the next ingest POST.
 
@@ -709,6 +717,7 @@ class BeaconClient:
     def _clear_role_state_locked(self) -> None:
         self._role_rev = 0
         self._pending_role_ops.clear()
+        self._accepted_role_ops.clear()
         self._role_state = None
 
     def set_accept_messages(self, enabled: bool) -> None:
@@ -1365,6 +1374,7 @@ class BeaconClient:
             emit_off_target = False
             had_retry_scout_on_401 = False
             new_fc_messages: list[dict[str, Any]] = []
+            accepted_role_ops: list[tuple[str, int]] = []
             with self._lock:
                 self._inspector.append({
                     "utc": _utc_stamp(),
@@ -1422,9 +1432,14 @@ class BeaconClient:
                         if role_ops_to_send and (in_fleet is True) and ("role_signup" in parsed_features):
                             for op in role_ops_to_send:
                                 rk = op["role_key"]
+                                op_id = int(op["op_id"])
                                 cur_op = self._pending_role_ops.get(rk)
-                                if cur_op is not None and int(cur_op.get("op_id") or 0) == int(op["op_id"]):
+                                if cur_op is not None and int(cur_op.get("op_id") or 0) == op_id:
                                     self._pending_role_ops.pop(rk, None)
+                                prev_acc = self._accepted_role_ops.get(rk, 0)
+                                if op_id >= prev_acc:
+                                    self._accepted_role_ops[rk] = op_id
+                                accepted_role_ops.append((rk, op_id))
                         if isinstance(received_role_state, dict):
                             self._role_state = received_role_state
                             raw_rev = received_role_state.get("rev")
@@ -1614,6 +1629,14 @@ class BeaconClient:
                         cb_msg(msg)
                     except Exception:
                         log.warning("[beacon] on_fc_message callback raised", exc_info=True)
+
+        if accepted_role_ops and not off_target and is_success:
+            cb_acc = self._on_role_ops_accepted
+            if cb_acc is not None:
+                try:
+                    cb_acc(list(accepted_role_ops))
+                except Exception:
+                    log.warning("[beacon] on_role_ops_accepted callback raised", exc_info=True)
 
         if isinstance(received_role_state, dict) and not off_target and is_success:
             cb_rs = self._on_role_state

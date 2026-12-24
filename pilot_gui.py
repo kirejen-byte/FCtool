@@ -1379,6 +1379,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             on_invalid_code=lambda code, _k=key: self._post_ui(self._on_beacon_invalid_code, code, _k),
             on_fc_message=lambda msg, _k=key, _n=clean: self._post_ui(self._on_fc_message_received, _k, _n, msg),
             on_role_state=lambda rs, _k=key, _n=clean: self._post_ui(self._on_role_state_received, _k, _n, rs),
+            on_role_ops_accepted=lambda ops, _k=key: self._post_ui(self._on_role_ops_accepted, _k, ops),
             accept_messages=bool(hub_cfg.get("show_fc_messages", True)),
             token_store_path=self._token_store_path,
             token_store_lock=self._token_store_lock,
@@ -1673,6 +1674,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         style.map("TNotebook.Tab", background=[("selected", BG_ENTRY)],
                   foreground=[("selected", FG_ACCENT)])
         style.configure("Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT, padding=(8, 3))
+        style.configure(
+            "RoleSignup.TButton",
+            background=BG_ENTRY,
+            foreground=FG_TEXT,
+            font=("Consolas", 8),
+            padding=(4, 0),
+        )
+        style.map(
+            "RoleSignup.TButton",
+            background=[("active", BG_PANEL), ("disabled", BG_DARK)],
+            foreground=[("disabled", FG_DIM)],
+        )
         style.configure("Dark.Treeview", background=BG_ENTRY, foreground=FG_TEXT,
                         fieldbackground=BG_ENTRY, rowheight=22)
         style.configure("Dark.Treeview.Heading", background=BG_PANEL, foreground=FG_ACCENT)
@@ -2431,8 +2444,64 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
         )
         self._lbl_role_signup_hint.pack(fill=tk.X, padx=6, pady=(2, 0))
-        self._role_signup_rows_frame = tk.Frame(signup_box, bg=BG_PANEL)
-        self._role_signup_rows_frame.pack(fill=tk.X, padx=6, pady=(2, 4))
+        # AE9: Bounded scrollable canvas so multi-character sign-ups never
+        # squeeze _role_tree below 3 visible rows at 1000x700 scaling 1.5.
+        signup_scroll_wrap = tk.Frame(signup_box, bg=BG_PANEL)
+        signup_scroll_wrap.pack(fill=tk.X, padx=6, pady=(2, 4))
+        self._role_signup_max_height = 104
+        self._role_signup_canvas = tk.Canvas(
+            signup_scroll_wrap,
+            bg=BG_PANEL,
+            highlightthickness=0,
+            bd=0,
+            height=40,
+        )
+        self._role_signup_scrollbar = ttk.Scrollbar(
+            signup_scroll_wrap,
+            orient=tk.VERTICAL,
+            command=self._role_signup_canvas.yview,
+        )
+        self._role_signup_rows_frame = tk.Frame(self._role_signup_canvas, bg=BG_PANEL)
+        self._role_signup_canvas_window = self._role_signup_canvas.create_window(
+            (0, 0), window=self._role_signup_rows_frame, anchor=tk.NW
+        )
+        self._role_signup_canvas.configure(yscrollcommand=self._role_signup_scrollbar.set)
+
+        def _sync_signup_scroll(_event: Any = None) -> None:
+            try:
+                req_h = max(24, int(self._role_signup_rows_frame.winfo_reqheight()))
+                max_h = int(getattr(self, "_role_signup_max_height", 104))
+                self._role_signup_canvas.configure(
+                    height=min(max_h, req_h),
+                    scrollregion=self._role_signup_canvas.bbox("all"),
+                )
+                if req_h > max_h:
+                    if not self._role_signup_scrollbar.winfo_manager():
+                        self._role_signup_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+                else:
+                    if self._role_signup_scrollbar.winfo_manager():
+                        self._role_signup_scrollbar.pack_forget()
+            except Exception:
+                pass
+
+        self._role_signup_rows_frame.bind("<Configure>", _sync_signup_scroll)
+        self._role_signup_canvas.bind(
+            "<Configure>",
+            lambda e: self._role_signup_canvas.itemconfig(
+                self._role_signup_canvas_window, width=e.width
+            ),
+        )
+        self._role_signup_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def _on_signup_wheel(event: Any) -> None:
+            delta = getattr(event, "delta", 0)
+            if delta:
+                step = -1 if delta > 0 else 1
+                self._role_signup_canvas.yview_scroll(step, "units")
+
+        self._role_signup_canvas.bind("<MouseWheel>", _on_signup_wheel)
+        self._role_signup_rows_frame.bind("<MouseWheel>", _on_signup_wheel)
+        self._sync_role_signup_scroll = _sync_signup_scroll
         self._refresh_role_signup_ui()
 
         self._role_tree = ttk.Treeview(
@@ -5043,6 +5112,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             self._role_auth_presets = None
             self._role_slot_summary = None
             self._role_state_room_code = ""
+            # AE12: Clear old pilot rows from _role_tree when room closes.
+            tree = getattr(self, "_role_tree", None)
+            if tree is not None:
+                try:
+                    for iid in tree.get_children():
+                        tree.delete(iid)
+                except Exception:
+                    pass
+            seen = getattr(self, "_role_seen_keys", None)
+            if isinstance(seen, dict):
+                seen.clear()
         self._refresh_role_signup_ui()
 
     def _role_signup_presets(self) -> list[dict[str, Any]]:
@@ -5079,6 +5159,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         feats = getattr(slot.beacon, "hub_features", frozenset())
         if "role_signup" not in feats:
             return
+        role_key = str(role_key or "").strip().casefold()
         pstates = (getattr(self, "_role_statuses_by_pilot", None) or {}).get(pilot_key) or {}
         pending = getattr(self, "_role_pending_clicks", None)
         if pending is None:
@@ -5095,8 +5176,38 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
         else:
             action = "join"
         op_id = slot.beacon.enqueue_role_signup(role_key, action)
-        pending[(pilot_key, role_key)] = {"action": action, "op_id": op_id}
+        pending[(pilot_key, role_key)] = {
+            "action": action,
+            "op_id": op_id,
+            "hub_accepted": False,
+        }
         self._refresh_role_signup_ui()
+
+    def _on_role_ops_accepted(
+        self, pilot_key: str, ops: list[tuple[str, int]]
+    ) -> None:
+        """AE11: Mark ops accepted by the Hub so UI shows 'Sent, waiting for the FC'."""
+        pending = getattr(self, "_role_pending_clicks", None)
+        if not isinstance(pending, dict) or not ops:
+            return
+        changed = False
+        for raw_rk, raw_op_id in ops:
+            rk = str(raw_rk or "").strip().casefold()
+            if not rk:
+                continue
+            pinfo = pending.get((pilot_key, rk))
+            if not pinfo:
+                continue
+            try:
+                acc_op = int(raw_op_id or 0)
+                pend_op = int(pinfo.get("op_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if acc_op >= pend_op and not pinfo.get("hub_accepted"):
+                pinfo["hub_accepted"] = True
+                changed = True
+        if changed:
+            self._refresh_role_signup_ui()
 
     def _on_role_state_received(
         self, pilot_key: str, pilot_name: str, role_state: dict[str, Any]
@@ -5317,7 +5428,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                             for rk, v in (all_states.get(pk) or {}).items()
                         )
                     ),
-                    tuple(sorted((rk, info["action"]) for (p2, rk), info in pending.items() if p2 == pk)),
+                    tuple(
+                        sorted(
+                            (rk, info["action"], bool(info.get("hub_accepted")))
+                            for (p2, rk), info in pending.items()
+                            if p2 == pk
+                        )
+                    ),
                 )
                 for pk, pname, linked, supports in per_pilot_state
             ),
@@ -5371,7 +5488,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                 b = ttk.Button(
                     cur_row,
                     text=btn_text,
-                    style="Dark.TButton",
+                    style="RoleSignup.TButton",
                     state=(tk.NORMAL if enabled else tk.DISABLED),
                     command=lambda _pk=pk, _rk=rk: self._on_role_signup_click(_pk, _rk),
                 )
@@ -5381,7 +5498,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
             for p in presets:
                 rk = p["key"]
                 if (pk, rk) in pending:
-                    status_parts.append(f"{title_by_key.get(rk, rk)}: Sending...")
+                    pinfo = pending[(pk, rk)]
+                    label_txt = title_by_key.get(rk, rk)
+                    if pinfo.get("hub_accepted"):
+                        status_parts.append(f"{label_txt}: Sent, waiting for the FC")
+                    else:
+                        status_parts.append(f"{label_txt}: Sending...")
                 elif rk in p_map:
                     status_parts.append(
                         role_signup.format_pilot_role_status(
@@ -5400,6 +5522,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin):
                     bg=BG_PANEL,
                     anchor="w",
                 ).pack(fill=tk.X, padx=(18, 0))
+        sync_scroll = getattr(self, "_sync_role_signup_scroll", None)
+        if callable(sync_scroll):
+            try:
+                frame.update_idletasks()
+            except Exception:
+                pass
+            sync_scroll()
 
     def _refresh_xup_ui(self, state) -> None:
         cnt = getattr(state, "count", 0)

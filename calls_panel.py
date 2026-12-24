@@ -1363,23 +1363,27 @@ class CallsEditorDialog:
         self._sc_hk_var = tk.StringVar()
         hk_cell = tk.Frame(form, bg=BG_PANEL)
         hk_cell.grid(row=2, column=1, columnspan=3, sticky="ew", padx=4, pady=2)
-        tk.Entry(hk_cell, textvariable=self._sc_hk_var, font=_FONT_ENTRY,
-                 bg=BG_ENTRY, fg=FG_WHITE, state="readonly",
-                 readonlybackground=BG_ENTRY, width=18).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(hk_cell, text="Capture...", style="Dark.TButton",
-                   command=lambda: self._start_capture("saved")).pack(side=tk.LEFT, padx=(0, 3))
-        ttk.Button(hk_cell, text="Clear", style="Dark.TButton",
-                   command=lambda: self._sc_hk_var.set("")).pack(side=tk.LEFT, padx=(0, 8))
+        # Pack action buttons FIRST on the right with negative min-widths so
+        # "Add" / "Update" never clip at narrow widths or high DPI (AE16).
         self._btn_update_saved = ttk.Button(
-            hk_cell, text="Update", style="Dark.TButton",
+            hk_cell, text="Update", style="Dark.TButton", width=-8,
             state=tk.DISABLED, command=self._update_saved,
         )
         self._btn_update_saved.pack(side=tk.RIGHT, padx=(4, 0))
         self._btn_add_saved = ttk.Button(
-            hk_cell, text="Add", style="Dark.TButton",
+            hk_cell, text="Add", style="Dark.TButton", width=-5,
             command=self._add_saved,
         )
-        self._btn_add_saved.pack(side=tk.RIGHT)
+        self._btn_add_saved.pack(side=tk.RIGHT, padx=(8, 0))
+        hk_left = tk.Frame(hk_cell, bg=BG_PANEL)
+        hk_left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Entry(hk_left, textvariable=self._sc_hk_var, font=_FONT_ENTRY,
+                 bg=BG_ENTRY, fg=FG_WHITE, state="readonly",
+                 readonlybackground=BG_ENTRY, width=12).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(hk_left, text="Capture...", style="Dark.TButton", width=-10,
+                   command=lambda: self._start_capture("saved")).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(hk_left, text="Clear", style="Dark.TButton", width=-6,
+                   command=lambda: self._sc_hk_var.set("")).pack(side=tk.LEFT)
 
         form.columnconfigure(1, weight=1)
         form.columnconfigure(3, weight=1)

@@ -17,6 +17,9 @@ from ui_theme import (
     FG_YELLOW,
 )
 
+# Cap rendered waiting rows so huge fleets (e.g. 192 waiting) never freeze Tk (AE15).
+_MAX_VISIBLE_WAITING_ROWS = 50
+
 
 class RoleWaitingPanel(tk.Frame):
     """Foldable 'Waiting (N)' panel grouped by role key."""
@@ -143,9 +146,16 @@ class RoleWaitingPanel(tk.Frame):
         )
 
         # Structural cache key so 1 Hz ticks don't churn buttons under the cursor.
-        render_key = (
-            ro,
-            tuple(
+        # Only key the rows actually rendered (plus total count) so off-screen churn
+        # beyond _MAX_VISIBLE_WAITING_ROWS does not rebuild widgets (AE15).
+        visible_key_groups = []
+        rem_for_key = _MAX_VISIBLE_WAITING_ROWS
+        for rk, title, rows in groups:
+            if not rows or rem_for_key <= 0:
+                continue
+            sliced = rows[:rem_for_key]
+            rem_for_key -= len(sliced)
+            visible_key_groups.append(
                 (
                     rk,
                     title,
@@ -159,13 +169,11 @@ class RoleWaitingPanel(tk.Frame):
                             bool(r.get("wrong_ship", False)),
                             str(r.get("placed_as", "")),
                         )
-                        for r in rows
+                        for r in sliced
                     ),
                 )
-                for rk, title, rows in groups
-                if rows
-            ),
-        )
+            )
+        render_key = (ro, total, tuple(visible_key_groups))
         if render_key == self._last_render_key:
             return
         self._last_render_key = render_key
@@ -181,7 +189,11 @@ class RoleWaitingPanel(tk.Frame):
             ).pack(fill=tk.X, padx=4, pady=3)
             return
 
+        shown = 0
         for rk, title, rows in non_empty:
+            remaining = _MAX_VISIBLE_WAITING_ROWS - shown
+            if remaining <= 0:
+                break
             grp = tk.Frame(self._body, bg=BG_DARK)
             grp.pack(fill=tk.X, pady=(2, 1))
             tk.Label(
@@ -193,7 +205,8 @@ class RoleWaitingPanel(tk.Frame):
                 anchor=tk.W,
             ).pack(fill=tk.X, padx=2)
 
-            for row in rows:
+            for row in rows[:remaining]:
+                shown += 1
                 pilot = str(row.get("pilot") or "")
                 pos = int(row.get("pos") or 0)
                 ship = str(row.get("ship") or "")
@@ -254,3 +267,10 @@ class RoleWaitingPanel(tk.Frame):
                         rf, text="+", style="Dark.TButton", width=2,
                         command=lambda _rk=rk, _p=pilot: self._handle_place(_rk, _p),
                     ).pack(side=tk.RIGHT, padx=1)
+
+        if total > shown:
+            tk.Label(
+                self._body,
+                text=f"... and {total - shown} more waiting",
+                font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor=tk.W,
+            ).pack(fill=tk.X, padx=6, pady=(2, 2))

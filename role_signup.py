@@ -19,6 +19,7 @@ import math
 import os
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import app_io
@@ -172,6 +173,68 @@ def _ordinal(n: int) -> str:
     return f"{n}{suffix}"
 
 
+def utc_timestamp(dt: Any) -> float:
+    """Convert a ``datetime`` (treating naive datetimes as UTC) to POSIX seconds.
+
+    ``chat_monitor`` parses EVE fleet logs as naive UTC datetimes; calling
+    ``.timestamp()`` directly on a naive datetime interprets it as local time
+    (e.g. +28800 s skew on PST), which breaks leave-vs-chat ordering (AE1).
+    """
+    if isinstance(dt, datetime):
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc).timestamp()
+        return dt.timestamp()
+    if hasattr(dt, "timestamp"):
+        return float(dt.timestamp())
+    return time.time()
+
+
+def _sanitize_saved_slots(raw_slots: Any) -> list[dict[str, Any]]:
+    """Normalize persisted role tracker slots for safe save/load."""
+    if not isinstance(raw_slots, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_slots[: hp.MAX_ROLE_SLOTS]:
+        if not isinstance(raw, dict):
+            continue
+        title = hp.sanitize_text(raw.get("title"), 48)
+        letter = hp.sanitize_text(raw.get("letter"), 8)
+        rk = _norm_role_key(raw.get("role_key"))
+        cap_raw = raw.get("cap")
+        cap = _pos_int(cap_raw, 0)
+        cap_val = min(500, cap) if cap > 0 else None
+        people_out: list[dict[str, Any]] = []
+        for rp in (raw.get("people") or ())[: hp.MAX_ROLE_SLOT_PILOTS]:
+            if isinstance(rp, dict):
+                nm = hp.sanitize_text(rp.get("name") or rp.get("pilot"), hp.MAX_NAME_LEN)
+                ts = _finite_float(rp.get("ts"), 0.0)
+                note = hp.sanitize_text(rp.get("note"), 30)
+                placed_by_chat = bool(rp.get("placed_by_chat", False))
+            elif isinstance(rp, (list, tuple)) and len(rp) >= 1:
+                nm = hp.sanitize_text(rp[0], hp.MAX_NAME_LEN)
+                ts = _finite_float(rp[1], 0.0) if len(rp) >= 2 else 0.0
+                note = hp.sanitize_text(rp[2], 30) if len(rp) >= 3 else ""
+                placed_by_chat = bool(rp[3]) if len(rp) >= 4 else False
+            else:
+                continue
+            if not nm:
+                continue
+            people_out.append({
+                "name": nm,
+                "ts": ts if ts > 0.0 else time.time(),
+                "note": note,
+                "placed_by_chat": placed_by_chat,
+            })
+        out.append({
+            "title": title,
+            "letter": letter,
+            "role_key": rk,
+            "cap": cap_val,
+            "people": people_out,
+        })
+    return out
+
+
 class RoleWaitingList:
     """In-memory waiting list for role sign-ups, serializable to JSON."""
 
@@ -188,7 +251,49 @@ class RoleWaitingList:
         # Silently consumed (placed, left-fleet >120s, expired, cleared) -> emits
         # removed_ops ONLY so Hub deletes them without emitting state="removed".
         self._consumed_ops: dict[tuple[str, str], dict[str, Any]] = {}
+        # (role_key, pilot_cf) -> max Hub leave op_id applied (AE1).
+        self._applied_leave_ops: dict[tuple[str, str], int] = {}
+        # (role_key, pilot_cf) -> received_ts of latest applied leave (AE1).
+        self._applied_leave_ts: dict[tuple[str, str], float] = {}
+        # Persisted room context and open slots across FCTool restarts (AE4).
+        self._room_id: str = ""
+        self._saved_slots: list[dict[str, Any]] = []
         self._rev: int = 0
+
+    @property
+    def room_id(self) -> str:
+        with self._lock:
+            return self._room_id
+
+    def set_room_id(self, room_id: str) -> None:
+        clean = str(room_id or "").strip()
+        with self._lock:
+            self._room_id = clean
+
+    @property
+    def saved_slots(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    **s,
+                    "people": [dict(p) for p in s.get("people") or ()],
+                }
+                for s in self._saved_slots
+            ]
+
+    def set_saved_slots(self, slots: list[dict[str, Any]] | None) -> None:
+        clean = _sanitize_saved_slots(slots or [])
+        with self._lock:
+            self._saved_slots = clean
+
+    def applied_leave_ts(self, role_key: str, pilot: str) -> float:
+        """Return the Hub ``received_ts`` of the latest applied leave, or 0.0."""
+        rk = _norm_role_key(role_key)
+        pcf = str(pilot or "").strip().casefold()
+        if not rk or not pcf:
+            return 0.0
+        with self._lock:
+            return float(self._applied_leave_ts.get((rk, pcf), 0.0))
 
     def _consume_entry_locked(self, entry: dict[str, Any]) -> None:
         op_id = _pos_int(entry.get("op_id"), 0)
@@ -410,6 +515,90 @@ class RoleWaitingList:
                 self._bump_rev_locked()
         return changed
 
+    def sync_hub_leaves(
+        self,
+        raw_leaves: list[dict[str, Any]] | None,
+    ) -> list[tuple[str, str]]:
+        """Apply Hub ``role_leaves`` ops (AE1).
+
+        For each leave whose ``op_id`` exceeds ``_applied_leave_ops[key]``:
+        - Records ``_applied_leave_ops[key]`` and ``_removed_op_ids[key]``.
+        - Removes the waiting entry (both app and chat halves UNLESS the entry
+          has a chat timestamp strictly later than ``received_ts``).
+        - Clears superseded ``_removed_pilots`` / ``_consumed_ops`` entries.
+        - Returns ``(role_key, pilot)`` pairs so callers can also remove the
+          pilot from matching open slots (unless placed by a later chat letter).
+        """
+        out: list[tuple[str, str]] = []
+        changed = False
+        with self._lock:
+            for raw in raw_leaves or ():
+                if not isinstance(raw, dict):
+                    continue
+                clean_role = _norm_role_key(raw.get("role_key"))
+                clean_pilot = hp.sanitize_text(raw.get("pilot"), hp.MAX_NAME_LEN)
+                op_id = _pos_int(raw.get("op_id"), 0)
+                if not clean_role or not clean_pilot or op_id <= 0:
+                    continue
+                pilot_cf = clean_pilot.casefold()
+                key = (clean_role, pilot_cf)
+                if op_id <= self._applied_leave_ops.get(key, 0):
+                    continue
+                recv_raw = raw.get("received_ts")
+                received_ts = (
+                    0.0
+                    if (recv_raw is None or isinstance(recv_raw, bool))
+                    else _finite_float(recv_raw, 0.0)
+                )
+                self._applied_leave_ops[key] = op_id
+                if received_ts > 0.0:
+                    prev_ts = self._applied_leave_ts.get(key, 0.0)
+                    if received_ts > prev_ts:
+                        self._applied_leave_ts[key] = received_ts
+                self._removed_op_ids[key] = max(
+                    self._removed_op_ids.get(key, 0), op_id
+                )
+
+                rem = self._removed_pilots.get(key)
+                if rem is not None and op_id >= _pos_int(rem.get("op_id"), 0):
+                    self._removed_pilots.pop(key, None)
+                    changed = True
+                cons = self._consumed_ops.get(key)
+                if cons is not None and op_id >= _pos_int(cons.get("op_id"), 0):
+                    self._consumed_ops.pop(key, None)
+                    changed = True
+
+                kept_by_later_chat = False
+                kept_by_newer_app = False
+                entry = self._entries.get(key)
+                if entry is not None:
+                    if int(entry.get("op_id") or 0) > op_id:
+                        # A newer app sign-up superseded this leave.
+                        kept_by_newer_app = True
+                    else:
+                        chat_ts = entry.get("chat_ts")
+                        if (
+                            entry.get("has_chat")
+                            and chat_ts is not None
+                            and received_ts > 0.0
+                            and float(chat_ts) > received_ts
+                        ):
+                            kept_by_later_chat = True
+                            if entry.get("has_app") or entry.get("app_ts") is not None or int(entry.get("op_id") or 0) > 0:
+                                entry["has_app"] = False
+                                entry["app_ts"] = None
+                                entry["op_id"] = 0
+                                self._recompute_ts_locked(entry)
+                                changed = True
+                        else:
+                            self._entries.pop(key, None)
+                            changed = True
+                if not kept_by_later_chat and not kept_by_newer_app:
+                    out.append((clean_role, clean_pilot))
+            if changed:
+                self._bump_rev_locked()
+        return out
+
     def update_fleet_presence(
         self,
         in_fleet_pilots: set[str],
@@ -488,14 +677,36 @@ class RoleWaitingList:
         rows.sort(key=lambda e: (float(e["ts"]), str(e["pilot_cf"])))
         return rows
 
-    def pop_for_slot(self, role_key: str, cap: int | None) -> list[dict[str, Any]]:
-        """Pop earliest waiting pilots for *role_key* up to *cap* (all if None)."""
+    def pop_for_slot(
+        self,
+        role_key: str,
+        cap: int | None,
+        *,
+        now_wall: float | None = None,
+        exclude_pilots: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Pop earliest eligible waiting pilots for *role_key* up to *cap* (all if None).
+
+        Purges stale chat/left-fleet entries first (AE14) and skips pilots who
+        currently have ``left_fleet_ts`` set (AE3) or appear in *exclude_pilots*.
+        """
         clean_role = _norm_role_key(role_key)
         if not clean_role:
             return []
+        self.expire_stale(now_wall=now_wall)
         limit = None if (cap is None or cap <= 0) else int(cap)
+        excluded_cf = {
+            str(p or "").strip().casefold()
+            for p in (exclude_pilots or ())
+            if str(p or "").strip()
+        }
         with self._lock:
-            rows = self._sorted_entries_locked(clean_role)
+            rows = [
+                e
+                for e in self._sorted_entries_locked(clean_role)
+                if e.get("left_fleet_ts") is None
+                and e["pilot_cf"] not in excluded_cf
+            ]
             take = rows if limit is None else rows[:limit]
             if not take:
                 return []
@@ -508,19 +719,67 @@ class RoleWaitingList:
             self._bump_rev_locked()
             return out
 
-    def pop_one(self, role_key: str, pilot: str) -> dict[str, Any] | None:
-        """Pop a single named waiting pilot for *role_key* (e.g. [+] button)."""
+    def pop_one(
+        self,
+        role_key: str,
+        pilot: str,
+        *,
+        now_wall: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Pop a single named waiting pilot for *role_key* (e.g. [+] button).
+
+        Purges stale entries first (AE14) and skips pilots who have left the
+        fleet (AE3).
+        """
         clean_role = _norm_role_key(role_key)
         pilot_cf = str(pilot or "").strip().casefold()
         if not clean_role or not pilot_cf:
             return None
+        self.expire_stale(now_wall=now_wall)
         with self._lock:
-            entry = self._entries.pop((clean_role, pilot_cf), None)
-            if entry is None:
+            key = (clean_role, pilot_cf)
+            entry = self._entries.get(key)
+            if entry is None or entry.get("left_fleet_ts") is not None:
                 return None
+            self._entries.pop(key, None)
             self._consume_entry_locked(entry)
             self._bump_rev_locked()
             return dict(entry)
+
+    def mark_slot_removed(
+        self,
+        role_key: str,
+        pilot: str,
+        *,
+        op_id: int | None = None,
+    ) -> bool:
+        """Record that the FC removed *pilot* from an open slot (AE13).
+
+        Ensures ``build_published_state`` emits ``state="removed"`` instead of
+        silently dropping the pilot's status.
+        """
+        clean_role = _norm_role_key(role_key)
+        clean_pilot = hp.sanitize_text(pilot, hp.MAX_NAME_LEN)
+        if not clean_role or not clean_pilot:
+            return False
+        pilot_cf = clean_pilot.casefold()
+        key = (clean_role, pilot_cf)
+        with self._lock:
+            prev_op = self._removed_op_ids.get(key, 0)
+            cons = self._consumed_ops.get(key)
+            cons_op = _pos_int(cons.get("op_id") if cons else 0, 0)
+            arg_op = _pos_int(op_id, 0)
+            eff_op = max(prev_op, cons_op, arg_op, 1)
+            self._removed_op_ids[key] = max(prev_op, eff_op)
+            if cons is not None and eff_op >= cons_op:
+                self._consumed_ops.pop(key, None)
+            self._removed_pilots[key] = {
+                "pilot": clean_pilot,
+                "role_key": clean_role,
+                "op_id": eff_op,
+            }
+            self._bump_rev_locked()
+            return True
 
     def return_to_front(
         self,
@@ -681,11 +940,19 @@ class RoleWaitingList:
                 or self._removed_op_ids
                 or self._removed_pilots
                 or self._consumed_ops
+                or self._applied_leave_ops
+                or self._applied_leave_ts
+                or self._room_id
+                or self._saved_slots
             )
             self._entries.clear()
             self._removed_op_ids.clear()
             self._removed_pilots.clear()
             self._consumed_ops.clear()
+            self._applied_leave_ops.clear()
+            self._applied_leave_ts.clear()
+            self._room_id = ""
+            self._saved_slots = []
             if had_data:
                 self._bump_rev_locked()
 
@@ -879,13 +1146,31 @@ class RoleWaitingList:
             "removed_ops": removed_ops,
         }
 
-    def save_to_file(self, path: str) -> bool:
-        """Atomically persist waiting entries and removed op IDs."""
+    def save_to_file(
+        self,
+        path: str,
+        *,
+        room_id: str | None = None,
+        slots: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Atomically persist waiting entries, op IDs, room_id, and open slots."""
         if not path:
             return False
         with self._lock:
+            if room_id is not None:
+                self._room_id = str(room_id or "").strip()
+            if slots is not None:
+                self._saved_slots = _sanitize_saved_slots(slots)
             payload = {
                 "v": 1,
+                "room_id": self._room_id,
+                "slots": [
+                    {
+                        **s,
+                        "people": [dict(p) for p in s.get("people") or ()],
+                    }
+                    for s in self._saved_slots
+                ],
                 "entries": [dict(e) for e in self._entries.values()],
                 "removed_op_ids": [
                     {"role_key": rk, "pilot_cf": pcf, "op_id": op}
@@ -899,6 +1184,16 @@ class RoleWaitingList:
                 "consumed_ops": [
                     dict(v) for v in self._consumed_ops.values()
                     if _pos_int(v.get("op_id"), 0) > 0
+                ],
+                "applied_leave_ops": [
+                    {"role_key": rk, "pilot_cf": pcf, "op_id": op}
+                    for (rk, pcf), op in self._applied_leave_ops.items()
+                    if op > 0
+                ],
+                "applied_leave_ts": [
+                    {"role_key": rk, "pilot_cf": pcf, "received_ts": ts}
+                    for (rk, pcf), ts in self._applied_leave_ts.items()
+                    if ts > 0.0
                 ],
             }
         try:
@@ -1001,10 +1296,37 @@ class RoleWaitingList:
                     "op_id": op,
                 }
 
+        applied_leave_ops: dict[tuple[str, str], int] = {}
+        for raw in data.get("applied_leave_ops") or ():
+            if not isinstance(raw, dict):
+                continue
+            rk = _norm_role_key(raw.get("role_key"))
+            pcf = str(raw.get("pilot_cf") or "").strip().casefold()
+            op = _pos_int(raw.get("op_id"), 0)
+            if rk and pcf and op > 0:
+                applied_leave_ops[(rk, pcf)] = max(applied_leave_ops.get((rk, pcf), 0), op)
+
+        applied_leave_ts: dict[tuple[str, str], float] = {}
+        for raw in data.get("applied_leave_ts") or ():
+            if not isinstance(raw, dict):
+                continue
+            rk = _norm_role_key(raw.get("role_key"))
+            pcf = str(raw.get("pilot_cf") or "").strip().casefold()
+            ts = _finite_float(raw.get("received_ts"), 0.0)
+            if rk and pcf and ts > 0.0:
+                applied_leave_ts[(rk, pcf)] = max(applied_leave_ts.get((rk, pcf), 0.0), ts)
+
+        room_id = str(data.get("room_id") or "").strip()
+        saved_slots = _sanitize_saved_slots(data.get("slots"))
+
         with self._lock:
             self._entries = entries
             self._removed_op_ids = removed_op_ids
             self._removed_pilots = removed_pilots
             self._consumed_ops = consumed_ops
+            self._applied_leave_ops = applied_leave_ops
+            self._applied_leave_ts = applied_leave_ts
+            self._room_id = room_id
+            self._saved_slots = saved_slots
             self._bump_rev_locked()
         return True
