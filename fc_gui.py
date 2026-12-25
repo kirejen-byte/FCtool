@@ -7225,6 +7225,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                            font=("Consolas", 10, "bold"))
             log.tag_config("intel_dscan", foreground=FG_ACCENT,
                            underline=True)
+            log.tag_config("intel_scan_summary", foreground=FG_DIM,
+                           lmargin1=24, lmargin2=24)
             log.tag_config("intel_priority", background="#3a1a1a")
             log.tag_config("channel", foreground=FG_MAGENTA)
             log.tag_config("name_friendly", foreground=FG_GREEN)
@@ -32337,6 +32339,12 @@ $bmp.Dispose()
 
         if isinstance(parsed, LocalScan):
             if auth is None:
+                system = self._infer_intel_system()
+                sys_for_store = "" if (not system or system.casefold() == "unknown") else system
+                try:
+                    self._hub_record_local_paste_report(sys_for_store, parsed.pilot_names)
+                except Exception:
+                    pass
                 self._set_paste_result("No active SSO character; cannot resolve names.")
                 return
             self._set_paste_result(
@@ -32386,8 +32394,43 @@ $bmp.Dispose()
                     result, trend=trend, resolve_name=_resolve_name,
                 )
 
+                # Resolve tickers and org names on the worker thread so Tk stays responsive.
+                aff_map = {}
+                try:
+                    c_ids = sorted({int(cid) for _n, cid, _a in result.hostile_pilots if cid})
+                    a_ids = sorted({int(aid) for _n, _c, aid in result.hostile_pilots if aid})
+                    tickers = {}
+                    get_tickers = getattr(auth, "get_org_tickers", None)
+                    if callable(get_tickers) and (c_ids or a_ids):
+                        try:
+                            tickers = get_tickers(c_ids, a_ids) or {}
+                        except Exception:
+                            tickers = {}
+                    for p_name, p_cid, p_aid in result.hostile_pilots:
+                        cid_i = int(p_cid or 0)
+                        aid_i = int(p_aid or 0)
+                        aff_map[p_name.casefold()] = {
+                            "character_id": 0,
+                            "corporation_id": cid_i,
+                            "alliance_id": aid_i,
+                            "corporation_name": _resolve_name(cid_i, "corporation") if cid_i else "",
+                            "alliance_name": _resolve_name(aid_i, "alliance") if aid_i else "",
+                            "corporation_ticker": str(tickers.get(cid_i, "") or ""),
+                            "alliance_ticker": str(tickers.get(aid_i, "") or ""),
+                        }
+                except Exception:
+                    aff_map = {}
+
                 def _finish():
                     self._set_paste_result(text_out)
+                    # Record FC's own Local paste in the local report store (never to hub).
+                    try:
+                        sys_for_store = "" if (not system or system.casefold() == "unknown") else system
+                        self._hub_record_local_paste_report(
+                            sys_for_store, parsed.pilot_names, affiliations=aff_map
+                        )
+                    except Exception:
+                        pass
                     delta_str = ""
                     if trend and trend.delta:
                         sign = "+" if trend.delta > 0 else ""
@@ -32475,12 +32518,27 @@ $bmp.Dispose()
                     self._post_ui(lambda exc=exc: self._set_paste_result(f"D-scan analysis failed: {exc}"))
                     return
                 self._intel_session.add_dscan(system, parsed)
+                # Build structured D-scan dict for the local report store (never to hub).
+                paste_dscan_dict = None
+                try:
+                    import intel_report_builder as _irb
+                    _parsed_ds = _irb.parse_clipboard_intel(text, catalog=getattr(self, "type_catalog", None))
+                    if _parsed_ds.ok and isinstance(_parsed_ds.dscan, dict):
+                        paste_dscan_dict = _parsed_ds.dscan
+                except Exception:
+                    paste_dscan_dict = None
                 text_out = intel_analyzer.format_dscan_result(
                     result, trend=trend, roster_age_minutes=roster_age_min,
                 )
 
                 def _finish_dscan():
                     self._set_paste_result(text_out)
+                    if paste_dscan_dict is not None:
+                        try:
+                            sys_for_store = "" if (not system or system.casefold() == "unknown") else system
+                            self._hub_record_dscan_paste_report(sys_for_store, paste_dscan_dict)
+                        except Exception:
+                            pass
                     delta_str = ""
                     if trend and trend.hostile_delta:
                         sign = "+" if trend.hostile_delta > 0 else ""
@@ -33319,6 +33377,23 @@ $bmp.Dispose()
         # E2: the full clear empties every dynamic tag's ranges — sweep them so a
         # channel toggle / find-filter re-render doesn't leak the old span tags.
         self._intel_sweep_dynamic_tags(log)
+        old_anchors = getattr(self, "_intel_scan_anchors", None)
+        if isinstance(old_anchors, dict):
+            for anchors in old_anchors.values():
+                for anchor in anchors:
+                    try:
+                        log.mark_unset(anchor[0], anchor[1])
+                    except tk.TclError:
+                        pass
+            old_anchors.clear()
+        old_order = getattr(self, "_intel_scan_anchor_order", None)
+        if isinstance(old_order, list):
+            for anchor in old_order:
+                try:
+                    log.mark_unset(anchor[0], anchor[1])
+                except tk.TclError:
+                    pass
+            old_order.clear()
         log.config(state=tk.DISABLED)
         resolver = getattr(self, "_intel_resolver", None)
         # (msg, start mark, end mark) of the newest rendered lines. The ranges
@@ -33537,6 +33612,53 @@ $bmp.Dispose()
         the panel is hidden.
         """
         self._intel_buffer.append((msg, spans, report, priority))
+        # Record recent (<=30 min) intel chat lines and "clr" reports for map hover.
+        _msg_ts_raw = getattr(msg, "timestamp", None)
+        _msg_wall_ts = None
+        if isinstance(_msg_ts_raw, datetime):
+            try:
+                _msg_wall_ts = (
+                    _msg_ts_raw.replace(tzinfo=timezone.utc).timestamp()
+                    if _msg_ts_raw.tzinfo is None
+                    else _msg_ts_raw.timestamp()
+                )
+            except (OverflowError, OSError, ValueError):
+                _msg_wall_ts = None
+        if _msg_wall_ts is None:
+            _msg_wall_ts = time.time()
+        _within_30m = (time.time() - _msg_wall_ts) <= 1800.0
+        if _within_30m:
+            try:
+                _chat_systems = []
+                _seen_sys_cf = set()
+                for _sp in spans or ():
+                    if getattr(_sp, "kind", None) == "system":
+                        _sn = str(getattr(_sp, "value", "") or "").strip()
+                        if _sn and _sn.casefold() not in _seen_sys_cf:
+                            _seen_sys_cf.add(_sn.casefold())
+                            _chat_systems.append(_sn)
+                _has_scan_url = any(
+                    getattr(_sp, "kind", None) == "dscan_url" for _sp in (spans or ())
+                )
+                _is_clear = bool(
+                    len(_chat_systems) == 1
+                    and report is not None
+                    and getattr(report, "report_type", "") == "clear"
+                )
+                if _chat_systems and (_is_clear or not _has_scan_url):
+                    _store = self._hub_get_intel_reports_store()
+                    _changed = False
+                    for _sn in _chat_systems:
+                        if _store.add_chat_line(
+                            _sn, msg.sender, msg.message, ts=_msg_wall_ts, is_clear=_is_clear
+                        ):
+                            _changed = True
+                    if _changed:
+                        self._hub_schedule_intel_refresh(delay_ms=250)
+                if _has_scan_url:
+                    self._intel_enqueue_dscan_links(spans, msg, _chat_systems, _msg_wall_ts)
+            except Exception:
+                pass
         # MAP-5: keep old replayed lines visible in stream, but skip live flash/pulse/sound.
         is_fresh_line = form_command.is_fresh(getattr(msg, "timestamp", None))
         if is_fresh_line:
@@ -33672,6 +33794,56 @@ $bmp.Dispose()
         if priority:
             log.tag_add("intel_priority", start_index, end_index)
 
+        # Inline dim summary anchor for any dscan.info URL in this chat line.
+        canon_fn = getattr(self, "_intel_canon_dscan_urls", None)
+        canon_urls = canon_fn(spans) if callable(canon_fn) else []
+        if canon_urls:
+            line_urls = tuple(canon_urls)
+            summaries_map = getattr(self, "_intel_url_summaries", None)
+            if not isinstance(summaries_map, dict):
+                summaries_map = {}
+                self._intel_url_summaries = summaries_map
+            anchors_map = getattr(self, "_intel_scan_anchors", None)
+            if not isinstance(anchors_map, dict):
+                anchors_map = {}
+                self._intel_scan_anchors = anchors_map
+            anchor_order = getattr(self, "_intel_scan_anchor_order", None)
+            if not isinstance(anchor_order, list):
+                anchor_order = []
+                self._intel_scan_anchor_order = anchor_order
+            seq = int(getattr(self, "_intel_scan_mark_seq", 0) or 0) + 1
+            self._intel_scan_mark_seq = seq
+            s_mark = f"intel_scan_s_{seq}"
+            e_mark = f"intel_scan_e_{seq}"
+            anchor = (s_mark, e_mark, line_urls)
+            log.mark_set(s_mark, "end-1c")
+            log.mark_gravity(s_mark, "left")
+            combined_lines = [
+                ln for u in line_urls for ln in (summaries_map.get(u) or ())
+            ]
+            if combined_lines:
+                block = "".join(f"    {ln}\n" for ln in combined_lines)
+                log.insert("end", block, ("intel_scan_summary",))
+            # Left gravity prevents subsequent chat lines from dragging e_mark to EOF.
+            log.mark_set(e_mark, "end-1c")
+            log.mark_gravity(e_mark, "left")
+            for u in line_urls:
+                anchors_map.setdefault(u, []).append(anchor)
+            anchor_order.append(anchor)
+            while len(anchor_order) > 200:
+                old_anchor = anchor_order.pop(0)
+                om_s, om_e, om_urls = old_anchor
+                try:
+                    log.mark_unset(om_s, om_e)
+                except tk.TclError:
+                    pass
+                for u in om_urls:
+                    lst = anchors_map.get(u)
+                    if lst:
+                        anchors_map[u] = [a for a in lst if a != old_anchor]
+                        if not anchors_map[u]:
+                            anchors_map.pop(u, None)
+
         # Bounded trim: keep at most maxlen lines in the widget.
         cap = self._intel_buffer.maxlen or 2000
         line_count = int(log.index("end-1c").split(".")[0])
@@ -33797,6 +33969,199 @@ $bmp.Dispose()
             ("<Enter>", lambda ev: log.config(cursor="hand2")),
             ("<Leave>", lambda ev: log.config(cursor="")),
         ))
+
+    def _intel_canon_dscan_urls(self, spans) -> list[str]:
+        import dscan_links
+
+        out: list[str] = []
+        seen: set[str] = set()
+        for sp in spans or ():
+            if getattr(sp, "kind", None) != "dscan_url":
+                continue
+            raw_url = (getattr(sp, "payload", None) or {}).get("url") or getattr(sp, "value", "")
+            canon = dscan_links.normalize_dscan_info_url(str(raw_url or ""))
+            if canon and canon not in seen:
+                seen.add(canon)
+                out.append(canon)
+        return out
+
+    def _intel_get_dscan_fetcher(self):
+        fetcher = getattr(self, "_dscan_link_fetcher", None)
+        if fetcher is None:
+            import dscan_links
+
+            fetcher = dscan_links.DScanLinkFetcher(
+                catalog=getattr(self, "type_catalog", None),
+            )
+            self._dscan_link_fetcher = fetcher
+        return fetcher
+
+    def _intel_enqueue_dscan_links(self, spans, msg, chat_systems: list[str], msg_ts: float) -> None:
+        canon_urls = self._intel_canon_dscan_urls(spans)
+        if not canon_urls:
+            return
+        fetcher = self._intel_get_dscan_fetcher()
+        sender = str(getattr(msg, "sender", "") or "Scout").strip() or "Scout"
+        chat_sys_copy = list(chat_systems or ())
+        for canon_url in canon_urls:
+            def _on_page(page, _u=canon_url, _s=sender, _cs=chat_sys_copy, _ts=msg_ts):
+                self._post_ui(self._intel_apply_dscan_page, page, _s, _cs, _ts)
+
+            fetcher.request(canon_url, _on_page)
+
+    def _intel_apply_dscan_page(self, page, sender: str, chat_systems: list[str], msg_ts: float) -> None:
+        import hub_intel_reports
+
+        if page is None:
+            return
+        # System rule: chat line with exactly 1 system wins; 0 or 2+ falls back to page system; else list-only.
+        if len(chat_systems) == 1:
+            system = chat_systems[0]
+        else:
+            system = str(getattr(page, "system", "") or "").strip()
+        rid = f"link-{hashlib.sha1(page.url.encode('ascii')).hexdigest()[:16]}"
+
+        url_map = getattr(self, "_intel_url_to_report", None)
+        if not isinstance(url_map, dict):
+            url_map = {}
+            self._intel_url_to_report = url_map
+        url_map[page.url] = (rid, system)
+        while len(url_map) > 500:
+            url_map.pop(next(iter(url_map)), None)
+
+        if page.kind == "dscan" and isinstance(page.dscan, dict):
+            self._hub_record_dscan_paste_report(
+                system, page.dscan, report_id=rid, scout=sender, ts=msg_ts
+            )
+        elif page.kind == "local" and page.local_names:
+            self._hub_record_local_paste_report(
+                system, page.local_names, report_id=rid, scout=sender, ts=msg_ts
+            )
+        else:
+            return
+
+        lines = self._intel_summary_lines_for_report(rid, system)
+        if lines:
+            self._intel_update_scan_summary_in_stream(page.url, lines)
+
+    def _intel_summary_lines_for_report(self, report_id: str, system: str) -> list[str]:
+        import hub_intel_reports
+
+        store = self._hub_get_intel_reports_store()
+        rec = store.get(("intel_report", report_id))
+        if rec is None:
+            return []
+        ctx = self._hub_intel_merge_context()
+        # Compute summary solely for this single report (never merge two scans into the link's own line).
+        now_ts = time.time()
+        f_ids = set(ctx.get("friendly_ids") or ())
+        own_ally = ctx.get("own_alliance_id")
+        fleet_names = set(ctx.get("fleet_pilot_names") or ())
+        catalog = ctx.get("catalog") or getattr(self, "type_catalog", None)
+        with store._lock:
+            aff_snap = dict(store._affiliations)
+        out: list[str] = []
+        lnames = rec.extra.get("local_names") or []
+        if lnames:
+            loc = hub_intel_reports._summarize_local(
+                lnames, aff_snap,
+                friendly_ids=f_ids,
+                own_alliance_id=own_ally,
+                fleet_pilot_names=fleet_names,
+            )
+            ln = hub_intel_reports.format_local_summary_line(loc)
+            if ln:
+                out.append(ln)
+        raw_ds = rec.extra.get("dscan")
+        if isinstance(raw_ds, dict):
+            ds = hub_intel_reports._summarize_dscan(raw_ds, subtract_ships_cf={}, catalog=catalog)
+            ln = hub_intel_reports.format_dscan_summary_line(ds)
+            if ln:
+                out.append(ln)
+        return out
+
+    def _intel_refresh_url_summaries(self) -> None:
+        url_map = getattr(self, "_intel_url_to_report", None)
+        if not isinstance(url_map, dict) or not url_map:
+            return
+        for url, (rid, system) in list(url_map.items()):
+            lines = self._intel_summary_lines_for_report(rid, system)
+            if lines:
+                self._intel_update_scan_summary_in_stream(url, lines)
+
+    def _intel_update_scan_summary_in_stream(self, canon_url: str, lines: list[str]) -> None:
+        if not canon_url:
+            return
+        summaries_map = getattr(self, "_intel_url_summaries", None)
+        if not isinstance(summaries_map, dict):
+            summaries_map = {}
+            self._intel_url_summaries = summaries_map
+        clean_lines = [str(ln) for ln in (lines or ()) if str(ln).strip()]
+        if not clean_lines:
+            return
+        if summaries_map.get(canon_url) == clean_lines:
+            return
+        summaries_map[canon_url] = list(clean_lines)
+        while len(summaries_map) > 500:
+            summaries_map.pop(next(iter(summaries_map)), None)
+
+        log = getattr(self, "_intel_log", None)
+        anchors_map = getattr(self, "_intel_scan_anchors", None)
+        if log is None or not isinstance(anchors_map, dict):
+            return
+        anchors = list(anchors_map.get(canon_url) or ())
+        if not anchors:
+            return
+        fusion_ev = getattr(self, "_intel_fusion_enabled", None)
+        if fusion_ev is not None and not fusion_ev.is_set():
+            return
+        try:
+            at_bottom = log.yview()[1] >= 0.999
+            pin_top = "_intel_pin_top"
+            if not at_bottom:
+                log.mark_set(pin_top, "@0,0")
+                log.mark_gravity(pin_top, "left")
+            log.config(state=tk.NORMAL)
+            seen_anchors: set[tuple[Any, ...]] = set()
+            for anchor in anchors:
+                if anchor in seen_anchors:
+                    continue
+                seen_anchors.add(anchor)
+                s_mark, e_mark, line_urls = anchor
+                try:
+                    # A trimmed chat line collapses its marks to 1.0; live anchors sit >= 2.0.
+                    if log.compare(s_mark, "<=", "1.0"):
+                        continue
+                    combined_lines = [
+                        ln for u in line_urls for ln in (summaries_map.get(u) or ())
+                    ]
+                    block = "".join(f"    {ln}\n" for ln in combined_lines)
+                    log.delete(s_mark, e_mark)
+                    pos = log.index(s_mark)
+                    log.insert(pos, block, ("intel_scan_summary",))
+                    log.mark_set(e_mark, f"{pos}+{len(block)}c")
+                    log.mark_gravity(e_mark, "left")
+                except tk.TclError:
+                    continue
+            cap = getattr(getattr(self, "_intel_buffer", None), "maxlen", None) or 2000
+            line_count = int(log.index("end-1c").split(".")[0])
+            if line_count > cap:
+                log.delete("1.0", f"{line_count - cap + 1}.0")
+            log.config(state=tk.DISABLED)
+            autoscroll_paused = bool(getattr(self, "_intel_autoscroll_paused", False))
+            if at_bottom and not autoscroll_paused:
+                log.see("end")
+            else:
+                try:
+                    log.yview(pin_top)
+                except tk.TclError:
+                    pass
+                try:
+                    log.mark_unset(pin_top)
+                except tk.TclError:
+                    pass
+        except tk.TclError:
+            pass
 
     def _intel_update_new_button(self):
         if self._intel_new_btn is not None:
@@ -35991,6 +36356,12 @@ $bmp.Dispose()
             self._ovscan_shutdown()             # unregister the capture hotkey
         except Exception:
             log.debug("[ovscan] shutdown failed", exc_info=True)
+        try:
+            _dlf = getattr(self, "_dscan_link_fetcher", None)
+            if _dlf is not None:
+                _dlf.stop()
+        except Exception:
+            pass
         try:
             self._hub_shutdown()
         except Exception:

@@ -179,6 +179,7 @@ class FleetIntelReportStore:
         self._aff_rev: int = 0
         self._sys_cache: dict[tuple[str, float | None], tuple[tuple[Any, ...], dict[str, Any]]] = {}
         self._sys_local_names_cf: dict[str, set[str]] = {}
+        self._chat_by_sys: dict[str, dict[str, Any]] = {}
         self._save_lock = threading.Lock()
         self._save_timer: threading.Timer | None = None
         self._save_path: str = ""
@@ -840,6 +841,94 @@ class FleetIntelReportStore:
                 return True
             return ("intel_report", rid) in self._by_key
 
+    def add_chat_line(
+        self,
+        system: str,
+        sender: str,
+        text: str,
+        *,
+        ts: float | None = None,
+        is_clear: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Record a non-scan intel chat line or 'clr' report for 30-min map hover."""
+        sys_name = sanitize_single_line(system, 80)
+        if not sys_name:
+            return False
+        now_ts = time.time() if now is None else float(now)
+        line_ts = now_ts if ts is None else float(ts)
+        if (now_ts - line_ts) > self._ttl_s:
+            return False
+        sys_cf = sys_name.casefold()
+        with self._lock:
+            entry = self._chat_by_sys.get(sys_cf)
+            if entry is None:
+                entry = {"system": sys_name, "lines": [], "clear_ts": None}
+                self._chat_by_sys[sys_cf] = entry
+            else:
+                entry["system"] = sys_name
+            cutoff = now_ts - self._ttl_s
+            entry["lines"] = [ln for ln in entry["lines"] if float(ln["ts"]) >= cutoff]
+            if entry["clear_ts"] is not None and float(entry["clear_ts"]) < cutoff:
+                entry["clear_ts"] = None
+            if is_clear:
+                if entry["clear_ts"] is None or line_ts >= float(entry["clear_ts"]):
+                    entry["clear_ts"] = line_ts
+                entry["lines"] = [
+                    ln for ln in entry["lines"] if float(ln["ts"]) > float(entry["clear_ts"])
+                ]
+            else:
+                clean_sender = sanitize_single_line(sender or "Pilot", 40) or "Pilot"
+                clean_text = sanitize_single_line(text, 80)
+                if not clean_text:
+                    return False
+                if entry["clear_ts"] is not None and line_ts <= float(entry["clear_ts"]):
+                    return False
+                dedupe_key = (round(line_ts, 1), clean_sender.casefold(), clean_text)
+                if any(
+                    (round(float(ln["ts"]), 1), ln["sender"].casefold(), ln["text"]) == dedupe_key
+                    for ln in entry["lines"]
+                ):
+                    return False
+                entry["lines"].append({"ts": line_ts, "sender": clean_sender, "text": clean_text})
+                entry["lines"].sort(key=lambda ln: float(ln["ts"]), reverse=True)
+                entry["lines"] = entry["lines"][:3]
+                if entry["clear_ts"] is not None and line_ts > float(entry["clear_ts"]):
+                    entry["clear_ts"] = None
+            self._rev += 1
+        return True
+
+    def active_chat_systems(
+        self,
+        now: float | None = None,
+        *,
+        max_age_s: float = TTL_SECONDS,
+    ) -> dict[str, dict[str, Any]]:
+        """Return ``{sys_cf: {"system", "lines", "clear_ts"}}`` for systems active within ``max_age_s``."""
+        now_ts = time.time() if now is None else float(now)
+        cutoff = now_ts - max(0.0, float(max_age_s))
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            dead: list[str] = []
+            for sys_cf, entry in self._chat_by_sys.items():
+                lines = [dict(ln) for ln in entry["lines"] if float(ln["ts"]) >= cutoff]
+                clear_ts = entry["clear_ts"]
+                if clear_ts is not None and float(clear_ts) < cutoff:
+                    clear_ts = None
+                entry["lines"] = lines
+                entry["clear_ts"] = clear_ts
+                if not lines and clear_ts is None:
+                    dead.append(sys_cf)
+                    continue
+                out[sys_cf] = {
+                    "system": entry["system"],
+                    "lines": lines,
+                    "clear_ts": clear_ts,
+                }
+            for sys_cf in dead:
+                self._chat_by_sys.pop(sys_cf, None)
+        return out
+
     def remove_key(self, key: tuple[Any, ...]) -> int:
         """Remove a single report by key and invalidate caches."""
         with self._lock:
@@ -889,6 +978,33 @@ class FleetIntelReportStore:
             return len(self._by_key)
 
 
+_CAPSULE_TYPE_IDS = frozenset((670, 33328))
+_SPECIAL_SHUTTLE_NAMES = frozenset(("leopard", "apotheosis"))
+
+
+def _local_group_label(aff: dict[str, Any]) -> str:
+    """Return alliance ticker -> alliance name -> corp ticker -> corp name -> 'unknown'."""
+    try:
+        ally_id = int(aff.get("alliance_id") or 0)
+    except (TypeError, ValueError):
+        ally_id = 0
+    if ally_id > 0:
+        raw = aff.get("alliance_ticker") or aff.get("alliance_name") or ""
+        return sanitize_single_line(raw, 32) or "unknown"
+    raw = aff.get("corporation_ticker") or aff.get("corporation_name") or ""
+    return sanitize_single_line(raw, 32) or "unknown"
+
+
+def _is_minor_hull(name: str, tid: int, gid: int | None, is_capsule_flag: bool) -> bool:
+    """True for capsules and shuttles (excluded from D-scan top 3 when other ships exist)."""
+    nm_low = name.casefold()
+    if is_capsule_flag or tid in _CAPSULE_TYPE_IDS or gid == 29 or "capsule" in nm_low:
+        return True
+    if gid == 31 or "shuttle" in nm_low or nm_low in _SPECIAL_SHUTTLE_NAMES:
+        return True
+    return False
+
+
 def _summarize_local(
     names: list[str],
     affiliations: dict[str, dict[str, Any]],
@@ -901,6 +1017,7 @@ def _summarize_local(
     unknown_count = 0
     hostile_count = 0
     alliances: Counter[str] = Counter()
+    friendly_alliances: Counter[str] = Counter()
     corps_by_alliance: dict[str, Counter[str]] = defaultdict(Counter)
 
     for nm in names:
@@ -909,6 +1026,7 @@ def _summarize_local(
         if not aff:
             if cf in fleet_pilot_names:
                 friendly_count += 1
+                friendly_alliances["Friendly"] += 1
             else:
                 unknown_count += 1
             continue
@@ -922,29 +1040,19 @@ def _summarize_local(
             or (corp_id and corp_id in friendly_ids)
             or (ally_id and ally_id in friendly_ids)
         )
+        ally_label = _local_group_label(aff)
         if is_friendly:
             friendly_count += 1
+            friendly_alliances[ally_label if ally_label != "unknown" else "Friendly"] += 1
             continue
         hostile_count += 1
-        try:
-            ally_id_val = int(aff.get("alliance_id") or 0)
-        except (TypeError, ValueError):
-            ally_id_val = 0
-        raw_ally = aff.get("alliance_ticker") or aff.get("alliance_name") or ""
-        if not raw_ally and ally_id_val > 0:
-            # FCHUB-9: alliance exists but name lookup failed — show "unknown", not "No Alliance".
-            ally_label = "unknown"
-        else:
-            ally_label = sanitize_single_line(
-                raw_ally or aff.get("corporation_name") or "No Alliance",
-                32,
-            ) or "No Alliance"
         corp_label = sanitize_single_line(aff.get("corporation_name") or "", 40)
         alliances[ally_label] += 1
         if corp_label:
             corps_by_alliance[ally_label][corp_label] += 1
 
     top_alliances = alliances.most_common()
+    top_friendly = friendly_alliances.most_common()
     return {
         "total": len(names),
         "hostile": hostile_count,
@@ -959,6 +1067,10 @@ def _summarize_local(
             }
             for label, cnt in top_alliances
         ],
+        "friendly_alliances": [
+            {"label": label, "count": cnt}
+            for label, cnt in top_friendly
+        ],
     }
 
 
@@ -970,6 +1082,7 @@ def _summarize_dscan(
 ) -> dict[str, Any]:
     remaining_sub = dict(subtract_ships_cf)
     ships_out: Counter[str] = Counter()
+    minor_out: Counter[str] = Counter()
     classes_out: Counter[str] = Counter()
     capsules = 0
     for entry in dscan.get("ships") or ():
@@ -979,8 +1092,18 @@ def _summarize_dscan(
         cnt = max(0, int(entry.get("count", 0) or 0))
         if not name or cnt <= 0:
             continue
-        if entry.get("is_capsule"):
+        tid = int(entry.get("type_id", 0) or 0)
+        gid: int | None = None
+        if catalog is not None and hasattr(catalog, "group_of") and tid:
+            try:
+                gid = catalog.group_of(tid, offline=True)
+            except Exception:
+                gid = None
+        is_cap = bool(entry.get("is_capsule")) or tid in _CAPSULE_TYPE_IDS or gid == 29 or "capsule" in name.casefold()
+        is_minor = _is_minor_hull(name, tid, gid, is_cap)
+        if is_cap:
             capsules += cnt
+            minor_out[name] += cnt
             continue
         key_cf = name.casefold()
         sub = min(cnt, remaining_sub.get(key_cf, 0))
@@ -989,14 +1112,11 @@ def _summarize_dscan(
             cnt -= sub
         if cnt <= 0:
             continue
+        if is_minor:
+            minor_out[name] += cnt
+            continue
         ships_out[name] += cnt
-        cls_name = "Other"
-        if catalog is not None and hasattr(catalog, "group_of"):
-            tid = int(entry.get("type_id", 0) or 0)
-            if tid:
-                gid = catalog.group_of(tid, offline=True)
-                if gid is not None:
-                    cls_name = type_catalog.SHIP_GROUP_NAMES.get(gid, "Other")
+        cls_name = type_catalog.SHIP_GROUP_NAMES.get(gid, "Other") if gid is not None else "Other"
         classes_out[cls_name] += cnt
     total_ships = sum(ships_out.values())
     return {
@@ -1004,39 +1124,110 @@ def _summarize_dscan(
         "capsules": capsules,
         "omitted": max(0, int(dscan.get("omitted", 0) or 0)),
         "by_ship": ships_out.most_common(),
+        "by_minor": minor_out.most_common(),
         "by_class": classes_out.most_common(),
     }
 
 
-def format_local_short(local: dict[str, Any] | None) -> str:
+def _local_ranked_items(local: dict[str, Any] | None) -> list[tuple[int, str]]:
+    """Hostile/neutral groups first, then largest friendly group(s) by name, then unknown."""
     if not local:
-        return "-"
-    parts = [f"{cnt} {a['label']}" for a in (local.get("alliances") or ())[:3] for cnt in (a["count"],)]
-    if not parts:
-        unk = int(local.get("unknown", 0) or 0)
-        if unk:
-            parts.append(f"{unk} unknown")
-    text = " · ".join(parts) if parts else f"{int(local.get('total', 0) or 0)} pilots"
-    fr = int(local.get("friendly", 0) or 0)
-    if fr:
-        text += f"  (+{fr})"
-    return text
+        return []
+    items: list[tuple[int, str]] = []
+    for a in local.get("alliances") or ():
+        cnt = int(a.get("count", 0) or 0)
+        lbl = str(a.get("label") or "").strip()
+        if cnt > 0 and lbl:
+            items.append((cnt, lbl))
+    friendly_groups = list(local.get("friendly_alliances") or ())
+    if friendly_groups:
+        for fa in friendly_groups:
+            cnt = int(fa.get("count", 0) or 0)
+            lbl = str(fa.get("label") or "").strip()
+            if cnt > 0 and lbl:
+                items.append((cnt, lbl))
+    else:
+        fr = int(local.get("friendly", 0) or 0)
+        if fr > 0:
+            items.append((fr, "friendly"))
+    unk = int(local.get("unknown", 0) or 0)
+    if unk > 0:
+        items.append((unk, "unknown"))
+    return items
 
 
-def format_dscan_short(dscan: dict[str, Any] | None) -> str:
+def _dscan_ranked_items(dscan: dict[str, Any] | None) -> list[tuple[int, str]]:
+    """Top ships excluding capsules/shuttles whenever non-minor ships are present."""
     if not dscan:
-        return "-"
-    top = [f"{cnt} {nm}" for nm, cnt in (dscan.get("by_ship") or ())[:3]]
+        return []
+    primary = [
+        (int(cnt), str(nm))
+        for nm, cnt in (dscan.get("by_ship") or ())
+        if int(cnt) > 0 and str(nm).strip()
+    ]
+    if primary:
+        return primary
+    minor = [
+        (int(cnt), str(nm))
+        for nm, cnt in (dscan.get("by_minor") or ())
+        if int(cnt) > 0 and str(nm).strip()
+    ]
+    if minor:
+        return minor
     caps = int(dscan.get("capsules", 0) or 0)
-    if not top and caps:
-        return f"{caps} Capsule"
-    return " · ".join(top) if top else f"{int(dscan.get('total_ships', 0) or 0)} ships"
+    if caps > 0:
+        return [(caps, "Capsule")]
+    return []
 
 
-def format_headline(merged_sys: dict[str, Any], *, now: float | None = None) -> str:
+def format_local_summary_line(local: dict[str, Any] | None, *, age_str: str = "") -> str:
+    """Canonical Local scan summary line (shared by map hover, report block, and intel list)."""
+    if not local:
+        return ""
+    items = _local_ranked_items(local)
+    if not items:
+        tot = int(local.get("total", 0) or 0)
+        if tot <= 0:
+            return ""
+        body = f"{tot} pilots"
+    else:
+        body = ", ".join(f"{cnt} {lbl}" for cnt, lbl in items[:3])
+        if len(items) > 3:
+            body += "..."
+    suffix = f" (Local scan, {age_str})" if age_str else " (Local scan)"
+    return body + suffix
+
+
+def format_dscan_summary_line(dscan: dict[str, Any] | None, *, age_str: str = "") -> str:
+    """Canonical D-scan summary line (shared by map hover, report block, and intel list)."""
+    if not dscan:
+        return ""
+    items = _dscan_ranked_items(dscan)
+    if not items:
+        tot = int(dscan.get("total_ships", 0) or 0)
+        if tot <= 0:
+            return ""
+        body = f"{tot} ships"
+    else:
+        body = ", ".join(f"{cnt} {nm}" for cnt, nm in items[:3])
+        if len(items) > 3:
+            body += "..."
+    suffix = f" (D-scan, {age_str})" if age_str else " (D-scan)"
+    return body + suffix
+
+
+def format_summary_lines(
+    merged_sys: dict[str, Any],
+    *,
+    now: float | None = None,
+    age_token: bool = False,
+    include_ages: bool | None = None,
+) -> list[str]:
+    """Return canonical Local and D-scan summary lines (<=30 min old) for a merged system."""
     now_ts = _effective_now(merged_sys, now)
-    split = _parts_split_ages(merged_sys)
-    bits: list[str] = []
+    show_ages = _parts_split_ages(merged_sys) if include_ages is None else bool(include_ages)
+    lines: list[str] = []
+
     loc = merged_sys.get("local")
     lts = merged_sys.get("local_ts")
     loc_fresh = True
@@ -1046,18 +1237,13 @@ def format_headline(merged_sys: dict[str, Any], *, now: float | None = None) -> 
         except (TypeError, ValueError):
             loc_fresh = True
     if loc and loc_fresh:
-        hostile = int(loc.get("hostile", 0) or 0)
-        unk = int(loc.get("unknown", 0) or 0)
-        top_a = (loc.get("alliances") or [None])[0]
-        if hostile and top_a:
-            part = f"About {hostile} hostiles, mostly {top_a['label']}"
-        elif unk:
-            part = f"{int(loc.get('total', 0) or 0)} in Local ({unk} unknown)"
-        else:
-            part = f"{int(loc.get('total', 0) or 0)} in Local"
-        if split and lts is not None:
-            part += f", {format_age(float(lts), now_ts)} old"
-        bits.append(part)
+        loc_age = ""
+        if show_ages and lts is not None:
+            loc_age = "{local_age}" if age_token else _format_hover_part_age(float(lts), now_ts)
+        ln = format_local_summary_line(loc, age_str=loc_age)
+        if ln:
+            lines.append(ln)
+
     ds = merged_sys.get("dscan")
     dts = merged_sys.get("dscan_ts")
     ds_fresh = True
@@ -1067,17 +1253,47 @@ def format_headline(merged_sys: dict[str, Any], *, now: float | None = None) -> 
         except (TypeError, ValueError):
             ds_fresh = True
     if ds and ds_fresh:
-        tot = int(ds.get("total_ships", 0) or 0)
-        top_s = (ds.get("by_ship") or [None])[0]
-        if top_s:
-            part = f"{tot} ships on scan ({top_s[1]} {top_s[0]})"
-        else:
-            part = f"{tot} ships on scan"
-        if split and dts is not None:
-            part += f", {format_age(float(dts), now_ts)} old"
-        bits.append(part)
-    if bits:
-        return "; ".join(bits) + "."
+        ds_age = ""
+        if show_ages and dts is not None:
+            ds_age = "{dscan_age}" if age_token else _format_hover_part_age(float(dts), now_ts)
+        ln = format_dscan_summary_line(ds, age_str=ds_age)
+        if ln:
+            lines.append(ln)
+    return lines
+
+
+def format_local_short(local: dict[str, Any] | None) -> str:
+    if not local:
+        return "-"
+    items = _local_ranked_items(local)
+    if not items:
+        tot = int(local.get("total", 0) or 0)
+        return f"{tot} pilots" if tot > 0 else "-"
+    text = ", ".join(f"{cnt} {lbl}" for cnt, lbl in items[:3])
+    if len(items) > 3:
+        text += "..."
+    return text
+
+
+def format_dscan_short(dscan: dict[str, Any] | None) -> str:
+    if not dscan:
+        return "-"
+    items = _dscan_ranked_items(dscan)
+    if not items:
+        tot = int(dscan.get("total_ships", 0) or 0)
+        return f"{tot} ships" if tot > 0 else "-"
+    text = ", ".join(f"{cnt} {nm}" for cnt, nm in items[:3])
+    if len(items) > 3:
+        text += "..."
+    return text
+
+
+def format_headline(merged_sys: dict[str, Any], *, now: float | None = None) -> str:
+    parts = format_summary_lines(merged_sys, now=now, age_token=False)
+    if parts:
+        return " · ".join(parts)
+    loc = merged_sys.get("local")
+    ds = merged_sys.get("dscan")
     return "No recent details." if (loc or ds) else "No details."
 
 
@@ -1088,43 +1304,9 @@ def format_hover_lines(
     age_token: bool = False,
 ) -> list[str]:
     now_ts = _effective_now(merged_sys, now)
-    split = _parts_split_ages(merged_sys)
-    if age_token:
-        age_txt = "{age}"
-    else:
-        age_txt = _format_hover_part_age(float(merged_sys.get("ts", now_ts)), now_ts)
+    age_txt = "{age}" if age_token else _format_hover_part_age(float(merged_sys.get("ts", now_ts)), now_ts)
     lines = [f"{merged_sys.get('system', '?')} · {age_txt} · {merged_sys.get('scout', 'Scout')}"]
-    loc = merged_sys.get("local")
-    lts = merged_sys.get("local_ts")
-    loc_fresh = True
-    if loc and lts is not None:
-        try:
-            loc_fresh = (now_ts - float(lts)) <= HEADLINE_PART_MAX_AGE_S
-        except (TypeError, ValueError):
-            loc_fresh = True
-    if loc and loc_fresh:
-        fr = int(loc.get("friendly", 0) or 0)
-        fr_txt = f"  (+{fr} friendly)" if fr else ""
-        loc_age_s = ""
-        if split and lts is not None:
-            loc_age_s = " ({local_age})" if age_token else f" ({_format_hover_part_age(float(lts), now_ts)})"
-        lines.append(
-            f"Local {int(loc.get('total', 0) or 0)}{loc_age_s}: "
-            f"{format_local_short(loc).split('  (+')[0]}{fr_txt}"
-        )
-    ds = merged_sys.get("dscan")
-    dts = merged_sys.get("dscan_ts")
-    ds_fresh = True
-    if ds and dts is not None:
-        try:
-            ds_fresh = (now_ts - float(dts)) <= HEADLINE_PART_MAX_AGE_S
-        except (TypeError, ValueError):
-            ds_fresh = True
-    if ds and ds_fresh:
-        ds_age_s = ""
-        if split and dts is not None:
-            ds_age_s = " ({dscan_age})" if age_token else f" ({_format_hover_part_age(float(dts), now_ts)})"
-        lines.append(f"D-scan {int(ds.get('total_ships', 0) or 0)}{ds_age_s}: {format_dscan_short(ds)}")
+    lines.extend(format_summary_lines(merged_sys, now=now_ts, age_token=age_token))
     lines.append("Click for the full report")
     return lines
 
@@ -1336,6 +1518,140 @@ class BoundedAffiliationResolver:
                 self._q.put_nowait(None)
             except queue.Full:
                 pass
+
+
+def format_system_hover_entry(
+    merged_sys: dict[str, Any] | None,
+    chat_info: dict[str, Any] | None,
+    *,
+    now: float | None = None,
+    age_token: bool = False,
+) -> dict[str, Any] | None:
+    """Build a finished ``map_tab.set_intel_markers`` entry combining reports, chat lines, and 'clr'."""
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - HEADLINE_PART_MAX_AGE_S
+
+    clear_ts: float | None = None
+    chat_lines: list[dict[str, Any]] = []
+    chat_sys = ""
+    if isinstance(chat_info, dict):
+        chat_sys = str(chat_info.get("system") or "").strip()
+        raw_clear = chat_info.get("clear_ts")
+        if raw_clear is not None and float(raw_clear) >= cutoff:
+            clear_ts = float(raw_clear)
+        chat_lines = [
+            ln for ln in (chat_info.get("lines") or ())
+            if isinstance(ln, dict) and float(ln.get("ts", 0.0)) >= cutoff
+        ][:3]
+
+    scan_ts: float | None = None
+    if isinstance(merged_sys, dict):
+        cand_ts = [
+            float(t) for t in (merged_sys.get("local_ts"), merged_sys.get("dscan_ts"))
+            if t is not None and float(t) >= cutoff
+        ]
+        if cand_ts:
+            scan_ts = max(cand_ts)
+        elif merged_sys.get("ts") is not None and float(merged_sys["ts"]) >= cutoff:
+            scan_ts = float(merged_sys["ts"])
+
+    # Case 1: Active "clr" newer than (or without) scans.
+    if clear_ts is not None and (scan_ts is None or clear_ts >= scan_ts):
+        clear_age = "{clear_age}" if age_token else _format_hover_part_age(clear_ts, now_ts)
+        lines = [f"Reported clear {clear_age}"]
+        has_scan = bool(
+            isinstance(merged_sys, dict)
+            and any(
+                merged_sys.get(k) is not None and float(merged_sys[k]) >= cutoff
+                for k in ("local_ts", "dscan_ts")
+            )
+        )
+        cnt = 0
+        if has_scan and isinstance(merged_sys, dict):
+            lines.extend(
+                format_summary_lines(merged_sys, now=now_ts, age_token=age_token, include_ages=True)
+            )
+            lines.append("Click for the full report")
+            loc = merged_sys.get("local")
+            ds = merged_sys.get("dscan")
+            if loc:
+                cnt = int(loc.get("hostile", 0) or 0)
+            elif ds:
+                cnt = int(ds.get("total_ships", 0) or 0)
+        entry: dict[str, Any] = {
+            "count": cnt,
+            "ts": max(clear_ts, scan_ts or 0.0),
+            "clear_ts": clear_ts,
+            "draw_marker": has_scan,
+            "lines": lines,
+        }
+        if isinstance(merged_sys, dict):
+            if merged_sys.get("local_ts") is not None:
+                entry["local_ts"] = float(merged_sys["local_ts"])
+            if merged_sys.get("dscan_ts") is not None:
+                entry["dscan_ts"] = float(merged_sys["dscan_ts"])
+        return entry
+
+    # Case 2: Active structured report (scan/capture).
+    if isinstance(merged_sys, dict) and scan_ts is not None:
+        loc = merged_sys.get("local")
+        ds = merged_sys.get("dscan")
+        if loc:
+            cnt = int(loc.get("hostile", 0) or 0)
+        elif ds:
+            cnt = int(ds.get("total_ships", 0) or 0)
+        else:
+            cnt = 0
+        lines = format_hover_lines(merged_sys, now=now_ts, age_token=age_token)
+        part_ts = [
+            float(t) for t in (merged_sys.get("local_ts"), merged_sys.get("dscan_ts"))
+            if t is not None
+        ]
+        newest_scan_ts = max(part_ts) if part_ts else float(merged_sys["ts"])
+        newer_chat = [ln for ln in chat_lines if float(ln["ts"]) > newest_scan_ts][:3]
+        line_ts: list[float] = []
+        if newer_chat:
+            chat_rows: list[str] = []
+            for idx, ln in enumerate(newer_chat):
+                lts = float(ln["ts"])
+                line_ts.append(lts)
+                l_age = f"{{line_age_{idx}}}" if age_token else _format_hover_part_age(lts, now_ts)
+                chat_rows.append(f"{ln['sender']} · {l_age} · {ln['text']}")
+            if lines and lines[-1] == "Click for the full report":
+                lines = lines[:-1] + chat_rows + [lines[-1]]
+            else:
+                lines.extend(chat_rows)
+        entry = {
+            "count": cnt,
+            "ts": float(merged_sys["ts"]),
+            "draw_marker": True,
+            "lines": lines,
+        }
+        if line_ts:
+            entry["line_ts"] = line_ts
+        if merged_sys.get("local_ts") is not None:
+            entry["local_ts"] = float(merged_sys["local_ts"])
+        if merged_sys.get("dscan_ts") is not None:
+            entry["dscan_ts"] = float(merged_sys["dscan_ts"])
+        return entry
+
+    # Case 3: Chat lines without a scan (30-min hover, no permanent circle marker).
+    if chat_lines:
+        lines = [chat_sys or "?"]
+        line_ts: list[float] = []
+        for idx, ln in enumerate(chat_lines[:3]):
+            lts = float(ln["ts"])
+            line_ts.append(lts)
+            l_age = f"{{line_age_{idx}}}" if age_token else _format_hover_part_age(lts, now_ts)
+            lines.append(f"{ln['sender']} · {l_age} · {ln['text']}")
+        return {
+            "count": 0,
+            "ts": max(line_ts),
+            "line_ts": line_ts,
+            "draw_marker": False,
+            "lines": lines,
+        }
+    return None
 
 
 def format_full_detail_text(

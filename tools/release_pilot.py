@@ -107,6 +107,7 @@ PILOT_FILES: tuple[str, ...] = (
     "client_toast.py",
     "destination_scope.py",
     "dogma_data.py",
+    "dscan_links.py",
     "dwm_thumbs.py",
     "esi_constants.py",
     "eve_client_tracker.py",

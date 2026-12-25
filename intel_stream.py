@@ -141,14 +141,24 @@ def _keyword_and_url_spans(text: str, taken: list[Span]) -> list[Span]:
     return out
 
 
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
 def annotate(text: str) -> list[Span]:
     """Detect important spans in a raw intel line. Pure; deterministic;
     non-overlapping (longest match wins on conflict). Total: never raises.
-    'name' spans are NOT produced here."""
+    'name' spans are NOT produced here. Never matches system names inside URLs."""
     if not text:
         return []
     try:
-        spans = _system_spans(text)
+        url_taken = [
+            Span(start=m.start(), end=m.end(), kind="url", value=m.group(0), payload={})
+            for m in _URL_RE.finditer(text)
+        ]
+        spans = [
+            sp for sp in _system_spans(text)
+            if not _overlaps(sp.start, sp.end, url_taken)
+        ]
         spans += _keyword_and_url_spans(text, spans)
         spans += _count_spans(text, spans)
     except Exception:

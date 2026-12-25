@@ -5670,7 +5670,7 @@ class HubWiringMixin:
             self._hub_intel_refresh_after = None
 
     def _hub_push_intel_markers_to_map(self) -> None:
-        """Push 30-min structured intel report markers + live-age hover lines to all live maps."""
+        """Push 30-min structured intel report markers, chat lines, and 'clr' hover entries to all live maps."""
         import hub_intel_reports
         import map_fanout
 
@@ -5684,32 +5684,36 @@ class HubWiringMixin:
                 max_age_s=1800.0,
                 **self._hub_intel_merge_context(),
             )
+            chat_by_sys = store.active_chat_systems(now=now_ts, max_age_s=1800.0)
         except Exception:
             return
-        markers: dict[str, dict[str, Any]] = {}
+        merged_by_cf: dict[str, dict[str, Any]] = {}
         for m in merged:
             sys_name = str(m.get("system") or "").strip()
+            if not sys_name or sys_name == "(unknown)":
+                continue
+            merged_by_cf[sys_name.casefold()] = m
+
+        markers: dict[str, dict[str, Any]] = {}
+        all_keys = set(merged_by_cf.keys()) | set(chat_by_sys.keys())
+        for sys_cf in all_keys:
+            m = merged_by_cf.get(sys_cf)
+            c_info = chat_by_sys.get(sys_cf)
+            sys_name = str(
+                (m.get("system") if isinstance(m, dict) else None)
+                or (c_info.get("system") if isinstance(c_info, dict) else "")
+                or ""
+            ).strip()
             if not sys_name or sys_name == "(unknown)":
                 continue
             _reg, on_map = self._hub_intel_system_info(sys_name)
             if not on_map:
                 continue
-            loc = m.get("local")
-            ds = m.get("dscan")
-            if loc:
-                cnt = int(loc.get("hostile", 0) or 0)
-            elif ds:
-                cnt = int(ds.get("total_ships", 0) or 0)
-            else:
-                cnt = 0
-            markers[sys_name] = {
-                "count": cnt,
-                "ts": float(m["ts"]),
-                "local_ts": m.get("local_ts"),
-                "dscan_ts": m.get("dscan_ts"),
-                # AO4: Use {age} token so MapTab renders live age on every hover!
-                "lines": hub_intel_reports.format_hover_lines(m, now=now_ts, age_token=True),
-            }
+            entry = hub_intel_reports.format_system_hover_entry(
+                m, c_info, now=now_ts, age_token=True
+            )
+            if entry is not None:
+                markers[sys_name] = entry
         map_fanout.push(self, "set_intel_markers", markers)
 
     def _hub_build_intel_reports_panel(self, parent):
@@ -5856,6 +5860,23 @@ class HubWiringMixin:
                     if isinstance(item, dict) and item.get("id") and item.get("name"):
                         org_cache[int(item["id"])] = str(item["name"])
 
+            tickers: dict[int, str] = {}
+            ticker_auth = getattr(self, "esi_auth", None)
+            if ticker_auth is None and callable(getattr(self, "_active_auth_for_intel", None)):
+                try:
+                    ticker_auth = self._active_auth_for_intel()
+                except Exception:
+                    ticker_auth = None
+            get_tickers = getattr(ticker_auth, "get_org_tickers", None) if ticker_auth is not None else None
+            if callable(get_tickers) and by_cid:
+                c_ids = sorted({int(r.get("corporation_id") or 0) for r in by_cid.values() if int(r.get("corporation_id") or 0) > 0})
+                a_ids = sorted({int(r.get("alliance_id") or 0) for r in by_cid.values() if int(r.get("alliance_id") or 0) > 0})
+                if c_ids or a_ids:
+                    try:
+                        tickers = get_tickers(c_ids, a_ids) or {}
+                    except Exception:
+                        tickers = {}
+
             out: dict[str, dict[str, Any]] = {}
             for nm, cid in name_to_id.items():
                 row = by_cid.get(int(cid))
@@ -5868,6 +5889,8 @@ class HubWiringMixin:
                         "alliance_id": ally_id,
                         "corporation_name": org_cache.get(corp_id, ""),
                         "alliance_name": org_cache.get(ally_id, ""),
+                        "corporation_ticker": str(tickers.get(corp_id, "") or ""),
+                        "alliance_ticker": str(tickers.get(ally_id, "") or ""),
                     }
             return out
 
@@ -5877,6 +5900,12 @@ class HubWiringMixin:
                 if store.update_affiliations(aff_map):
                     store.schedule_save(self._hub_intel_state_path())
                     self._hub_schedule_intel_refresh()
+                    refresh_fn = getattr(self, "_intel_refresh_url_summaries", None)
+                    if callable(refresh_fn):
+                        try:
+                            refresh_fn()
+                        except Exception:
+                            pass
             self._post_ui(_apply)
 
         resolver = hub_intel_reports.BoundedAffiliationResolver(
@@ -5885,6 +5914,89 @@ class HubWiringMixin:
         )
         self._hub_intel_aff_resolver = resolver
         return resolver
+
+    def _hub_record_local_paste_report(
+        self,
+        system: str,
+        pilot_names: list[str],
+        *,
+        affiliations: dict[str, dict[str, Any]] | None = None,
+        report_id: str | None = None,
+        scout: str = "You",
+        ts: float | None = None,
+    ) -> str | None:
+        """Record a Local scan locally (FC paste or dscan.info link). NEVER sends to the hub."""
+        import secrets
+
+        clean_names = [str(n).strip() for n in (pilot_names or ()) if str(n).strip()][:3000]
+        if not clean_names:
+            return None
+        clean_sys = str(system or "").strip()
+        if clean_sys.casefold() == "unknown":
+            clean_sys = ""
+        rid = str(report_id or f"paste-local-{secrets.token_hex(6)}")
+        now_ts = time.time()
+        age_s = max(0.0, now_ts - float(ts)) if ts is not None else 0.0
+        store = self._hub_get_intel_reports_store()
+        item: dict[str, Any] = {
+            "report_id": rid,
+            "scout": str(scout or "You").strip() or "You",
+            "system": clean_sys,
+            "age_s": age_s,
+            "local": clean_names,
+        }
+        if affiliations:
+            item["affiliations"] = dict(affiliations)
+        rep, is_new = store.add_intel_report(item, now=now_ts)
+        if rep is not None:
+            unresolved = [
+                nm for nm in rep.extra.get("local_names") or []
+                if nm.casefold() not in (affiliations or {})
+            ]
+            if unresolved:
+                try:
+                    self._hub_ensure_intel_aff_resolver().enqueue(unresolved)
+                except Exception as exc:
+                    log.debug("[hub] local paste affiliation enqueue skipped: %s", exc)
+            store.schedule_save(self._hub_intel_state_path())
+            self._hub_after_intel_report(is_new)
+        return rid
+
+    def _hub_record_dscan_paste_report(
+        self,
+        system: str,
+        dscan: dict[str, Any],
+        *,
+        report_id: str | None = None,
+        scout: str = "You",
+        ts: float | None = None,
+    ) -> str | None:
+        """Record a D-scan locally (FC paste or dscan.info link). NEVER sends to the hub."""
+        import secrets
+
+        if not isinstance(dscan, dict):
+            return None
+        clean_sys = str(system or "").strip()
+        if clean_sys.casefold() == "unknown":
+            clean_sys = ""
+        rid = str(report_id or f"paste-dscan-{secrets.token_hex(6)}")
+        now_ts = time.time()
+        age_s = max(0.0, now_ts - float(ts)) if ts is not None else 0.0
+        store = self._hub_get_intel_reports_store()
+        rep, is_new = store.add_intel_report(
+            {
+                "report_id": rid,
+                "scout": str(scout or "You").strip() or "You",
+                "system": clean_sys,
+                "age_s": age_s,
+                "dscan": dscan,
+            },
+            now=now_ts,
+        )
+        if rep is not None:
+            store.schedule_save(self._hub_intel_state_path())
+            self._hub_after_intel_report(is_new)
+        return rid
 
     def _hub_on_intel_report(
         self, item: dict[str, Any], expected_room_id: str | None = None
