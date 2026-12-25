@@ -7752,14 +7752,32 @@ class PreviewWiringMixin:
         rebuild never sets `last_corrected` either (it discards Wine's rects
         for X's own, which need no valve) — the plan is returned untouched in
         both cases."""
-        plan = monitor_pin.plan_move_for_client(tuple(client.rect), monitors,
-                                                device)
+        rect = tuple(client.rect)
+        if bool(getattr(client, "is_iconic", False)):
+            # PREV-2: minimized windows report a ~160x28 iconic rect; plan from
+            # rcNormalPosition so restoring keeps the client's normal size.
+            u = getattr(self, "_preview_win32", None)
+            if u is None:
+                try:
+                    u = window_activator._real_user32()
+                except Exception:
+                    u = None
+            get_placement = getattr(u, "get_window_placement", None) if u is not None else None
+            if callable(get_placement):
+                try:
+                    _show_cmd, normal = get_placement(client.hwnd)
+                    nl, nt, nr, nb = (int(v) for v in normal)
+                    if nr > nl and nb > nt:
+                        rect = (nl, nt, nr, nb)
+                except Exception:
+                    pass
+        plan = monitor_pin.plan_move_for_client(rect, monitors, device)
         if plan is None:
             return None
         if not getattr(getattr(self, "_preview_monitor_win32", None),
                        "last_corrected", False):
             return plan
-        l, t, r, b = tuple(client.rect)
+        l, t, r, b = rect
         w, h = max(0, r - l), max(0, b - t)
         if w and h and (w, h) != (plan[2], plan[3]):
             log.info("[monitor-pin] scaled Wine layout: moving %s to "
