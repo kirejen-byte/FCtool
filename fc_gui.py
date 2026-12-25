@@ -3657,12 +3657,24 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Track zkill alert notifications
         self._zkill_has_unread = False
         self._last_tab_pad_x = 12
+        self._notebook_compact_tabs = False
         self._tab_measure_font = None
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.notebook.bind("<Configure>", self._on_notebook_configure)
 
+    @staticmethod
+    def _format_tab_title(raw_text: str, *, compact: bool) -> str:
+        """UX-8: strip outer spaces in compact mode; preserve leading warning mark."""
+        base = str(raw_text or "").strip()
+        if not base:
+            return ""
+        if base.startswith("\u26A0"):
+            rest = base[1:].strip()
+            return f"\u26A0 {rest}" if compact else f"\u26A0 {rest} "
+        return base if compact else f"  {base}  "
+
     def _on_notebook_configure(self, event=None) -> None:
-        """Step down notebook tab horizontal padding when tabs would overflow."""
+        """Step down notebook tab horizontal padding (and strip outer spaces at pad=3)."""
         if event is not None and event.widget is not self.notebook:
             return
         try:
@@ -3675,18 +3687,29 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if self._tab_measure_font is None:
                 import tkinter.font as tkfont
                 self._tab_measure_font = tkfont.Font(root=self.root, family="Consolas", size=10)
-            texts = [
-                str(self.notebook.tab(tid, "text") or "")
-                for tid in self.notebook.tabs()
+            visible_tids = [
+                tid for tid in self.notebook.tabs()
                 if str(self.notebook.tab(tid, "state") or "normal") != "hidden"
             ]
-            text_w = sum(self._tab_measure_font.measure(t) for t in texts)
-            n = max(1, len(texts))
+            padded_texts = [
+                self._format_tab_title(str(self.notebook.tab(tid, "text") or ""), compact=False)
+                for tid in visible_tids
+            ]
+            text_w = sum(self._tab_measure_font.measure(t) for t in padded_texts)
+            n = max(1, len(visible_tids))
             pad_x = 3
             for cand in (12, 6, 3):
                 if text_w + n * (2 * cand + 4) <= avail - 8:
                     pad_x = cand
                     break
+            compact = (pad_x == 3)
+            if compact != getattr(self, "_notebook_compact_tabs", False):
+                self._notebook_compact_tabs = compact
+                for tid in self.notebook.tabs():
+                    cur = str(self.notebook.tab(tid, "text") or "")
+                    want = self._format_tab_title(cur, compact=compact)
+                    if cur != want:
+                        self.notebook.tab(tid, text=want)
             if pad_x != getattr(self, "_last_tab_pad_x", None):
                 self._last_tab_pad_x = pad_x
                 ttk.Style(self.root).configure("Dark.TNotebook.Tab", padding=[pad_x, 4])
@@ -8784,6 +8807,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             title = f"  Intelligence ({unread_reports})  "
         else:
             title = "  Intelligence  "
+        title = self._format_tab_title(
+            title, compact=bool(getattr(self, "_notebook_compact_tabs", False))
+        )
         try:
             nb.tab(tid, text=title)
         except tk.TclError:

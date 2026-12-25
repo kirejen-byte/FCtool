@@ -124,6 +124,8 @@ SETTINGS_TAB = "  Settings  "
 # than the smallest window at a large text size, and the mark must not add to that
 # (measured, real styles: +4 px at tk scaling 1.33, +5 px at 1.51; a test holds it to 6).
 SETTINGS_TAB_MARKED = MARK + " Settings "
+SETTINGS_TAB_COMPACT = "Settings"
+SETTINGS_TAB_MARKED_COMPACT = MARK + " Settings"
 SECTION_MARKET = "Market"
 SECTION_TRACKING = "Tracking"
 # The sections an item of a group file can flag (every ``Item.sections`` of the registry;
@@ -214,9 +216,11 @@ def flagged_sections(flags) -> list:
     return found
 
 
-def settings_tab_text(flags) -> str:
-    """The Settings tab's text: marked while any flag exists."""
-    return SETTINGS_TAB_MARKED if flagged_sections(flags) else SETTINGS_TAB
+def settings_tab_text(flags, *, compact: bool = False) -> str:
+    """The Settings tab's text: marked while any flag exists; stripped when compact."""
+    if flagged_sections(flags):
+        return SETTINGS_TAB_MARKED_COMPACT if compact else SETTINGS_TAB_MARKED
+    return SETTINGS_TAB_COMPACT if compact else SETTINGS_TAB
 
 
 def toc_row_text(title, flagged) -> str:
@@ -933,7 +937,9 @@ class GroupConfigMixin:
         tab = getattr(self, "_settings_toc_tab", None)
         if notebook is not None and tab is not None:
             try:
-                text = settings_tab_text(flags)
+                text = settings_tab_text(
+                    flags, compact=bool(getattr(self, "_notebook_compact_tabs", False))
+                )
                 if str(notebook.tab(tab, "text")) != text:
                     notebook.tab(tab, text=text)
             except tk.TclError:
