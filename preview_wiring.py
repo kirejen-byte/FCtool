@@ -7593,21 +7593,6 @@ class PreviewWiringMixin:
                  justify=tk.LEFT, wraplength=420).pack(
                      anchor="w", padx=10, pady=(10, 6))
 
-        self._preview_never_vars = {}
-        list_frame = tk.Frame(win, bg=BG_PANEL)
-        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
-        if not known:
-            tk.Label(list_frame, text="(no characters seen yet)", bg=BG_PANEL,
-                     fg=FG_DIM, font=("Consolas", 9)).pack(anchor="w")
-        for key in known:
-            var = tk.BooleanVar(value=(key in never))
-            self._preview_never_vars[key] = var
-            tk.Checkbutton(
-                list_frame, text=key, variable=var, font=("Consolas", 10),
-                fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
-                activebackground=BG_PANEL, activeforeground=FG_TEXT,
-                anchor="w").pack(anchor="w", fill=tk.X)
-
         def _ok():
             self._preview_apply_never_minimize()
             try:
@@ -7615,12 +7600,55 @@ class PreviewWiringMixin:
             except tk.TclError:
                 pass
 
+        # PREV-5: pack buttons FIRST at bottom so long character lists never clip OK/Cancel.
         btns = tk.Frame(win, bg=BG_PANEL)
-        btns.pack(fill=tk.X, pady=8)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=8)
         ttk.Button(btns, text="OK", style="Dark.TButton",
                    command=_ok).pack(side=tk.LEFT, padx=8)
         ttk.Button(btns, text="Cancel", style="Dark.TButton",
                    command=win.destroy).pack(side=tk.LEFT, padx=2)
+
+        self._preview_never_vars = {}
+        scroll_wrap = tk.Frame(win, bg=BG_PANEL)
+        scroll_wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        canvas = tk.Canvas(scroll_wrap, bg=BG_PANEL, highlightthickness=0, bd=0, height=280)
+        vsb = ttk.Scrollbar(scroll_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        list_frame = tk.Frame(canvas, bg=BG_PANEL)
+        win_id = canvas.create_window((0, 0), window=list_frame, anchor="nw")
+        list_frame.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfig(win_id, width=e.width),
+        )
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def _on_wheel(event):
+            delta = getattr(event, "delta", 0)
+            if delta:
+                canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        list_frame.bind("<MouseWheel>", _on_wheel)
+
+        if not known:
+            tk.Label(list_frame, text="(no characters seen yet)", bg=BG_PANEL,
+                     fg=FG_DIM, font=("Consolas", 9)).pack(anchor="w")
+        for key in known:
+            var = tk.BooleanVar(value=(key in never))
+            self._preview_never_vars[key] = var
+            cb = tk.Checkbutton(
+                list_frame, text=key, variable=var, font=("Consolas", 10),
+                fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                activebackground=BG_PANEL, activeforeground=FG_TEXT,
+                anchor="w",
+            )
+            cb.pack(anchor="w", fill=tk.X)
+            cb.bind("<MouseWheel>", _on_wheel)
         if not _test_no_wait:
             self.root.wait_window(win)
         return win

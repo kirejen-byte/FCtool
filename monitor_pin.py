@@ -318,9 +318,45 @@ def build_settings_section(parent, *, monitors, assignments, default_device,
     dcombo.bind("<<ComboboxSelected>>", lambda e: _fire_default())
     section.default_combo = dcombo
 
-    # Per-character rows (union of live chars + already-assigned chars).
-    list_frame = tk.Frame(parent, bg=BG_PANEL)
-    list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+    # PREV-5: pack bottom note + Apply button FIRST so long character lists never clip them.
+    tk.Label(parent, text="Automatic on-login placement needs FCPreview native "
+             "mode; Apply works anytime. The EVE client must be in Fixed Window "
+             "or Windowed display mode (Full Screen can't be moved).",
+             bg=BG_PANEL, fg=FG_DIM, font=("Consolas", 9), justify=tk.LEFT,
+             wraplength=460).pack(side=tk.BOTTOM, anchor="w", padx=10, pady=(2, 8))
+    arow = tk.Frame(parent, bg=BG_PANEL)
+    arow.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(6, 2))
+    section.apply_btn = ttk.Button(arow, text="Apply now", style="Dark.TButton",
+                                   command=on_apply)
+    section.apply_btn.pack(side=tk.LEFT)
+
+    # Per-character rows (scrollable Canvas so 30+ chars stay reachable).
+    scroll_wrap = tk.Frame(parent, bg=BG_PANEL)
+    scroll_wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+    canvas = tk.Canvas(scroll_wrap, bg=BG_PANEL, highlightthickness=0, bd=0, height=240)
+    vsb = ttk.Scrollbar(scroll_wrap, orient=tk.VERTICAL, command=canvas.yview)
+    list_frame = tk.Frame(canvas, bg=BG_PANEL)
+    win_id = canvas.create_window((0, 0), window=list_frame, anchor="nw")
+    list_frame.bind(
+        "<Configure>",
+        lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+    )
+    canvas.bind(
+        "<Configure>",
+        lambda e: canvas.itemconfig(win_id, width=e.width),
+    )
+    canvas.configure(yscrollcommand=vsb.set)
+    vsb.pack(side=tk.RIGHT, fill=tk.Y)
+    canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    def _on_wheel(event):
+        delta = getattr(event, "delta", 0)
+        if delta:
+            canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+    canvas.bind("<MouseWheel>", _on_wheel)
+    list_frame.bind("<MouseWheel>", _on_wheel)
+
     chars = list(chars)
     if not chars:
         tk.Label(list_frame, text="(no characters seen yet — log a client in, or "
@@ -329,6 +365,7 @@ def build_settings_section(parent, *, monitors, assignments, default_device,
     for key in chars:
         row = tk.Frame(list_frame, bg=BG_PANEL)
         row.pack(fill=tk.X, pady=1)
+        row.bind("<MouseWheel>", _on_wheel)
         tk.Label(row, text=key, bg=BG_PANEL, fg=FG_TEXT, font=("Consolas", 10),
                  width=20, anchor="w").pack(side=tk.LEFT, padx=(0, 6))
         cur = (assignments or {}).get(key, "")
@@ -343,19 +380,6 @@ def build_settings_section(parent, *, monitors, assignments, default_device,
         combo.pack(side=tk.LEFT)
         combo.bind("<<ComboboxSelected>>", lambda e, k=key: _fire_char(k))
         section.char_combos[key] = combo
-
-    # Apply + note.
-    arow = tk.Frame(parent, bg=BG_PANEL)
-    arow.pack(fill=tk.X, padx=10, pady=(6, 2))
-    section.apply_btn = ttk.Button(arow, text="Apply now", style="Dark.TButton",
-                                   command=on_apply)
-    section.apply_btn.pack(side=tk.LEFT)
-
-    tk.Label(parent, text="Automatic on-login placement needs FCPreview native "
-             "mode; Apply works anytime. The EVE client must be in Fixed Window "
-             "or Windowed display mode (Full Screen can't be moved).",
-             bg=BG_PANEL, fg=FG_DIM, font=("Consolas", 9), justify=tk.LEFT,
-             wraplength=460).pack(anchor="w", padx=10, pady=(2, 8))
 
     return section
 
