@@ -271,7 +271,14 @@ import jump_range
 # removal). Self-contained: tkinter + ui_theme/ui_helpers only, everything else
 # arrives through injected providers — see _open_market_gaps_dialog.
 import market_gap_dialog
-from app_io import atomic_write_json, decode_bom_text, read_bytes_retrying
+from app_io import (
+    SETTINGS_SAVE_FAILED_MSG,
+    SETTINGS_UNREADABLE_MSG,
+    atomic_write_json,
+    decode_bom_text,
+    load_json_safe,
+    read_bytes_retrying,
+)
 from app_log import (get_logger, install_exception_hooks,
                      install_tk_exception_hook, log_uncaught)
 from rate_limiter import rate_limit
@@ -2554,55 +2561,86 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     # ── Config ────────────────────────────────────────────────────────────────
 
     def _load_config(self) -> dict:
-        if os.path.exists(CONFIG_PATH):
-            try:
-                # A refused open is retried first (an AV / OneDrive hold), and a
-                # BOM / UTF-16 file decodes: neither is "corrupt".
-                cfg = json.loads(decode_bom_text(read_bytes_retrying(CONFIG_PATH)))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
-                # An existing config.json that is corrupt/unreadable would
-                # otherwise crash startup — and in the frozen windowed exe the
-                # traceback is invisible, so the app just fails to open.
-                # Preserve the bad file for recovery and fall back to defaults
-                # so the app ALWAYS starts.
-                backup = f"{CONFIG_PATH}.corrupt"
-                try:
-                    shutil.copy2(CONFIG_PATH, backup)
-                    log.warning(
-                        "config.json is corrupt/unreadable (%s); backed up to "
-                        "%s and reverting to defaults", e, backup)
-                except OSError as copy_err:
-                    log.warning(
-                        "config.json is corrupt/unreadable (%s) and the backup "
-                        "to %s failed (%s); reverting to defaults",
-                        e, backup, copy_err)
-                cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        res = load_json_safe(CONFIG_PATH, require_dict=True)
+        self._config_save_blocked = bool(res.save_blocked)
+        self._config_load_status = res.status
+        self._config_save_failed_warned = False
+        if res.status == "ok" and isinstance(res.data, dict):
+            cfg = res.data
         else:
-            # No config.json (e.g. a fresh source clone or first run): run on
-            # the built-in defaults so the app works out of the box — the public
-            # Client ID is baked in (PKCE, no secret). Deep-copied so the
-            # module-level default is never mutated.
+            if res.status == "corrupt":
+                log.warning(
+                    "config.json is corrupt (%s); backed up to %s and reverting to defaults",
+                    res.error,
+                    res.backup_path,
+                )
+            elif res.status == "unreadable":
+                log.warning(
+                    "config.json could not be read (%s); reverting to defaults and blocking saves",
+                    res.error,
+                )
+            elif res.status == "newer_version":
+                log.warning(
+                    "config.json is from a newer version (%s); blocking saves",
+                    res.error,
+                )
             cfg = json.loads(json.dumps(DEFAULT_CONFIG))
         # Auto-detect the EVE chat-logs folder when it's blank or a placeholder
         # (handles OneDrive-redirected Documents). Explicit user paths are kept.
         cfg["eve_logs_path"] = resolve_eve_logs_path(cfg.get("eve_logs_path", ""))
         return cfg
 
-    def _save_config(self):
+    def _show_config_banner(self, message: str) -> None:
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            lbl = getattr(self, "_config_banner_lbl", None)
+            if lbl is None or not lbl.winfo_exists():
+                lbl = tk.Label(
+                    root,
+                    text=message,
+                    font=("Consolas", 9),
+                    fg=FG_ORANGE,
+                    bg=BG_PANEL,
+                    anchor="w",
+                    padx=10,
+                    pady=3,
+                )
+                self._config_banner_lbl = lbl
+            else:
+                lbl.configure(text=message)
+            if not lbl.winfo_manager():
+                nb = getattr(self, "notebook", None)
+                if nb is not None and nb.winfo_manager():
+                    lbl.pack(fill=tk.X, padx=10, pady=(0, 4), before=nb)
+                else:
+                    lbl.pack(fill=tk.X, padx=10, pady=(0, 4))
+        except Exception:
+            pass
+
+    def _save_config(self) -> bool:
         # Atomic write (temp file + os.replace) so a crash/full-disk/lock
         # mid-write cannot corrupt every setting at once. Locked so the Tk
         # thread and background workers cannot interleave writes. A failed
         # settings save must never crash the UI.
         # E3: advance the config revision so memoized views keyed on it (the
-        # preview-caption bundle) invalidate on the next change. Bumped
-        # unconditionally — over-invalidation on an unrelated save is a cheap
-        # recompute, under-invalidation would show a stale overlay rule/tag.
+        # preview-caption bundle) invalidate on the next change.
         self._config_rev = getattr(self, "_config_rev", 0) + 1
+        if getattr(self, "_config_save_blocked", False):
+            return False
         try:
             with self._config_lock:
                 atomic_write_json(CONFIG_PATH, self.config, indent=4)
+            return True
         except Exception:
             log.exception("Failed to save config.json")
+            if not getattr(self, "_config_save_failed_warned", False):
+                self._config_save_failed_warned = True
+                post = getattr(self, "_post_ui", None)
+                if callable(post):
+                    post(self._show_config_banner, SETTINGS_SAVE_FAILED_MSG)
+            return False
 
     def _seed_default_fleet_template(self):
         """Seed the editable 'Default' fleet template once, on first run.
@@ -3519,6 +3557,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # ── Notebook (Tabs) ──────────────────────────────────────────────────
         self.notebook = ttk.Notebook(self.root, style="Dark.TNotebook")
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        if getattr(self, "_config_save_blocked", False):
+            self._show_config_banner(SETTINGS_UNREADABLE_MSG)
 
         self._build_xup_tab()
         self._build_intel_tab()
@@ -26107,18 +26147,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self.config.setdefault("infra", {})["auto_scan_on_start"] = bool(
                 infra_var.get())
 
-        self._save_config()
+        if not self._save_config():
+            msg = (
+                SETTINGS_UNREADABLE_MSG
+                if getattr(self, "_config_save_blocked", False)
+                else "Could not save, try again"
+            )
+            self._save_status.config(text=msg, fg=FG_RED)
+            return
         self._save_status.config(text="Saved!", fg=FG_GREEN)
 
         # Restart modules. A running zKill monitor whose inputs this Save did
         # not change stays up: a new one replays ~30 min and re-announces every
-        # fight in it. Decided BEFORE the reload below replaces self.config;
-        # _setup_modules re-checks it against the reloaded dict.
+        # fight in it. Decided BEFORE the copy below replaces self.config;
+        # _setup_modules re-checks it against the copied dict.
         keep_zkill = FCToolGUI._zkill_keepable(
             getattr(self, "zkill_monitor", None), self.config,
             getattr(self, "_zkill_sig", None))
         self._stop_monitoring(keep_zkill=keep_zkill)
-        self.config = self._load_config()
+        # GUI2-6: never re-read config.json right after saving; keep an in-memory copy.
+        self.config = json.loads(json.dumps(self.config))
         # The config OBJECT was just replaced, so the registry must be rebuilt
         # against the new dict — otherwise every later _save_channels() would
         # write into the discarded one. Then redraw both views of it: the
