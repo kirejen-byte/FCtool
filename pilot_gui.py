@@ -5783,6 +5783,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 was_waiting = getattr(slot, "fctool_takeover_until", 0.0)
                 hub_url = str(st.get("hub_url") or "")
                 code = slot.motd_linker.effective_code
+                if not (hub_url and code and bool(self.config.get("hub", {}).get("enabled", True))):
+                    slot.fctool_takeover_until = 0.0
+                    continue
                 if fc_running:
                     active_names.append(slot.name)
                     slot.fctool_takeover_until = now_m + member_link.TAKEOVER_WAIT_S
