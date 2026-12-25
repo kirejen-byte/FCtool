@@ -850,6 +850,43 @@ class GroupConfigMixin:
         if verify_task(queued) is not None:
             self.root.after(VERIFY_BOOT_MS, self._group_verify_kick)
 
+    def _group_doctrine_backfill_schedule(self) -> None:
+        """Kick off the one-time legacy doctrine ``group_source`` backfill off-thread."""
+        if getattr(self, "fittings", None) is None:
+            return
+        if not _quiet(os.path.isfile, os.path.join(self._group_dir(), group_state.STATE_FILE),
+                      default=False):
+            return
+        try:
+            threading.Thread(
+                target=self._group_doctrine_backfill_worker,
+                daemon=True,
+                name="group-doctrine-backfill",
+            ).start()
+        except Exception:
+            log.warning("group configuration: doctrine backfill thread failed to start",
+                        exc_info=True)
+
+    def _group_doctrine_backfill_worker(self) -> None:
+        """WORKER THREAD: infer ``group_source`` for added doctrines from old imports."""
+        try:
+            import doctrine_source
+
+            updated = doctrine_source.backfill_legacy_group_sources(
+                self._group_dir(), self.fittings
+            )
+            if updated and updated > 0:
+                self._post_ui(self._group_doctrine_backfill_refresh)
+        except Exception:
+            log.warning("group configuration: doctrine backfill failed", exc_info=True)
+
+    def _group_doctrine_backfill_refresh(self) -> None:
+        """Tk thread: repaint doctrine list and open detail pane after backfill."""
+        self._group_call("_refresh_doctrine_list")
+        selected = getattr(self, "_doctrine_selected_id", None)
+        if selected:
+            self._group_call("_show_doctrine_detail", selected)
+
     def _group_after_build_ui(self) -> None:
         """Called once, right after the main window is built: the offer, the tag line, the
         marks, the result of this start's import, the structure check. No step can stop
@@ -865,7 +902,8 @@ class GroupConfigMixin:
         for step, wants_seen in (("_build_group_welcome", True), ("_group_tag_refresh", True),
                                  ("_group_attention_refresh", True),
                                  ("_group_show_boot_report", False),
-                                 ("_group_verify_schedule", True)):
+                                 ("_group_verify_schedule", True),
+                                 ("_group_doctrine_backfill_schedule", False)):
             try:
                 if wants_seen:
                     getattr(self, step)(seen)

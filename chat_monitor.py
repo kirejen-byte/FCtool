@@ -15,10 +15,11 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Callable, Iterable
 
 import log_dir_index
 from app_io import atomic_write_json
@@ -824,6 +825,29 @@ def backfill_current_session(logs_path: str, channel_prefix: str,
     return len(messages)
 
 
+def _normalize_listener_filter(
+    listener_filter: str | Iterable[str] | None,
+) -> frozenset[str] | None:
+    """Normalize a listener filter to lowercase casefolded names, or None for unfiltered.
+
+    - ``None`` -> ``None`` (read all listeners).
+    - ``str`` -> ``None`` when blank, else ``frozenset({name.casefold()})``.
+    - Any other iterable -> ``frozenset`` of non-blank casefolded names. An empty
+      collection returns ``frozenset()`` (matches NO named listener, not unfiltered).
+    """
+    if listener_filter is None:
+        return None
+    if isinstance(listener_filter, str):
+        cleaned = listener_filter.strip()
+        return frozenset({cleaned.casefold()}) if cleaned else None
+    out: set[str] = set()
+    for item in listener_filter:
+        cleaned = str(item or "").strip()
+        if cleaned:
+            out.add(cleaned.casefold())
+    return frozenset(out)
+
+
 class ChatMonitor:
     """
     Monitors the EVE chat logs directory for new messages.
@@ -832,7 +856,7 @@ class ChatMonitor:
 
     def __init__(self, logs_path: str, poll_interval: float = 1.0,
                  channel_filter: str | None = None,
-                 listener_filter: str | None = None,
+                 listener_filter: str | Iterable[str] | None = None,
                  channel_filters: list[str] | None = None,
                  state_path: str | None = None,
                  dedupe_ttl: float = DEDUPE_TTL_SECONDS,
@@ -841,7 +865,13 @@ class ChatMonitor:
         self.poll_interval = poll_interval
         self.channel_filter = channel_filter
         self.channel_filters = channel_filters  # Multiple channel prefixes
-        self.listener_filter = listener_filter  # Character name to track
+        self.listener_filter = listener_filter  # Character name(s) to track
+        self._filter_lock = threading.Lock()
+        self._allowed_listeners = _normalize_listener_filter(listener_filter)
+        self._filter_dirty = False
+        self._listener_is_multi = (
+            listener_filter is not None and not isinstance(listener_filter, str)
+        )
         # Upper bound on how idle a group's newest file may be and still hold
         # the always-fast pin. ``None`` = today's unconditional pin, which is
         # what the tracked-character fleet monitor and the intel monitor want:
@@ -899,6 +929,8 @@ class ChatMonitor:
         # otherwise make us wait out the 300 s backstop for it.
         self._header_retry: dict[str, int] = {}
         self._callbacks: list[Callable[[ChatMessage], None]] = []
+        self._duplicate_callbacks: list[Callable[[ChatMessage], None]] = []
+        self._pending_duplicates: list[ChatMessage] = []
         self._motd_callbacks: list[Callable[[MotdEvent], None]] = []
         self._pending_motds: list[MotdEvent] = []
         self._seen_motds: dict[tuple, float] = {}
@@ -916,9 +948,32 @@ class ChatMonitor:
 
     # -- public interface ----------------------------------------------
 
+    def set_listener_filter(
+        self, listener_filter: str | Iterable[str] | None
+    ) -> None:
+        """Update the allowed listener set at runtime without restarting the monitor."""
+        new_allowed = _normalize_listener_filter(listener_filter)
+        is_multi = (
+            listener_filter is not None and not isinstance(listener_filter, str)
+        )
+        with self._filter_lock:
+            self.listener_filter = listener_filter
+            self._listener_is_multi = is_multi
+            if new_allowed != self._allowed_listeners:
+                self._allowed_listeners = new_allowed
+                self._filter_dirty = True
+
     def on_message(self, callback: Callable[[ChatMessage], None]):
         """Register a callback for new chat messages."""
         self._callbacks.append(callback)
+
+    def on_duplicate(self, callback: Callable[[ChatMessage], None]):
+        """Register a callback for duplicate messages suppressed by dedupe.
+
+        Lets multi-listener callers (e.g. FCPilot tracking several pilots in one
+        fleet) refresh per-listener liveness without counting the line twice.
+        """
+        self._duplicate_callbacks.append(callback)
 
     def on_motd(self, callback: Callable[[MotdEvent], None]):
         """Register a callback for multi-line Channel MOTD blocks."""
@@ -927,6 +982,8 @@ class ChatMonitor:
     def poll(self) -> list[ChatMessage]:
         """Public single-poll method for use by the main loop."""
         messages = self._poll_once()
+        duplicates = self._pending_duplicates
+        self._pending_duplicates = []
         motds = self._pending_motds
         self._pending_motds = []
         for msg in messages:
@@ -938,6 +995,14 @@ class ChatMonitor:
                 except Exception:
                     log.exception(
                         "chat monitor callback %s raised; continuing",
+                        getattr(cb, "__qualname__", cb))
+        for msg in duplicates:
+            for cb in self._duplicate_callbacks:
+                try:
+                    cb(msg)
+                except Exception:
+                    log.exception(
+                        "chat monitor duplicate callback %s raised; continuing",
                         getattr(cb, "__qualname__", cb))
         for motd in motds:
             for cb in self._motd_callbacks:
@@ -1206,6 +1271,41 @@ class ChatMonitor:
         candidate's header, this runs a glob-free "retry only" pass over exactly
         those paths, so a transient open failure on a just-created log costs one
         poll instead of a whole backstop interval."""
+        with self._filter_lock:
+            allowed = self._allowed_listeners
+            dirty = self._filter_dirty
+            self._filter_dirty = False
+            if not dirty:
+                current = _normalize_listener_filter(self.listener_filter)
+                if current != allowed:
+                    allowed = current
+                    self._allowed_listeners = current
+                    self._listener_is_multi = (
+                        self.listener_filter is not None
+                        and not isinstance(self.listener_filter, str)
+                    )
+                    dirty = True
+        if dirty:
+            if allowed is not None:
+                for fp in list(self._tracked_files.keys()):
+                    lf = self._tracked_files[fp]
+                    ln_cf = lf.listener.strip().casefold() if lf.listener else ""
+                    if (ln_cf and ln_cf not in allowed) or (not ln_cf and len(allowed) == 0):
+                        self._tracked_files.pop(fp, None)
+            # J1-1: Drop persisted positions for files not currently tracked so a
+            # pilot removed and re-added while running starts at EOF instead of
+            # replaying old chat (startup after restart has dirty=False and keeps
+            # normal resume behaviour).
+            live_keys = {self._state_key(fp) for fp in self._tracked_files}
+            stale_state_keys = [k for k in self._persisted_state if k not in live_keys]
+            if stale_state_keys:
+                for k in stale_state_keys:
+                    self._persisted_state.pop(k, None)
+                self._state_dirty = True
+            self._ignored.clear()
+            self._last_dir_mtime = None
+            self._repin_groups()
+
         now_monotonic = time.monotonic()
         try:
             dir_mtime = os.path.getmtime(self.logs_path)
@@ -1414,7 +1514,7 @@ class ChatMonitor:
                     header = header_bytes.decode("utf-16-le", errors="replace")
                     log_file._parse_header(header.split("\n"))
                     if (
-                        self.listener_filter
+                        allowed is not None
                         and not log_file.listener
                         and (now_wall - st_mtime) < 120.0
                         and st_size < 4096
@@ -1445,8 +1545,12 @@ class ChatMonitor:
             # If a listener (character) filter is set, skip files from other
             # characters — and REMEMBER them, so no later rescan re-reads this
             # header.
-            if self.listener_filter and log_file.listener:
-                if log_file.listener.lower() != self.listener_filter.lower():
+            if allowed is not None:
+                if log_file.listener:
+                    if log_file.listener.strip().casefold() not in allowed:
+                        self._ignored.add(filepath)
+                        continue
+                elif len(allowed) == 0:
                     self._ignored.add(filepath)
                     continue
 
@@ -1464,7 +1568,7 @@ class ChatMonitor:
             #     is RECENT. Past the idle cutoff it competes for nothing and
             #     falls through to the cutoff rule below like any other file.
             if not log_file.listener:
-                if self.listener_filter:
+                if allowed is not None:
                     log_file.pinnable = False
                 elif (now_wall - st_mtime) > DISCOVERY_MAX_IDLE_S:
                     log_file.pinnable = False
@@ -1518,9 +1622,10 @@ class ChatMonitor:
                 continue
 
             # Seed position. For a previously-seen file, resume from persisted state;
-            # otherwise jump to EOF so we don't replay a day's history.
+            # otherwise (or when admitted by a runtime filter change) jump to EOF so
+            # we don't replay old history.
             key = self._state_key(filepath)
-            prior = self._persisted_state.get(key)
+            prior = None if dirty else self._persisted_state.get(key)
             resume_pos = st_size  # default: skip to EOF for unknown files
             if prior:
                 try:
@@ -1589,6 +1694,8 @@ class ChatMonitor:
 
             for msg in raw_messages:
                 if self._is_duplicate(msg):
+                    if self._duplicate_callbacks:
+                        self._pending_duplicates.append(msg)
                     continue
                 all_messages.append(msg)
 
@@ -1632,7 +1739,7 @@ class ChatMonitor:
     def _is_duplicate_motd(self, motd: MotdEvent) -> bool:
         ts_str = motd.timestamp.strftime("%Y.%m.%d %H:%M:%S") if isinstance(motd.timestamp, datetime) else str(motd.timestamp)
         body_hash = hashlib.sha1(motd.text.encode("utf-8", errors="replace")).hexdigest()[:16]
-        if self.listener_filter is None:
+        if self._allowed_listeners is None or self._listener_is_multi:
             key = (motd.channel, motd.channel_id, (motd.listener or "").strip().casefold(), ts_str, body_hash)
         else:
             key = (motd.channel, ts_str, body_hash)

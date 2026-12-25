@@ -1383,6 +1383,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._active_chat_channel_id: str = ""
         self._active_chat_listener: str = ""
         self._active_chat_from_backfill: bool = False
+        self._chat_data_channel_id: str = ""
         self._pilot_suggestions: list[str] = []
         self._discovery_running: bool = False
         self._settings_picker: _PilotChipPicker | None = None
@@ -1941,15 +1942,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
                 if self.chat_monitor is None and logs_path and os.path.isdir(logs_path):
                     self._start_chat_monitor(logs_path, channel)
-                elif added_slots and logs_path and os.path.isdir(logs_path):
-                    gen = getattr(self, "_monitor_gen", 0)
-                    for slot in added_slots:
-                        threading.Thread(
-                            target=self._startup_chat_backfill,
-                            args=(logs_path, channel, slot.name, gen),
-                            daemon=True,
-                            name="pilot-chat-backfill-add",
-                        ).start()
+                else:
+                    if self.chat_monitor is not None and hasattr(self.chat_monitor, "set_listener_filter"):
+                        self.chat_monitor.set_listener_filter(set(new_names))
+                    if added_slots and logs_path and os.path.isdir(logs_path):
+                        gen = getattr(self, "_monitor_gen", 0)
+                        for slot in added_slots:
+                            threading.Thread(
+                                target=self._startup_chat_backfill,
+                                args=(logs_path, channel, slot.name, gen),
+                                daemon=True,
+                                name="pilot-chat-backfill-add",
+                            ).start()
 
         if save:
             self._save_config()
@@ -3689,14 +3693,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._intel_rep_sys_entry = autocomplete.AutocompleteEntry(
             sir_sys,
             completions=sys_names,
-            on_select=lambda _s: self._on_intel_sys_edited(),
+            on_select=self._on_intel_sys_edited,
             textvariable=self._intel_rep_sys_var,
             font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
             width=16, relief=tk.RIDGE, bd=1,
         )
         self._scout_sys_entry = self._intel_rep_sys_entry
-        self._intel_rep_sys_entry.bind("<KeyRelease>", lambda _e: self._on_intel_sys_edited())
+        self._intel_rep_sys_entry.bind("<KeyRelease>", lambda _e: self._on_intel_sys_edited(), add="+")
         self._intel_rep_sys_entry.pack(side=tk.LEFT, padx=(4, 8))
         self._lbl_intel_sys_src = tk.Label(
             sir_sys, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL
@@ -6576,18 +6580,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _start_chat_monitor(self, logs_path: str, channel: str) -> None:
         if not logs_path or not os.path.isdir(logs_path):
             return
+        tracked_names = self._configured_pilots()
         cm = chat_monitor.ChatMonitor(
             logs_path=logs_path,
             poll_interval=float(self.config.get("poll_interval_seconds", 1.0) or 1.0),
             channel_filter=channel,
-            listener_filter=None,
+            listener_filter=set(tracked_names),
             state_path=os.path.join(app_path.app_dir(), "pilot_chat_state.json"),
         )
         gen = getattr(self, "_monitor_gen", 0)
         cm.on_message(self._on_fleet_chat)
+        cm.on_duplicate(self._on_fleet_chat_duplicate)
         cm.on_motd(lambda m, _g=gen: self._on_fleet_motd(m, gen=_g))
         self.chat_monitor = cm
-        tracked_names = self._configured_pilots()
         threading.Thread(
             target=self._startup_chat_backfill_all,
             args=(logs_path, channel, tracked_names, gen),
@@ -6613,7 +6618,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if not tracked_names:
             log.info("[pilot] tracked_characters is blank; chat monitor not started")
             return
-        # 2. Shared Fleet ChatMonitor (listener_filter=None for multi-pilot MOTD routing).
+        # 2. Shared Fleet ChatMonitor scoped to tracked_characters.
         self._start_chat_monitor(logs_path, channel)
 
     @staticmethod
@@ -6754,6 +6759,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
         if _stale():
             return
+        if not str(tracked or "").strip():
+            return
         slots = getattr(self, "_pilot_slots", None)
         slot = slots.get(str(tracked or "").strip().casefold()) if (slots and tracked) else None
         fp_is_old = False
@@ -6786,6 +6793,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     if use_prefetched and prefetched_ch_id
                     else _read_fleet_channel_id_header(fp)
                 )
+                if fp_ch_id.lower().startswith("fleet_") and slot is not None and not slot.current_fleet_channel_id:
+                    slot.current_fleet_channel_id = fp_ch_id
                 motd = chat_monitor.read_latest_motd(fp)
                 if motd is None and fp_ch_id.lower().startswith("fleet_"):
                     peer_motd = None
@@ -6840,6 +6849,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 elif active_ln and tracked_cf and tracked_cf != active_ln:
                     should_backfill_links = False
             if should_backfill_links:
+                backfill_ch_id = str(
+                    (slot.current_fleet_channel_id if slot is not None else self._current_fleet_channel_id)
+                    or fp_ch_id
+                    or ""
+                ).strip()
+                if backfill_ch_id.lower().startswith("fleet_") and not str(getattr(self, "_chat_data_channel_id", "") or "").strip():
+                    self._chat_data_channel_id = backfill_ch_id
                 if use_prefetched:
                     if fp:
                         try:
@@ -6916,18 +6932,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                             slot.fleet_log_is_old = fp_is_old
                             slot.last_chat_mono = 0.0
                             if new_ch.lower().startswith("fleet_") and not fp_is_old:
-                                active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
-                                others_on_old = any(
-                                    s is not slot
-                                    and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == old_ch
-                                    for s in slots.values()
+                                self._maybe_clear_on_fleet_rollover(
+                                    slot, old_ch, new_ch, is_old_log=fp_is_old
                                 )
-                                is_active_rollover = (
-                                    (len(slots) <= 1 and not active_ch)
-                                    or (bool(active_ch) and old_ch == active_ch)
-                                )
-                                if is_active_rollover and not others_on_old and new_ch != active_ch:
-                                    self._note_fleet_channel_transition(old_ch, new_ch, is_old_log=fp_is_old)
                                 self._sync_active_chat_channel(trigger_slot=slot, from_backfill=False)
                             if not fp_is_old:
                                 slot.fleet_seen_mono = time.monotonic()
@@ -7139,20 +7146,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 action, code = slot.motd_linker.observe_motd(motd)
                 prev_slot_ch = slot.current_fleet_channel_id
                 if motd_ch_id and prev_slot_ch and motd_ch_id != prev_slot_ch:
+                    self._maybe_clear_on_fleet_rollover(
+                        slot, prev_slot_ch, motd_ch_id, is_old_log=bool(from_old_log)
+                    )
                     active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
                     others_on_prev = any(
                         s is not slot
                         and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == prev_slot_ch
                         for s in slots.values()
                     )
-                    is_active_rollover = (
-                        (len(slots) <= 1 and not active_ch)
-                        or (bool(active_ch) and prev_slot_ch == active_ch)
-                    )
-                    if is_active_rollover and not others_on_prev and motd_ch_id != active_ch:
-                        self._note_fleet_channel_transition(
-                            prev_slot_ch, motd_ch_id, is_old_log=bool(from_old_log)
-                        )
                     if (
                         active_ch
                         and active_ch == prev_slot_ch
@@ -7214,6 +7216,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _reset_fleet_chat_state(self) -> None:
         """AF7: Clear X-ups, boosters, and roles when a new fleet log starts."""
+        self._chat_data_channel_id = ""
         xup = getattr(self, "_xup_counter", None)
         if xup is not None:
             xup.reset()
@@ -7223,6 +7226,51 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             ct.clear()
             self._post_ui(self._refresh_links_ui)
         self._post_ui(self._clear_roles)
+
+    def _maybe_clear_on_fleet_rollover(
+        self,
+        slot: _PilotSlot,
+        old_ch: str,
+        new_ch: str,
+        *,
+        is_old_log: bool = False,
+    ) -> bool:
+        """Clear shown fleet chat data once the LAST tracked pilot leaves that fleet.
+
+        Tracks ``_chat_data_channel_id`` (the fleet whose x-ups/links/roles are on
+        screen) so two pilots moving from fleet A to fleet B clear A when the second
+        pilot leaves, instead of skipping the clear because pilot 1 already moved
+        ``_active_chat_channel_id`` to B (J1-2).
+        """
+        if is_old_log:
+            return False
+        old_c = str(old_ch or "").strip()
+        new_c = str(new_ch or "").strip()
+        if not new_c.lower().startswith("fleet_"):
+            return False
+        slots = getattr(self, "_pilot_slots", None)
+        data_ch = str(getattr(self, "_chat_data_channel_id", "") or "").strip()
+        active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+        target_ch = (
+            data_ch
+            or active_ch
+            or (old_c if (slots is not None and len(slots) <= 1) else "")
+        )
+        if not target_ch.lower().startswith("fleet_"):
+            return False
+        if old_c != target_ch or new_c == target_ch:
+            return False
+        others_on_target = any(
+            s is not slot
+            and str(getattr(s, "current_fleet_channel_id", "") or "").strip() == target_ch
+            for s in (slots.values() if isinstance(slots, dict) else ())
+        )
+        if others_on_target:
+            return False
+        if self._note_fleet_channel_transition(target_ch, new_c, is_old_log=is_old_log):
+            self._chat_data_channel_id = new_c
+            return True
+        return False
 
     def _note_fleet_channel_transition(
         self, old_ch: str, new_ch: str, *, is_old_log: bool = False
@@ -7307,6 +7355,31 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 return self._active_chat_channel_id
         return str(getattr(self, "_active_chat_channel_id", "") or "")
 
+    def _on_fleet_chat_duplicate(self, msg: chat_monitor.ChatMessage) -> None:
+        """Refresh per-slot liveness for duplicate copies seen on other tracked pilots.
+
+        Does NOT feed X-ups, charge tracker, or role call-outs so a line shared by
+        two tracked pilots in one fleet is still counted once.
+        """
+        if msg.sender.strip().lower() == "eve system":
+            return
+        ch_name = str(getattr(msg, "channel", "") or "").strip().casefold()
+        ch_id = str(getattr(msg, "channel_id", "") or "").strip()
+        if ch_name and ch_name != "fleet":
+            return
+        if ch_id and not ch_id.lower().startswith("fleet_"):
+            return
+        slots = getattr(self, "_pilot_slots", None)
+        if slots is None:
+            return
+        listener_cf = str(getattr(msg, "listener", "") or "").strip().casefold()
+        src_slot = slots.get(listener_cf) if listener_cf else None
+        if src_slot is not None:
+            src_slot.last_chat_mono = time.monotonic()
+            src_slot.fleet_log_is_old = False
+            if ch_id and not str(getattr(src_slot, "current_fleet_channel_id", "") or "").strip():
+                src_slot.current_fleet_channel_id = ch_id
+
     def _on_fleet_chat(self, msg: chat_monitor.ChatMessage) -> None:
         if msg.sender.strip().lower() == "eve system":
             return
@@ -7360,6 +7433,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 self._active_chat_from_backfill = False
             elif ch_id != active_ch:
                 return
+        if ch_id and ch_id.lower().startswith("fleet_") and not str(getattr(self, "_chat_data_channel_id", "") or "").strip():
+            self._chat_data_channel_id = ch_id
         self._xup_counter.process_message(msg)
         if self._charge_tracker.record(msg.sender, msg.message):
             self._post_ui(self._refresh_links_ui)

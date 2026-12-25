@@ -5643,7 +5643,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._loc_add_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
                                  padx=(0, 4))
-        self._loc_add_entry.bind("<Return>", lambda e: self._on_location_add())
+        self._loc_add_entry.bind("<Return>", lambda e: self._on_location_add(), add="+")
         loc_type.bind("<<ComboboxSelected>>",
                       lambda e: self._on_location_type_change())
         ttk.Button(loc_add, text="Add", style="Dark.TButton",
@@ -5705,7 +5705,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._par_add_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
                                  padx=(0, 4))
-        self._par_add_entry.bind("<Return>", lambda e: self._on_parties_add())
+        self._par_add_entry.bind("<Return>", lambda e: self._on_parties_add(), add="+")
         # add="+" so we DON'T clobber AutocompleteEntry's own <KeyRelease>
         # dropdown handler — both fire (local dropdown + live ESI type-ahead).
         self._par_add_entry.bind(
@@ -6382,7 +6382,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._cm_add_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
                                 padx=(0, 4))
-        self._cm_add_entry.bind("<Return>", lambda e: self._cm_add_member())
+        self._cm_add_entry.bind("<Return>", lambda e: self._cm_add_member(), add="+")
         # add="+" so we don't clobber AutocompleteEntry's own <KeyRelease>.
         self._cm_add_entry.bind(
             "<KeyRelease>", self._cm_on_typeahead, add="+")
@@ -7313,8 +7313,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                    command=self._do_range_check).pack(side=tk.LEFT, padx=5)
 
         # Bind Enter key
-        self._range_origin.bind("<Return>", lambda e: self._do_range_check())
-        self._range_dest.bind("<Return>", lambda e: self._do_range_check())
+        self._range_origin.bind("<Return>", lambda e: self._do_range_check(), add="+")
+        self._range_dest.bind("<Return>", lambda e: self._do_range_check(), add="+")
 
         # Results
         self._range_result_frame = tk.Frame(body, bg=BG_DARK)
@@ -7358,7 +7358,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._range_add_entry.pack(side=tk.LEFT, padx=5)
         # Enter defaults to adding as friendly.
         self._range_add_entry.bind("<Return>",
-                                   lambda e: self._add_staging_system("friendly"))
+                                   lambda e: self._add_staging_system("friendly"), add="+")
 
         ttk.Button(add_row, text="Add Friendly", style="Green.TButton",
                    command=lambda: self._add_staging_system("friendly")
@@ -7594,8 +7594,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._wh_status_label.pack(side=tk.LEFT, padx=15)
 
         # Bind Enter key
-        self._wh_origin.bind("<Return>", lambda e: self._do_wh_route())
-        self._wh_dest.bind("<Return>", lambda e: self._do_wh_route())
+        self._wh_origin.bind("<Return>", lambda e: self._do_wh_route(), add="+")
+        self._wh_dest.bind("<Return>", lambda e: self._do_wh_route(), add="+")
 
         # Result summary
         self._wh_result_frame = tk.Frame(tab, bg=BG_DARK)
@@ -26404,7 +26404,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._intel_channel_entry.pack(side=tk.LEFT, padx=5)
         self._intel_channel_entry.bind("<Return>",
-                                       lambda e: self._add_channel())
+                                       lambda e: self._add_channel(), add="+")
         ttk.Button(add_row, text="Add", style="Green.TButton",
                    command=self._add_channel).pack(side=tk.LEFT, padx=5)
         ttk.Button(add_row, text="Scan Channels", style="Dark.TButton",
@@ -31945,7 +31945,7 @@ $bmp.Dispose()
         self._cyno_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         # Debounced ESI type-ahead (only when logged in); Return submits.
         self._cyno_entry.bind("<KeyRelease>", self._cyno_on_typeahead, add="+")
-        self._cyno_entry.bind("<Return>", lambda e: self._cyno_submit())
+        self._cyno_entry.bind("<Return>", lambda e: self._cyno_submit(), add="+")
 
         self._cyno_check_btn = ttk.Button(
             cyno_input_row, text="Check", style="Dark.TButton",
