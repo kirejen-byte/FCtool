@@ -138,6 +138,23 @@ def parse_product_tag(tag, product: UpdateProduct = FCTOOL_PRODUCT) -> tuple[int
         return None
 
 
+def display_tag(tag, product: UpdateProduct = FCTOOL_PRODUCT) -> str:
+    """Return user-facing version tag (e.g. ``"v0.2.0"`` for ``"pilot-v0.2.0"``)."""
+    try:
+        text = str(tag or "").strip()
+        if not text:
+            return ""
+        if product is not FCTOOL_PRODUCT and product.tag_prefix != "v":
+            prefix = product.tag_prefix
+            if text.lower().startswith(prefix.lower()):
+                rest = text[len(prefix):]
+                if rest and rest[0] in "0123456789":
+                    return "v" + rest
+        return text if text[:1] in ("v", "V") else "v" + text
+    except Exception:
+        return ""
+
+
 def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
     """Zero-padded comparison: -1 if left < right, 0 if equal, 1 if left > right."""
     width = max(len(left), len(right))

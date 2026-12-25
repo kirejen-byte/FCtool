@@ -8657,10 +8657,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         self._update_link_url = info.url
         installed = getattr(self, "_update_install_state", "idle") == "ready"
+        dtag = update_check.display_tag(info.tag, update_check.FCPILOT_PRODUCT)
         text = (
-            f"↑ {info.tag} installed — restart"
+            f"↑ {dtag} installed — restart"
             if installed
-            else f"↑ {info.tag} available"
+            else f"↑ {dtag} available"
         )
         if text == self._update_link_text:
             return
@@ -8668,9 +8669,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             link.configure(text=text)
             update_tooltip(
                 link,
-                f"FCToolPilot {info.tag} is installed — click to restart into it."
+                f"FCToolPilot {dtag} is installed — click to restart into it."
                 if installed
-                else f"FCToolPilot {info.tag} is available (you are running "
+                else f"FCToolPilot {dtag} is available (you are running "
                      f"{PILOT_VERSION}) — click for release notes and install.",
             )
             if strip is not None and not strip.winfo_manager():
@@ -8756,6 +8757,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 block_reason=self._update_block_reason(info) if idle else "",
                 product_name=update_check.FCPILOT_PRODUCT.name,
                 current_version=PILOT_VERSION,
+                product=update_check.FCPILOT_PRODUCT,
             )
         except Exception:
             self._update_dialog = None
@@ -8866,16 +8868,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _apply_update_status(self, info) -> None:
         if getattr(self, "_update_install_state", "idle") == "ready":
             installed = self._advertised_update_info(info)
+            dtag = update_check.display_tag(
+                getattr(installed, "tag", ""), update_check.FCPILOT_PRODUCT
+            )
             self._set_update_status(
-                f"{getattr(installed, 'tag', '')} installed — restart FCToolPilot to finish."
+                f"{dtag} installed — restart FCToolPilot to finish."
             )
         elif info is None:
             self._set_update_status(
                 f"Up to date ({PILOT_VERSION}), or GitHub unreachable."
             )
         else:
+            dtag = update_check.display_tag(
+                getattr(info, "tag", ""), update_check.FCPILOT_PRODUCT
+            )
             self._set_update_status(
-                f"{getattr(info, 'tag', '')} available — click the link in the header."
+                f"{dtag} available — click the link in the header."
             )
 
     def _mark_update_booted(self) -> None:

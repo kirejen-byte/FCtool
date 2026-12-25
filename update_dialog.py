@@ -59,6 +59,7 @@ from enum import Enum
 from tkinter import ttk
 
 from app_version import APP_VERSION
+from update_check import FCPILOT_PRODUCT, FCTOOL_PRODUCT, display_tag
 # Containment-safe leaves only. ui_theme is the single source of the palette
 # (never re-declare a colour literal here); ui_helpers carries the house dialog
 # contract, whose ``grab=False`` branch is the whole reason this window can be
@@ -239,12 +240,19 @@ class UpdateDialog(tk.Toplevel):
 
     def __init__(self, host, info, *, block_reason=None,
                  product_name: str = "FCTool",
-                 current_version: str = APP_VERSION):
+                 current_version: str = APP_VERSION,
+                 product=None):
         super().__init__(getattr(host, "root", None))
         self._host = host
         self._info = info
         self._product_name = str(product_name or "FCTool")
         self._current_version = str(current_version or APP_VERSION)
+        if product is not None:
+            self._product = product
+        else:
+            self._product = (
+                FCPILOT_PRODUCT if self._product_name == "FCToolPilot" else FCTOOL_PRODUCT
+            )
         # The X and the Cancel button share this, so one attempt is stopped
         # once; a new attempt re-arms it.
         self._cancel_sent = False
@@ -278,7 +286,7 @@ class UpdateDialog(tk.Toplevel):
     # ── construction ────────────────────────────────────────────────────────
 
     def _build(self):
-        tag = str(getattr(self._info, "tag", "") or "")
+        tag = display_tag(getattr(self._info, "tag", ""), self._product)
         pad = dict(padx=12)
 
         self.header = tk.Label(

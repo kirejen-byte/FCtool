@@ -83,6 +83,7 @@ from update_check import (
     AssetInfo,
     UpdateProduct,
     _quiet_log,
+    display_tag,
     parse_product_tag,
 )
 
@@ -1762,18 +1763,9 @@ def _same_version(left, right, *,
 
 
 def _vtag(tag, *, product: UpdateProduct = FCTOOL_PRODUCT) -> str:
-    """A tag as the user should read it (``v5.7.0`` or ``pilot-v0.2.0``)."""
-    try:
-        text = str(tag).strip()
-        if not text:
-            return "the new version"
-        if (product is not FCTOOL_PRODUCT
-                and product.tag_prefix != "v"
-                and text.lower().startswith(product.tag_prefix.lower())):
-            return text
-        return text if text[:1] in ("v", "V") else "v" + text
-    except Exception:
-        return "the new version"
+    """A tag as the user should read it (always ``vX.Y.Z``)."""
+    shown = display_tag(tag, product=product)
+    return shown if shown else "the new version"
 
 
 def _sibling(exe_path, suffix) -> str:
