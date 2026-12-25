@@ -656,7 +656,8 @@ def find_current_session_file(logs_path: str, channel_prefix: str,
                               *,
                               exact_channel: str | None = None,
                               channel_id_prefix: str | None = None,
-                              require_listener: bool = False) -> str | None:
+                              require_listener: bool = False,
+                              max_age_s: float | None = None) -> str | None:
     """Newest session log for a channel, or None when nothing matches.
 
     Channel matching is a case-insensitive basename prefix (the
@@ -699,7 +700,14 @@ def find_current_session_file(logs_path: str, channel_prefix: str,
     wanted = listener.strip().lower() if listener else ""
     want_ch = exact_channel.strip().lower() if exact_channel else ""
     want_cid_prefix = channel_id_prefix.strip().lower() if channel_id_prefix else ""
+    cutoff_mtime = (time.time() - float(max_age_s)) if max_age_s is not None else None
     for fp in candidates:
+        if cutoff_mtime is not None:
+            try:
+                if os.path.getmtime(fp) < cutoff_mtime:
+                    break
+            except OSError:
+                continue
         meta = _header_meta(fp)
         if meta is None:
             raise OSError(f"newest candidate header unreadable: {fp}")

@@ -314,6 +314,7 @@ def _detect_pilot_system(logs_path: str, pilot_name: str | None) -> str:
             target,
             exact_channel="Local",
             require_listener=bool(target),
+            max_age_s=86400.0,
         )
     except Exception:
         return ""
@@ -616,8 +617,9 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
                 os.makedirs(parent, exist_ok=True)
             app_io.atomic_write_json(self.token_file, data, indent=2)
 
-        def _load_tokens(self):
+        def _load_tokens(self, *, defer_refresh: bool = False):
             """Load DPAPI-encrypted EVE credentials (migrating legacy plaintext) (S29)."""
+            del defer_refresh
             if not os.path.exists(self.token_file):
                 return
             try:
@@ -681,16 +683,18 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
             self._code_verifier = self._generate_code_verifier()
             code_challenge = self._code_challenge_for(self._code_verifier)
 
-            esi_auth._CallbackHandler.auth_code = None
-            esi_auth._CallbackHandler.auth_state = None
-            esi_auth._CallbackHandler.error = None
-
+            # NET-4: cancel any waiting login callback on this port and keep result per server.
+            esi_auth.cancel_active_callback_server(self.callback_port)
             try:
                 server = HTTPServer(("127.0.0.1", self.callback_port), esi_auth._CallbackHandler)
             except OSError:
                 if on_complete:
                     on_complete(False, f"Port {self.callback_port} is already in use.")
                 return
+            server._auth_result = {"code": None, "state": None, "error": None}
+            server._cancelled = False
+            with esi_auth._CALLBACK_SERVERS_LOCK:
+                esi_auth._ACTIVE_CALLBACK_SERVERS[self.callback_port] = server
 
             params = {
                 "response_type": "code",
@@ -704,23 +708,37 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
             webbrowser.open(f"{esi_auth.SSO_AUTH_URL}?{urlencode(params)}")
 
             server.timeout = 120
-            server.handle_request()
-            server.server_close()
+            try:
+                server.handle_request()
+            except Exception:
+                pass
+            finally:
+                with esi_auth._CALLBACK_SERVERS_LOCK:
+                    if esi_auth._ACTIVE_CALLBACK_SERVERS.get(self.callback_port) is server:
+                        esi_auth._ACTIVE_CALLBACK_SERVERS.pop(self.callback_port, None)
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
 
-            if esi_auth._CallbackHandler.error:
-                if on_complete:
-                    on_complete(False, f"EVE login failed: {esi_auth._CallbackHandler.error}")
+            if getattr(server, "_cancelled", False):
                 return
-            if not esi_auth._CallbackHandler.auth_code:
+
+            result = getattr(server, "_auth_result", {}) or {}
+            if result.get("error"):
+                if on_complete:
+                    on_complete(False, f"EVE login failed: {result['error']}")
+                return
+            if not result.get("code"):
                 if on_complete:
                     on_complete(False, "Timed out waiting for EVE login.")
                 return
-            if esi_auth._CallbackHandler.auth_state != state:
+            if result.get("state") != state:
                 if on_complete:
                     on_complete(False, "Login check failed. Please try again.")
                 return
 
-            success = self._exchange_code(esi_auth._CallbackHandler.auth_code)
+            success = self._exchange_code(result["code"])
             if success:
                 self._save_tokens()
             if on_complete:
@@ -2044,20 +2062,34 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 was_empty = not draft.has_content()
                 sys_for_cap = ""
                 if was_empty and not getattr(self, "_intel_sys_typed", False):
-                    sys_name, src_lbl = intel_report_builder.detect_best_system(
-                        str(self.config.get("eve_logs_path", "") or ""),
-                        self._configured_pilots(),
-                        _detect_pilot_system,
-                        last_focused_char=str(getattr(self, "_preview_last_key", "") or ""),
-                    )
-                    sys_for_cap = sys_name
-                    if hasattr(self, "_intel_rep_sys_var"):
-                        self._intel_rep_sys_var.set(sys_name)
-                    draft.system = sys_name
-                    draft.system_from = "log" if sys_name else ""
-                    src_w = getattr(self, "_lbl_intel_sys_src", None)
-                    if src_w is not None:
-                        src_w.configure(text=src_lbl)
+                    # PILOT-4: detect system on a worker thread so large Chatlogs never freeze Tk.
+                    logs_p = str(self.config.get("eve_logs_path", "") or "")
+                    pilots_snap = list(self._configured_pilots())
+                    last_key = str(getattr(self, "_preview_last_key", "") or "")
+
+                    def _detect_cap_sys() -> None:
+                        sn, sl = intel_report_builder.detect_best_system(
+                            logs_p, pilots_snap, _detect_pilot_system, last_focused_char=last_key
+                        )
+
+                        def _apply_cap_sys() -> None:
+                            if getattr(self, "_intel_sys_typed", False):
+                                return
+                            if hasattr(self, "_intel_rep_sys_var"):
+                                self._intel_rep_sys_var.set(sn)
+                            d_cur = getattr(self, "_intel_draft", None)
+                            if d_cur is not None and not d_cur.system:
+                                d_cur.system = sn
+                                d_cur.system_from = "log" if sn else ""
+                                if isinstance(d_cur.capture, dict) and not d_cur.capture.get("system"):
+                                    d_cur.capture["system"] = sn
+                            src_w = getattr(self, "_lbl_intel_sys_src", None)
+                            if src_w is not None:
+                                src_w.configure(text=sl)
+
+                        self._post_ui(_apply_cap_sys)
+
+                    threading.Thread(target=_detect_cap_sys, daemon=True, name="pilot-cap-sys").start()
                 else:
                     sys_for_cap = str(draft.system or "")
                 draft.capture = hub_protocol.serialize_episode(ep_to_use, system=sys_for_cap)
@@ -5311,24 +5343,31 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 note=ep.note,
             )
         slot = FCToolPilotGUI._primary_scout_slot(self)
-        sys_detected = _detect_pilot_system(
-            str(self.config.get("eve_logs_path", "") or ""),
-            getattr(slot, "name", None),
-        )
-        payload = hub_protocol.serialize_episode(ep_to_send, system=sys_detected)
+        logs_p = str(self.config.get("eve_logs_path", "") or "")
+        slot_name = getattr(slot, "name", None)
         lbl = getattr(self, "_lbl_intel_send", None)
         col = slot.collector if slot is not None else self.collector
         bcn = slot.beacon if slot is not None else self.beacon
-        if not col.queue_scout_episode(payload):
-            if lbl is not None:
-                is_full = getattr(col, "is_scout_episode_full", None)
-                if callable(is_full) and is_full():
-                    FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
-                else:
-                    lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
-            return
-        bcn.trigger_flush()
-        FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
+
+        def _detect_and_queue() -> None:
+            sys_detected = _detect_pilot_system(logs_p, slot_name)
+            payload = hub_protocol.serialize_episode(ep_to_send, system=sys_detected)
+
+            def _apply() -> None:
+                if not col.queue_scout_episode(payload):
+                    if lbl is not None:
+                        is_full = getattr(col, "is_scout_episode_full", None)
+                        if callable(is_full) and is_full():
+                            FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
+                        else:
+                            lbl.configure(text="Not linked to a Hub room", fg=FG_ORANGE)
+                    return
+                bcn.trigger_flush()
+                FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
+
+            self._post_ui(_apply)
+
+        threading.Thread(target=_detect_and_queue, daemon=True, name="pilot-ep-sys").start()
 
     def _send_selected_episode(self) -> None:
         tree = getattr(self, "_intelflow_tree", None)
@@ -5556,18 +5595,31 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         was_empty = not draft.has_content()
         draft.apply_paste(parsed)
         if was_empty and not getattr(self, "_intel_sys_typed", False):
-            sys_name, src_lbl = intel_report_builder.detect_best_system(
-                str(self.config.get("eve_logs_path", "") or ""),
-                self._configured_pilots(),
-                _detect_pilot_system,
-                last_focused_char=str(getattr(self, "_preview_last_key", "") or ""),
-            )
-            self._intel_rep_sys_var.set(sys_name)
-            draft.system = sys_name
-            draft.system_from = "log" if sys_name else ""
-            src_w = getattr(self, "_lbl_intel_sys_src", None)
-            if src_w is not None:
-                src_w.configure(text=src_lbl)
+            # PILOT-4: detect system on a worker thread so large Chatlogs never freeze Tk.
+            logs_p = str(self.config.get("eve_logs_path", "") or "")
+            pilots_snap = list(self._configured_pilots())
+            last_key = str(getattr(self, "_preview_last_key", "") or "")
+
+            def _detect_paste_sys() -> None:
+                sn, sl = intel_report_builder.detect_best_system(
+                    logs_p, pilots_snap, _detect_pilot_system, last_focused_char=last_key
+                )
+
+                def _apply_paste_sys() -> None:
+                    if getattr(self, "_intel_sys_typed", False):
+                        return
+                    self._intel_rep_sys_var.set(sn)
+                    d_cur = getattr(self, "_intel_draft", None)
+                    if d_cur is not None and not d_cur.system:
+                        d_cur.system = sn
+                        d_cur.system_from = "log" if sn else ""
+                    src_w = getattr(self, "_lbl_intel_sys_src", None)
+                    if src_w is not None:
+                        src_w.configure(text=sl)
+
+                self._post_ui(_apply_paste_sys)
+
+            threading.Thread(target=_detect_paste_sys, daemon=True, name="pilot-paste-sys").start()
         if lbl is not None:
             lbl.configure(text=f"Added {parsed.kind}", fg=FG_DIM)
         self._refresh_intel_draft_ui()
