@@ -2095,23 +2095,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         )
 
                         def _apply_cap_sys() -> None:
-                            if getattr(self, "_intel_sys_typed", False):
-                                return
-                            # AX7: never overwrite a system already filled (e.g. from D-scan).
-                            cur_box = self._intel_rep_sys_var.get().strip() if hasattr(self, "_intel_rep_sys_var") else ""
-                            if cur_box:
-                                return
-                            if hasattr(self, "_intel_rep_sys_var"):
-                                self._intel_rep_sys_var.set(sn)
-                            d_cur = getattr(self, "_intel_draft", None)
-                            if d_cur is not None and not d_cur.system:
-                                d_cur.system = sn
-                                d_cur.system_from = "log" if sn else ""
-                                if isinstance(d_cur.capture, dict) and not d_cur.capture.get("system"):
-                                    d_cur.capture["system"] = sn
-                            src_w = getattr(self, "_lbl_intel_sys_src", None)
-                            if src_w is not None:
-                                src_w.configure(text=sl)
+                            try:
+                                if not getattr(self, "_intel_sys_typed", False):
+                                    cur_box = self._intel_rep_sys_var.get().strip() if hasattr(self, "_intel_rep_sys_var") else ""
+                                    if not cur_box:
+                                        if hasattr(self, "_intel_rep_sys_var"):
+                                            self._intel_rep_sys_var.set(sn)
+                                        d_cur = getattr(self, "_intel_draft", None)
+                                        if d_cur is not None and not d_cur.system:
+                                            d_cur.system = sn
+                                            d_cur.system_from = "log" if sn else ""
+                                            if isinstance(d_cur.capture, dict) and not d_cur.capture.get("system"):
+                                                d_cur.capture["system"] = sn
+                                        src_w = getattr(self, "_lbl_intel_sys_src", None)
+                                        if src_w is not None:
+                                            src_w.configure(text=sl)
+                            finally:
+                                if getattr(self, "_intel_send_when_sys_ready", False):
+                                    self._flush_pending_intel_send()
 
                         self._post_ui(_apply_cap_sys)
 
@@ -5912,19 +5913,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 )
 
                 def _apply_paste_sys() -> None:
-                    if getattr(self, "_intel_sys_typed", False):
-                        return
-                    # AX7: never overwrite a system already filled (e.g. from D-scan).
-                    if self._intel_rep_sys_var.get().strip():
-                        return
-                    self._intel_rep_sys_var.set(sn)
-                    d_cur = getattr(self, "_intel_draft", None)
-                    if d_cur is not None and not d_cur.system:
-                        d_cur.system = sn
-                        d_cur.system_from = "log" if sn else ""
-                    src_w = getattr(self, "_lbl_intel_sys_src", None)
-                    if src_w is not None:
-                        src_w.configure(text=sl)
+                    try:
+                        if not getattr(self, "_intel_sys_typed", False):
+                            if not self._intel_rep_sys_var.get().strip():
+                                self._intel_rep_sys_var.set(sn)
+                                d_cur = getattr(self, "_intel_draft", None)
+                                if d_cur is not None and not d_cur.system:
+                                    d_cur.system = sn
+                                    d_cur.system_from = "log" if sn else ""
+                                src_w = getattr(self, "_lbl_intel_sys_src", None)
+                                if src_w is not None:
+                                    src_w.configure(text=sl)
+                    finally:
+                        if getattr(self, "_intel_send_when_sys_ready", False):
+                            self._flush_pending_intel_send()
 
                 self._post_ui(_apply_paste_sys)
 
@@ -5967,16 +5969,45 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         lbl = self._lbl_intel_report_status
         lbl.configure(text="Nothing to send yet", fg=FG_ORANGE)
 
-    def _send_intel_report(self) -> None:
+    def _flush_pending_intel_send(self) -> None:
+        """AY2: resume a deferred intel send once system search finishes (or 1s elapsed)."""
+        if not getattr(self, "_intel_send_when_sys_ready", False):
+            return
+        self._intel_send_when_sys_ready = False
+        after_id = getattr(self, "_intel_sys_wait_after", None)
+        self._intel_sys_wait_after = None
+        if after_id is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        self._send_intel_report(_skip_sys_wait=True)
+
+    def _send_intel_report(self, *, _skip_sys_wait: bool = False) -> None:
         import json as _json
         import secrets as _secrets
 
         draft = getattr(self, "_intel_draft", None)
-        ev_done = getattr(self, "_intel_sys_detect_done", None)
-        # AX7: wait briefly (<= 1 s) for an in-flight system search before sending.
-        if draft is not None and not draft.system and isinstance(ev_done, threading.Event) and not ev_done.is_set():
-            ev_done.wait(timeout=1.0)
         lbl = getattr(self, "_lbl_intel_report_status", None)
+        # AY2: never block the Tk thread waiting for system detection (which posts
+        # its result via _post_ui). Defer to the callback, with a 1s fallback.
+        ev_done = getattr(self, "_intel_sys_detect_done", None)
+        cur_sys_txt = self._intel_rep_sys_var.get().strip() if hasattr(self, "_intel_rep_sys_var") else ""
+        if (
+            not _skip_sys_wait
+            and draft is not None
+            and draft.has_content()
+            and not draft.system
+            and not cur_sys_txt
+            and isinstance(ev_done, threading.Event)
+            and not ev_done.is_set()
+        ):
+            self._intel_send_when_sys_ready = True
+            if lbl is not None:
+                lbl.configure(text="Sending...", fg=FG_ACCENT)
+            if getattr(self, "_intel_sys_wait_after", None) is None and getattr(self, "root", None) is not None:
+                self._intel_sys_wait_after = self.root.after(1000, self._flush_pending_intel_send)
+            return
         # AN2: Ignore repeat clicks while a report is currently in flight.
         if getattr(self, "_pending_intel_report_id", ""):
             return
