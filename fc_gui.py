@@ -26767,39 +26767,78 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return bool(self.config.get("autostart", False))
 
     def _set_autostart(self, enabled: bool):
-        """Add or remove FCTool from Windows startup via Start Menu shortcut."""
+        """GUI2-11: add or remove FCTool from Windows startup off the Tk thread."""
         try:
-            import subprocess
             shortcut_path = self._autostart_shortcut_path()
-
-            if enabled:
-                # When frozen as EXE, link directly to the executable
-                if getattr(sys, "frozen", False):
-                    target_path = sys.executable
-                else:
-                    target_path = os.path.join(app_dir(), "FCTool.bat")
-                if not os.path.exists(target_path):
-                    print(f"[FCTool] {target_path} not found, cannot create startup shortcut")
-                    return
-
-                # Create shortcut via PowerShell
-                ps_cmd = (
-                    f'$ws = New-Object -ComObject WScript.Shell; '
-                    f'$s = $ws.CreateShortcut("{shortcut_path}"); '
-                    f'$s.TargetPath = "{target_path}"; '
-                    f'$s.WorkingDirectory = "{os.path.dirname(target_path)}"; '
-                    f'$s.WindowStyle = 7; '
-                    f'$s.Save()'
-                )
-                subprocess.run(["powershell", "-Command", ps_cmd],
-                               capture_output=True, timeout=10)
-                print(f"[FCTool] Startup shortcut created: {shortcut_path}")
-            else:
-                if os.path.exists(shortcut_path):
-                    os.remove(shortcut_path)
-                    print("[FCTool] Startup shortcut removed")
         except Exception as e:
-            print(f"[FCTool] Error setting autostart: {e}")
+            self._autostart_report_result(enabled, False, str(e))
+            return
+
+        if enabled:
+            if getattr(sys, "frozen", False):
+                target_path = sys.executable
+            else:
+                target_path = os.path.join(app_dir(), "FCTool.bat")
+            if not os.path.exists(target_path):
+                self._autostart_report_result(
+                    enabled, False, f"{os.path.basename(target_path)} not found"
+                )
+                return
+        else:
+            target_path = ""
+
+        def _worker():
+            import subprocess
+            try:
+                if enabled:
+                    ps_cmd = (
+                        f'$ws = New-Object -ComObject WScript.Shell; '
+                        f'$s = $ws.CreateShortcut("{shortcut_path}"); '
+                        f'$s.TargetPath = "{target_path}"; '
+                        f'$s.WorkingDirectory = "{os.path.dirname(target_path)}"; '
+                        f'$s.WindowStyle = 7; '
+                        f'$s.Save()'
+                    )
+                    res = subprocess.run(
+                        ["powershell", "-Command", ps_cmd],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if res.returncode != 0:
+                        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:120]
+                        self._post_ui(self._autostart_report_result, enabled, False, err)
+                        return
+                    print(f"[FCTool] Startup shortcut created: {shortcut_path}")
+                else:
+                    if os.path.exists(shortcut_path):
+                        os.remove(shortcut_path)
+                        print("[FCTool] Startup shortcut removed")
+                self._post_ui(self._autostart_report_result, enabled, True, "")
+            except Exception as exc:
+                self._post_ui(self._autostart_report_result, enabled, False, str(exc)[:120])
+
+        threading.Thread(target=_worker, daemon=True, name="autostart-toggle").start()
+
+    def _autostart_report_result(self, requested: bool, ok: bool, err: str) -> None:
+        if ok:
+            return
+        print(f"[FCTool] Error setting autostart: {err}")
+        try:
+            actual = self._autostart_is_active()
+            self.config["autostart"] = actual
+            var = getattr(self, "_autostart_var", None)
+            if var is not None:
+                var.set(actual)
+        except Exception:
+            pass
+        lbl = getattr(self, "_save_status", None)
+        if lbl is not None:
+            try:
+                lbl.config(
+                    text=f"Autostart failed: {err}" if err else "Autostart failed.",
+                    fg=FG_ORANGE,
+                )
+            except Exception:
+                pass
 
     def _save_settings(self):
         """Gather all settings and save to config.json."""
@@ -26836,6 +26875,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Ansiblex connections
         ansiblex_lines = self._ansiblex_text.get("1.0", tk.END).strip().split("\n")
         ansiblex_pairs = []
+        skipped_ansiblex = []
         for line in ansiblex_lines:
             line = line.strip()
             if not line:
@@ -26843,7 +26883,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             parts = [p.strip() for p in line.split(",")]
             if len(parts) == 2 and parts[0] and parts[1]:
                 ansiblex_pairs.append(parts)
+            else:
+                skipped_ansiblex.append(line)
         self.config["ansiblex_connections"] = ansiblex_pairs
+        self._last_skipped_ansiblex = skipped_ansiblex
         # Re-resolve Ansiblex IDs
         self._resolve_ansiblex_async()
 
@@ -26936,7 +26979,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # via the Channels registry, the Intel-tagged set), so re-point it here.
         # Idempotent: unchanged inputs cost one dict read.
         self._ensure_intel_monitor()
-        self._save_status.config(text="Saved!", fg=FG_GREEN)
+        _skipped_ax = list(getattr(self, "_last_skipped_ansiblex", None) or ())
+        if _skipped_ax:
+            shown = ", ".join(_skipped_ax[:3])
+            extra = f" (+{len(_skipped_ax) - 3} more)" if len(_skipped_ax) > 3 else ""
+            self._save_status.config(
+                text=f"Saved! Skipped invalid Ansiblex: {shown}{extra}",
+                fg=FG_ORANGE,
+            )
+        else:
+            self._save_status.config(text="Saved!", fg=FG_GREEN)
+            self._schedule_save_status_clear()
         self._settings_dirty = False
         _btn = getattr(self, "_save_settings_btn", None)
         if _btn is not None:
@@ -26944,7 +26997,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 _btn.config(text="Save Settings")
             except Exception:
                 pass
-        self._schedule_save_status_clear()
 
         # First-run auto-setup on a newly-set/browsed logs path: if the user just
         # pointed FCTool at a valid Chatlogs folder and the caches are still
@@ -31370,12 +31422,21 @@ $bmp.Dispose()
                 )
                 return
 
+    _XUP_LOG_MAX_LINES = 1000
+
     def _append_xup_log(self, text, tag=None):
         self._xup_log.config(state=tk.NORMAL)
         if tag:
             self._xup_log.insert(tk.END, text, tag)
         else:
             self._xup_log.insert(tk.END, text)
+        try:
+            line_count = int(str(self._xup_log.index("end-1c")).split(".")[0])
+            if line_count > self._XUP_LOG_MAX_LINES:
+                excess = line_count - self._XUP_LOG_MAX_LINES
+                self._xup_log.delete("1.0", f"{excess + 1}.0")
+        except Exception:
+            pass
         self._xup_log.see(tk.END)
         self._xup_log.config(state=tk.DISABLED)
 
@@ -34530,7 +34591,7 @@ $bmp.Dispose()
         source = self._market_source()
         if source is None:
             return ("market not configured — set a staging structure or "
-                    "station+region below", FG_DIM)
+                    "station+region above", FG_DIM)
         # Structure configured but the primary char lacks the citadel scope →
         # a clear re-auth hint, not an exception (public/station paths still run).
         if source.kind == "structure":
@@ -34541,8 +34602,23 @@ $bmp.Dispose()
                 return ("structure market needs re-auth (⚠ in the SSO list) — "
                         "using public data only", FG_ORANGE)
         if self._market_scan_ts is not None:
-            hhmm = self._market_scan_ts.strftime("%H:%M")
-            when = "cached" if self._market_from_cache else "scanned"
+            if self._market_from_cache:
+                now_dt = (
+                    datetime.now(self._market_scan_ts.tzinfo)
+                    if self._market_scan_ts.tzinfo is not None
+                    else datetime.now()
+                )
+                age_s = max(0.0, (now_dt - self._market_scan_ts).total_seconds())
+                if age_s >= 86400:
+                    days = int(age_s // 86400)
+                    when_str = f"cached, {days} day{'s' if days != 1 else ''} old"
+                elif age_s >= 3600:
+                    hours = int(age_s // 3600)
+                    when_str = f"cached, {hours} hour{'s' if hours != 1 else ''} old"
+                else:
+                    when_str = f"cached {self._market_scan_ts.strftime('%H:%M')}"
+            else:
+                when_str = f"scanned {self._market_scan_ts.strftime('%H:%M')}"
             snap = self._market_snapshot
             n = len(snap.depth) if snap else 0
             # A doctrine-scoped snapshot says so (its coverage is limited to that
@@ -34550,9 +34626,9 @@ $bmp.Dispose()
             if snap is not None and getattr(snap, "scope", "full") == "doctrine":
                 label = getattr(snap, "scope_label", "") or ""
                 tag = f"{label} scope" if label else "doctrine scope"
-                base = f"{when} {hhmm} · {n} types · {tag}"
+                base = f"{when_str} · {n} types · {tag}"
             else:
-                base = f"{when} {hhmm} · {n} types on market"
+                base = f"{when_str} · {n} types on market"
             # Surface a contract-phase degradation (e.g. the ESI error-limit abort)
             # inline so an aborted contract pass isn't user-silent. (The structure-
             # market 403 has its OWN dedicated re-auth banner, so it is deliberately
