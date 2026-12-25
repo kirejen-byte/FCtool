@@ -1602,12 +1602,33 @@ def format_system_hover_entry(
             cnt = int(ds.get("total_ships", 0) or 0)
         else:
             cnt = 0
+        lines = format_hover_lines(merged_sys, now=now_ts, age_token=age_token)
+        part_ts = [
+            float(t) for t in (merged_sys.get("local_ts"), merged_sys.get("dscan_ts"))
+            if t is not None
+        ]
+        newest_scan_ts = max(part_ts) if part_ts else float(merged_sys["ts"])
+        newer_chat = [ln for ln in chat_lines if float(ln["ts"]) > newest_scan_ts][:3]
+        line_ts: list[float] = []
+        if newer_chat:
+            chat_rows: list[str] = []
+            for idx, ln in enumerate(newer_chat):
+                lts = float(ln["ts"])
+                line_ts.append(lts)
+                l_age = f"{{line_age_{idx}}}" if age_token else _format_hover_part_age(lts, now_ts)
+                chat_rows.append(f"{ln['sender']} · {l_age} · {ln['text']}")
+            if lines and lines[-1] == "Click for the full report":
+                lines = lines[:-1] + chat_rows + [lines[-1]]
+            else:
+                lines.extend(chat_rows)
         entry = {
             "count": cnt,
             "ts": float(merged_sys["ts"]),
             "draw_marker": True,
-            "lines": format_hover_lines(merged_sys, now=now_ts, age_token=age_token),
+            "lines": lines,
         }
+        if line_ts:
+            entry["line_ts"] = line_ts
         if merged_sys.get("local_ts") is not None:
             entry["local_ts"] = float(merged_sys["local_ts"])
         if merged_sys.get("dscan_ts") is not None:
