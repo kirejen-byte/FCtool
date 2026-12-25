@@ -1983,7 +1983,35 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             "Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT,
             font=("Consolas", 9), padding=(8, 3),
         )
+        style.map(
+            "Dark.TButton",
+            background=[("active", BG_PANEL), ("disabled", BG_DARK)],
+            foreground=[("active", FG_WHITE), ("disabled", FG_DIM)],
+        )
+        style.configure(
+            "Green.TButton", background="#006644", foreground=FG_WHITE,
+            font=("Consolas", 9, "bold"), padding=(8, 3),
+        )
+        style.map(
+            "Green.TButton",
+            background=[("active", "#008855"), ("disabled", BG_DARK)],
+            foreground=[("disabled", FG_DIM)],
+        )
+        style.configure(
+            "Red.TButton", background="#660022", foreground=FG_WHITE,
+            font=("Consolas", 9, "bold"), padding=(8, 3),
+        )
+        style.map(
+            "Red.TButton",
+            background=[("active", "#882233"), ("disabled", BG_DARK)],
+            foreground=[("disabled", FG_DIM)],
+        )
         style.configure("TButton", font=("Consolas", 9))
+        style.map(
+            "TButton",
+            background=[("disabled", BG_DARK)],
+            foreground=[("disabled", FG_DIM)],
+        )
         for _sb in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
             style.configure(
                 _sb,
