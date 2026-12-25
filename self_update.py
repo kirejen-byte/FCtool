@@ -85,6 +85,7 @@ from update_check import (
     _quiet_log,
     display_tag,
     parse_product_tag,
+    user_agent_for,
 )
 
 
@@ -404,7 +405,8 @@ def preflight(plan, *, frozen=None, platform=None, disk_usage=shutil.disk_usage)
 def download(url, part_path, expected_size, progress_cb, cancel_event, *,
              get=requests.get, now=time.monotonic,
              thread_factory=threading.Thread,
-             product: UpdateProduct = FCTOOL_PRODUCT) -> str | None:
+             product: UpdateProduct = FCTOOL_PRODUCT,
+             user_agent: str | None = None) -> str | None:
     """Stream ``url`` into ``part_path``. Reason string, or ``None`` on success.
 
     Success means the file is complete and exactly ``expected_size`` bytes;
@@ -459,7 +461,10 @@ def download(url, part_path, expected_size, progress_cb, cancel_event, *,
             os.makedirs(parent, exist_ok=True)
         _remove_quiet(part)
 
-        resp = get(url, headers=dict(HEADERS), timeout=TIMEOUT, stream=True)
+        req_headers = dict(HEADERS)
+        if isinstance(user_agent, str) and user_agent.strip():
+            req_headers["User-Agent"] = user_agent.strip()
+        resp = get(url, headers=req_headers, timeout=TIMEOUT, stream=True)
         status = getattr(resp, "status_code", None)
         declared = _content_length(resp) if status == 200 else None
         if status != 200:
@@ -1094,9 +1099,17 @@ def run_install(plan, progress_cb, cancel_event, *,
                                  f"{product.name} could not create its updates folder.")
 
         size = getattr(plan.asset, "size", None)
-        prod_kw = {} if product is FCTOOL_PRODUCT else {"product": product}
+        if product is FCTOOL_PRODUCT:
+            dl_kw = {}
+            prod_kw = {}
+        else:
+            dl_kw = {
+                "product": product,
+                "user_agent": user_agent_for(product, str(previous_version)),
+            }
+            prod_kw = {"product": product}
         reason = download(getattr(plan.asset, "url", None), plan.part_path, size,
-                          progress_cb, cancel_event, **prod_kw)
+                          progress_cb, cancel_event, **dl_kw)
         if reason:
             _remove_quiet(plan.part_path)
             return InstallResult(False, "download", reason)

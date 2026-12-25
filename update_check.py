@@ -155,6 +155,17 @@ def display_tag(tag, product: UpdateProduct = FCTOOL_PRODUCT) -> str:
         return ""
 
 
+def user_agent_for(
+    product: UpdateProduct = FCTOOL_PRODUCT,
+    version: str | None = None,
+) -> str:
+    """Return the User-Agent header string for ``product`` and ``version``."""
+    if product is FCTOOL_PRODUCT and (version is None or version == APP_VERSION):
+        return USER_AGENT
+    ver = str(version or APP_VERSION).strip()
+    return f"{product.name}/{ver} (+https://github.com/kirejen-byte/FCtool)"
+
+
 def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
     """Zero-padded comparison: -1 if left < right, 0 if equal, 1 if left > right."""
     width = max(len(left), len(right))
@@ -502,7 +513,8 @@ def check(
     on a background thread cannot be handed an exception.
     """
     if product is not FCTOOL_PRODUCT and fetch is fetch_latest:
-        fetch_fn = lambda: fetch_latest_for_product(product)
+        ua = user_agent_for(product, current)
+        fetch_fn = lambda: fetch_latest_for_product(product, user_agent=ua)
     else:
         fetch_fn = fetch
     try:
