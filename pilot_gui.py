@@ -1250,8 +1250,10 @@ def _merge_defaults(base: dict[str, Any], loaded: dict[str, Any]) -> dict[str, A
     # enabled=True / opacity=0.75 wins over default mode="off" / 0.92.
     raw_prev = loaded_dict.get("preview") if isinstance(loaded_dict.get("preview"), dict) else None
     for k, v in loaded_dict.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _merge_defaults(out[k], v)
+        if isinstance(out.get(k), dict):
+            if isinstance(v, dict):
+                out[k] = _merge_defaults(out[k], v)
+            # PILOT-8: keep default dict when loaded value is null / wrong type.
         else:
             out[k] = v
     if raw_prev is not None and isinstance(out.get("preview"), dict):
@@ -1280,6 +1282,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def __init__(self, *, start_monitors: bool = True, config_path: str | None = None) -> None:
         self._config_path = config_path or os.path.join(app_path.app_dir(), PILOT_CONFIG_NAME)
+        self._config_save_blocked: bool = False
+        self._config_load_status: str = "ok"
+        self._config_save_failed_warned: bool = False
+        self._config_banner_lbl: tk.Label | None = None
         self.config: dict[str, Any] = self._load_config()
         self._config_lock = threading.Lock()
         self._ui_q: queue.Queue = queue.Queue()
@@ -1313,11 +1319,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
 
         # Role / links / xup trackers
+        xup_cfg = self.config.get("xup") if isinstance(self.config.get("xup"), dict) else {}
+        try:
+            xup_thresh = int(xup_cfg.get("threshold", 30) or 30)
+        except (TypeError, ValueError):
+            xup_thresh = 30
         self._xup_counter = xup_counter.XUpCounter(
-            trigger_word=self.config["xup"].get("trigger_word", "x"),
-            fire_word=self.config["xup"].get("fire_word", "FIRE"),
-            threshold=int(self.config["xup"].get("threshold", 30) or 30),
-            case_sensitive=bool(self.config["xup"].get("case_sensitive", False)),
+            trigger_word=xup_cfg.get("trigger_word", "x"),
+            fire_word=xup_cfg.get("fire_word", "FIRE"),
+            threshold=xup_thresh,
+            case_sensitive=bool(xup_cfg.get("case_sensitive", False)),
             on_update=lambda st: self._post_ui(self._refresh_xup_ui, st),
         )
         self._charge_tracker = charge_tracker.ChargeTracker()
@@ -1426,6 +1437,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
         self._build_header()
         self._build_notebook()
+        if self._config_save_blocked:
+            self._show_config_banner(app_io.SETTINGS_UNREADABLE_MSG)
         self._sync_optional_tabs()
         self._refresh_hub_status_ui()
 
@@ -1456,13 +1469,28 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _load_config(self) -> dict[str, Any]:
         base = default_pilot_config()
-        try:
-            with open(self._config_path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                return _merge_defaults(base, loaded)
-        except (OSError, ValueError):
-            pass
+        res = app_io.load_json_safe(self._config_path, require_dict=True)
+        self._config_save_blocked = bool(res.save_blocked)
+        self._config_load_status = res.status
+        self._config_save_failed_warned = False
+        if res.status == "ok" and isinstance(res.data, dict):
+            return _merge_defaults(base, res.data)
+        if res.status == "corrupt":
+            log.warning(
+                "[pilot] pilot_config.json is corrupt (%s); backed up to %s and using defaults",
+                res.error,
+                res.backup_path,
+            )
+        elif res.status == "unreadable":
+            log.warning(
+                "[pilot] pilot_config.json could not be read (%s); using defaults and blocking saves",
+                res.error,
+            )
+        elif res.status == "newer_version":
+            log.warning(
+                "[pilot] pilot_config.json is from a newer version (%s); blocking saves",
+                res.error,
+            )
         # Auto-detect EVE Chatlogs path on first run (no ESI needed).
         try:
             detected = eve_paths.resolve_eve_logs_path("")
@@ -1472,13 +1500,51 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             pass
         return base
 
-    def _save_config(self) -> None:
+    def _show_config_banner(self, message: str) -> None:
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            lbl = getattr(self, "_config_banner_lbl", None)
+            if lbl is None or not lbl.winfo_exists():
+                lbl = tk.Label(
+                    root,
+                    text=message,
+                    font=("Consolas", 9),
+                    fg=FG_ORANGE,
+                    bg=BG_PANEL,
+                    anchor="w",
+                    padx=10,
+                    pady=3,
+                )
+                self._config_banner_lbl = lbl
+            else:
+                lbl.configure(text=message)
+            if not lbl.winfo_manager():
+                nb = getattr(self, "_nb", None)
+                if nb is not None and nb.winfo_manager():
+                    lbl.pack(fill=tk.X, padx=10, pady=(0, 4), before=nb)
+                else:
+                    lbl.pack(fill=tk.X, padx=10, pady=(0, 4))
+        except Exception:
+            pass
+
+    def _save_config(self) -> bool:
         self._config_rev = int(getattr(self, "_config_rev", 0)) + 1
+        if getattr(self, "_config_save_blocked", False):
+            return False
         with self._config_lock:
             try:
                 app_io.atomic_write_json(self._config_path, self.config, indent=2)
+                return True
             except Exception:
                 log.warning("[pilot] failed to save config", exc_info=True)
+                if not getattr(self, "_config_save_failed_warned", False):
+                    self._config_save_failed_warned = True
+                    post = getattr(self, "_post_ui", None)
+                    if callable(post):
+                        post(self._show_config_banner, app_io.SETTINGS_SAVE_FAILED_MSG)
+                return False
 
     def _post_ui(self, fn, *args, **kwargs) -> None:
         self._ui_q.put((fn, args, kwargs))
