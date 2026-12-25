@@ -286,7 +286,8 @@ class UpdateDialog(tk.Toplevel):
     # ── construction ────────────────────────────────────────────────────────
 
     def _build(self):
-        tag = display_tag(getattr(self._info, "tag", ""), self._product)
+        raw_tag = str(getattr(self._info, "tag", "") or "")
+        tag = raw_tag if self._product is FCTOOL_PRODUCT else display_tag(raw_tag, self._product)
         pad = dict(padx=12)
 
         self.header = tk.Label(
