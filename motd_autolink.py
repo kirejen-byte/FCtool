@@ -148,16 +148,14 @@ class MotdAutoLinker:
         self.last_motd_at = time.time()
 
         found = hp.extract_member_code(text, prefix=self.prefix)
-        # PILOT-5: drop a typed code when a MOTD with another code arrives from a new fleet channel.
-        if (
-            self.manual_code
-            and found
-            and found != self.manual_code
-            and channel_id
-            and channel_id != self._manual_channel_id
-        ):
-            self.manual_code = ""
-            self._manual_channel_id = ""
+        # PILOT-5 / AW10: bind a pre-MOTD manual code to the first channel seen;
+        # drop it only when a different code arrives from a genuinely new channel.
+        if self.manual_code and channel_id:
+            if not self._manual_channel_id:
+                self._manual_channel_id = channel_id
+            elif found and found != self.manual_code and channel_id != self._manual_channel_id:
+                self.manual_code = ""
+                self._manual_channel_id = ""
         if found:
             if found == self._suppressed_auto_code:
                 self.auto_code = ""

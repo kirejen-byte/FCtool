@@ -5081,6 +5081,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
 
         snaps = [(slot, slot.beacon.status_snapshot()) for slot in slot_list]
+        cc_now = getattr(self, "_char_checks", None)
+        if cc_now is not None:
+            for slot, st in snaps:
+                if (
+                    getattr(slot, "fit_check_needs_resend", False)
+                    and self._slot_is_linked(st)
+                    and slot.collector.active
+                ):
+                    if cc_now.resend_last_fit_check(slot.key):
+                        slot.fit_check_needs_resend = False
         if frame is not None:
             want_keys = [slot.key for slot, _st in snaps]
             if list(row_cache.keys()) != want_keys:
@@ -5671,6 +5681,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             slots = getattr(self, "_pilot_slots", None)
             if isinstance(slots, dict):
                 for slot in slots.values():
+                    slot.fit_check_needs_resend = False
                     try:
                         slot.collector.set_fit_check(None)
                     except Exception:
@@ -5679,13 +5690,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _on_doctrine_version_changed(self, pilot_key: str, ver: int) -> None:
         cc = getattr(self, "_char_checks", None)
+        slots = getattr(self, "_pilot_slots", None)
+        slot = slots.get(pilot_key) if isinstance(slots, dict) else None
         if ver == 0:
+            if slot is not None:
+                slot.fit_check_needs_resend = False
             if cc is not None:
                 cc.set_doctrine_fits(None, pilot_key=pilot_key)
             self._post_ui(self._set_my_fit_status, "")
             return
-        slots = getattr(self, "_pilot_slots", None)
-        slot = slots.get(pilot_key) if isinstance(slots, dict) else None
         if slot is None:
             return
         bcn = slot.beacon
@@ -5707,8 +5720,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         slot = slots.get(pk_cf) if isinstance(slots, dict) else None
         if slot is None:
             return
-        slot.collector.set_fit_check(result)
-        slot.beacon.trigger_flush()
+        queued = slot.collector.set_fit_check(result)
+        slot.fit_check_needs_resend = not queued
+        if queued:
+            slot.beacon.trigger_flush()
         import fit_compliance
         txt = fit_compliance.format_pilot_self_status(result)
         disp_name = str(getattr(slot, "name", "") or pilot_key)
@@ -6960,7 +6975,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             room_key,
             {"presets": None, "slot_summary": None, "seeded": set(), "prev_states": {}},
         )
-        if cur_room_code and not active_code:
+        # AW3/PILOT-10: follow pilots when no tracked pilot remains in active_code.
+        active_still_present = False
+        if active_code and isinstance(slots, dict):
+            for s in slots.values():
+                try:
+                    sc = str(s.beacon.status_snapshot().get("room_code") or "").strip().upper()
+                except Exception:
+                    sc = ""
+                if sc == active_code:
+                    active_still_present = True
+                    break
+        if cur_room_code and (not active_code or not active_still_present):
             self._role_state_room_code = cur_room_code
             active_code = cur_room_code
         is_active_room = (not active_code or not cur_room_code or cur_room_code == active_code)

@@ -483,6 +483,31 @@ class PilotCharChecks:
         with self._fit_check_lock:
             self._fit_check_enabled = bool(enabled)
 
+    def resend_last_fit_check(self, pilot_key: str) -> bool:
+        """AW11/PILOT-7: re-emit the last stored fit_check result if enabled and
+        it still matches the pilot's current doctrine version."""
+        if not self._fit_check_is_enabled():
+            return False
+        pk = str(pilot_key or "").strip().casefold()
+        if not pk:
+            return False
+        with self._fit_check_lock:
+            doc_payload, _doc_gen = self._doctrine_for_pilot_locked(pk)
+            if not isinstance(doc_payload, dict):
+                return False
+            doc_ver = int(doc_payload.get("version", 0) or 0)
+            res = self._fit_check_results.get(pk)
+            if not isinstance(res, dict):
+                return False
+            if int(res.get("doctrine_version", -1) or -1) != doc_ver:
+                return False
+            payload = dict(res)
+        cb = getattr(self, "_on_fit_check", None)
+        if callable(cb):
+            cb(pk, payload)
+            return True
+        return False
+
     def _fit_check_is_enabled(self) -> bool:
         cfg = self._safe_config()
         cc = cfg.get("char_checks")

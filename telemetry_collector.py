@@ -719,22 +719,23 @@ class TelemetryCollector:
             })
             return True
 
-    def set_fit_check(self, result: dict[str, Any] | None) -> None:
+    def set_fit_check(self, result: dict[str, Any] | None) -> bool:
         """Queue the latest privacy-safe ``fit_check`` status for the next beacon send.
 
-        PILOT-7: passing ``None`` clears any queued check; checks are ignored
-        while the collector is inactive."""
+        PILOT-7/AW11: passing ``None`` clears any queued check; returns True if
+        a valid result was queued while active, False if ignored or cleared."""
         if result is None:
             with self._lock:
                 self._fit_check_pending = None
-            return
+            return False
         clean = hp.sanitize_fit_check(result)
         if clean is None:
-            return
+            return False
         with self._lock:
             if not self._active:
-                return
+                return False
             self._fit_check_pending = clean
+            return True
 
     def queue_intel_report_parts(self, parts: list[dict[str, Any]]) -> bool:
         """Queue sanitized multi-part ``intel_report`` dicts atomically if active."""
