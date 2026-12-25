@@ -3307,11 +3307,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         xup_box.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 5))
         tk.Label(xup_box, text="X-up Counter", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
-        self._lbl_xup = tk.Label(xup_box, text="0 / 30", font=("Consolas", 18, "bold"),
+        self._lbl_xup = tk.Label(xup_box, text="X-ups: 0", font=("Consolas", 16, "bold"),
                                  fg=FG_TEXT, bg=BG_PANEL)
         self._lbl_xup.pack(padx=14, pady=4)
-        ttk.Button(xup_box, text="Reset X-ups", style="Dark.TButton",
-                   command=self._reset_xup).pack(pady=(0, 6))
+        _btn_reset_xup = ttk.Button(xup_box, text="Reset X-ups", style="Dark.TButton",
+                                    command=self._reset_xup)
+        _btn_reset_xup.pack(pady=(0, 6))
+        attach_tooltip(_btn_reset_xup, "Only on this PC")
 
         links_box = tk.Frame(mid, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         links_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5, 0))
@@ -3319,8 +3321,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         lk_head.pack(fill=tk.X, padx=8, pady=(6, 2))
         tk.Label(lk_head, text="Command-Burst Links", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
-        ttk.Button(lk_head, text="Clear", style="Dark.TButton",
-                   command=self._clear_links).pack(side=tk.RIGHT)
+        _btn_clear_links = ttk.Button(lk_head, text="Clear", style="Dark.TButton",
+                                      command=self._clear_links)
+        _btn_clear_links.pack(side=tk.RIGHT)
+        attach_tooltip(_btn_clear_links, "Only on this PC")
         self._booster_strip = tk.Frame(links_box, bg=BG_PANEL)
         self._booster_strip.pack(fill=tk.X, padx=8, pady=(4, 2))
         self._links_pilots_frame = tk.Frame(links_box, bg=BG_PANEL)
@@ -7620,9 +7624,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _refresh_xup_ui(self, state) -> None:
         cnt = getattr(state, "count", 0)
-        thr = self._xup_counter.threshold
         color = FG_GREEN if getattr(state, "ready", False) else FG_TEXT
-        self._lbl_xup.configure(text=f"{cnt} / {thr}", fg=color)
+        self._lbl_xup.configure(text=f"X-ups: {cnt}", fg=color)
 
     def _cancel_cyno_timer(self, pilot_key: str) -> None:
         timers = getattr(self, "_cyno_reset_afters", None)
