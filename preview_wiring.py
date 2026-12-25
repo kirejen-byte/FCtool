@@ -5593,7 +5593,11 @@ class PreviewWiringMixin:
             if btn is None:
                 continue
             try:
-                if mode == active:
+                if mode == active and mode == "off":
+                    btn.configure(
+                        text=label, bg=BG_SELECT, fg=FG_WHITE,
+                        activebackground=BG_SELECT, activeforeground=FG_WHITE)
+                elif mode == active:
                     btn.configure(
                         text=f"✓ {label}", bg=FG_GREEN, fg=BG_DARK,
                         activebackground=FG_GREEN, activeforeground=BG_DARK)
@@ -7362,7 +7366,7 @@ class PreviewWiringMixin:
         # Cycle hotkeys are managed per-group in their own dialog now (Task 2);
         # this dialog keeps only per-character focus keys + minimize-all. The old
         # inline group-0 next/prev/order editor is replaced by a pointer button.
-        tk.Label(win, text="Cycle hotkeys are per-group now:", bg=BG_PANEL,
+        tk.Label(win, text="Keys for cycling through clients:", bg=BG_PANEL,
                  fg=FG_TEXT, font=("Consolas", 10, "bold")).pack(
                      anchor="w", padx=10, pady=(4, 2))
         win._btn_open_cycle_groups = ttk.Button(
