@@ -230,6 +230,12 @@ def resolve_name(entity_id: int, category: str = "solar_system") -> str:
         url = endpoints.get(category, endpoints["solar_system"])
         rate_limit("esi")
         resp = _http_get(url, timeout=5)
+        if getattr(resp, "status_code", None) in (420, 429):
+            try:
+                from rate_limiter import note_esi_response
+                note_esi_response(resp, route_group="universe")
+            except Exception:
+                pass
         if resp.ok:
             name = resp.json().get("name", str(entity_id))
             _name_cache[key] = name

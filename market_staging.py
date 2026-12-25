@@ -51,6 +51,11 @@ def _public_get(path: str):
     try:
         rate_limit("esi")
         resp = requests.get(f"{ESI_BASE}{path}", headers=HEADERS, timeout=10)
+        try:
+            from rate_limiter import note_esi_response
+            note_esi_response(resp, route_group="universe")
+        except Exception:
+            pass
         if resp.ok:
             return resp.json()
     except Exception:

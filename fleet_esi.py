@@ -280,6 +280,12 @@ class AuthEsiSession:
         rate_limit("esi")
         resp = self._auth._session.request(
             method, f"{ESI_BASE}{path}", headers=headers, json=json, timeout=10)
+        if getattr(resp, "status_code", None) == 420:
+            try:
+                from rate_limiter import note_esi_response
+                note_esi_response(resp, route_group="fleets")
+            except Exception:
+                pass
         rh = getattr(resp, "headers", {}) or {}
         self.last_headers = {k: rh[k] for k in _CAPTURED_HEADERS if k in rh}
         if cacheable:

@@ -156,3 +156,17 @@ def backoff_remaining(endpoint: str = "esi", route_group: str = "") -> float:
 
 def reset_backoff() -> None:
     _limiter.reset_backoff()
+
+
+def note_esi_response(resp, route_group: str = "") -> None:
+    """AX3/NET-8: record HTTP 420 (global) or 429 (per route group) from any ESI response."""
+    status = getattr(resp, "status_code", None)
+    if status not in (420, 429):
+        return
+    hdrs = getattr(resp, "headers", None) or {}
+    if status == 420:
+        raw_wait = hdrs.get("X-ESI-Error-Limit-Reset") or hdrs.get("x-esi-error-limit-reset")
+        record_backoff("esi", status=420, retry_after=raw_wait)
+    else:
+        raw_wait = hdrs.get("Retry-After") or hdrs.get("retry-after")
+        record_backoff("esi", status=429, retry_after=raw_wait, route_group=route_group)

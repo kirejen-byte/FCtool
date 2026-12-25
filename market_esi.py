@@ -290,6 +290,12 @@ class AuthMarketAdapter:
             log.warning("[market-esi] GET %s failed: %s", url, e)
             return None
         self._capture(resp)
+        if getattr(resp, "status_code", None) == 420:
+            try:
+                from rate_limiter import note_esi_response
+                note_esi_response(resp, route_group="markets")
+            except Exception:
+                pass
         if getattr(resp, "status_code", None) == 429:
             self._note_429(url, resp)
         return resp

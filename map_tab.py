@@ -2921,6 +2921,11 @@ class MapTab:
             rate_limit("esi")
             resp = requests.get(f"{ESI_BASE}/universe/system_kills/",
                                 timeout=10, headers=ESI_HEADERS)
+            try:
+                from rate_limiter import note_esi_response
+                note_esi_response(resp, route_group="universe")
+            except Exception:
+                pass
             if not resp.ok:
                 return None
             return mo.parse_system_kills(resp.json())
@@ -3847,6 +3852,11 @@ class MapTab:
             rate_limit("esi")
             resp = requests.get(f"{ESI_BASE}/sovereignty/systems/",
                                 timeout=10, headers=ESI_HEADERS)
+            try:
+                from rate_limiter import note_esi_response
+                note_esi_response(resp, route_group="sovereignty")
+            except Exception:
+                pass
             if not resp.ok:
                 return None
             return mo.parse_sov_map(resp.json())

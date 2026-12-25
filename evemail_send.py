@@ -210,6 +210,12 @@ def send_one(auth, subject: str, body: str, recipients: Sequence[int],
     detail = _detail(resp)
     log.warning("[evemail] send returned %s: %s", resp.status_code, detail[:120])
     wait = _limit_wait(resp) if resp.status_code in LIMIT_STATUSES else None
+    if resp.status_code in LIMIT_STATUSES:
+        try:
+            from rate_limiter import note_esi_response
+            note_esi_response(resp, route_group="mail")
+        except Exception:
+            pass
     out = SendOutcome(False, resp.status_code, detail, retry_after=wait)
     if out.cspa:
         out.cspa_cost = parse_cspa_cost(detail)
