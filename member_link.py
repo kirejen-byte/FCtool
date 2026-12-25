@@ -1742,7 +1742,9 @@ class MemberLinkManager:
 
         fit_lines: list[str] = []
         fit_short_single = ""
+        fit_match = 0
         fit_differ = 0
+        fit_off = 0
         fit_status = ""
         now_m = time.monotonic()
         for key, display in seen_items:
@@ -1751,11 +1753,20 @@ class MemberLinkManager:
                 continue
             if slot.fit_check_text:
                 fit_lines.append(f"{display}: {slot.fit_check_text}")
-                if slot.fit_check_status == "no_match":
+                st_f = str(slot.fit_check_status or "")
+                if st_f == "no_match":
                     fit_differ += 1
                     fit_status = "no_match"
-                elif not fit_status and slot.fit_check_status:
-                    fit_status = slot.fit_check_status
+                elif st_f == "off_doctrine":
+                    fit_off += 1
+                    if fit_status != "no_match":
+                        fit_status = "off_doctrine"
+                elif st_f == "match":
+                    fit_match += 1
+                    if not fit_status:
+                        fit_status = "match"
+                elif not fit_status and st_f:
+                    fit_status = st_f
                 if not fit_short_single:
                     # Keep the bar text short (J9-2); full module list goes in tooltip.
                     short_part = slot.fit_check_text
@@ -1769,7 +1780,20 @@ class MemberLinkManager:
         if len(fit_lines) == 1:
             fit_line = fit_short_single
         elif fit_lines:
-            fit_line = f"{fit_differ} of {len(fit_lines)} fits differ" if fit_differ else f"{len(fit_lines)} fits OK"
+            # J10-1: "OK" ONLY when every checked ship is a doctrine match.
+            n_tot = len(fit_lines)
+            if fit_match == n_tot:
+                fit_line = f"{fit_match} fits OK"
+            elif fit_differ and fit_off:
+                fit_line = f"{fit_differ} differ, {fit_off} not in doctrine"
+            elif fit_differ:
+                fit_line = f"{fit_differ} of {n_tot} fits differ"
+            elif fit_off == n_tot:
+                fit_line = f"{fit_off} not in doctrine"
+            elif fit_off:
+                fit_line = f"{fit_off} of {n_tot} not in doctrine"
+            else:
+                fit_line = f"{n_tot} fits checked"
         else:
             fit_line = ""
         fit_tooltip = "\n".join(fit_lines)
