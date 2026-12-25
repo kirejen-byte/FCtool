@@ -33,7 +33,7 @@ FC_MESSAGE_RATE_LIMIT_S = float(hub_protocol.FC_MESSAGE_RATE_LIMIT_S)
 
 @dataclass(frozen=True)
 class PendingCall:
-    """One queued fast call waiting on cooldown or HTTP 429 retry."""
+    """One queued message waiting on cooldown or HTTP 429 retry."""
 
     text: str
     groups: tuple[str, ...]
@@ -41,6 +41,7 @@ class PendingCall:
     room_id: str = ""
     desc: str = ""
     client_msg_id: str = ""
+    targets: tuple[tuple[str, str], ...] = ()
 
 _GROUP_REACH_NOUNS: dict[str, str] = {
     "everyone": "pilots",
@@ -162,20 +163,33 @@ def is_saved_call_saved(
     groups: Iterable[str],
     hulls: Iterable[str],
     saved_calls: Iterable[Mapping[str, Any]],
+    *,
+    targets: Iterable[Any] | None = None,
 ) -> bool:
-    """Return True if the exact (text, groups, hulls) call is already in *saved_calls*."""
+    """Return True if the exact (text, targets) message is already in *saved_calls*."""
+    import message_targets as mt
+
     clean_text = hub_protocol.sanitize_fc_message_text(text)
     if not clean_text:
         return False
-    want_g = tuple(sorted({str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()}))
-    want_h = tuple(sorted({str(h or "").strip().casefold() for h in (hulls or ()) if str(h or "").strip()}))
+    if targets is not None:
+        want_t = mt.canonical_targets_tuple(targets)
+    else:
+        want_t = mt.canonical_targets_tuple(mt.migrate_legacy_targets(groups, hulls))
     for entry in (saved_calls or ()):
         if not isinstance(entry, Mapping):
             continue
         et = hub_protocol.sanitize_fc_message_text(entry.get("text"))
-        eg = tuple(sorted({str(g or "").strip().lower() for g in (entry.get("groups") or ()) if str(g or "").strip()}))
-        eh = tuple(sorted({str(h or "").strip().casefold() for h in (entry.get("hulls") or ()) if str(h or "").strip()}))
-        if et == clean_text and eg == want_g and eh == want_h:
+        if et != clean_text:
+            continue
+        raw_t = entry.get("targets")
+        if isinstance(raw_t, (list, tuple)) and raw_t:
+            ent_t = mt.canonical_targets_tuple(raw_t)
+        else:
+            ent_t = mt.canonical_targets_tuple(
+                mt.migrate_legacy_targets(entry.get("groups") or (), entry.get("hulls") or ())
+            )
+        if ent_t == want_t:
             return True
     return False
 
@@ -186,13 +200,16 @@ def is_call_saved(
     hulls: Iterable[str],
     quick_texts: Iterable[str],
     saved_calls: Iterable[Mapping[str, Any]],
+    *,
+    targets: Iterable[Any] | None = None,
 ) -> bool:
-    """Return True when a sent call is already saved (with ships or text-only)."""
-    has_targets = any(str(g or "").strip() for g in (groups or ())) or any(
-        str(h or "").strip() for h in (hulls or ())
+    """Return True when a sent message is already saved (with ships or text-only)."""
+    has_targets = bool(targets) if targets is not None else (
+        any(str(g or "").strip() for g in (groups or ()))
+        or any(str(h or "").strip() for h in (hulls or ()))
     )
     if has_targets:
-        return is_saved_call_saved(text, groups, hulls, saved_calls)
+        return is_saved_call_saved(text, groups, hulls, saved_calls, targets=targets)
     return is_quick_text_saved(text, quick_texts)
 
 
@@ -222,7 +239,13 @@ def format_target_summary(
 
 
 def sanitize_saved_calls(raw: Any) -> list[dict[str, Any]]:
-    """Sanitize and bound saved calls stored inside ``config["hub"]``."""
+    """Sanitize and bound saved messages stored inside ``config["hub"]``.
+
+    Migrates legacy ``groups``/``hulls`` entries to canonical ``targets`` dicts
+    (preserving FC choice rather than freezing a ship list).
+    """
+    import message_targets as mt
+
     if not isinstance(raw, (list, tuple)):
         return []
     out: list[dict[str, Any]] = []
@@ -234,37 +257,44 @@ def sanitize_saved_calls(raw: Any) -> list[dict[str, Any]]:
         text = hub_protocol.sanitize_fc_message_text(item.get("text"))
         if not text:
             continue
-        groups: list[str] = []
-        seen_g: set[str] = set()
-        raw_groups = item.get("groups")
-        if isinstance(raw_groups, (list, tuple)):
-            for g in raw_groups:
-                gk = str(g or "").strip().lower()
-                if gk in _VALID_GROUPS and gk not in seen_g:
-                    seen_g.add(gk)
-                    groups.append(gk)
-        hulls: list[str] = []
-        seen_h: set[str] = set()
-        raw_hulls = item.get("hulls")
-        if isinstance(raw_hulls, (list, tuple)):
-            for h in raw_hulls:
-                hc = hub_protocol.sanitize_text(h, hub_protocol.MAX_NAME_LEN)
-                if not hc:
-                    continue
-                hk = hc.casefold()
-                if hk in seen_h:
-                    continue
-                seen_h.add(hk)
-                hulls.append(hc)
-                if len(hulls) >= hub_protocol.MAX_LIST_ITEMS:
-                    break
-        if not groups and not hulls:
+        raw_targets = item.get("targets")
+        if isinstance(raw_targets, (list, tuple)) and raw_targets:
+            targets_dicts = mt.targets_to_dicts(raw_targets)
+            groups: list[str] = []
+            hulls: list[str] = []
+        else:
+            groups = []
+            seen_g: set[str] = set()
+            raw_groups = item.get("groups")
+            if isinstance(raw_groups, (list, tuple)):
+                for g in raw_groups:
+                    gk = str(g or "").strip().lower()
+                    if gk in _VALID_GROUPS and gk not in seen_g:
+                        seen_g.add(gk)
+                        groups.append(gk)
+            hulls = []
+            seen_h: set[str] = set()
+            raw_hulls = item.get("hulls")
+            if isinstance(raw_hulls, (list, tuple)):
+                for h in raw_hulls:
+                    hc = hub_protocol.sanitize_text(h, hub_protocol.MAX_NAME_LEN)
+                    if not hc:
+                        continue
+                    hk = hc.casefold()
+                    if hk in seen_h:
+                        continue
+                    seen_h.add(hk)
+                    hulls.append(hc)
+                    if len(hulls) >= hub_protocol.MAX_LIST_ITEMS:
+                        break
+            targets_dicts = mt.migrate_legacy_targets(groups, hulls)
+        if not targets_dicts:
             continue
         raw_label = hub_protocol.sanitize_text(
             item.get("label"), MAX_SAVED_CALL_LABEL_LEN
         )
         if not raw_label:
-            summary = format_target_summary(groups, hulls)
+            summary = mt.format_targets_summary(targets_dicts)
             raw_label = hub_protocol.sanitize_text(
                 f"{summary}: {text}", MAX_SAVED_CALL_LABEL_LEN
             )
@@ -272,6 +302,7 @@ def sanitize_saved_calls(raw: Any) -> list[dict[str, Any]]:
         out.append({
             "label": raw_label,
             "text": text,
+            "targets": targets_dicts,
             "groups": groups,
             "hulls": hulls,
             "hotkey": hotkey,
@@ -629,7 +660,10 @@ class CallSendQueue:
         room_id: str = "",
         desc: str = "",
         client_msg_id: str = "",
+        targets: Iterable[Any] | None = None,
     ) -> PendingCall | None:
+        import message_targets as mt
+
         clean_text = hub_protocol.sanitize_fc_message_text(text)
         clean_groups = tuple(
             str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()
@@ -637,11 +671,22 @@ class CallSendQueue:
         clean_hulls = tuple(
             str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()
         )
-        if not clean_text or (not clean_groups and not clean_hulls):
+        if targets is not None:
+            clean_targets = tuple(mt.normalize_targets(targets))
+        else:
+            clean_targets = tuple(
+                mt.normalize_targets(mt.migrate_legacy_targets(clean_groups, clean_hulls))
+            )
+        if not clean_text or (not clean_targets and not clean_groups and not clean_hulls):
             return None
         clean_desc = str(desc or "").strip()
         if not clean_desc:
-            clean_desc = f'{format_target_summary(clean_groups, clean_hulls)} "{clean_text}"'
+            summary = (
+                mt.format_targets_summary(clean_targets)
+                if clean_targets
+                else format_target_summary(clean_groups, clean_hulls)
+            )
+            clean_desc = f'{summary} "{clean_text}"'
         return PendingCall(
             text=clean_text,
             groups=clean_groups,
@@ -649,6 +694,7 @@ class CallSendQueue:
             room_id=str(room_id or ""),
             desc=clean_desc,
             client_msg_id=str(client_msg_id or ""),
+            targets=clean_targets,
         )
 
     def enqueue(
@@ -661,13 +707,15 @@ class CallSendQueue:
         room_id: str = "",
         desc: str = "",
         client_msg_id: str = "",
+        targets: Iterable[Any] | None = None,
     ) -> bool:
-        """Append a call to the FIFO queue. Returns ``False`` when invalid or full."""
+        """Append a message to the FIFO queue. Returns ``False`` when invalid or full."""
         _ = now
         if len(self._pending) >= self._max_pending:
             return False
         item = self._build_pending_call(
-            text, groups, hulls, room_id=room_id, desc=desc, client_msg_id=client_msg_id
+            text, groups, hulls,
+            room_id=room_id, desc=desc, client_msg_id=client_msg_id, targets=targets,
         )
         if item is None:
             return False
@@ -683,10 +731,12 @@ class CallSendQueue:
         room_id: str = "",
         desc: str = "",
         client_msg_id: str = "",
+        targets: Iterable[Any] | None = None,
     ) -> bool:
-        """Re-insert a rate-limited call at the front of the FIFO queue."""
+        """Re-insert a rate-limited message at the front of the FIFO queue."""
         item = self._build_pending_call(
-            text, groups, hulls, room_id=room_id, desc=desc, client_msg_id=client_msg_id
+            text, groups, hulls,
+            room_id=room_id, desc=desc, client_msg_id=client_msg_id, targets=targets,
         )
         if item is None:
             return False
@@ -694,6 +744,7 @@ class CallSendQueue:
             head = self._pending[0]
             if (
                 head.text == item.text
+                and head.targets == item.targets
                 and head.groups == item.groups
                 and head.hulls == item.hulls
                 and head.room_id == item.room_id

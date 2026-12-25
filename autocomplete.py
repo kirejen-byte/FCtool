@@ -33,12 +33,14 @@ class AutocompleteEntry(tk.Entry):
     """
 
     def __init__(self, master, completions: list[str], max_shown: int = 12,
-                 labels: dict[str, str] | None = None, on_select=None, **kwargs):
+                 labels: dict[str, str] | None = None, on_select=None,
+                 matcher=None, **kwargs):
         super().__init__(master, **kwargs)
         self._completions = completions
         self._completions_lower = [(c, c.lower()) for c in completions]
         self._labels = labels or {}  # value -> display text
         self._max_shown = max_shown
+        self._matcher = matcher
         # Optional callback fired when a value is chosen from the dropdown
         # (click/Enter/Tab). Lets callers react to a SELECTION, which — unlike
         # typing — never raises <KeyRelease>.
@@ -107,6 +109,22 @@ class AutocompleteEntry(tk.Entry):
             self._close_dropdown()
             return
 
+        if callable(self._matcher):
+            raw_matches = self._matcher(text, self._max_shown) or []
+            matches: list[str] = []
+            for item in raw_matches:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    val, disp = str(item[0]), str(item[1])
+                    self._labels[val] = disp
+                    matches.append(val)
+                else:
+                    matches.append(str(item))
+            if not matches:
+                self._close_dropdown()
+                return
+            self._show_dropdown(matches[:self._max_shown])
+            return
+
         text_lower = text.lower()
         # Prioritize starts-with matches, then contains matches
         starts = []
@@ -123,6 +141,30 @@ class AutocompleteEntry(tk.Entry):
             return
 
         self._show_dropdown(matches[:self._max_shown])
+
+    def refresh_open_dropdown(self) -> None:
+        """Refresh rows in an already-open dropdown without stealing focus or losing selection."""
+        if not self._listbox or not self._lb:
+            return
+        prev_sel = self._get_selected_value()
+        prev_idx = 0
+        try:
+            sel = self._lb.curselection()
+            if sel:
+                prev_idx = int(sel[0])
+        except tk.TclError:
+            prev_idx = 0
+        self._refresh_dropdown()
+        if self._lb and self._current_matches:
+            target_idx = prev_idx
+            if prev_sel and prev_sel in self._current_matches:
+                target_idx = self._current_matches.index(prev_sel)
+            target_idx = max(0, min(target_idx, len(self._current_matches) - 1))
+            try:
+                self._lb.selection_clear(0, tk.END)
+                self._lb.selection_set(target_idx)
+            except tk.TclError:
+                pass
 
     def _show_dropdown(self, matches: list[str]):
         """Show dropdown. matches contains values; display uses labels if available."""
@@ -147,7 +189,7 @@ class AutocompleteEntry(tk.Entry):
 
             self._lb = tk.Listbox(
                 self._listbox,
-                font=("Consolas", 10),
+                font=("Consolas", 9 if self._matcher is not None else 10),
                 bg=BG_ENTRY,
                 fg=FG_TEXT,
                 selectbackground=BG_SELECT,
@@ -164,8 +206,8 @@ class AutocompleteEntry(tk.Entry):
             display = self._labels.get(m, m)
             self._lb.insert(tk.END, display)
 
-        # Position below the entry — wider to fit region names
-        w = max(self.winfo_width(), 350)
+        # Position below the entry — wider to fit region names or target columns
+        w = max(self.winfo_width(), 400 if self._matcher is not None else 350)
         h = min(len(matches), self._max_shown) * 20 + 4
         x = self.winfo_rootx()
         top_ref = self.winfo_rooty()
