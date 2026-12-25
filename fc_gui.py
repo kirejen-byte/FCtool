@@ -4920,7 +4920,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._loss_section, text="Losses: —", anchor=tk.W,
             font=("Consolas", 10), fg=FG_DIM, bg=BG_PANEL, cursor="question_arrow",
         )
-        self._loss_status_label.pack(side=tk.LEFT, padx=(0, 10))
+        self._loss_status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         # Static copy covering every scope the label can show — the shared
         # leak-proof helper, never a bespoke tooltip Toplevel.
         _loss_tip_scope = (
@@ -15337,18 +15337,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         brow = tk.Frame(cstrip, bg=BG_PANEL)
         brow.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(brow, text="Save", style="Green.TButton", width=6,
+        ttk.Button(brow, text="Import MOTD", style="Dark.TButton", width=-11,
+                   command=self._import_current_motd).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(brow, text="Save", style="Green.TButton", width=-5,
                    command=self._motd_save_template).pack(side=tk.LEFT, padx=(0, 2))
-        ttk.Button(brow, text="Save as…", style="Dark.TButton", width=8,
+        ttk.Button(brow, text="Save as…", style="Dark.TButton", width=-8,
                    command=self._link_motd_to_doctrine).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Rename", style="Dark.TButton", width=7,
+        ttk.Button(brow, text="Rename", style="Dark.TButton", width=-6,
                    command=self._rename_linked_motd).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Delete", style="Red.TButton", width=7,
+        ttk.Button(brow, text="Delete", style="Red.TButton", width=-6,
                    command=self._delete_linked_motd).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Reset", style="Dark.TButton", width=6,
+        ttk.Button(brow, text="Reset", style="Dark.TButton", width=-5,
                    command=self._motd_reset_to_default).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Import current MOTD", style="Dark.TButton",
-                   command=self._import_current_motd).pack(side=tk.RIGHT)
 
         # Palette (search bar + Quick-Add tray) then the pill canvas below it.
         providers = self._motd_build_palette_providers()
@@ -26392,7 +26392,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Suggested panel: discovered intel-named channels not yet tracked,
         # each addable in one click. Populated/rebuilt by
         # _refresh_intel_channel_suggestions().
-        tk.Label(right_col, text="Suggested (intel channels):",
+        tk.Label(right_col, text="Suggested intel:",
                  font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
                  ).pack(anchor=tk.W)
         self._intel_suggested_frame = tk.Frame(
