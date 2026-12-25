@@ -3497,6 +3497,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         send_bar = tk.LabelFrame(parent, text="From a capture", font=("Consolas", 9, "bold"),
                                  fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         send_bar.pack(fill=tk.X, padx=10, pady=(0, 6))
+        ttk.Button(
+            send_bar, text="Send capture", style="Dark.TButton",
+            command=self._send_selected_episode,
+        ).pack(side=tk.LEFT, padx=(8, 4), pady=4)
         self._auto_send_ep_var = tk.BooleanVar(
             value=bool(self.config.get("hub", {}).get("auto_send_episodes", False))
         )
@@ -5940,24 +5944,28 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         return True
 
     def _on_unified_intel_send(self) -> None:
-        """UX-14: one Send to FC button that sends whatever is filled in."""
-        draft = getattr(self, "_intel_draft", None)
-        has_draft = bool(
-            draft is not None
-            and (
-                getattr(draft, "local", None)
-                or getattr(draft, "dscan", None)
-                or getattr(draft, "capture", None)
-                or (hasattr(self, "_intel_rep_note_var") and self._intel_rep_note_var.get().strip())
-            )
-        )
+        """AY1/UX-14: send everything filled in; never silently send a selected capture."""
+        draft = self._intel_draft
+        has_draft = bool(draft is not None and draft.has_content())
+        scout_txt = self._scout_msg_var.get().strip()
+        note_txt = self._intel_rep_note_var.get().strip()
         if has_draft:
             self._send_intel_report()
+            if scout_txt:
+                self._send_quick_intel()
             return
-        if hasattr(self, "_scout_msg_var") and self._scout_msg_var.get().strip():
+        if scout_txt or note_txt:
+            if scout_txt and note_txt:
+                combined = f"{scout_txt} ({note_txt})"
+                self._scout_msg_var.set(combined)
+                self._intel_rep_note_var.set("")
+            elif note_txt:
+                self._scout_msg_var.set(note_txt)
+                self._intel_rep_note_var.set("")
             self._send_quick_intel()
             return
-        self._send_selected_episode()
+        lbl = self._lbl_intel_report_status
+        lbl.configure(text="Nothing to send yet", fg=FG_ORANGE)
 
     def _send_intel_report(self) -> None:
         import json as _json
