@@ -75,6 +75,7 @@ from fit_models import (
     fit_content_hash,
     fit_from_dict,
     fit_to_dict,
+    normalize_group_source,
 )
 
 log = get_logger(__name__)
@@ -1554,6 +1555,28 @@ class FittingsStore:
         if (isinstance(doctrine.group_source, dict)
                 and not doctrine.group_source.get("modified")):
             doctrine.group_source = {**doctrine.group_source, "modified": True}
+
+    def stamp_legacy_group_sources(self, updates: dict[str, dict]) -> int:
+        """Apply legacy-backfill ``group_source`` metadata to doctrines that lack one.
+
+        Does NOT alter ``doctrine.modified``. Caller calls ``save()`` when > 0.
+        """
+        if not updates:
+            return 0
+        stamped = 0
+        with self._lock:
+            for did, raw_src in updates.items():
+                doc = self._doctrines.get(did)
+                if doc is None:
+                    continue
+                if normalize_group_source(doc.group_source) is not None:
+                    continue
+                src = normalize_group_source(raw_src)
+                if src is None:
+                    continue
+                doc.group_source = src
+                stamped += 1
+        return stamped
 
     @staticmethod
     def _slot_of(doctrine: Doctrine, fit_id: str) -> DoctrineMember | None:

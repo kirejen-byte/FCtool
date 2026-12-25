@@ -2100,6 +2100,18 @@ def remember_export(app_dir, name):
     return answer[0], answer[1]
 
 
+def mark_doctrine_source_backfill_done(
+    app_dir, key: str = "doctrine_source_backfill_done"
+) -> bool:
+    """Persist the one-time marker that legacy doctrine-source backfill ran."""
+    def change(side):
+        if side.get(key) is True:
+            return False
+        side[key] = True
+
+    return _edit_side(app_dir, change, same=True)
+
+
 def mark_report_seen(app_dir) -> bool:
     """The last report was shown: it does not open again. -> True when the side file says
     so now (or holds no unseen report), False when that could not be stored - then the
