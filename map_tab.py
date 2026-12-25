@@ -3294,12 +3294,19 @@ class MapTab:
             if (now_ts - ts) >= INTEL_MARKER_TTL_S:
                 continue
             lines = [str(x) for x in (raw.get("lines") or ()) if x is not None]
-            raw_list.append((key, {
+            entry: dict[str, Any] = {
                 "count": cnt,
                 "ts": ts,
                 "lines": lines,
                 "color": str(raw.get("color") or INTEL_MARKER_COLOR),
-            }))
+            }
+            for ts_key in ("local_ts", "dscan_ts"):
+                if raw.get(ts_key) is not None:
+                    try:
+                        entry[ts_key] = float(raw[ts_key])
+                    except (TypeError, ValueError):
+                        pass
+            raw_list.append((key, entry))
         self._intel_markers_raw = raw_list
         self._resolve_raw_intel_markers(now_ts)
         if self._layer_on("intel"):
@@ -3309,15 +3316,41 @@ class MapTab:
         entry = self._intel_markers.get(sid)
         if not entry:
             return None
-        age_s = time.time() - float(entry["ts"])
+        now_ts = time.time()
+        age_s = now_ts - float(entry["ts"])
         if age_s >= INTEL_MARKER_TTL_S:
             return None
         lines = entry.get("lines")
         if not lines:
             return None
-        # AO4: Render live age at hover time whenever {age} placeholder is present.
-        age_txt = "<1 min ago" if age_s < 60.0 else f"{int(max(0.0, age_s) // 60)} min ago"
-        return [ln.replace("{age}", age_txt) if "{age}" in ln else ln for ln in lines]
+        # AO4/FCHUB-1: Render live age at hover time; drop >30m Local/D-scan lines.
+        def _fmt_ago(secs: float) -> str:
+            s = max(0.0, secs)
+            if s < 60.0:
+                return "<1 min ago"
+            if s < 3600.0:
+                return f"{int(s // 60)} min ago"
+            return f"{int(s // 3600)} h ago"
+
+        age_txt = _fmt_ago(age_s)
+        out: list[str] = []
+        for ln in lines:
+            if "{local_age}" in ln:
+                lts = entry.get("local_ts")
+                loc_age = now_ts - float(lts if lts is not None else entry["ts"])
+                if loc_age >= INTEL_MARKER_TTL_S:
+                    continue
+                ln = ln.replace("{local_age}", _fmt_ago(loc_age))
+            if "{dscan_age}" in ln:
+                dts = entry.get("dscan_ts")
+                ds_age = now_ts - float(dts if dts is not None else entry["ts"])
+                if ds_age >= INTEL_MARKER_TTL_S:
+                    continue
+                ln = ln.replace("{dscan_age}", _fmt_ago(ds_age))
+            if "{age}" in ln:
+                ln = ln.replace("{age}", age_txt)
+            out.append(ln)
+        return out
 
     def _schedule_intel_markers_timer(self) -> None:
         if self._intel_markers_after is not None or self._torn_down:

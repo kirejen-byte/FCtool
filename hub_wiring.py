@@ -5471,6 +5471,8 @@ class HubWiringMixin:
             markers[sys_name] = {
                 "count": cnt,
                 "ts": float(m["ts"]),
+                "local_ts": m.get("local_ts"),
+                "dscan_ts": m.get("dscan_ts"),
                 # AO4: Use {age} token so MapTab renders live age on every hover!
                 "lines": hub_intel_reports.format_hover_lines(m, now=now_ts, age_token=True),
             }

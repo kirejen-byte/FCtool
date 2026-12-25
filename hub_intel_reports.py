@@ -43,6 +43,8 @@ MAX_PERSISTED_REPORTS = 200
 TTL_SECONDS = 1800.0
 PERSIST_TTL_SECONDS = 86_400.0
 CONFIRM_WINDOW_S = 180.0
+PART_AGE_SPLIT_S = 180.0
+HEADLINE_PART_MAX_AGE_S = 1800.0
 AFF_CACHE_TTL_S = 86_400.0
 AFF_BREAKER_THRESHOLD = 3
 AFF_BREAKER_COOLDOWN_S = 60.0
@@ -75,11 +77,44 @@ def sanitize_plain_text(raw: Any, max_len: int = 2000) -> str:
 
 
 def format_age(ts: float, now: float) -> str:
-    """Human compact age like ``<1 m`` or ``4 m``."""
+    """Human compact age like ``<1 m``, ``4 m``, or ``2 h``."""
     age = max(0.0, float(now) - float(ts))
     if age < 60.0:
         return "<1 m"
-    return f"{int(age // 60)} m"
+    if age < 3600.0:
+        return f"{int(age // 60)} m"
+    return f"{int(age // 3600)} h"
+
+
+def _effective_now(merged_sys: dict[str, Any], now: float | None) -> float:
+    if now is not None:
+        return float(now)
+    if "ts" in merged_sys and "age_s" in merged_sys:
+        try:
+            return float(merged_sys["ts"]) + float(merged_sys["age_s"])
+        except (TypeError, ValueError):
+            pass
+    return time.time()
+
+
+def _parts_split_ages(merged_sys: dict[str, Any]) -> bool:
+    lts = merged_sys.get("local_ts")
+    dts = merged_sys.get("dscan_ts")
+    if lts is None or dts is None:
+        return False
+    try:
+        return abs(float(lts) - float(dts)) > PART_AGE_SPLIT_S
+    except (TypeError, ValueError):
+        return False
+
+
+def _format_hover_part_age(ts: float, now: float) -> str:
+    age_s = max(0.0, float(now) - float(ts))
+    if age_s < 60.0:
+        return "<1 min ago"
+    if age_s < 3600.0:
+        return f"{int(age_s // 60)} min ago"
+    return f"{int(age_s // 3600)} h ago"
 
 
 def _parse_age_s(item: dict[str, Any]) -> float:
@@ -930,28 +965,52 @@ def format_dscan_short(dscan: dict[str, Any] | None) -> str:
     return " · ".join(top) if top else f"{int(dscan.get('total_ships', 0) or 0)} ships"
 
 
-def format_headline(merged_sys: dict[str, Any]) -> str:
+def format_headline(merged_sys: dict[str, Any], *, now: float | None = None) -> str:
+    now_ts = _effective_now(merged_sys, now)
+    split = _parts_split_ages(merged_sys)
     bits: list[str] = []
     loc = merged_sys.get("local")
-    if loc:
+    lts = merged_sys.get("local_ts")
+    loc_fresh = True
+    if loc and lts is not None:
+        try:
+            loc_fresh = (now_ts - float(lts)) <= HEADLINE_PART_MAX_AGE_S
+        except (TypeError, ValueError):
+            loc_fresh = True
+    if loc and loc_fresh:
         hostile = int(loc.get("hostile", 0) or 0)
         unk = int(loc.get("unknown", 0) or 0)
         top_a = (loc.get("alliances") or [None])[0]
         if hostile and top_a:
-            bits.append(f"About {hostile} hostiles, mostly {top_a['label']}")
+            part = f"About {hostile} hostiles, mostly {top_a['label']}"
         elif unk:
-            bits.append(f"{int(loc.get('total', 0) or 0)} in Local ({unk} unknown)")
+            part = f"{int(loc.get('total', 0) or 0)} in Local ({unk} unknown)"
         else:
-            bits.append(f"{int(loc.get('total', 0) or 0)} in Local")
+            part = f"{int(loc.get('total', 0) or 0)} in Local"
+        if split and lts is not None:
+            part += f", {format_age(float(lts), now_ts)} old"
+        bits.append(part)
     ds = merged_sys.get("dscan")
-    if ds:
+    dts = merged_sys.get("dscan_ts")
+    ds_fresh = True
+    if ds and dts is not None:
+        try:
+            ds_fresh = (now_ts - float(dts)) <= HEADLINE_PART_MAX_AGE_S
+        except (TypeError, ValueError):
+            ds_fresh = True
+    if ds and ds_fresh:
         tot = int(ds.get("total_ships", 0) or 0)
         top_s = (ds.get("by_ship") or [None])[0]
         if top_s:
-            bits.append(f"{tot} ships on scan ({top_s[1]} {top_s[0]})")
+            part = f"{tot} ships on scan ({top_s[1]} {top_s[0]})"
         else:
-            bits.append(f"{tot} ships on scan")
-    return "; ".join(bits) + "." if bits else "No details."
+            part = f"{tot} ships on scan"
+        if split and dts is not None:
+            part += f", {format_age(float(dts), now_ts)} old"
+        bits.append(part)
+    if bits:
+        return "; ".join(bits) + "."
+    return "No recent details." if (loc or ds) else "No details."
 
 
 def format_hover_lines(
@@ -960,21 +1019,44 @@ def format_hover_lines(
     now: float | None = None,
     age_token: bool = False,
 ) -> list[str]:
+    now_ts = _effective_now(merged_sys, now)
+    split = _parts_split_ages(merged_sys)
     if age_token:
         age_txt = "{age}"
     else:
-        now_ts = time.time() if now is None else float(now)
-        age_s = max(0.0, now_ts - float(merged_sys.get("ts", now_ts)))
-        age_txt = "<1 min ago" if age_s < 60.0 else f"{int(age_s // 60)} min ago"
+        age_txt = _format_hover_part_age(float(merged_sys.get("ts", now_ts)), now_ts)
     lines = [f"{merged_sys.get('system', '?')} · {age_txt} · {merged_sys.get('scout', 'Scout')}"]
     loc = merged_sys.get("local")
-    if loc:
+    lts = merged_sys.get("local_ts")
+    loc_fresh = True
+    if loc and lts is not None:
+        try:
+            loc_fresh = (now_ts - float(lts)) <= HEADLINE_PART_MAX_AGE_S
+        except (TypeError, ValueError):
+            loc_fresh = True
+    if loc and loc_fresh:
         fr = int(loc.get("friendly", 0) or 0)
         fr_txt = f"  (+{fr} friendly)" if fr else ""
-        lines.append(f"Local {int(loc.get('total', 0) or 0)}: {format_local_short(loc).split('  (+')[0]}{fr_txt}")
+        loc_age_s = ""
+        if split and lts is not None:
+            loc_age_s = " ({local_age})" if age_token else f" ({_format_hover_part_age(float(lts), now_ts)})"
+        lines.append(
+            f"Local {int(loc.get('total', 0) or 0)}{loc_age_s}: "
+            f"{format_local_short(loc).split('  (+')[0]}{fr_txt}"
+        )
     ds = merged_sys.get("dscan")
-    if ds:
-        lines.append(f"D-scan {int(ds.get('total_ships', 0) or 0)}: {format_dscan_short(ds)}")
+    dts = merged_sys.get("dscan_ts")
+    ds_fresh = True
+    if ds and dts is not None:
+        try:
+            ds_fresh = (now_ts - float(dts)) <= HEADLINE_PART_MAX_AGE_S
+        except (TypeError, ValueError):
+            ds_fresh = True
+    if ds and ds_fresh:
+        ds_age_s = ""
+        if split and dts is not None:
+            ds_age_s = " ({dscan_age})" if age_token else f" ({_format_hover_part_age(float(dts), now_ts)})"
+        lines.append(f"D-scan {int(ds.get('total_ships', 0) or 0)}{ds_age_s}: {format_dscan_short(ds)}")
     lines.append("Click for the full report")
     return lines
 
@@ -1195,7 +1277,9 @@ def format_full_detail_text(
     include_headline: bool = True,
 ) -> str:
     """Comprehensive plain-text breakdown for the Intelligence tab detail pane."""
-    lines: list[str] = [format_headline(merged_sys)] if include_headline else []
+    now_ts = _effective_now(merged_sys, now)
+    split = _parts_split_ages(merged_sys)
+    lines: list[str] = [format_headline(merged_sys, now=now_ts)] if include_headline else []
     loc = merged_sys.get("local")
     if loc:
         if lines:
@@ -1207,6 +1291,9 @@ def format_full_detail_text(
             hdr += f", {fr} friendly"
         if unk:
             hdr += f", {unk} unknown"
+        lts = merged_sys.get("local_ts")
+        if lts is not None and (split or (now_ts - float(lts)) > HEADLINE_PART_MAX_AGE_S):
+            hdr += f", {format_age(float(lts), now_ts)} old"
         hdr += "):"
         lines.append(hdr)
         for idx, a in enumerate(loc.get("alliances") or ()):
@@ -1233,6 +1320,9 @@ def format_full_detail_text(
             hdr += f", {caps} capsules"
         if omit:
             hdr += f", {omit} non-ship omitted"
+        dts = merged_sys.get("dscan_ts")
+        if dts is not None and (split or (now_ts - float(dts)) > HEADLINE_PART_MAX_AGE_S):
+            hdr += f", {format_age(float(dts), now_ts)} old"
         hdr += "):"
         lines.append(hdr)
         by_cls = ds.get("by_class") or ()
@@ -1495,6 +1585,13 @@ class FleetIntelReportsPanel:
                 sender_txt = f"{sender_txt}  ({len(scouts)} scouts)"
             loc_txt = format_local_short(m.get("local"))
             ds_txt = format_dscan_short(m.get("dscan"))
+            if _parts_split_ages(m):
+                lts = m.get("local_ts")
+                dts = m.get("dscan_ts")
+                if lts is not None and loc_txt != "-":
+                    loc_txt = f"{loc_txt} ({format_age(float(lts), now_ts)})"
+                if dts is not None and ds_txt != "-":
+                    ds_txt = f"{ds_txt} ({format_age(float(dts), now_ts)})"
             if m.get("incomplete"):
                 loc_txt = f"{loc_txt} [partial]" if loc_txt != "-" else "[partial]"
             sys_disp = sys_name
@@ -1653,7 +1750,7 @@ class FleetIntelReportsPanel:
         else:
             meta_bits.append(f"from {sanitize_single_line(m.get('scout') or 'Scout', 40)}")
         eid = f"sys:{sys_name.casefold()}"
-        headline = format_headline(m)
+        headline = format_headline(m, now=now_ts)
         full_txt = format_full_detail_text(m, now=now_ts, include_headline=False)
         try:
             self._detail_meta.configure(text=" · ".join(meta_bits))
