@@ -4333,16 +4333,48 @@ class HubWiringMixin:
             try:
                 import fit_compliance
                 import fleet_guidance
+                from types import SimpleNamespace
 
                 fits_by_id = {}
+                extra_members = []
                 for member in getattr(doc, "members", ()) or ():
                     for fid in [getattr(member, "fit_id", "")] + list(getattr(member, "refits", ()) or ()):
                         if fid and fid not in fits_by_id:
                             f = fittings.get_fit(fid)
                             if f is not None:
                                 fits_by_id[fid] = f
+                # FIT-5: include active temporary fits of this doctrine.
+                tf_session = getattr(self, "_temp_fits", None)
+                if tf_session is not None and callable(getattr(tf_session, "live", None)):
+                    for tf in tf_session.live():
+                        if getattr(getattr(tf, "key", None), "doctrine_id", None) != doc.id:
+                            continue
+                        tf_parsed = getattr(tf, "parsed", None)
+                        if tf_parsed is None:
+                            continue
+                        tf_id = f"temp:{tf.key.slot_fit_id}:{tf.revision}"
+                        tf_hull_tid = int(getattr(tf_parsed, "ship_type_id", 0) or 0)
+                        tf_hull_name = str(getattr(tf_parsed, "ship_name", "") or "")
+                        tf_fit = SimpleNamespace(
+                            id=tf_id,
+                            name=str(getattr(tf, "name", "") or tf_hull_name),
+                            hull_type_id=tf_hull_tid,
+                            hull_name=tf_hull_name,
+                            parsed=tf_parsed,
+                        )
+                        fits_by_id[tf_id] = tf_fit
+                        extra_members.append(SimpleNamespace(fit_id=tf_id, refits=()))
+                doc_for_payload = (
+                    SimpleNamespace(
+                        id=doc.id,
+                        name=getattr(doc, "name", ""),
+                        members=list(getattr(doc, "members", ()) or ()) + extra_members,
+                    )
+                    if extra_members
+                    else doc
+                )
                 payload = fit_compliance.build_doctrine_payload(
-                    doc,
+                    doc_for_payload,
                     fits_by_id,
                     catalog=getattr(self, "type_catalog", None),
                     exemptions=fleet_guidance.effective_exemptions(doc),

@@ -271,6 +271,7 @@ class TempFitWiringMixin:
                 session.discard(old.key)
         self._temp_fit_show(temp)
         self._temp_fit_motd_refresh(doctrine_id, push=True)
+        self._temp_fit_notify_hub()
         self._temp_fit_status(f"Temporary fit: {temp.name}")
         return temp
 
@@ -311,6 +312,8 @@ class TempFitWiringMixin:
         was_live = temp is not None and temp.is_live
         session.discard(key)
         self._temp_fit_close_window(key)
+        if was_live:
+            self._temp_fit_notify_hub()
         if not was_live:
             self._temp_fit_motd_refresh(doctrine_id, push=False)
             return
@@ -702,6 +705,22 @@ class TempFitWiringMixin:
             return True
         return bool(claimed) and self._canonical_fit_dna(dna) in claimed
 
+    def _temp_fit_notify_hub(self):
+        """FIT-5: schedule a doctrine-fits upload so active/ended temp fits sync."""
+        sched = getattr(self, "_hub_schedule_doctrine_fits_push", None)
+        if callable(sched):
+            try:
+                sched(500)
+                return
+            except Exception:
+                log.debug("[temp-fit] hub schedule failed", exc_info=True)
+        push = getattr(self, "_hub_push_doctrine_fits", None)
+        if callable(push):
+            try:
+                push()
+            except Exception:
+                log.debug("[temp-fit] hub push failed", exc_info=True)
+
     def _temp_fit_motd_refresh(self, doctrine_id, *, push):
         """Re-resolve the composer when it shows ``doctrine_id``: tray +
         synchronous preview, and ONLY when ``push`` an armed auto-update.
@@ -743,6 +762,8 @@ class TempFitWiringMixin:
                 doctrines.append(key.doctrine_id)
         for doctrine_id in doctrines:
             self._temp_fit_motd_refresh(doctrine_id, push=False)
+        if keys:
+            self._temp_fit_notify_hub()
         return len(keys)
 
     def _temp_fit_on_fleet_answer(self, fleet_id):
