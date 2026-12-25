@@ -695,10 +695,6 @@ class HubTelemetryPanel:
             command=self._on_open_member_roles,
         )
         self._btn_member_roles.pack(side=tk.RIGHT, padx=(4, 2), pady=1)
-        self._lbl_member_fit = tk.Label(
-            bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="e",
-        )
-        self._lbl_member_fit.pack(side=tk.RIGHT, padx=(4, 6), pady=2)
         self._chk_member_send = tk.Checkbutton(
             bar, text="send my ships", variable=self._member_enabled_var,
             command=self._on_toggle_member_enabled,
@@ -707,6 +703,12 @@ class HubTelemetryPanel:
             selectcolor=BG_ENTRY, bd=0, highlightthickness=0,
         )
         self._chk_member_send.pack(side=tk.RIGHT, padx=(4, 2), pady=1)
+        # Pack fit label LAST so a long fit line can never hide the checkbox (J9-2).
+        self._lbl_member_fit = tk.Label(
+            bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="e",
+        )
+        self._lbl_member_fit.pack(side=tk.RIGHT, padx=(4, 6), pady=2)
+        ui_helpers.attach_tooltip(self._lbl_member_fit, "")
         if callable(self._cb.get_member_status):
             try:
                 self.update_member_status(self._cb.get_member_status())
@@ -754,6 +756,7 @@ class HubTelemetryPanel:
                 fit_st = str(info.get("fit_status") or "")
                 fit_fg = FG_GREEN if fit_st == "match" else (FG_ORANGE if fit_st == "no_match" else FG_DIM)
                 fit_lbl.configure(text=fit_txt, fg=fit_fg)
+                ui_helpers.update_tooltip(fit_lbl, str(info.get("fit_tooltip") or ""))
         except tk.TclError:
             pass
 

@@ -1663,6 +1663,8 @@ class MemberLinkManager:
             badge = "HUB: waiting"
 
         fit_lines: list[str] = []
+        fit_short_single = ""
+        fit_differ = 0
         fit_status = ""
         now_m = time.monotonic()
         for key, display in seen_items:
@@ -1672,17 +1674,32 @@ class MemberLinkManager:
             if slot.fit_check_text:
                 fit_lines.append(f"{display}: {slot.fit_check_text}")
                 if slot.fit_check_status == "no_match":
+                    fit_differ += 1
                     fit_status = "no_match"
                 elif not fit_status and slot.fit_check_status:
                     fit_status = slot.fit_check_status
-        fit_line = fit_lines[0] if len(fit_lines) == 1 else (
-            f"{len(fit_lines)} fits checked" if fit_lines else ""
-        )
+                if not fit_short_single:
+                    # Keep the bar text short (J9-2); full module list goes in tooltip.
+                    short_part = slot.fit_check_text
+                    if ":" in short_part:
+                        parts = [p.strip() for p in short_part.split(":")]
+                        if len(parts) >= 3:
+                            short_part = parts[1]
+                        elif len(parts) == 2 and parts[0].lower().startswith("your "):
+                            short_part = parts[1]
+                    fit_short_single = f"{display}: {short_part}"
+        if len(fit_lines) == 1:
+            fit_line = fit_short_single
+        elif fit_lines:
+            fit_line = f"{fit_differ} of {len(fit_lines)} fits differ" if fit_differ else f"{len(fit_lines)} fits OK"
+        else:
+            fit_line = ""
+        fit_tooltip = "\n".join(fit_lines)
         tooltip = "\n".join(f"{name}: {label}" for name, _sc, label in rows) if rows else (
             "No characters seen yet." if url else ""
         )
         if fit_lines:
-            tooltip = (tooltip + "\n" if tooltip else "") + "\n".join(fit_lines)
+            tooltip = (tooltip + "\n" if tooltip else "") + fit_tooltip
         return {
             "has_url": bool(url),
             "enabled": enabled,
@@ -1694,4 +1711,5 @@ class MemberLinkManager:
             "rows": rows,
             "fit_line": fit_line,
             "fit_status": fit_status,
+            "fit_tooltip": fit_tooltip,
         }
