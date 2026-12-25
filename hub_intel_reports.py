@@ -179,6 +179,7 @@ class FleetIntelReportStore:
         self._aff_rev: int = 0
         self._sys_cache: dict[tuple[str, float | None], tuple[tuple[Any, ...], dict[str, Any]]] = {}
         self._sys_local_names_cf: dict[str, set[str]] = {}
+        self._chat_by_sys: dict[str, dict[str, Any]] = {}
         self._save_lock = threading.Lock()
         self._save_timer: threading.Timer | None = None
         self._save_path: str = ""
@@ -840,6 +841,94 @@ class FleetIntelReportStore:
                 return True
             return ("intel_report", rid) in self._by_key
 
+    def add_chat_line(
+        self,
+        system: str,
+        sender: str,
+        text: str,
+        *,
+        ts: float | None = None,
+        is_clear: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Record a non-scan intel chat line or 'clr' report for 30-min map hover."""
+        sys_name = sanitize_single_line(system, 80)
+        if not sys_name:
+            return False
+        now_ts = time.time() if now is None else float(now)
+        line_ts = now_ts if ts is None else float(ts)
+        if (now_ts - line_ts) > self._ttl_s:
+            return False
+        sys_cf = sys_name.casefold()
+        with self._lock:
+            entry = self._chat_by_sys.get(sys_cf)
+            if entry is None:
+                entry = {"system": sys_name, "lines": [], "clear_ts": None}
+                self._chat_by_sys[sys_cf] = entry
+            else:
+                entry["system"] = sys_name
+            cutoff = now_ts - self._ttl_s
+            entry["lines"] = [ln for ln in entry["lines"] if float(ln["ts"]) >= cutoff]
+            if entry["clear_ts"] is not None and float(entry["clear_ts"]) < cutoff:
+                entry["clear_ts"] = None
+            if is_clear:
+                if entry["clear_ts"] is None or line_ts >= float(entry["clear_ts"]):
+                    entry["clear_ts"] = line_ts
+                entry["lines"] = [
+                    ln for ln in entry["lines"] if float(ln["ts"]) > float(entry["clear_ts"])
+                ]
+            else:
+                clean_sender = sanitize_single_line(sender or "Pilot", 40) or "Pilot"
+                clean_text = sanitize_single_line(text, 80)
+                if not clean_text:
+                    return False
+                if entry["clear_ts"] is not None and line_ts <= float(entry["clear_ts"]):
+                    return False
+                dedupe_key = (round(line_ts, 1), clean_sender.casefold(), clean_text)
+                if any(
+                    (round(float(ln["ts"]), 1), ln["sender"].casefold(), ln["text"]) == dedupe_key
+                    for ln in entry["lines"]
+                ):
+                    return False
+                entry["lines"].append({"ts": line_ts, "sender": clean_sender, "text": clean_text})
+                entry["lines"].sort(key=lambda ln: float(ln["ts"]), reverse=True)
+                entry["lines"] = entry["lines"][:3]
+                if entry["clear_ts"] is not None and line_ts > float(entry["clear_ts"]):
+                    entry["clear_ts"] = None
+            self._rev += 1
+        return True
+
+    def active_chat_systems(
+        self,
+        now: float | None = None,
+        *,
+        max_age_s: float = TTL_SECONDS,
+    ) -> dict[str, dict[str, Any]]:
+        """Return ``{sys_cf: {"system", "lines", "clear_ts"}}`` for systems active within ``max_age_s``."""
+        now_ts = time.time() if now is None else float(now)
+        cutoff = now_ts - max(0.0, float(max_age_s))
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            dead: list[str] = []
+            for sys_cf, entry in self._chat_by_sys.items():
+                lines = [dict(ln) for ln in entry["lines"] if float(ln["ts"]) >= cutoff]
+                clear_ts = entry["clear_ts"]
+                if clear_ts is not None and float(clear_ts) < cutoff:
+                    clear_ts = None
+                entry["lines"] = lines
+                entry["clear_ts"] = clear_ts
+                if not lines and clear_ts is None:
+                    dead.append(sys_cf)
+                    continue
+                out[sys_cf] = {
+                    "system": entry["system"],
+                    "lines": lines,
+                    "clear_ts": clear_ts,
+                }
+            for sys_cf in dead:
+                self._chat_by_sys.pop(sys_cf, None)
+        return out
+
     def remove_key(self, key: tuple[Any, ...]) -> int:
         """Remove a single report by key and invalidate caches."""
         with self._lock:
@@ -1429,6 +1518,119 @@ class BoundedAffiliationResolver:
                 self._q.put_nowait(None)
             except queue.Full:
                 pass
+
+
+def format_system_hover_entry(
+    merged_sys: dict[str, Any] | None,
+    chat_info: dict[str, Any] | None,
+    *,
+    now: float | None = None,
+    age_token: bool = False,
+) -> dict[str, Any] | None:
+    """Build a finished ``map_tab.set_intel_markers`` entry combining reports, chat lines, and 'clr'."""
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - HEADLINE_PART_MAX_AGE_S
+
+    clear_ts: float | None = None
+    chat_lines: list[dict[str, Any]] = []
+    chat_sys = ""
+    if isinstance(chat_info, dict):
+        chat_sys = str(chat_info.get("system") or "").strip()
+        raw_clear = chat_info.get("clear_ts")
+        if raw_clear is not None and float(raw_clear) >= cutoff:
+            clear_ts = float(raw_clear)
+        chat_lines = [
+            ln for ln in (chat_info.get("lines") or ())
+            if isinstance(ln, dict) and float(ln.get("ts", 0.0)) >= cutoff
+        ][:3]
+
+    scan_ts: float | None = None
+    if isinstance(merged_sys, dict):
+        cand_ts = [
+            float(t) for t in (merged_sys.get("local_ts"), merged_sys.get("dscan_ts"))
+            if t is not None and float(t) >= cutoff
+        ]
+        if cand_ts:
+            scan_ts = max(cand_ts)
+        elif merged_sys.get("ts") is not None and float(merged_sys["ts"]) >= cutoff:
+            scan_ts = float(merged_sys["ts"])
+
+    # Case 1: Active "clr" newer than (or without) scans.
+    if clear_ts is not None and (scan_ts is None or clear_ts >= scan_ts):
+        clear_age = "{clear_age}" if age_token else _format_hover_part_age(clear_ts, now_ts)
+        lines = [f"Reported clear {clear_age}"]
+        has_scan = bool(
+            isinstance(merged_sys, dict)
+            and any(
+                merged_sys.get(k) is not None and float(merged_sys[k]) >= cutoff
+                for k in ("local_ts", "dscan_ts")
+            )
+        )
+        cnt = 0
+        if has_scan and isinstance(merged_sys, dict):
+            lines.extend(
+                format_summary_lines(merged_sys, now=now_ts, age_token=age_token, include_ages=True)
+            )
+            lines.append("Click for the full report")
+            loc = merged_sys.get("local")
+            ds = merged_sys.get("dscan")
+            if loc:
+                cnt = int(loc.get("hostile", 0) or 0)
+            elif ds:
+                cnt = int(ds.get("total_ships", 0) or 0)
+        entry: dict[str, Any] = {
+            "count": cnt,
+            "ts": max(clear_ts, scan_ts or 0.0),
+            "clear_ts": clear_ts,
+            "draw_marker": has_scan,
+            "lines": lines,
+        }
+        if isinstance(merged_sys, dict):
+            if merged_sys.get("local_ts") is not None:
+                entry["local_ts"] = float(merged_sys["local_ts"])
+            if merged_sys.get("dscan_ts") is not None:
+                entry["dscan_ts"] = float(merged_sys["dscan_ts"])
+        return entry
+
+    # Case 2: Active structured report (scan/capture).
+    if isinstance(merged_sys, dict) and scan_ts is not None:
+        loc = merged_sys.get("local")
+        ds = merged_sys.get("dscan")
+        if loc:
+            cnt = int(loc.get("hostile", 0) or 0)
+        elif ds:
+            cnt = int(ds.get("total_ships", 0) or 0)
+        else:
+            cnt = 0
+        entry = {
+            "count": cnt,
+            "ts": float(merged_sys["ts"]),
+            "draw_marker": True,
+            "lines": format_hover_lines(merged_sys, now=now_ts, age_token=age_token),
+        }
+        if merged_sys.get("local_ts") is not None:
+            entry["local_ts"] = float(merged_sys["local_ts"])
+        if merged_sys.get("dscan_ts") is not None:
+            entry["dscan_ts"] = float(merged_sys["dscan_ts"])
+        return entry
+
+    # Case 3: Chat lines without a scan (30-min hover, no permanent circle marker).
+    if chat_lines:
+        lines = [chat_sys or "?"]
+        line_ts: list[float] = []
+        for idx, ln in enumerate(chat_lines[:3]):
+            lts = float(ln["ts"])
+            line_ts.append(lts)
+            l_age = f"{{line_age_{idx}}}" if age_token else _format_hover_part_age(lts, now_ts)
+            lines.append(f"{ln['sender']} · {l_age} · {ln['text']}")
+        return {
+            "count": 0,
+            "ts": max(line_ts),
+            "line_ts": line_ts,
+            "draw_marker": False,
+            "lines": lines,
+        }
+    return None
 
 
 def format_full_detail_text(

@@ -3300,13 +3300,23 @@ class MapTab:
                 "ts": ts,
                 "lines": lines,
                 "color": str(raw.get("color") or INTEL_MARKER_COLOR),
+                "draw_marker": bool(raw.get("draw_marker", True)),
             }
-            for ts_key in ("local_ts", "dscan_ts"):
+            for ts_key in ("local_ts", "dscan_ts", "clear_ts"):
                 if raw.get(ts_key) is not None:
                     try:
                         entry[ts_key] = float(raw[ts_key])
                     except (TypeError, ValueError):
                         pass
+            if isinstance(raw.get("line_ts"), (list, tuple)):
+                clean_lts: list[float] = []
+                for lt in raw["line_ts"][:5]:
+                    try:
+                        clean_lts.append(float(lt))
+                    except (TypeError, ValueError):
+                        pass
+                if clean_lts:
+                    entry["line_ts"] = clean_lts
             raw_list.append((key, entry))
         self._intel_markers_raw = raw_list
         self._resolve_raw_intel_markers(now_ts)
@@ -3336,6 +3346,24 @@ class MapTab:
         age_txt = _fmt_ago(age_s)
         out: list[str] = []
         for ln in lines:
+            if "{clear_age}" in ln:
+                cts = entry.get("clear_ts")
+                clr_age = now_ts - float(cts if cts is not None else entry["ts"])
+                if clr_age >= INTEL_MARKER_TTL_S:
+                    continue
+                ln = ln.replace("{clear_age}", _fmt_ago(clr_age))
+            drop_line = False
+            l_ts_list = entry.get("line_ts") or ()
+            for l_idx in range(len(l_ts_list)):
+                tok = f"{{line_age_{l_idx}}}"
+                if tok in ln:
+                    l_age = now_ts - float(l_ts_list[l_idx])
+                    if l_age >= INTEL_MARKER_TTL_S:
+                        drop_line = True
+                        break
+                    ln = ln.replace(tok, _fmt_ago(l_age))
+            if drop_line:
+                continue
             if "{local_age}" in ln:
                 lts = entry.get("local_ts")
                 loc_age = now_ts - float(lts if lts is not None else entry["ts"])
@@ -3477,6 +3505,8 @@ class MapTab:
         # Step 4: Structured intel report markers take precedence over chat pulses.
         candidates = []
         for sid, ent in self._intel_markers.items():
+            if not ent.get("draw_marker", True):
+                continue
             if (now_ts - float(ent["ts"])) < INTEL_MARKER_TTL_S:
                 candidates.append(sid)
         if candidates:
@@ -4618,6 +4648,8 @@ class MapTab:
             # Step 4: Filled ring + count number for structured intel reports (15-30 min fade).
             bg_col = str((self.theme or {}).get("bg") or "#0d1117")
             for sid, ent in self._intel_markers.items():
+                if not ent.get("draw_marker", True):
+                    continue
                 age_s = _now_wall - float(ent["ts"])
                 alpha = self._intel_marker_alpha(age_s)
                 if alpha <= 0.0:

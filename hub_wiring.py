@@ -5670,7 +5670,7 @@ class HubWiringMixin:
             self._hub_intel_refresh_after = None
 
     def _hub_push_intel_markers_to_map(self) -> None:
-        """Push 30-min structured intel report markers + live-age hover lines to all live maps."""
+        """Push 30-min structured intel report markers, chat lines, and 'clr' hover entries to all live maps."""
         import hub_intel_reports
         import map_fanout
 
@@ -5684,32 +5684,36 @@ class HubWiringMixin:
                 max_age_s=1800.0,
                 **self._hub_intel_merge_context(),
             )
+            chat_by_sys = store.active_chat_systems(now=now_ts, max_age_s=1800.0)
         except Exception:
             return
-        markers: dict[str, dict[str, Any]] = {}
+        merged_by_cf: dict[str, dict[str, Any]] = {}
         for m in merged:
             sys_name = str(m.get("system") or "").strip()
+            if not sys_name or sys_name == "(unknown)":
+                continue
+            merged_by_cf[sys_name.casefold()] = m
+
+        markers: dict[str, dict[str, Any]] = {}
+        all_keys = set(merged_by_cf.keys()) | set(chat_by_sys.keys())
+        for sys_cf in all_keys:
+            m = merged_by_cf.get(sys_cf)
+            c_info = chat_by_sys.get(sys_cf)
+            sys_name = str(
+                (m.get("system") if isinstance(m, dict) else None)
+                or (c_info.get("system") if isinstance(c_info, dict) else "")
+                or ""
+            ).strip()
             if not sys_name or sys_name == "(unknown)":
                 continue
             _reg, on_map = self._hub_intel_system_info(sys_name)
             if not on_map:
                 continue
-            loc = m.get("local")
-            ds = m.get("dscan")
-            if loc:
-                cnt = int(loc.get("hostile", 0) or 0)
-            elif ds:
-                cnt = int(ds.get("total_ships", 0) or 0)
-            else:
-                cnt = 0
-            markers[sys_name] = {
-                "count": cnt,
-                "ts": float(m["ts"]),
-                "local_ts": m.get("local_ts"),
-                "dscan_ts": m.get("dscan_ts"),
-                # AO4: Use {age} token so MapTab renders live age on every hover!
-                "lines": hub_intel_reports.format_hover_lines(m, now=now_ts, age_token=True),
-            }
+            entry = hub_intel_reports.format_system_hover_entry(
+                m, c_info, now=now_ts, age_token=True
+            )
+            if entry is not None:
+                markers[sys_name] = entry
         map_fanout.push(self, "set_intel_markers", markers)
 
     def _hub_build_intel_reports_panel(self, parent):

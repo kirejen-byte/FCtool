@@ -33588,6 +33588,47 @@ $bmp.Dispose()
         the panel is hidden.
         """
         self._intel_buffer.append((msg, spans, report, priority))
+        # Record recent (<=30 min) intel chat lines and "clr" reports for map hover.
+        _msg_ts_raw = getattr(msg, "timestamp", None)
+        _msg_wall_ts = None
+        if isinstance(_msg_ts_raw, datetime):
+            try:
+                _msg_wall_ts = (
+                    _msg_ts_raw.replace(tzinfo=timezone.utc).timestamp()
+                    if _msg_ts_raw.tzinfo is None
+                    else _msg_ts_raw.timestamp()
+                )
+            except (OverflowError, OSError, ValueError):
+                _msg_wall_ts = None
+        if _msg_wall_ts is None:
+            _msg_wall_ts = time.time()
+        _within_30m = (time.time() - _msg_wall_ts) <= 1800.0
+        if _within_30m:
+            try:
+                _chat_systems = []
+                _seen_sys_cf = set()
+                for _sp in spans or ():
+                    if getattr(_sp, "kind", None) == "system":
+                        _sn = str(getattr(_sp, "value", "") or "").strip()
+                        if _sn and _sn.casefold() not in _seen_sys_cf:
+                            _seen_sys_cf.add(_sn.casefold())
+                            _chat_systems.append(_sn)
+                _has_scan_url = any(
+                    getattr(_sp, "kind", None) == "dscan_url" for _sp in (spans or ())
+                )
+                _is_clear = bool(report is not None and getattr(report, "is_clear", False))
+                if _chat_systems and (_is_clear or not _has_scan_url):
+                    _store = self._hub_get_intel_reports_store()
+                    _changed = False
+                    for _sn in _chat_systems:
+                        if _store.add_chat_line(
+                            _sn, msg.sender, msg.message, ts=_msg_wall_ts, is_clear=_is_clear
+                        ):
+                            _changed = True
+                    if _changed:
+                        self._hub_schedule_intel_refresh(delay_ms=250)
+            except Exception:
+                pass
         # MAP-5: keep old replayed lines visible in stream, but skip live flash/pulse/sound.
         is_fresh_line = form_command.is_fresh(getattr(msg, "timestamp", None))
         if is_fresh_line:
