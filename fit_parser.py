@@ -100,11 +100,59 @@ def _normalize_blocks(text: str) -> list[list[str]]:
     return blocks
 
 
+def split_eft_blocks(text: str) -> list[str]:
+    """Split multi-fit EFT text at every ``[Hull, Name]`` header line.
+
+    DNA strings and single-fit (or header-less) text are returned as a
+    one-element list. ``[Empty ... slot]`` lines are ignored as boundaries.
+    """
+    cleaned = (text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    stripped = cleaned.strip()
+    if not stripped:
+        return []
+    if "[" not in stripped and _DNA_RE.match(stripped):
+        return [stripped]
+    lines = cleaned.split("\n")
+    starts: list[int] = []
+    for idx, raw in enumerate(lines):
+        s = raw.rstrip()
+        if _HEADER_RE.match(s) and not _EMPTY_SLOT_RE.match(s):
+            starts.append(idx)
+    if len(starts) <= 1:
+        return [stripped]
+    blocks: list[str] = []
+    for i, start in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
+        chunk = "\n".join(lines[start:end]).strip()
+        if chunk:
+            blocks.append(chunk)
+    return blocks
+
+
+def rename_eft_header(raw_text: str, new_name: str) -> str:
+    """Update the ``[Hull, Name]`` header line in EFT text to ``new_name``."""
+    if not raw_text:
+        return raw_text
+    lines = raw_text.splitlines()
+    if not lines:
+        return raw_text
+    first = lines[0].lstrip("\ufeff").rstrip()
+    m = _HEADER_RE.match(first)
+    if m is None or _EMPTY_SLOT_RE.match(first):
+        return raw_text
+    bom = "\ufeff" if lines[0].startswith("\ufeff") else ""
+    lines[0] = f"{bom}[{m.group('hull').strip()}, {new_name}]"
+    sep = "\r\n" if "\r\n" in raw_text else "\n"
+    trailing = sep if raw_text.endswith(("\n", "\r")) else ""
+    return sep.join(lines) + trailing
+
+
 def _parse_module_line(line: str, catalog) -> tuple[ParsedModule | None, str | None]:
     """Parse one module line into a ParsedModule, or return a warning string.
 
-    Returns ``(module, None)`` on success or ``(None, warning)`` when the module
-    name cannot be resolved.
+    Returns ``(module, None)`` on success, ``(module, warning)`` when a charge
+    after the comma is unrecognized but the module itself resolves (FIT-13), or
+    ``(None, warning)`` when the module name cannot be resolved.
     """
     offline = bool(_OFFLINE_RE.search(line))
     line = _OFFLINE_RE.sub("", line)
@@ -113,16 +161,22 @@ def _parse_module_line(line: str, catalog) -> tuple[ParsedModule | None, str | N
     module_name = line
     charge_type_id: int | None = None
     charge_name: str | None = None
+    charge_warning: str | None = None
 
     # Split on the FIRST comma only if the right side resolves to a charge.
     if "," in line:
         left, right = line.split(",", 1)
+        left_name = left.strip()
         right = right.strip()
         right_id = catalog.resolve_id(right)
         if right_id is not None and catalog.category_of(right_id) == "charge":
-            module_name = left.strip()
+            module_name = left_name
             charge_type_id = right_id
             charge_name = right
+        elif catalog.resolve_id(line) is None and catalog.resolve_id(left_name) is not None:
+            # Unknown ammo: keep the module without the charge and warn (FIT-13).
+            module_name = left_name
+            charge_warning = f"Unknown charge: {right}"
 
     type_id = catalog.resolve_id(module_name)
     if type_id is None:
@@ -138,7 +192,7 @@ def _parse_module_line(line: str, catalog) -> tuple[ParsedModule | None, str | N
             charge_name=charge_name,
             offline=offline,
         ),
-        None,
+        charge_warning,
     )
 
 
@@ -204,7 +258,6 @@ def parse_eft(text: str, catalog) -> ParseResult:
             module, warning = _parse_module_line(line, catalog)
             if warning is not None:
                 warnings.append(warning)
-                continue
             if module is None:
                 continue
 

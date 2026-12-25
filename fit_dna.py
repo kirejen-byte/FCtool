@@ -11,6 +11,8 @@ Pure logic, Tk-free, network-free.
 
 from __future__ import annotations
 
+import logging
+
 from fit_models import (
     CargoStack,
     DroneStack,
@@ -22,6 +24,8 @@ from fit_models import (
     SLOT_RIG,
     SLOT_SUBSYSTEM,
 )
+
+log = logging.getLogger(__name__)
 
 # Slot -> ESI string-flag prefix (a 0-based index is appended per section).
 ESI_FLAGS: dict[str, str] = {
@@ -128,7 +132,9 @@ def _modules_by_slot(parsed: ParsedFit) -> dict[str, list[ParsedModule]]:
     return by_slot
 
 
-def to_dna(parsed: ParsedFit, catalog=None) -> str:
+def to_dna(
+    parsed: ParsedFit, catalog=None, *, warnings: list[str] | None = None
+) -> str:
     """Render a `ParsedFit` as a fitting-DNA string, terminated with ``::``.
 
     The hull type id is always the first colon-group. Tech III subsystems follow
@@ -143,6 +149,12 @@ def to_dna(parsed: ParsedFit, catalog=None) -> str:
     parts.extend(f"{sub};1" for sub in _sorted_subsystems(parsed, catalog))
 
     by_slot = _modules_by_slot(parsed)
+    for slot, mods in by_slot.items():
+        if slot not in _SLOT_EMIT_ORDER and mods:
+            msg = f"Omitted {len(mods)} module(s) with unknown slot {slot!r}"
+            log.warning("[fit_dna] %s", msg)
+            if warnings is not None:
+                warnings.append(msg)
 
     # Modules, grouped by slot section then stacked by type id.
     #
@@ -234,7 +246,9 @@ def to_dna(parsed: ParsedFit, catalog=None) -> str:
     return ":".join(parts) + "::"
 
 
-def to_esi_items(parsed: ParsedFit, catalog=None) -> list[dict]:
+def to_esi_items(
+    parsed: ParsedFit, catalog=None, *, warnings: list[str] | None = None
+) -> list[dict]:
     """Render a `ParsedFit` as ESI fitting ``items[]`` with string flag enums.
 
     Modules get sequential per-section flags (``HiSlot0``, ``HiSlot1``, …) and
@@ -247,6 +261,12 @@ def to_esi_items(parsed: ParsedFit, catalog=None) -> list[dict]:
     """
     items: list[dict] = []
     by_slot = _modules_by_slot(parsed)
+    for slot, mods in by_slot.items():
+        if slot not in _SLOT_EMIT_ORDER and mods:
+            msg = f"Omitted {len(mods)} module(s) with unknown slot {slot!r}"
+            log.warning("[fit_dna] %s", msg)
+            if warnings is not None:
+                warnings.append(msg)
 
     charge_counts: dict[int, int] = {}
     for slot in _SLOT_EMIT_ORDER:
