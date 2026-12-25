@@ -31,6 +31,7 @@ import hub_protocol
 import hub_toasts
 import intel_episodes as ie
 import intel_stream
+import member_link
 import role_presets
 import role_signup
 import ui_helpers
@@ -222,6 +223,8 @@ DEFAULTS: dict[str, Any] = {
     "enabled": None,
     "popped_out": False,
     "popout_geometry": "",
+    "member_enabled": True,
+    "member_disabled_chars": [],
 }
 
 
@@ -657,6 +660,280 @@ class HubWiringMixin:
             log.debug("[hub] failed to load role_signup_state.json", exc_info=True)
         if isinstance(getattr(self, "config", None), dict):
             self._hub_ensure_key_encrypted()
+        self._member_init()
+
+    # -- Job 5a: FCTool fleet-member mode (no FC key required) --------------
+
+    def _member_init(self) -> None:
+        self._member_sync_after_id: Any = None
+        self._member_choose_dlg: Any = None
+        self._member_active_toasts: list[Any] = []
+        self._member_link = member_link.MemberLinkManager(
+            app_dir=app_path.app_dir(),
+            get_hub_url=lambda: str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip(),
+            get_motd_prefix=lambda: str(self._hub_cfg(create=False, side_effects=False).get("motd_prefix") or "MC"),
+            get_logs_path=self._member_resolve_chat_logs_path,
+            is_enabled=lambda: bool(self._hub_cfg(create=False, side_effects=False).get("member_enabled", True)),
+            get_disabled_chars=lambda: list(self._hub_cfg(create=False, side_effects=False).get("member_disabled_chars") or ()),
+            discover_chars_fn=self._member_discover_live_clients,
+            on_toast=lambda k, n, m: self._post_ui(self._member_show_fc_toast, k, n, m),
+            on_status_changed=lambda: self._post_ui(self._member_refresh_ui),
+        )
+        # Only start threads/timers when a hub URL is actually configured.
+        self._member_sync()
+
+    def _member_resolve_chat_logs_path(self) -> str:
+        raw = ""
+        cfg = getattr(self, "config", None)
+        if isinstance(cfg, dict):
+            raw = str(cfg.get("eve_logs_path") or "").strip()
+        try:
+            import eve_paths
+            return str(eve_paths.resolve_eve_logs_path(raw) or "").strip()
+        except Exception:
+            return raw
+
+    @staticmethod
+    def _member_discover_live_clients() -> list[str]:
+        try:
+            import eve_client_tracker
+            return [
+                str(c.key).strip()
+                for c in eve_client_tracker.find_clients()
+                if not getattr(c, "is_login", False) and str(getattr(c, "key", "") or "").strip()
+            ]
+        except Exception:
+            return []
+
+    def _member_sync(self) -> None:
+        ml = getattr(self, "_member_link", None)
+        if ml is None:
+            return
+        try:
+            ml.start_or_sync()
+        except Exception:
+            log.debug("[member] start_or_sync failed", exc_info=True)
+        sync_gl = getattr(self, "_sync_shared_gamelog", None)
+        if callable(sync_gl):
+            try:
+                sync_gl()
+            except Exception:
+                log.debug("[member] _sync_shared_gamelog failed", exc_info=True)
+        self._member_refresh_ui()
+        self._member_schedule_tick()
+
+    def _member_schedule_tick(self) -> None:
+        root = getattr(self, "root", None)
+        ml = getattr(self, "_member_link", None)
+        if root is None or ml is None:
+            return
+        old_id = getattr(self, "_member_sync_after_id", None)
+        if old_id is not None:
+            try:
+                root.after_cancel(old_id)
+            except Exception:
+                pass
+            self._member_sync_after_id = None
+        if not ml.status_summary().get("has_url"):
+            return
+        try:
+            self._member_sync_after_id = root.after(3000, self._member_tick)
+        except Exception:
+            self._member_sync_after_id = None
+
+    def _member_tick(self) -> None:
+        self._member_sync_after_id = None
+        self._member_sync()
+
+    def _member_cancel_tick(self) -> None:
+        aid = getattr(self, "_member_sync_after_id", None)
+        self._member_sync_after_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _member_get_status(self) -> dict[str, Any]:
+        ml = getattr(self, "_member_link", None)
+        if ml is None:
+            return {"has_url": False, "enabled": False, "linked": 0, "total": 0, "line": "", "badge": "", "tooltip": "", "rows": []}
+        return ml.status_summary()
+
+    def _member_refresh_ui(self) -> None:
+        summary = self._member_get_status()
+        for ui in self._hub_msg_targets_ui():
+            fn = getattr(ui, "update_member_status", None)
+            if callable(fn):
+                try:
+                    fn(summary)
+                except Exception:
+                    pass
+        self._hub_restore_normal_badge()
+
+    def _member_toggle_enabled(self, enabled: bool) -> None:
+        cfg = self._hub_cfg(create=True)
+        cfg["member_enabled"] = bool(enabled)
+        try:
+            self._save_config()
+        except Exception:
+            log.warning("[member] failed to save member_enabled", exc_info=True)
+        self._member_sync()
+
+    def _member_open_choose_dialog(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        dlg = getattr(self, "_member_choose_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.deiconify()
+                    dlg.lift()
+                    dlg.focus_set()
+                    return
+            except Exception:
+                pass
+        root = getattr(self, "root", None)
+        ml = getattr(self, "_member_link", None)
+        if root is None or ml is None:
+            return
+        win = tk.Toplevel(root)
+        self._member_choose_dlg = win
+        win.title("My ships")
+        win.geometry("320x300")
+        win.minsize(260, 200)
+        win.configure(bg=BG_DARK)
+        try:
+            win.transient(root)
+        except tk.TclError:
+            pass
+
+        def _close() -> None:
+            self._member_choose_dlg = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+        tk.Label(
+            win,
+            text="Untick any character you do not want to send:",
+            font=("Consolas", 8), fg=FG_TEXT, bg=BG_DARK, wraplength=290, justify="left",
+        ).pack(anchor="w", padx=10, pady=(8, 4))
+
+        body = tk.Frame(win, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        body.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        cfg = self._hub_cfg(create=True)
+        disabled_cf = {str(n or "").strip().casefold() for n in (cfg.get("member_disabled_chars") or ()) if str(n or "").strip()}
+        chars = ml.seen_characters()
+        vars_map: list[tuple[str, tk.BooleanVar]] = []
+        if not chars:
+            tk.Label(
+                body, text="No characters seen yet.", font=("Consolas", 8),
+                fg=FG_DIM, bg=BG_PANEL,
+            ).pack(anchor="w", padx=8, pady=8)
+        else:
+            for nm in chars:
+                v = tk.BooleanVar(value=(nm.casefold() not in disabled_cf))
+                vars_map.append((nm, v))
+                tk.Checkbutton(
+                    body, text=nm, variable=v, font=("Consolas", 8),
+                    fg=FG_TEXT, bg=BG_PANEL, activebackground=BG_PANEL,
+                    activeforeground=FG_WHITE, selectcolor=BG_ENTRY, bd=0,
+                    highlightthickness=0, anchor="w",
+                ).pack(fill=tk.X, padx=8, pady=2)
+
+        def _save() -> None:
+            # Save ONLY the unticked names so new characters default ON.
+            new_disabled = [nm for nm, v in vars_map if not v.get()]
+            # Preserve previously unticked characters not currently seen.
+            seen_cf = {nm.casefold() for nm, _v in vars_map}
+            kept = [
+                str(n).strip()
+                for n in (self._hub_cfg(create=False, side_effects=False).get("member_disabled_chars") or ())
+                if str(n).strip() and str(n).strip().casefold() not in seen_cf
+            ]
+            c = self._hub_cfg(create=True)
+            c["member_disabled_chars"] = sorted(set(kept + new_disabled), key=str.casefold)
+            try:
+                self._save_config()
+            except Exception:
+                log.warning("[member] failed to save member_disabled_chars", exc_info=True)
+            self._member_sync()
+            _close()
+
+        btns = tk.Frame(win, bg=BG_DARK)
+        btns.pack(fill=tk.X, padx=10, pady=(4, 8))
+        ttk.Button(btns, text="Cancel", style="Dark.TButton", command=_close).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(btns, text="Save", style="Dark.TButton", command=_save).pack(side=tk.RIGHT)
+
+    def _member_show_fc_toast(self, _pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
+        root = getattr(self, "root", None)
+        if root is None or not isinstance(msg, dict):
+            return
+        import textwrap
+        import client_toast
+
+        sender = hub_protocol.sanitize_text(msg.get("sender"), hub_protocol.MAX_NAME_LEN, allow_newline=False) or "FC"
+        text = hub_protocol.sanitize_fc_message_text(msg.get("text"))
+        if not text:
+            return
+        is_everyone = bool(msg.get("everyone", False))
+        title = sender if (is_everyone or not pilot_name) else f"{sender} ({pilot_name})"
+        wrapped = "\n".join(textwrap.wrap(text, width=56) or [text])
+        toast_h = client_toast.height_for(wrapped.count("\n") + 1)
+        toasts = getattr(self, "_member_active_toasts", None)
+        if toasts is None:
+            toasts = []
+            self._member_active_toasts = toasts
+        ref: list[Any] = []
+
+        def _dismiss() -> None:
+            if ref and ref[0] in toasts:
+                try:
+                    toasts.remove(ref[0])
+                except ValueError:
+                    pass
+
+        try:
+            toast = client_toast.ClientToast(
+                root, title, wrapped, seconds=10.0, height=toast_h,
+                accent=FG_ACCENT, hint="click to dismiss", on_dismiss=_dismiss,
+            )
+            ref.append(toast)
+            toasts.append(toast)
+            sw = int(root.winfo_screenwidth() or 1280)
+            sh = int(root.winfo_screenheight() or 720)
+            offset_y = (len(toasts) - 1) * (toast_h + 6)
+            fallback_xy = (
+                max(0, sw - client_toast.DEFAULT_W - 24),
+                max(0, sh // 6 + offset_y),
+            )
+            client_rect = None
+            if pilot_name:
+                try:
+                    import eve_client_tracker
+                    want_cf = pilot_name.strip().casefold()
+                    for c in eve_client_tracker.find_clients():
+                        if (
+                            not getattr(c, "is_login", False)
+                            and not getattr(c, "is_iconic", False)
+                            and str(getattr(c, "key", "") or "").strip().casefold() == want_cf
+                        ):
+                            r = tuple(int(v) for v in c.rect)
+                            if len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
+                                client_rect = r
+                            break
+                except Exception:
+                    client_rect = None
+            toast.show(client_rect, fallback_xy=fallback_xy)
+        except Exception:
+            log.debug("[member] failed to display FC message toast", exc_info=True)
 
     # -- Part 10a: Fleet log watcher, alt boss check, unreachable retry -----
 
@@ -1518,7 +1795,17 @@ class HubWiringMixin:
         elif getattr(self, "_hub_auth_failed", False):
             self._hub_set_badge("HUB: check key", FG_RED)
         elif not getattr(self, "_hub_room", None):
-            if getattr(self, "_hub_auto_retry_after_id", None) is not None:
+            # Tester mode (URL only, no FC key): show member-mode state instead of "set up".
+            cfg = self._hub_cfg(create=False, side_effects=False)
+            has_key = bool(str(cfg.get("fc_api_key") or "").strip())
+            if not has_key and str(cfg.get("url") or "").strip():
+                ms = self._member_get_status()
+                badge = str(ms.get("badge") or "HUB: waiting")
+                color = FG_GREEN if ms.get("linked", 0) > 0 else (
+                    FG_DIM if not ms.get("enabled", True) else FG_TEXT
+                )
+                self._hub_set_badge(badge, color)
+            elif getattr(self, "_hub_auto_retry_after_id", None) is not None:
                 self._hub_set_badge("HUB: RETRY", FG_ORANGE)
             else:
                 self._hub_set_badge("HUB: --", FG_DIM)
@@ -1621,6 +1908,7 @@ class HubWiringMixin:
                 self._hub_auto_retry_fleet_id = None
             self._hub_set_badge("HUB: --", FG_DIM)
         self._hub_refresh_motd_preview()
+        self._member_sync()
 
     def _hub_save_fc_code(self, room_id: str, code: str) -> None:
         rid = str(room_id or "").strip()
@@ -2031,6 +2319,9 @@ class HubWiringMixin:
             save_calls_lists=self._hub_save_calls_lists,
             open_calls_editor=self._hub_open_calls_editor,
             get_doctrine_context=self._hub_message_doctrine_context,
+            toggle_member_enabled=self._member_toggle_enabled,
+            open_member_choose=self._member_open_choose_dialog,
+            get_member_status=self._member_get_status,
         )
 
     def _hub_hydrate_panel(self, panel) -> None:
@@ -3988,6 +4279,9 @@ class HubWiringMixin:
         desc = sc_desc if msg_id is not None else ""
         if msg_id is not None:
             self._hub_last_call_desc = desc
+            ml = getattr(self, "_member_link", None)
+            if ml is not None:
+                ml.record_own_sent_message(msg_id)
         else:
             self._hub_last_call_desc = ""
         waiting_count = q.pending_count()
@@ -6361,6 +6655,31 @@ class HubWiringMixin:
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()
+        self._member_cancel_tick()
+        dlg = getattr(self, "_member_choose_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            self._member_choose_dlg = None
+        for toast in list(getattr(self, "_member_active_toasts", ()) or ()):
+            try:
+                toast.dismiss()
+            except Exception:
+                pass
+        ml = getattr(self, "_member_link", None)
+        if ml is not None:
+            try:
+                ml.stop(timeout=1.0)
+            except Exception:
+                pass
+        stop_gl = getattr(self, "_preview_stop_gamelog", None)
+        if callable(stop_gl):
+            try:
+                stop_gl(force=True)
+            except Exception:
+                pass
         resolver = getattr(self, "_hub_intel_aff_resolver", None)
         if resolver is not None:
             try:

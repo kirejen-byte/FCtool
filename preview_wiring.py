@@ -3713,42 +3713,89 @@ class PreviewWiringMixin:
                 return "⚠ native previews disabled (repeated errors) — see log"
             return "⚠ native preview tick skipped (error) — see log"
 
+    def _member_wants_gamelog(self) -> bool:
+        ml = getattr(self, "_member_link", None)
+        if ml is None:
+            return False
+        try:
+            return bool(ml.wants_gamelog())
+        except Exception:
+            return False
+
+    def _gamelog_dispatch(self, ev: Any, method_name: str) -> None:
+        # 1. Existing preview/ozone paths (unchanged when previews are active).
+        preview_active = (
+            getattr(self, "_preview_after_id", None) is not None
+            or str(self._preview_cfg().get("mode", "off") or "off") == "native"
+        )
+        if method_name == "observe_damage_in" and preview_active:
+            self._post_ui(self._preview_on_damage, ev)
+        elif method_name == "observe_decloak" and preview_active:
+            self._post_ui(self._preview_on_decloak, ev)
+        elif method_name == "observe_ewar_in" and preview_active:
+            self._post_ui(self._preview_on_ewar, ev)
+        elif method_name == "observe_cyno_active":
+            self._post_ui(self._ozone_on_cyno_active, ev)
+
+        # 2. Fleet-member mode (strictly gated inside member_link: unticked chars
+        #    and FCPilot-owned chars never reach a collector).
+        ml = getattr(self, "_member_link", None)
+        if ml is not None:
+            sys_name = ""
+            if method_name == "observe_cyno_active":
+                try:
+                    ev_name = str(getattr(ev, "character_name", "") or "").strip()
+                    st = (getattr(self, "_overlay_states", None) or {}).get(ev_name.casefold())
+                    if st is not None:
+                        sys_name = str(getattr(st, "system_name", "") or "")
+                except Exception:
+                    sys_name = ""
+            try:
+                ml.observe_gamelog_event(ev, method_name, sys_name)
+            except Exception:
+                log.debug("[member] gamelog dispatch failed", exc_info=True)
+
+    def _sync_shared_gamelog(self) -> None:
+        """Own the single shared GamelogMonitor for previews and/or member mode."""
+        if not hasattr(self, "_preview_gamelog"):
+            return
+        wants_preview = (
+            str(self._preview_cfg().get("mode", "off") or "off") == "native"
+            and not getattr(self, "_preview_disabled_session", False)
+            and not getattr(self, "_preview_blocked_by", "")
+        )
+        wants_member = self._member_wants_gamelog()
+        if not wants_preview and not wants_member:
+            self._preview_stop_gamelog(force=True)
+            return
+        if self._preview_gamelog is None:
+            self._preview_start_gamelog()
+        else:
+            self._preview_sync_gamelog_scope()
+
     def _preview_start_gamelog(self):
         """Lazily create + start the UTF-8 Gamelog monitor feeding damage flash
-        (Task B6). Resolves the Gamelogs dir beside the configured Chatlogs path
-        (eve_paths.gamelogs_dir_for). The monitor polls on its own daemon thread
-        and marshals each DamageEvent to the Tk thread via root.after(0, ...) —
-        never touching Tk widgets or _preview_* dicts off-thread. Fail-soft: any
-        error disables the monitor for the session without killing previews."""
+        (Task B6) and FCTool fleet-member mode (Job 5a). Resolves the Gamelogs dir
+        beside the configured Chatlogs path (eve_paths.gamelogs_dir_for). Fail-soft."""
         try:
             if self._preview_gamelog is not None:
                 return
             logs_dir, _src = self._preview_effective_gamelogs_dir()
             mon = self._preview_gamelog_factory(
-                on_event=lambda ev: self._post_ui(self._preview_on_damage, ev),
-                on_decloak=lambda ev: self._post_ui(self._preview_on_decloak, ev),
-                # "Watch my ozone" rides the same tailing pass. The sink is
-                # always attached rather than gated on the config HERE: this
-                # monitor is built once per session and the feature can be
-                # toggled after, so a build-time gate would need a restart to
-                # take effect. The per-line cost of an attached sink is one
-                # short-circuited substring test, and the master gate lives in
-                # _ozone_on_cyno_active where a toggle reaches it immediately.
-                on_cyno_active=lambda ev: self._post_ui(
-                    self._ozone_on_cyno_active, ev),
-                # Incoming EWAR (the tiles' icon row) rides the same tailing
-                # pass on exactly the same terms as the cyno sink above: the
-                # sink is ALWAYS attached -- a build-time gate would need a
-                # restart to take effect -- and the master toggle lives in
-                # _preview_on_ewar, where it reaches the feature immediately.
-                on_ewar=lambda ev: self._post_ui(self._preview_on_ewar, ev),
-                logs_dir=logs_dir)
+                on_event=lambda ev: self._gamelog_dispatch(ev, "observe_damage_in"),
+                on_decloak=lambda ev: self._gamelog_dispatch(ev, "observe_decloak"),
+                on_cyno_active=lambda ev: self._gamelog_dispatch(ev, "observe_cyno_active"),
+                on_ewar=lambda ev: self._gamelog_dispatch(ev, "observe_ewar_in"),
+                on_damage_out=lambda ev: self._gamelog_dispatch(ev, "observe_damage_out"),
+                on_miss=lambda ev: self._gamelog_dispatch(ev, "observe_miss"),
+                on_ewar_out=lambda ev: self._gamelog_dispatch(ev, "observe_ewar_out"),
+                logs_dir=logs_dir,
+                live_only_all=True,
+            )
             mon.start()
             self._preview_gamelog = mon
-            # A brand-new monitor tracks everything until told otherwise, so the
-            # change-gated scope sync must not inherit the previous monitor's
-            # memo (see _preview_sync_gamelog_scope).
             self._preview_gamelog_scope_last = None
+            self._preview_sync_gamelog_scope()
         except Exception:
             log.exception("[preview] gamelog monitor failed to start")
             self._preview_gamelog = None
@@ -3860,18 +3907,29 @@ class PreviewWiringMixin:
         if mon is None:
             return
         try:
+            # While fleet-member mode needs gamelogs, tail all live clients;
+            # previews and member collectors each enforce their own filters.
+            if self._member_wants_gamelog():
+                if getattr(self, "_preview_gamelog_scope_last", "__unset__") is None:
+                    return
+                mon.set_tracked_characters(None)
+                self._preview_gamelog_scope_last = None
+                return
             shown = self._preview_shown_chars(
                 self._preview_all_known_chars(),
                 self._preview_cfg().get("disabled_chars", []))
             scope = frozenset(shown)
-            if scope == getattr(self, "_preview_gamelog_scope_last", None):
+            if scope == getattr(self, "_preview_gamelog_scope_last", "__unset__"):
                 return
             mon.set_tracked_characters(shown)
             self._preview_gamelog_scope_last = scope
         except Exception:
             log.exception("[preview] gamelog scope sync failed")
 
-    def _preview_stop_gamelog(self):
+    def _preview_stop_gamelog(self, *, force: bool = False):
+        if not force and self._member_wants_gamelog():
+            self._preview_sync_gamelog_scope()
+            return
         mon = self._preview_gamelog
         if mon is not None:
             try:
