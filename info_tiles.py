@@ -3470,7 +3470,7 @@ class CallsRenderer:
             return
         stream_state = str(snap.get("_stream_state") or "connected").lower()
         is_open = snap.get("status") == "open" and stream_state not in (
-            "disconnected", "reconnecting", "error", "closed", "left", "idle",
+            "closed", "left", "not_found", "auth_error",
         )
         self._strip.set_connected(is_open)
         if is_open:

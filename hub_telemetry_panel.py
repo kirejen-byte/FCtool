@@ -2229,8 +2229,6 @@ class HubTelemetryPanel:
         self._fleet_ended = False
         self._update_conflict_bar([])
         if not clear_room_state:
-            if self._calls_strip is not None:
-                self._calls_strip.set_connected(False)
             return
         for var in self._msg_group_vars.values():
             try:
@@ -2420,11 +2418,8 @@ class HubTelemetryPanel:
                     _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret"))),
                     clear_room_state=(state in _ROOM_RESET_STATES),
                 )
-            if self._calls_strip is not None:
-                if state == "connected" and new_rid and self._using_fast_calls:
-                    self._calls_strip.set_connected(True)
-                elif not new_rid or state in _CLEAR_STATES:
-                    self._calls_strip.set_connected(False)
+            if self._calls_strip is not None and (not new_rid or state in _ROOM_RESET_STATES):
+                self._calls_strip.set_connected(False)
         elif room_changed:
             self._fleet_ended = False
             self._clear_telemetry_rows("Connecting to room...", clear_room_state=True)
@@ -2578,7 +2573,7 @@ class HubTelemetryPanel:
             # Missing features while connecting or unknown: keep current bar.
             has_fast_calls = self._using_fast_calls
         if has_fast_calls and self._calls_strip is not None:
-            if self._last_conn_state not in _CLEAR_STATES:
+            if snap.get("status", "open") == "open" and self._last_conn_state not in _ROOM_RESET_STATES:
                 self._calls_strip.set_connected(True)
             if "message_reach" in snap:
                 self._calls_strip.update_reach(snap.get("message_reach"))

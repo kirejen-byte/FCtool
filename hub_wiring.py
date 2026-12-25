@@ -2625,6 +2625,16 @@ class HubWiringMixin:
             and (time.monotonic() - snap_at) <= 30.0
         ):
             panel.update_snapshot(self._hub_latest_snapshot)
+        elif (
+            self._hub_room
+            and isinstance(self._hub_latest_snapshot, dict)
+            and self._hub_latest_snapshot.get("status", "open") == "open"
+            and self._hub_supports_fast_calls()
+            and getattr(panel, "_calls_strip", None) is not None
+        ):
+            panel._calls_strip.set_connected(True)
+            if "message_reach" in self._hub_latest_snapshot:
+                panel._calls_strip.update_reach(self._hub_latest_snapshot.get("message_reach"))
         if getattr(self, "_hub_key_unreadable", False):
             panel.set_message("Enter your hub key again in Hub > Setup.", FG_ORANGE)
         elif getattr(self, "_hub_roster_sync_pending_motd", False):
@@ -4671,9 +4681,7 @@ class HubWiringMixin:
         if self._hub_is_connected_legacy_without_fast_calls():
             return
         has_room = bool(getattr(self, "_hub_room", None))
-        is_connected = has_room and getattr(self, "_hub_state", "") == "connected" and self._hub_supports_fast_calls()
-        if not is_connected:
-            self._hub_set_calls_error("Connects when your fleet starts", is_rate_limit=False)
+        is_connected = has_room and self._hub_supports_fast_calls()
         dlg = getattr(self, "_hub_call_popup_dlg", None)
         if dlg is not None and dlg.exists():
             try:

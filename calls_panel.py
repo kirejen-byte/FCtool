@@ -1254,9 +1254,6 @@ class CallsStrip(tk.Frame):
         if want == self._connected:
             return
         self._connected = want
-        if not want:
-            self._waiting = False
-            self._queued_count = 0
         self._refresh_action_row()
         self._refresh_status_label()
 
@@ -1420,6 +1417,8 @@ class CallsStrip(tk.Frame):
             "text": self._selected_text,
             "search_text": self._selector.get_search_text(),
             "pinned": bool(self._pinned),
+            "waiting": bool(self._waiting),
+            "queued_count": int(self._queued_count),
         }
 
     def restore_draft_state(self, state: dict[str, Any] | None) -> None:
@@ -1433,6 +1432,10 @@ class CallsStrip(tk.Frame):
         if "search_text" in state:
             self._selector.set_search_text(str(state.get("search_text") or ""))
         self._pinned = bool(state.get("pinned", False))
+        if "waiting" in state:
+            self._waiting = bool(state.get("waiting", False))
+            self._queued_count = max(0, int(state.get("queued_count", 0) or 0))
+            self._refresh_status_label()
         self._apply_pin_visual()
         self._refresh_action_row()
 
@@ -2438,6 +2441,7 @@ class CallHotkeyPopup:
         popup_hwnd_fn: Callable[[tk.Misc], int] = _get_popup_hwnd,
         activate_fn: Callable[[int], Any] | None = None,
         focus_check_ms: int = 300,
+        auto_close_ms: int = 3500,
         connected: bool = True,
     ) -> None:
         self._get_reach = get_reach
@@ -2450,6 +2454,7 @@ class CallHotkeyPopup:
         self._set_fg = set_foreground_hwnd
         self._activate_fn = activate_fn if activate_fn is not None else window_activator.activate
         self._focus_check_ms = max(1, int(focus_check_ms))
+        self._auto_close_ms = max(1, int(auto_close_ms))
         self._focus_check_after: str | None = None
         self._auto_close_after: str | None = None
         self._connected: bool = bool(connected)
@@ -2530,8 +2535,8 @@ class CallHotkeyPopup:
         try:
             win.deiconify()
             win.lift()
+            self._popup_hwnd = int(popup_hwnd_fn(win) or 0)
             if self._connected:
-                self._popup_hwnd = int(popup_hwnd_fn(win) or 0)
                 if self._popup_hwnd:
                     try:
                         self._activate_fn(self._popup_hwnd)
@@ -2543,7 +2548,7 @@ class CallHotkeyPopup:
             else:
                 win.bind("<Return>", self._on_return)
                 win.bind("<Escape>", self._on_escape)
-                self._auto_close_after = win.after(3500, self.cancel)
+                self._auto_close_after = win.after(self._auto_close_ms, self._auto_close)
         except tk.TclError:
             pass
 
@@ -2558,17 +2563,26 @@ class CallHotkeyPopup:
                 pass
         return ("", {})
 
-    def _verify_focus(self) -> None:
-        self._focus_check_after = None
-        if self._closed or not self.exists():
-            return
+    def _popup_has_focus(self) -> bool:
         try:
             fg = int(self._fg_hwnd_fn() or 0)
         except Exception:
             fg = 0
         fg_root = self._root_hwnd_fn(fg) if fg else 0
         pop_root = self._root_hwnd_fn(self._popup_hwnd) if self._popup_hwnd else 0
-        if not self._popup_hwnd or not fg or fg_root != pop_root:
+        return bool(self._popup_hwnd and fg and fg_root == pop_root)
+
+    def _auto_close(self) -> None:
+        self._auto_close_after = None
+        if self._closed or not self.exists():
+            return
+        self._close_internal(restore_fg=self._popup_has_focus())
+
+    def _verify_focus(self) -> None:
+        self._focus_check_after = None
+        if self._closed or not self.exists():
+            return
+        if not self._popup_has_focus():
             self._close_internal(restore_fg=False)
             if self._on_focus_failed is not None:
                 try:
