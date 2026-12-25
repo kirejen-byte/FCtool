@@ -7530,6 +7530,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self.root.update_idletasks()
 
         ansiblex_pairs = self._ansiblex_id_pairs.copy()
+        # GUI1-6: track latest request so slower earlier searches cannot overwrite newer results.
+        self._wh_route_req_id = int(getattr(self, "_wh_route_req_id", 0) or 0) + 1
+        req_id = self._wh_route_req_id
 
         def _find_ansiblex_in_route(from_name, to_name):
             """Find which Ansiblex gates are used in a gate route segment."""
@@ -7597,10 +7600,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # Share the routing set's truthiness (resolved once above as ``conns``)
             # so the direct-route label matches what actually routed -- config pairs
             # AND corroborated store gates -- instead of the raw config cache.
-            self._post_ui(self._show_wh_result, result, all_ansiblex, leg_ansiblex,
-                          bool(conns))
+            if req_id != getattr(self, "_wh_route_req_id", req_id):
+                return
+            self._post_ui(
+                lambda r=result, aa=all_ansiblex, la=leg_ansiblex, hc=bool(conns), rid=req_id: (
+                    self._show_wh_result(r, aa, la, hc)
+                    if rid == getattr(self, "_wh_route_req_id", rid)
+                    else None
+                )
+            )
             # …then the star map's copy of the same verdict (None = no shortcut).
-            self._wh_overlay_push_route(result, origin, dest)
+            if req_id == getattr(self, "_wh_route_req_id", req_id):
+                self._wh_overlay_push_route(result, origin, dest)
 
         threading.Thread(target=do_search, daemon=True).start()
 
@@ -8914,6 +8925,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._save_config()
 
         # Immediately reflect the switch in the UI (don't wait for next poll)
+        self._refresh_char_card_primary_tags()
         self._rebuild_esi_char_list()
         self._update_esi_status()
 
@@ -9062,6 +9074,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 self._fetch_current_system_once()
             elif hasattr(self, "_current_system_display"):
                 self._current_system_display.config(text="System: --", fg=FG_DIM)
+        self._refresh_char_card_primary_tags()
         self._rebuild_esi_char_list()
         self._update_esi_status()
         # Remove just the disconnected panel, then relayout the grid
@@ -9075,6 +9088,28 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     break
             if removed:
                 self._apply_char_filter()
+
+    def _refresh_char_card_primary_tags(self) -> None:
+        """GUI1-7: update [PRIMARY] markers on existing character cards immediately."""
+        panels = getattr(self, "_char_panels", None)
+        if not isinstance(panels, (list, tuple)):
+            return
+        primary = getattr(self, "esi_auth", None)
+        primary_id = getattr(primary, "character_id", None) if primary is not None else None
+        for panel in panels:
+            lbl = getattr(panel, "_char_name_label", None)
+            if lbl is None:
+                continue
+            cname = getattr(panel, "_char_name", "") or "Unknown"
+            p_acct = getattr(panel, "_acct", None)
+            is_p = (p_acct is primary) if p_acct is not None else (
+                primary_id is not None and getattr(panel, "_char_id", None) == primary_id
+            )
+            tag = " [PRIMARY]" if is_p else ""
+            try:
+                lbl.config(text=f"{cname}{tag}", fg=FG_ACCENT if is_p else FG_TEXT)
+            except Exception:
+                pass
 
     def _esi_login(self):
         """Start EVE SSO login flow for a new character."""
@@ -11283,6 +11318,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             fg=FG_ACCENT if is_primary else FG_TEXT, bg=BG_PANEL,
         )
         name_label.pack(side=tk.LEFT)
+        panel._char_name_label = name_label
+        panel._char_name = name
 
         loc_label = tk.Label(
             header, text="  --  loading...",
@@ -12065,9 +12102,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             sys_name, region_name = self._resolve_single_location(
                 acct, loc_id, loc_type
             )
-            self._location_cache[loc_id] = (
-                time.monotonic(), sys_name, region_name,
-            )
+            # GUI1-4: on transient lookup failure (raw id returned), keep previous
+            # good name if we had one and retry after 60 s instead of 1 hour.
+            prev = self._location_cache.get(loc_id)
+            is_raw_fallback = (sys_name == str(loc_id) and not region_name)
+            if is_raw_fallback:
+                if prev is not None and prev[1] != str(loc_id):
+                    sys_name, region_name = prev[1], prev[2]
+                retry_ts = time.monotonic() - self._LOCATION_CACHE_TTL + 60.0
+                self._location_cache[loc_id] = (retry_ts, sys_name, region_name)
+            else:
+                self._location_cache[loc_id] = (
+                    time.monotonic(), sys_name, region_name,
+                )
 
         # Build result from cache ((_mono, sys, region) → (sys, region))
         for item_id, (loc_id, _) in resolved_locs.items():
@@ -22915,6 +22962,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         Never raises into the poll loop."""
         try:
+            # GUI2-10: ignore replayed old range-check lines after restart.
+            if not form_command.is_fresh(getattr(msg, "timestamp", None)):
+                return
             block = self.config.get("range_check")
             if not range_check.is_enabled(block):
                 return
@@ -27161,6 +27211,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     # ── Callbacks (threadsafe via root.after) ─────────────────────────────────
 
     def _on_chat_message(self, msg: ChatMessage):
+        # MAP-5: ignore replayed old fleet chat lines for x-up, charges, and role sign-ups.
+        if not form_command.is_fresh(getattr(msg, "timestamp", None)):
+            return
         if self.xup_counter:
             self.xup_counter.process_message(msg)
         # Record command-burst "charge up" calls. This callback is only ever
@@ -31732,7 +31785,6 @@ $bmp.Dispose()
 
         auth = self._active_auth_for_intel()
         own_chars = self._own_character_ids()
-        system = self._infer_intel_system()
 
         if isinstance(parsed, FleetComposition) or isinstance(parsed, FleetSummary):
             self._intel_session.add_fleet_paste(parsed)
@@ -31749,19 +31801,20 @@ $bmp.Dispose()
             if auth is None:
                 self._set_paste_result("No active SSO character; cannot resolve names.")
                 return
-            prior = self._intel_session.prior_local_scan(system, window_minutes=15)
-            self._intel_session.add_local_scan(system, parsed)
             self._set_paste_result(
                 f"Analyzing local scan ({len(parsed.pilot_names)} pilots)…"
             )
 
             # Snapshot what the worker needs so it doesn't touch self.* state
-            # from the daemon thread.
+            # from the daemon thread (MAP-2/GUI2-5: infer system off Tk thread too).
             friendly_ids = set(self._standings_cache.friendly_ids)
-            prior_count = len(prior.parsed.pilot_names) if prior else None
-            prior_timestamp = prior.timestamp if prior else None
 
             def _worker():
+                system = self._infer_intel_system()
+                prior = self._intel_session.prior_local_scan(system, window_minutes=15)
+                self._intel_session.add_local_scan(system, parsed)
+                prior_count = len(prior.parsed.pilot_names) if prior else None
+                prior_timestamp = prior.timestamp if prior else None
                 try:
                     result = intel_analyzer.analyze_local_scan(
                         parsed, auth=auth,
@@ -31824,79 +31877,90 @@ $bmp.Dispose()
             return
 
         if isinstance(parsed, DScan):
+            # MAP-2/GUI2-5: run location, fleet boss check, and D-scan analysis off Tk thread.
+            self._set_paste_result("Analyzing D-scan…")
             latest_fleet = self._intel_session.latest_fleet_paste()
-            if latest_fleet is not None:
-                friendly_source = intel_analyzer.DScanSource.PASTED
-                roster = latest_fleet.parsed
-                roster_age_min = max(0, int(
-                    (datetime.now(timezone.utc) - latest_fleet.timestamp).total_seconds() / 60
-                ))
-            elif auth is not None:
-                try:
-                    if auth.is_fleet_boss():
-                        members = auth.get_fleet_members() or []
-                        from collections import Counter
-                        counts = Counter(
-                            m.get("ship_type_id") for m in members if m.get("ship_type_id")
-                        )
-                        from zkill_monitor import resolve_name
-                        roster = FleetSummary(rows=[
-                            FleetSummaryRow(resolve_name(tid, "type"), "", count)
-                            for tid, count in counts.items()
-                        ])
-                        friendly_source = intel_analyzer.DScanSource.ESI
-                        roster_age_min = 0
-                    else:
-                        friendly_source = None
-                        roster = None
-                        roster_age_min = None
-                except Exception as exc:
-                    self._set_paste_result(f"Fleet roster fetch failed: {exc}")
-                    return
-            else:
-                friendly_source = None
-                roster = None
-                roster_age_min = None
 
-            prior = self._intel_session.prior_dscan(system, window_minutes=15)
-            try:
-                result = intel_analyzer.analyze_dscan(
-                    parsed, friendly_source=friendly_source, fleet_roster=roster,
-                )
-                trend = None
-                if prior is not None:
-                    prior_result = intel_analyzer.analyze_dscan(
-                        prior.parsed, friendly_source=friendly_source, fleet_roster=roster,
-                    )
-                    minutes_ago = max(0, int(
-                        (datetime.now(timezone.utc) - prior.timestamp).total_seconds() / 60
+            def _dscan_worker():
+                system = self._infer_intel_system()
+                if latest_fleet is not None:
+                    friendly_source = intel_analyzer.DScanSource.PASTED
+                    roster = latest_fleet.parsed
+                    roster_age_min = max(0, int(
+                        (datetime.now(timezone.utc) - latest_fleet.timestamp).total_seconds() / 60
                     ))
-                    trend = intel_analyzer.compute_dscan_trend(
-                        current_result=result, prior_result=prior_result,
-                        minutes_ago=minutes_ago,
+                elif auth is not None:
+                    try:
+                        if auth.is_fleet_boss():
+                            members = auth.get_fleet_members() or []
+                            from collections import Counter
+                            counts = Counter(
+                                m.get("ship_type_id") for m in members if m.get("ship_type_id")
+                            )
+                            from zkill_monitor import resolve_name
+                            roster = FleetSummary(rows=[
+                                FleetSummaryRow(resolve_name(tid, "type"), "", count)
+                                for tid, count in counts.items()
+                            ])
+                            friendly_source = intel_analyzer.DScanSource.ESI
+                            roster_age_min = 0
+                        else:
+                            friendly_source = None
+                            roster = None
+                            roster_age_min = None
+                    except Exception as exc:
+                        self._post_ui(lambda exc=exc: self._set_paste_result(f"Fleet roster fetch failed: {exc}"))
+                        return
+                else:
+                    friendly_source = None
+                    roster = None
+                    roster_age_min = None
+
+                prior = self._intel_session.prior_dscan(system, window_minutes=15)
+                try:
+                    result = intel_analyzer.analyze_dscan(
+                        parsed, friendly_source=friendly_source, fleet_roster=roster,
                     )
-            except Exception as exc:
-                self._set_paste_result(f"D-scan analysis failed: {exc}")
-                return
-            self._intel_session.add_dscan(system, parsed)
-            text_out = intel_analyzer.format_dscan_result(
-                result, trend=trend, roster_age_minutes=roster_age_min,
-            )
-            self._set_paste_result(text_out)
-            delta_str = ""
-            if trend and trend.hostile_delta:
-                sign = "+" if trend.hostile_delta > 0 else ""
-                delta_str = (
-                    f" ({sign}{trend.hostile_delta} hostile vs scan "
-                    f"{trend.minutes_ago}m ago)"
+                    trend = None
+                    if prior is not None:
+                        prior_result = intel_analyzer.analyze_dscan(
+                            prior.parsed, friendly_source=friendly_source, fleet_roster=roster,
+                        )
+                        minutes_ago = max(0, int(
+                            (datetime.now(timezone.utc) - prior.timestamp).total_seconds() / 60
+                        ))
+                        trend = intel_analyzer.compute_dscan_trend(
+                            current_result=result, prior_result=prior_result,
+                            minutes_ago=minutes_ago,
+                        )
+                except Exception as exc:
+                    self._post_ui(lambda exc=exc: self._set_paste_result(f"D-scan analysis failed: {exc}"))
+                    return
+                self._intel_session.add_dscan(system, parsed)
+                text_out = intel_analyzer.format_dscan_result(
+                    result, trend=trend, roster_age_minutes=roster_age_min,
                 )
-            h_str = (str(result.hostile_count)
-                     if result.hostile_count is not None else "?")
-            f_str = (str(result.friendly_count)
-                     if result.friendly_count is not None else "?")
-            self._append_intel_summary_line(
-                f"D-Scan {system} — {h_str} hostile, {f_str} friendly{delta_str}"
-            )
+
+                def _finish_dscan():
+                    self._set_paste_result(text_out)
+                    delta_str = ""
+                    if trend and trend.hostile_delta:
+                        sign = "+" if trend.hostile_delta > 0 else ""
+                        delta_str = (
+                            f" ({sign}{trend.hostile_delta} hostile vs scan "
+                            f"{trend.minutes_ago}m ago)"
+                        )
+                    h_str = (str(result.hostile_count)
+                             if result.hostile_count is not None else "?")
+                    f_str = (str(result.friendly_count)
+                             if result.friendly_count is not None else "?")
+                    self._append_intel_summary_line(
+                        f"D-Scan {system} — {h_str} hostile, {f_str} friendly{delta_str}"
+                    )
+
+                self._post_ui(_finish_dscan)
+
+            threading.Thread(target=_dscan_worker, daemon=True, name="DScanAnalyze").start()
 
     def _clear_paste(self):
         self._paste_text.delete("1.0", tk.END)
@@ -31911,44 +31975,47 @@ $bmp.Dispose()
         if auth is None:
             self._set_paste_result("No active SSO character; can't refresh standings.")
             return
-        try:
-            self._standings_cache.refresh(auth)
-        except Exception as exc:
-            self._set_paste_result(f"Standings refresh failed: {exc}")
-            return
-        # Push the refreshed friendly set into the live monitor (no rebuild;
-        # thread-safe set swap). Guarded — monitor is None when zkill is off.
-        if self.zkill_monitor:
-            self.zkill_monitor.set_friendly_ids(
-                set(self._standings_cache.friendly_ids))
-        # And into the intel stream's name resolver (INTEL-9): a locked set
-        # swap + cache clear. friendly_ids already holds the own corp/alliance.
-        resolver = getattr(self, "_intel_resolver", None)
-        if resolver is not None:
-            resolver.set_standings(
-                self._standings_cache.friendly_ids,
-                self._standings_cache.hostile_ids)
-        self._push_standings_to_battle_ledger()
-        self._update_standings_label()
-        # The own alliance may have changed -> which Ansiblexes are usable did.
-        gate_access.of(self).own_changed()
-        sched_ir = getattr(self, "_hub_schedule_intel_refresh", None)
-        if callable(sched_ir):
-            sched_ir()
-        msg = (
-            f"Standings refreshed. {len(self._standings_cache.friendly_ids)} "
-            f"friendly, {len(self._standings_cache.hostile_ids)} hostile."
-        )
-        # If friendly is very small, the user's token probably predates the
-        # corp/alliance contact scopes — nudge them to re-add their character.
-        if len(self._standings_cache.friendly_ids) < 5:
-            msg += (
-                "\n\nIf you expected more friendly entries, your token may "
-                "predate recent scope additions. Remove and re-add your "
-                "character in Settings → EVE SSO Characters to pick up the new "
-                "corp/alliance contact scopes."
-            )
-        self._set_paste_result(msg)
+        # GUI2-5: run standings refresh off the Tk main thread.
+        self._set_paste_result("Refreshing standings…")
+
+        def _worker():
+            try:
+                self._standings_cache.refresh(auth)
+            except Exception as exc:
+                self._post_ui(lambda exc=exc: self._set_paste_result(f"Standings refresh failed: {exc}"))
+                return
+
+            def _apply():
+                if self.zkill_monitor:
+                    self.zkill_monitor.set_friendly_ids(
+                        set(self._standings_cache.friendly_ids))
+                resolver = getattr(self, "_intel_resolver", None)
+                if resolver is not None:
+                    resolver.set_standings(
+                        self._standings_cache.friendly_ids,
+                        self._standings_cache.hostile_ids)
+                self._push_standings_to_battle_ledger()
+                self._update_standings_label()
+                gate_access.of(self).own_changed()
+                sched_ir = getattr(self, "_hub_schedule_intel_refresh", None)
+                if callable(sched_ir):
+                    sched_ir()
+                msg = (
+                    f"Standings refreshed. {len(self._standings_cache.friendly_ids)} "
+                    f"friendly, {len(self._standings_cache.hostile_ids)} hostile."
+                )
+                if len(self._standings_cache.friendly_ids) < 5:
+                    msg += (
+                        "\n\nIf you expected more friendly entries, your token may "
+                        "predate recent scope additions. Remove and re-add your "
+                        "character in Settings → EVE SSO Characters to pick up the new "
+                        "corp/alliance contact scopes."
+                    )
+                self._set_paste_result(msg)
+
+            self._post_ui(_apply)
+
+        threading.Thread(target=_worker, daemon=True, name="RefreshStandings").start()
 
     def _schedule_background_standings_refresh(self):
         """Spawn a daemon thread that refreshes standings if an auth becomes available.
@@ -32877,7 +32944,9 @@ $bmp.Dispose()
             spans = []
         report = None
         try:
-            report = parse_intel_message(msg, search_system)
+            # MAP-3: offline k-space system lookup (no per-token ESI calls).
+            import system_coords as _sc
+            report = parse_intel_message(msg, _sc.resolve_name)
         except Exception:
             report = None
         # Enrich the report for priority/route/system_id (never gates).
@@ -32931,38 +33000,28 @@ $bmp.Dispose()
         the panel is hidden.
         """
         self._intel_buffer.append((msg, spans, report, priority))
-        # FC HUD intel tile: a second, read-only consumer of the same line. Same
-        # Tk thread (this method is _post_ui-marshaled) and the same
-        # degrade-don't-abort guard as its neighbours — the controller keeps its
-        # own bounded history and never touches _intel_buffer.
-        try:
-            self._info_tiles.on_intel_line(msg.channel, msg.message,
-                                           msg.timestamp)
-        except Exception:
-            pass
-        # B3: feed the native-preview intel index (own chat logs only — spec §4).
-        # This runs on the Tk thread (root.after-marshalled), so it is a plain
-        # write to the single-owner _preview_intel dict.
-        if report is not None:
+        # MAP-5: keep old replayed lines visible in stream, but skip live flash/pulse/sound.
+        is_fresh_line = form_command.is_fresh(getattr(msg, "timestamp", None))
+        if is_fresh_line:
             try:
-                self._preview_intel_note(self._preview_intel, report,
-                                         time.monotonic())
+                self._info_tiles.on_intel_line(msg.channel, msg.message,
+                                               msg.timestamp)
             except Exception:
                 pass
-        # Task 31: pulse the star map at every system NAMED in this intel line. This
-        # runs on the Tk thread (the method is _post_ui-marshaled from the intel
-        # worker) and only for enabled intel channels (gated upstream in
-        # _on_intel_message) -- fleet chat never reaches here. Each system span
-        # already carries the resolved solar_system_id; guarded so a bad span or a
-        # missing map tab never breaks intel ingest.
-        try:
-            for sp in spans or ():
-                if getattr(sp, "kind", None) == "system":
-                    _sid = (getattr(sp, "payload", None) or {}).get("system_id")
-                    if _sid is not None:
-                        self._push_intel_to_map(_sid)
-        except Exception:
-            pass
+            if report is not None:
+                try:
+                    self._preview_intel_note(self._preview_intel, report,
+                                             time.monotonic())
+                except Exception:
+                    pass
+            try:
+                for sp in spans or ():
+                    if getattr(sp, "kind", None) == "system":
+                        _sid = (getattr(sp, "payload", None) or {}).get("system_id")
+                        if _sid is not None:
+                            self._push_intel_to_map(_sid)
+            except Exception:
+                pass
         # Render ONLY while the stream panel is on screen. The thread-safe
         # mirror of the checkbox is read rather than the Tk Var so this gate
         # reads the same on any thread. Skipping it saves the widget write, the
@@ -33010,7 +33069,7 @@ $bmp.Dispose()
         # chooses the clip. This was _play_fire_alert() (the X-up FIRE alert)
         # until 2026-08-15 — an existing user with the ping ON now hears their
         # selected catalogue clip, sonar by default, instead of that.
-        if priority and self._intel_sound_var.get():
+        if is_fresh_line and priority and self._intel_sound_var.get():
             try:
                 self._play_zkill_alert(self._intel_alert_sound_key())
             except Exception:
@@ -33510,7 +33569,19 @@ $bmp.Dispose()
                 from jump_range import save_route_cache, calculate_ly_distance
                 checker = JumpRangeChecker(ship, jdc_level=5)
                 conns = self._get_ansiblex_connections()
-                result = checker.check_range(origin, dest, connections=conns)
+                # MAP-7: capitals (except Rorqual & Jump Freighters) cannot use Ansiblex bridges.
+                ship_cf = str(ship or "").strip().casefold()
+                no_ansiblex_caps = (
+                    "titan", "dread", "carrier", "supercarrier", "force auxiliary", "fax",
+                )
+                allow_ansiblex = (
+                    "rorqual" in ship_cf
+                    or "jump freighter" in ship_cf
+                    or "black ops" in ship_cf
+                    or not any(k in ship_cf for k in no_ansiblex_caps)
+                )
+                route_conns = conns if allow_ansiblex else None
+                result = checker.check_range(origin, dest, connections=route_conns)
                 # Add region names (local lookup; the region map is cached in
                 # regions_cache.json and prewarmed at startup — no per-check ESI).
                 try:
