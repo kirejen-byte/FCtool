@@ -1025,6 +1025,7 @@ class FittingsStore:
         self.path = path
         self._fits: dict[str, Fit] = {}
         self._doctrines: dict[str, Doctrine] = {}
+        self._doctrine_names: dict[str, str] = {}
         self._tags: list[str] = list(DEFAULT_TAGS)
         # Optional duck-typed TypeCatalog (group_of/resolve_name), set by the GUI
         # after construction. Used to auto-tag fits that mount a Defender Launcher.
@@ -1109,6 +1110,7 @@ class FittingsStore:
             if data is None:
                 self._fits = {}
                 self._doctrines = {}
+                self._doctrine_names = {}
                 self._tags = list(DEFAULT_TAGS)
                 return
 
@@ -1124,10 +1126,13 @@ class FittingsStore:
                     )
 
             self._doctrines = {}
+            self._doctrine_names = {}
             skipped_doctrines = 0
             for did, raw in (data.get("doctrines") or {}).items():
                 try:
-                    self._doctrines[did] = doctrine_from_dict(raw)
+                    doc = doctrine_from_dict(raw)
+                    self._doctrines[did] = doc
+                    self._doctrine_names[did] = doc.name
                 except Exception as exc:
                     skipped_doctrines += 1
                     log.warning(
@@ -1219,6 +1224,10 @@ class FittingsStore:
         against).
         """
         with self._lock:
+            # Bump BEFORE the write (and before save_blocked return): the in-memory
+            # library has already been mutated by the caller, so consumers
+            # memoising off revision() must still see the change (AV4).
+            self._rev += 1
             if getattr(self, "save_blocked", False):
                 log.warning(
                     "Fittings library save skipped for %s (load status: %s)",
@@ -1226,10 +1235,6 @@ class FittingsStore:
                     getattr(self, "load_status", "blocked"),
                 )
                 return
-            # Bump BEFORE the write (not after success): the in-memory library has
-            # already been mutated by the caller, so the revision must advance even
-            # if persistence later fails — consumers memoise off in-memory state.
-            self._rev += 1
             payload = self.dump()
             parent = os.path.dirname(self.path)
             if parent and not os.path.isdir(parent):
@@ -1457,6 +1462,7 @@ class FittingsStore:
                 created=stamp,
                 modified=stamp,
             )
+            self._doctrine_names[did] = unique_name
             return did
 
     def duplicate_doctrine(self, doctrine_id: str, name: str | None = None) -> str | None:
@@ -1500,6 +1506,7 @@ class FittingsStore:
                 seed_target=src.seed_target,
                 group_source=None,
             )
+            self._doctrine_names[did] = new_name
             return did
 
     def update_doctrine(self, doctrine: Doctrine) -> bool:
@@ -1511,19 +1518,25 @@ class FittingsStore:
         with self._lock:
             if doctrine.id not in self._doctrines:
                 return False
-            other_names = {
-                d.name for did, d in self._doctrines.items() if did != doctrine.id
-            }
-            if doctrine.name in other_names:
-                doctrine.name = self._unique_name(doctrine.name, other_names)
+            # AV8: only deduplicate when the name actually changed so edits to
+            # pre-existing duplicate-named doctrines do not rename them.
+            prev_name = self._doctrine_names.get(doctrine.id)
+            if prev_name is None or doctrine.name != prev_name:
+                other_names = {
+                    d.name for did, d in self._doctrines.items() if did != doctrine.id
+                }
+                if doctrine.name in other_names:
+                    doctrine.name = self._unique_name(doctrine.name, other_names)
             self._mark_group_modified(doctrine)
             doctrine.modified = _now()
             self._doctrines[doctrine.id] = doctrine
+            self._doctrine_names[doctrine.id] = doctrine.name
             return True
 
     def delete_doctrine(self, doctrine_id: str) -> None:
         with self._lock:
             self._doctrines.pop(doctrine_id, None)
+            self._doctrine_names.pop(doctrine_id, None)
 
     def get_doctrine(self, doctrine_id: str) -> Doctrine | None:
         with self._lock:
@@ -2181,6 +2194,7 @@ class FittingsStore:
                         )
                     incoming.members = remapped
                     self._doctrines[new_id] = incoming
+                    self._doctrine_names[new_id] = incoming.name
                     doctrines_added += 1
 
                 return ImportSummary(
@@ -2188,6 +2202,7 @@ class FittingsStore:
                 )
             except Exception:
                 self._fits, self._doctrines, self._tags = snapshot
+                self._doctrine_names = {did: d.name for did, d in self._doctrines.items()}
                 raise
 
     # ── Group-configuration merge (beside import_share, never through it) ─────
@@ -2387,6 +2402,7 @@ class FittingsStore:
                         incoming.members = members
                         incoming.created = incoming.modified = stamp
                         self._doctrines[incoming.id] = incoming
+                        self._doctrine_names[incoming.id] = incoming.name
                         first_by_name[incoming.name] = incoming
                         result.doctrine_ids[incoming.id] = "imported"
                         result.doctrines_added.append(incoming.name)
