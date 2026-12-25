@@ -3793,8 +3793,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._status_frame = tk.Frame(title_frame, bg=BG_DARK)
         self._status_frame.pack(side=tk.RIGHT, padx=15)
         self._chat_status = tk.Label(self._status_frame, text="CHAT: --",
-                                      font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
+                                      font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
+                                      cursor="hand2")
         self._chat_status.pack(side=tk.LEFT, padx=8)
+        self._chat_status.bind("<Button-1>", lambda _e: self._open_settings_chat_logs())
+        attach_tooltip(self._chat_status, "Click to open Chat Logs in Settings")
         self._zkill_status = tk.Label(self._status_frame, text="ZKILL: --",
                                        font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
         self._zkill_status.pack(side=tk.LEFT, padx=8)
@@ -26077,6 +26080,25 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except Exception:
             pass
 
+    def _open_settings_chat_logs(self):
+        """UX-12: switch to Settings tab and scroll to Tracking / Chat Logs."""
+        tab = getattr(self, "_settings_toc_tab", None)
+        nb = getattr(self, "notebook", None)
+        if nb is not None and tab is not None:
+            try:
+                nb.select(tab)
+            except Exception:
+                pass
+        scroll_to = getattr(self, "_settings_toc_jump", None)
+        anchors = getattr(self, "_settings_toc_anchors", None) or ()
+        for title, widget in anchors:
+            if title == "Tracking" and callable(scroll_to):
+                try:
+                    scroll_to(widget)
+                except Exception:
+                    pass
+                break
+
     def _browse_logs(self):
         path = filedialog.askdirectory(title="Select EVE Chat Logs Folder", parent=getattr(self, "root", None))
         if path:
@@ -27202,7 +27224,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # force say nothing about.
             self._links_backfill_key = None
             self._links_backfill_attempts = 0
-            self._chat_status.config(text="CHAT: NO PATH", fg=FG_ORANGE)
+            self._chat_status.config(text="CHAT: folder not found", fg=FG_ORANGE)
 
         # zKillboard
         zk_cfg = self.config.get("zkillboard", {})
