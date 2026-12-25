@@ -21274,6 +21274,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         ok = self._hub_set_enabled(want)
         if not ok:
             self._hub_enabled_var.set(self._hub_is_enabled())
+        btn = getattr(self, "_hub_setup_settings_btn", None)
+        if btn is not None:
+            btn.configure(state=(tk.NORMAL if self._hub_is_enabled() else tk.DISABLED))
 
     def _build_settings_tab(self):
         tab = tk.Frame(self.notebook, bg=BG_DARK)
@@ -21439,11 +21442,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             activeforeground=FG_TEXT,
         )
         self._hub_enabled_check.pack(side=tk.LEFT)
-        ttk.Button(
+        self._hub_setup_settings_btn = ttk.Button(
             self._hub_settings_frame, text="Open hub setup",
             style="Dark.TButton",
-            command=lambda: self._open_hub_setup_from_settings(),
-        ).pack(side=tk.LEFT, padx=(12, 0))
+            state=(tk.NORMAL if self._hub_is_enabled() else tk.DISABLED),
+            command=self._open_hub_setup_from_settings,
+        )
+        self._hub_setup_settings_btn.pack(side=tk.LEFT, padx=(12, 0))
 
         # ── Autostart ────────────────────────────────────────────────────
         # Seeded from the ACTUAL Startup shortcut, not config["autostart"]'s
@@ -26108,21 +26113,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             pass
 
     def _open_hub_setup_from_settings(self):
-        """UX-22: open the Hub Setup dialog (turning on tab if available)."""
-        host = getattr(self, "_hub_tab", None)
-        if host is not None and callable(getattr(host, "open_setup", None)):
-            try:
-                host.open_setup()
-                return
-            except Exception:
-                pass
-        panel = getattr(self, "_hub_panel", None)
-        if panel is not None and callable(getattr(panel, "_on_open_setup", None)):
-            try:
-                panel._on_open_setup()
-                return
-            except Exception:
-                pass
+        """AY10/UX-22: open the Hub Setup dialog on the real HubTabHost (_hub_panel)."""
+        if not self._hub_is_enabled():
+            self._save_status.config(
+                text="Turn on 'Use a fleet hub' first.", fg=FG_ORANGE
+            )
+            return
+        self._hub_panel.open_setup()
 
     def _open_settings_chat_logs(self):
         """UX-12: switch to Settings tab and scroll to Tracking / Chat Logs."""
