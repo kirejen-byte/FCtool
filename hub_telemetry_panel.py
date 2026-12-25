@@ -9,7 +9,7 @@ import math
 import time
 import tkinter as tk
 from dataclasses import dataclass
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 import hub_protocol
@@ -397,6 +397,7 @@ class HubTelemetryPanel:
         self._calls_strip: Any = None
         self._fleet_ended: bool = False
         self._last_conn_state: str = ""
+        self._pilot_count: int = 0
 
         if container is None:
             win = tk.Toplevel(parent)
@@ -1813,6 +1814,21 @@ class HubTelemetryPanel:
 
     def _on_close_or_leave(self) -> None:
         if bool(self._room_meta.get("is_owner")):
+            n = max(0, int(getattr(self, "_pilot_count", 0) or 0))
+            noun = "pilot" if n == 1 else "pilots"
+            parent = None
+            win_obj = getattr(self, "win", None) or getattr(self, "frame", None)
+            if win_obj is not None:
+                try:
+                    parent = win_obj.winfo_toplevel()
+                except Exception:
+                    parent = win_obj
+            if not messagebox.askyesno(
+                "Close hub room",
+                f"Close the hub room for all {n} {noun}? They stop sending until you open a new one.",
+                parent=parent,
+            ):
+                return
             self._cb.close_room()
         elif self._cb.leave_room is not None:
             self._cb.leave_room()
@@ -2090,6 +2106,7 @@ class HubTelemetryPanel:
             except tk.TclError:
                 pass
         self._lbl_beacons.configure(text="0 pilots")
+        self._pilot_count = 0
         self._lbl_fcs.configure(text="FCs: 0")
         self._lbl_interval.configure(text="Updates every --")
         self._fleet_ended = False
@@ -2374,6 +2391,10 @@ class HubTelemetryPanel:
             self._lbl_code.configure(text=f"Code {code}")
         elif snap.get("room_id"):
             self._lbl_code.configure(text="In room")
+        try:
+            self._pilot_count = max(0, int(snap.get("active_beacons", 0) or 0))
+        except (TypeError, ValueError):
+            self._pilot_count = 0
         self._lbl_beacons.configure(
             text=_format_pilots_label(snap.get("active_beacons", 0), snap.get("total_beacons", 0))
         )
