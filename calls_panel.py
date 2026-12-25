@@ -231,7 +231,7 @@ class _FlowFrame(tk.Frame):
 
 
 class _TargetSelector(tk.Frame):
-    """Reusable 10 fixed buttons + optional search box + scrollable Added chips.
+    """Reusable 14 fixed buttons (3 rows) + optional search box + scrollable Added chips.
 
     Used by ``CallsStrip`` (Hub tab: search ON; HUD tile: search OFF) and
     ``CallsEditorDialog`` (search ON).
@@ -261,12 +261,17 @@ class _TargetSelector(tk.Frame):
         self._fixed_btns: dict[tuple[str, str], tk.Button] = {}
         self._fixed_btn_order: list[tk.Button] = []
         self._added_chips: list[tk.Widget] = []
-        self._group_rebuild_count: int = 1  # fixed 10 built once at init
+        self._group_rebuild_count: int = 1  # fixed 14 built once at init
         self._search_placeholder_active: bool = False
         self._search_entry: autocomplete.AutocompleteEntry | None = None
         self._added_max_h: int = 44 if self._compact else 52
-        self._btn_font = ("Consolas", 7) if self._compact else _FONT
-        self._btn_font_bold = ("Consolas", 7, "bold") if self._compact else _FONT_BOLD
+        try:
+            tk_scaling = float(self.tk.call("tk", "scaling"))
+        except Exception:
+            tk_scaling = 1.3333
+        use_small_font = self._compact or (tk_scaling >= 1.5)
+        self._btn_font = ("Consolas", 7) if use_small_font else _FONT
+        self._btn_font_bold = ("Consolas", 7, "bold") if use_small_font else _FONT_BOLD
 
         # Compact tile keeps a thin header row (To: + [keep] [edit]).
         # Non-compact (Hub tab / Editor) saves a whole row by putting [keep] [edit]
@@ -284,47 +289,61 @@ class _TargetSelector(tk.Frame):
                 fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
             ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
 
-        # Non-compact (Hub tab / Editor): two separate rows, each button locked to
-        # its own fixed pixel width so 150% Windows DPI (tk scaling 2.0) fits cleanly
-        # in two rows with zero X-shift across 250 / 99 / 9 / 0 pilots (J5-8).
+        # Three explicit fixed rows ([5, 4, 5]) for all modes so every button stays
+        # in the exact same place across 250 / 99 / 9 / 0 pilots. Compact HUD tiles
+        # wrap the rows in a canvas with auto-appearing scrollbars when resized small.
         self._row_btns2 = tk.Frame(self, bg=bg)
         self._row_btns2.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
-        self._btn_grid_cols: int = 0
+        self._btn_grid_cols: int = 5
         self._btn_widths, self._btn_h = self._measure_fixed_button_sizes()
         self._btn_col_w: int = max(self._btn_widths)
+        self._btns_canvas: tk.Canvas | None = None
+        self._btns_hsb: ttk.Scrollbar | None = None
+        self._btns_vsb: ttk.Scrollbar | None = None
+        self._btns_inner: tk.Frame | None = None
+        self._btns_req_w: int = 0
+        self._btns_req_h: int = 0
 
         if self._compact:
-            for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
-                tk_key = mt.target_key(kind, name)
-                btn = tk.Button(
-                    self._row_btns2,
-                    text=f"{label} 0",
-                    command=lambda _k=kind, _n=name: self.toggle_target(_k, _n),
-                    **self._btn_opts(active=False, fg=palette["FG_DIM"]),
-                )
-                ui_helpers.attach_tooltip(
-                    btn,
-                    mt.tooltip_for_target((kind, name), {}, {}),
-                    topmost=True,
-                )
-                self._fixed_btns[tk_key] = btn
-                self._fixed_btn_order.append(btn)
-            self._apply_fixed_grid(5)
-            self._row_btns2.bind("<Configure>", self._on_btns_grid_configure)
+            btns_canvas = tk.Canvas(
+                self._row_btns2, bg=bg, bd=0, highlightthickness=0, height=self._btn_h * 3 + 2
+            )
+            btns_vsb = ttk.Scrollbar(
+                self._row_btns2, orient=tk.VERTICAL, command=btns_canvas.yview
+            )
+            btns_hsb = ttk.Scrollbar(
+                self._row_btns2, orient=tk.HORIZONTAL, command=btns_canvas.xview
+            )
+            btns_canvas.configure(yscrollcommand=btns_vsb.set, xscrollcommand=btns_hsb.set)
+            btns_inner = tk.Frame(btns_canvas, bg=bg, bd=0, highlightthickness=0)
+            btns_canvas.create_window((0, 0), window=btns_inner, anchor="nw")
+            btns_canvas.pack(side=tk.TOP, fill=tk.X, expand=True)
+            self._btns_canvas = btns_canvas
+            self._btns_hsb = btns_hsb
+            self._btns_vsb = btns_vsb
+            self._btns_inner = btns_inner
+            row_host = btns_inner
         else:
-            row_top = tk.Frame(self._row_btns2, bg=bg)
-            row_top.pack(side=tk.TOP, fill=tk.X)
-            row_bot = tk.Frame(self._row_btns2, bg=bg)
-            row_bot.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
-            self._btn_grid_cols = 5
-            for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
-                host_row = row_top if idx < 5 else row_bot
+            row_host = self._row_btns2
+
+        max_row_w = 0
+        total_rows_h = 0
+        btn_slots_by_idx: dict[int, tk.Button] = {}
+        for r_idx, row_indices in enumerate(mt.FIXED_BUTTON_ROWS):
+            row_frame = tk.Frame(row_host, bg=bg)
+            row_frame.pack(side=tk.TOP, fill=tk.X, pady=(0 if r_idx == 0 else 1, 0))
+            row_w = 0
+            for c_idx, btn_idx in enumerate(row_indices):
+                kind, name, label = mt.FIXED_BUTTONS[btn_idx]
+                bw = self._btn_widths[btn_idx]
+                pad_l = 0 if c_idx == 0 else 1
+                row_w += bw + pad_l
                 slot = tk.Frame(
-                    host_row, bg=bg, bd=0, highlightthickness=0,
-                    width=self._btn_widths[idx], height=self._btn_h,
+                    row_frame, bg=bg, bd=0, highlightthickness=0,
+                    width=bw, height=self._btn_h,
                 )
                 slot.pack_propagate(False)
-                slot.pack(side=tk.LEFT, padx=(0 if (idx % 5) == 0 else 1, 0))
+                slot.pack(side=tk.LEFT, padx=(pad_l, 0))
                 tk_key = mt.target_key(kind, name)
                 btn = tk.Button(
                     slot,
@@ -336,10 +355,30 @@ class _TargetSelector(tk.Frame):
                 ui_helpers.attach_tooltip(
                     btn,
                     mt.tooltip_for_target((kind, name), {}, {}),
-                    topmost=False,
+                    topmost=self._compact,
                 )
                 self._fixed_btns[tk_key] = btn
-                self._fixed_btn_order.append(btn)
+                btn_slots_by_idx[btn_idx] = btn
+            max_row_w = max(max_row_w, row_w)
+            total_rows_h += self._btn_h + (0 if r_idx == 0 else 1)
+        self._fixed_btn_order = [btn_slots_by_idx[i] for i in range(len(mt.FIXED_BUTTONS))]
+        self._btns_req_w = max(1, max_row_w)
+        self._btns_req_h = max(1, total_rows_h)
+
+        if self._compact and self._btns_canvas is not None:
+            self._btns_canvas.configure(
+                height=self._btns_req_h,
+                scrollregion=(0, 0, self._btns_req_w, self._btns_req_h),
+            )
+            self._row_btns2.bind("<Configure>", self._sync_compact_btns_scroll)
+            self._btns_canvas.bind("<MouseWheel>", self._on_btns_wheel)
+            self._btns_canvas.bind("<Shift-MouseWheel>", self._on_btns_shift_wheel)
+            if self._btns_inner is not None:
+                self._btns_inner.bind("<MouseWheel>", self._on_btns_wheel)
+                self._btns_inner.bind("<Shift-MouseWheel>", self._on_btns_shift_wheel)
+            for b in self._fixed_btn_order:
+                b.bind("<MouseWheel>", self._on_btns_wheel, add="+")
+                b.bind("<Shift-MouseWheel>", self._on_btns_shift_wheel, add="+")
 
         # Row 3 (Hub tab / Editor only): Search autocomplete entry (+ [keep] [edit] on right)
         self._row_search: tk.Frame | None = None
@@ -400,16 +439,14 @@ class _TargetSelector(tk.Frame):
     def _measure_fixed_button_sizes(self) -> tuple[list[int], int]:
         """Measure fixed pixel width for each button & common height once (independent of live counts).
 
-        On non-compact Hub tab / Editor, Everyone & DPS reserve ``250/250`` and the
-        other 8 reserve ``99/99`` so two rows of 5 fit at real Windows 150% (tk scaling 2.0).
+        Everyone & DPS reserve ``250/250`` and the other 12 reserve ``99/99`` so all
+        14 buttons in 3 rows ([5, 4, 5]) stay at identical X positions across counts.
         """
         widths: list[int] = []
         max_h = 16
         opts = self._btn_opts(active=True)
         for _k, _n, label in mt.FIXED_BUTTONS:
-            if self._compact:
-                sample = f"{label} 250/250"
-            elif label in ("Everyone", "DPS"):
+            if label in ("Everyone", "DPS"):
                 sample = f"{label} 250/250"
             else:
                 sample = f"{label} 99/99"
@@ -424,57 +461,83 @@ class _TargetSelector(tk.Frame):
                     pass
         return widths, max_h
 
-    def _col_widths_for(self, cols: int) -> list[int]:
-        out = [0] * cols
-        for idx, bw in enumerate(self._btn_widths):
-            c = idx % cols
-            if bw > out[c]:
-                out[c] = bw
-        return out
-
-    def _choose_btn_cols(self, avail_w: int) -> int:
-        gap = 2
-        for n in (5, 4, 3):
-            cws = self._col_widths_for(n)
-            if avail_w >= (sum(cws) + (n - 1) * gap):
-                return n
-        return 3
-
-    def _apply_fixed_grid(self, cols: int) -> None:
-        if cols == self._btn_grid_cols:
-            return
-        self._btn_grid_cols = cols
-        cws = self._col_widths_for(cols)
-        for c in range(5):
-            if c < cols:
-                self._row_btns2.grid_columnconfigure(
-                    c,
-                    minsize=cws[c],
-                    uniform=("msg_tgt_btn" if self._compact else ""),
-                    weight=0,
-                )
-            else:
-                self._row_btns2.grid_columnconfigure(c, minsize=0, uniform="", weight=0)
-        for idx, btn in enumerate(self._fixed_btn_order):
-            r, c = divmod(idx, cols)
-            btn.grid(
-                row=r,
-                column=c,
-                sticky="ew",
-                padx=(0 if c == 0 else 2, 0),
-                pady=(0 if r == 0 else 1, 0),
-            )
-
-    def _on_btns_grid_configure(self, event: Any = None) -> None:
-        if event is not None and event.widget is not self._row_btns2:
+    def _sync_compact_btns_scroll(self, _event: Any = None) -> None:
+        canvas = self._btns_canvas
+        hsb = self._btns_hsb
+        vsb = self._btns_vsb
+        if canvas is None or hsb is None or vsb is None:
             return
         try:
-            avail_w = int(event.width if event is not None else self._row_btns2.winfo_width())
-        except tk.TclError:
+            avail_w = int(self._row_btns2.winfo_width())
+            if avail_w <= 20:
+                return
+            need_h = avail_w < self._btns_req_w
+            hsb_shown = bool(hsb.winfo_manager())
+            if need_h and not hsb_shown:
+                hsb.pack(side=tk.BOTTOM, fill=tk.X, after=canvas)
+            elif not need_h and hsb_shown:
+                hsb.pack_forget()
+                canvas.xview_moveto(0.0)
+            # Check vertical space from the enclosing strip if realized.
+            avail_h = self._btns_req_h
+            parent = self.master
+            if parent is not None:
+                try:
+                    strip_h = int(parent.winfo_height())
+                except (tk.TclError, ValueError):
+                    strip_h = 0
+                if strip_h > 40:
+                    reserved = 10
+                    for sib in parent.winfo_children():
+                        if sib is self or not sib.winfo_manager():
+                            continue
+                        try:
+                            sh = int(sib.winfo_height())
+                            if sh <= 1:
+                                sh = int(sib.winfo_reqheight())
+                            reserved += sh + 2
+                        except (tk.TclError, ValueError):
+                            pass
+                    if self._row_btns1 is not None and self._row_btns1.winfo_manager():
+                        try:
+                            reserved += max(int(self._row_btns1.winfo_height()), int(self._row_btns1.winfo_reqheight())) + 2
+                        except (tk.TclError, ValueError):
+                            pass
+                    if hsb.winfo_manager():
+                        reserved += max(12, int(hsb.winfo_reqheight()))
+                    avail_h = max(self._btn_h + 2, strip_h - reserved)
+            vis_h = min(self._btns_req_h, avail_h)
+            need_v = self._btns_req_h > vis_h
+            vsb_shown = bool(vsb.winfo_manager())
+            if need_v and not vsb_shown:
+                vsb.pack(side=tk.RIGHT, fill=tk.Y, before=canvas)
+            elif not need_v and vsb_shown:
+                vsb.pack_forget()
+                canvas.yview_moveto(0.0)
+            canvas.configure(
+                height=vis_h,
+                scrollregion=(0, 0, self._btns_req_w, self._btns_req_h),
+            )
+        except (tk.TclError, ValueError):
+            pass
+
+    def _on_btns_wheel(self, event: Any) -> None:
+        if self._btns_canvas is None or self._btns_vsb is None:
             return
-        if avail_w <= 20:
+        if not self._btns_vsb.winfo_manager():
             return
-        self._apply_fixed_grid(self._choose_btn_cols(avail_w))
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self._btns_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+    def _on_btns_shift_wheel(self, event: Any) -> None:
+        if self._btns_canvas is None or self._btns_hsb is None:
+            return
+        if not self._btns_hsb.winfo_manager():
+            return
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self._btns_canvas.xview_scroll(-1 if delta > 0 else 1, "units")
 
     def _btn_opts(self, *, active: bool = False, fg: str | None = None) -> dict[str, Any]:
         pal = self._pal
@@ -570,6 +633,31 @@ class _TargetSelector(tk.Frame):
             return bool(e.get().strip())
         except tk.TclError:
             return False
+
+    def get_search_text(self) -> str:
+        e = self._search_entry
+        if e is None or self._search_placeholder_active:
+            return ""
+        try:
+            return str(e.get() or "")
+        except tk.TclError:
+            return ""
+
+    def set_search_text(self, text: str) -> None:
+        e = self._search_entry
+        if e is None:
+            return
+        raw = str(text or "")
+        try:
+            if raw:
+                self._search_placeholder_active = False
+                e.delete(0, tk.END)
+                e.insert(0, raw)
+                e.configure(fg=self._pal["FG_WHITE"])
+            else:
+                self.clear_search()
+        except tk.TclError:
+            pass
 
     def clear_search(self) -> None:
         e = self._search_entry
@@ -822,7 +910,7 @@ class CallsStrip(tk.Frame):
     Safety invariants:
     - Clicking ANY target, text, or saved-message button NEVER sends. Only ``[ SEND ]`` sends.
     - Sending clears selected targets and text UNLESS ``[keep]`` is ON.
-    - 10 fixed buttons stay in the exact same order & place at all fleet sizes.
+    - 14 fixed buttons stay in the exact same order & place at all fleet sizes.
     """
 
     def __init__(
@@ -830,6 +918,7 @@ class CallsStrip(tk.Frame):
         parent: tk.Misc,
         *,
         compact: bool = False,
+        connected: bool = True,
         on_send: Callable[..., Any] | None = None,
         on_open_editor: Callable[[], None] | None = None,
         on_update_saved: Callable[[list[str], list[dict[str, Any]]], Any] | None = None,
@@ -844,6 +933,7 @@ class CallsStrip(tk.Frame):
             pal.update(palette)
         self._pal = pal
         self._compact = bool(compact)
+        self._connected: bool = bool(connected)
         self._on_send_cb = on_send
         self._on_open_editor_cb = on_open_editor
         self._on_update_saved_cb = on_update_saved
@@ -1159,6 +1249,14 @@ class CallsStrip(tk.Frame):
         self._selector.update_reach(self._message_reach)
         self._refresh_action_row()
 
+    def set_connected(self, connected: bool) -> None:
+        want = bool(connected)
+        if want == self._connected:
+            return
+        self._connected = want
+        self._refresh_action_row()
+        self._refresh_status_label()
+
     def set_last_status(
         self, text: str, color: str | None = None, *, is_error: bool | None = None
     ) -> None:
@@ -1294,6 +1392,7 @@ class CallsStrip(tk.Frame):
         self._refresh_action_row()
 
     def reset_room_state(self) -> None:
+        self._connected = False
         self._last_sent_msg_id = None
         self._last_sent_total = 0
         self._last_call_desc = ""
@@ -1316,7 +1415,10 @@ class CallsStrip(tk.Frame):
             "groups": [],
             "hulls": [],
             "text": self._selected_text,
+            "search_text": self._selector.get_search_text(),
             "pinned": bool(self._pinned),
+            "waiting": bool(self._waiting),
+            "queued_count": int(self._queued_count),
         }
 
     def restore_draft_state(self, state: dict[str, Any] | None) -> None:
@@ -1327,7 +1429,13 @@ class CallsStrip(tk.Frame):
         )
         self._selector.set_targets(restored)
         self._set_entry_text(hub_protocol.sanitize_fc_message_text(state.get("text")))
+        if "search_text" in state:
+            self._selector.set_search_text(str(state.get("search_text") or ""))
         self._pinned = bool(state.get("pinned", False))
+        if "waiting" in state:
+            self._waiting = bool(state.get("waiting", False))
+            self._queued_count = max(0, int(state.get("queued_count", 0) or 0))
+            self._refresh_status_label()
         self._apply_pin_visual()
         self._refresh_action_row()
 
@@ -1427,7 +1535,7 @@ class CallsStrip(tk.Frame):
         self._refresh_action_row()
 
     def _on_entry_return(self, _e: Any = None) -> str:
-        if self._selector.get_targets() and self._selected_text:
+        if self._connected and self._selector.get_targets() and self._selected_text:
             self._on_send_click()
         return "break"
 
@@ -1463,6 +1571,7 @@ class CallsStrip(tk.Frame):
             return
         if h > 1 and h != self._last_strip_h:
             self._last_strip_h = h
+            self._selector._sync_compact_btns_scroll()
             self._sync_saved_scroll()
 
     def _saved_available_max_h(self) -> int:
@@ -1815,12 +1924,18 @@ class CallsStrip(tk.Frame):
         pal = self._pal
         targets = self._selector.get_targets()
         _dname, tag_idx = self._doc_ctx()
-        preview = mt.format_send_preview(targets, self._selected_text, self._message_reach, tag_idx)
-        can_send = bool(targets and self._selected_text)
+        preview = mt.format_send_preview(
+            targets,
+            self._selected_text,
+            self._message_reach,
+            tag_idx,
+            connected=self._connected,
+        )
+        can_send = bool(self._connected and targets and self._selected_text)
         try:
             self._lbl_preview.configure(
                 text=preview,
-                fg=pal["FG_TEXT"] if can_send else pal["FG_DIM"],
+                fg=pal["FG_TEXT"] if (targets and self._selected_text) else pal["FG_DIM"],
             )
             self._btn_send.configure(
                 state=(tk.NORMAL if can_send else tk.DISABLED),
@@ -1838,11 +1953,12 @@ class CallsStrip(tk.Frame):
             elif self._waiting:
                 msg = f"Waiting ({self._queued_count} queued)..." if self._queued_count >= 1 else "Waiting..."
                 self._lbl_status.configure(text=msg, fg=pal["FG_ORANGE"])
+            elif self._last_status_text:
+                self._lbl_status.configure(text=self._last_status_text, fg=self._last_status_color)
+            elif not self._connected:
+                self._lbl_status.configure(text="Connects when your fleet starts", fg=pal["FG_DIM"])
             else:
-                self._lbl_status.configure(
-                    text=self._last_status_text,
-                    fg=pal["FG_DIM"] if not self._last_status_text else self._last_status_color,
-                )
+                self._lbl_status.configure(text="", fg=pal["FG_DIM"])
         except tk.TclError:
             pass
         self._refresh_save_last_btn()
@@ -1900,6 +2016,8 @@ class CallsStrip(tk.Frame):
             self._on_open_editor_cb()
 
     def _on_send_click(self) -> None:
+        if not self._connected:
+            return
         # Leftover text in search box blocks sending so FC never drops an intended target.
         if not self._compact and self._selector.has_leftover_search_text():
             self.set_last_status(
@@ -1964,8 +2082,8 @@ class CallsEditorDialog:
         win = tk.Toplevel(parent)
         self.win = win
         win.title("Edit saved messages")
-        win.geometry("680x580")
-        win.minsize(560, 480)
+        win.geometry("680x610")
+        win.minsize(560, 500)
         win.configure(bg=BG_DARK)
         if not parent_iconic:
             try:
@@ -2323,6 +2441,8 @@ class CallHotkeyPopup:
         popup_hwnd_fn: Callable[[tk.Misc], int] = _get_popup_hwnd,
         activate_fn: Callable[[int], Any] | None = None,
         focus_check_ms: int = 300,
+        auto_close_ms: int = 3500,
+        connected: bool = True,
     ) -> None:
         self._get_reach = get_reach
         self._on_send = on_send
@@ -2334,7 +2454,10 @@ class CallHotkeyPopup:
         self._set_fg = set_foreground_hwnd
         self._activate_fn = activate_fn if activate_fn is not None else window_activator.activate
         self._focus_check_ms = max(1, int(focus_check_ms))
+        self._auto_close_ms = max(1, int(auto_close_ms))
         self._focus_check_after: str | None = None
+        self._auto_close_after: str | None = None
+        self._connected: bool = bool(connected)
         self._prev_hwnd: int = int(self._fg_hwnd_fn() or 0)
         self._popup_hwnd: int = 0
         self._closed = False
@@ -2403,19 +2526,29 @@ class CallHotkeyPopup:
         self._preview_lbl.pack(fill=tk.X, padx=8, pady=(0, 8))
 
         self._update_preview()
+        if not self._connected:
+            try:
+                self._entry.configure(state=tk.DISABLED)
+            except tk.TclError:
+                pass
         ui_helpers.center_over(win, parent)
         try:
             win.deiconify()
             win.lift()
             self._popup_hwnd = int(popup_hwnd_fn(win) or 0)
-            if self._popup_hwnd:
-                try:
-                    self._activate_fn(self._popup_hwnd)
-                except Exception:
-                    pass
-            self._entry.focus_set()
-            self._entry.icursor(tk.END)
-            self._focus_check_after = win.after(self._focus_check_ms, self._verify_focus)
+            if self._connected:
+                if self._popup_hwnd:
+                    try:
+                        self._activate_fn(self._popup_hwnd)
+                    except Exception:
+                        pass
+                self._entry.focus_set()
+                self._entry.icursor(tk.END)
+                self._focus_check_after = win.after(self._focus_check_ms, self._verify_focus)
+            else:
+                win.bind("<Return>", self._on_return)
+                win.bind("<Escape>", self._on_escape)
+                self._auto_close_after = win.after(self._auto_close_ms, self._auto_close)
         except tk.TclError:
             pass
 
@@ -2430,17 +2563,26 @@ class CallHotkeyPopup:
                 pass
         return ("", {})
 
-    def _verify_focus(self) -> None:
-        self._focus_check_after = None
-        if self._closed or not self.exists():
-            return
+    def _popup_has_focus(self) -> bool:
         try:
             fg = int(self._fg_hwnd_fn() or 0)
         except Exception:
             fg = 0
         fg_root = self._root_hwnd_fn(fg) if fg else 0
         pop_root = self._root_hwnd_fn(self._popup_hwnd) if self._popup_hwnd else 0
-        if not self._popup_hwnd or not fg or fg_root != pop_root:
+        return bool(self._popup_hwnd and fg and fg_root == pop_root)
+
+    def _auto_close(self) -> None:
+        self._auto_close_after = None
+        if self._closed or not self.exists():
+            return
+        self._close_internal(restore_fg=self._popup_has_focus())
+
+    def _verify_focus(self) -> None:
+        self._focus_check_after = None
+        if self._closed or not self.exists():
+            return
+        if not self._popup_has_focus():
             self._close_internal(restore_fg=False)
             if self._on_focus_failed is not None:
                 try:
@@ -2623,6 +2765,19 @@ class CallHotkeyPopup:
         return mt.parse_quick_message_input(self._var.get(), reach, dname, tag_idx)
 
     def _update_preview(self) -> dict[str, Any]:
+        if not self._connected:
+            self._preview_lbl.configure(
+                text="Connects when your fleet starts", fg=FG_ORANGE
+            )
+            return {
+                "status": "disconnected",
+                "targets": [],
+                "groups": [],
+                "hulls": [],
+                "text": "",
+                "matches": [],
+                "label": "",
+            }
         reach = self._get_reach() if callable(self._get_reach) else {}
         _dname, tag_idx = self._doc_ctx()
         parsed = self._resolve_current()
@@ -2647,6 +2802,9 @@ class CallHotkeyPopup:
         return parsed
 
     def _on_return(self, _e: Any = None) -> str:
+        if not self._connected:
+            self.cancel()
+            return "break"
         # While the suggestion dropdown is open, Enter accepts the highlighted item (like Tab).
         if self._suggest_win is not None and self._suggest_lb is not None and self._suggest_items:
             if self._accept_suggestion():
@@ -2684,6 +2842,13 @@ class CallHotkeyPopup:
         if aid is not None:
             try:
                 self.win.after_cancel(aid)
+            except tk.TclError:
+                pass
+        caid = self._auto_close_after
+        self._auto_close_after = None
+        if caid is not None:
+            try:
+                self.win.after_cancel(caid)
             except tk.TclError:
                 pass
         try:

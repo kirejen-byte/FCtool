@@ -16,12 +16,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import sys
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import app_version
@@ -36,10 +38,16 @@ log = logging.getLogger(__name__)
 MEMBER_BEACON_TOKENS_NAME = "member_beacon_tokens.json"
 MEMBER_CHAT_STATE_NAME = "member_chat_state.json"
 REFUSED_CODE_TTL_S = 600.0
+OLD_FLEET_LOG_AGE_S = 12.0 * 3600.0
+RELOGIN_GRACE_S = 15.0
 _MAX_CODE_TRACK = 32
 _MAX_OWN_SENT_IDS = 128
 _MAX_SEEN_EVERYONE_IDS = 256
 _SLOW_CONFLICT_RETRY_S = 60.0
+
+_LOCAL_LOG_WITH_ID_RE = re.compile(r"^local_(\d{8})_(\d{6})_(\d+)\.txt$", re.IGNORECASE)
+_LOCAL_LOG_NO_ID_RE = re.compile(r"^local_(\d{8})_(\d{6})\.txt$", re.IGNORECASE)
+_LOG_CHAR_ID_RE = re.compile(r"_(\d{8})_(\d{6})_(\d+)\.txt$", re.IGNORECASE)
 
 _MUTEX_PREFIX = "Local\\FCTool.PilotSender."
 _MEMBER_MUTEX_PREFIX = "Local\\FCTool.MemberSender."
@@ -302,6 +310,138 @@ def is_fctool_sending(pilot_name: str) -> bool:
 
 # ── Character slot & manager for FCTool fleet-member mode ───────────────────
 
+def is_old_fleet_log(fp: str | None, max_age_s: float = OLD_FLEET_LOG_AGE_S) -> bool:
+    """Return True if ``fp`` exists and was last modified more than ``max_age_s`` ago."""
+    if not fp:
+        return False
+    try:
+        return (time.time() - os.path.getmtime(fp)) > max_age_s
+    except OSError:
+        return False
+
+
+def _record_local_entry(
+    name: str,
+    full_path: str,
+    by_char_id: dict[str, datetime],
+    no_id_locals: list[tuple[datetime, str]],
+) -> None:
+    m_id = _LOCAL_LOG_WITH_ID_RE.match(name)
+    if m_id:
+        d, t, cid = m_id.group(1), m_id.group(2), m_id.group(3)
+        try:
+            dt = datetime(int(d[:4]), int(d[4:6]), int(d[6:]),
+                          int(t[:2]), int(t[2:4]), int(t[4:]))
+        except ValueError:
+            return
+        prev = by_char_id.get(cid)
+        if prev is None or dt > prev:
+            by_char_id[cid] = dt
+        return
+    m_noid = _LOCAL_LOG_NO_ID_RE.match(name)
+    if m_noid:
+        d, t = m_noid.group(1), m_noid.group(2)
+        try:
+            dt = datetime(int(d[:4]), int(d[4:6]), int(d[6:]),
+                          int(t[:2]), int(t[2:4]), int(t[4:]))
+        except ValueError:
+            return
+        no_id_locals.append((dt, full_path))
+
+
+def _finalize_local_index(
+    by_char_id: dict[str, datetime],
+    no_id_locals: list[tuple[datetime, str]],
+    target: dict[str, Any],
+) -> None:
+    target["by_char_id"] = by_char_id
+    target["no_id_locals"] = sorted(no_id_locals, key=lambda item: item[0], reverse=True)[:50]
+
+
+def scan_local_login_index(logs_path: str) -> dict[str, Any]:
+    """Scan ``Local_*.txt`` filenames in ``logs_path`` without opening files.
+
+    Used only as a fallback by callers that did not already pass
+    ``local_stamps_out`` to :func:`scan_newest_fleet_logs`.
+    """
+    by_char_id: dict[str, datetime] = {}
+    no_id_locals: list[tuple[datetime, str]] = []
+    if logs_path and os.path.isdir(logs_path):
+        try:
+            with os.scandir(logs_path) as it:
+                for entry in it:
+                    nm_low = entry.name.lower()
+                    if not nm_low.startswith("local_") or not nm_low.endswith(".txt"):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    _record_local_entry(entry.name, entry.path, by_char_id, no_id_locals)
+        except OSError:
+            pass
+    out: dict[str, Any] = {}
+    _finalize_local_index(by_char_id, no_id_locals, out)
+    return out
+
+
+def has_later_local_login(
+    fleet_fp: str | None,
+    pilot_name: str | None,
+    local_index: dict[str, Any] | None,
+    *,
+    grace_s: float = RELOGIN_GRACE_S,
+    max_no_id_opens: int = 20,
+) -> bool:
+    """Return True if a newer ``Local_*.txt`` login exists for the same character.
+
+    EVE creates a new ``Local_YYYYMMDD_HHMMSS_<charID>.txt`` on every login.
+    A grace window allows ``Local_`` and ``Fleet_`` files created at the same
+    login to differ by a few seconds.
+    """
+    if not fleet_fp or not local_index:
+        return False
+    base = os.path.basename(fleet_fp)
+    m_fleet = chat_monitor._match_session_stamp(base)
+    if not m_fleet:
+        return False
+    try:
+        fleet_dt = chat_monitor._stamp_datetime(m_fleet)
+    except ValueError:
+        return False
+
+    m_cid = _LOG_CHAR_ID_RE.search(base)
+    char_id = m_cid.group(3) if m_cid else ""
+    if char_id:
+        newest_local = (local_index.get("by_char_id") or {}).get(char_id)
+        if newest_local is not None and (newest_local - fleet_dt).total_seconds() > grace_s:
+            return True
+
+    no_id_locals = local_index.get("no_id_locals") or ()
+    target_cf = str(pilot_name or "").strip().casefold()
+    if no_id_locals and target_cf:
+        opens = 0
+        for loc_dt, loc_fp in no_id_locals:
+            if (loc_dt - fleet_dt).total_seconds() <= grace_s:
+                break
+            if opens >= max_no_id_opens:
+                break
+            opens += 1
+            meta = chat_monitor._header_meta(loc_fp)
+            if meta is None:
+                continue
+            found_listener, found_ch, _found_cid = meta
+            if (
+                found_ch
+                and found_ch.strip().lower() == "local"
+                and found_listener
+                and found_listener.strip().casefold() == target_cf
+            ):
+                return True
+    return False
+
+
 def scan_newest_fleet_logs(
     logs_path: str,
     channel: str = "Fleet",
@@ -309,13 +449,18 @@ def scan_newest_fleet_logs(
     *,
     max_age_s: float = 14.0 * 86400.0,
     max_opens: int = 400,
+    local_stamps_out: dict[str, Any] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Single shared ``os.scandir`` pass matching newest ``Fleet*.txt`` per pilot.
 
     If *wanted* is ``None``, returns the newest authentic ``fleet_`` log for every
-    listener seen within *max_age_s*. Returns ``{listener_casefold: (filepath, channel_id)}``.
+    listener seen within *max_age_s*. When *local_stamps_out* is given, also
+    collects ``Local_*.txt`` login timestamps from the same directory scan
+    (zero extra folder walks). Returns ``{listener_casefold: (filepath, channel_id)}``.
     """
     if not logs_path or not os.path.isdir(logs_path):
+        if local_stamps_out is not None:
+            _finalize_local_index({}, [], local_stamps_out)
         return {}
     wanted_set: set[str] | None = None
     if wanted is not None:
@@ -325,15 +470,26 @@ def scan_newest_fleet_logs(
             if str(nm or "").strip()
         }
         if not wanted_set:
+            if local_stamps_out is not None:
+                _finalize_local_index({}, [], local_stamps_out)
             return {}
     prefix = (channel or "Fleet").strip().lower()
     cloud_mask = int(getattr(chat_monitor, "_CLOUD_PLACEHOLDER_ATTRS", 0) or 0)
     cutoff = (time.time() - float(max_age_s)) if max_age_s and max_age_s > 0 else 0.0
     candidates: list[tuple[tuple, str]] = []
+    by_char_id: dict[str, datetime] = {}
+    no_id_locals: list[tuple[datetime, str]] = []
     try:
         with os.scandir(logs_path) as it:
             for entry in it:
                 nm_low = entry.name.lower()
+                if local_stamps_out is not None and nm_low.startswith("local_") and nm_low.endswith(".txt"):
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            _record_local_entry(entry.name, entry.path, by_char_id, no_id_locals)
+                    except OSError:
+                        pass
+                    continue
                 if prefix and not nm_low.startswith(prefix):
                     continue
                 if not nm_low.endswith(".txt"):
@@ -359,7 +515,12 @@ def scan_newest_fleet_logs(
                     sort_key = (0, st.st_mtime, full)
                 candidates.append((sort_key, full))
     except OSError:
+        if local_stamps_out is not None:
+            _finalize_local_index(by_char_id, no_id_locals, local_stamps_out)
         return {}
+
+    if local_stamps_out is not None:
+        _finalize_local_index(by_char_id, no_id_locals, local_stamps_out)
 
     if not candidates:
         return {}
@@ -784,14 +945,14 @@ class MemberLinkManager:
         while not stop_ev.is_set():
             try:
                 cm.poll()
-                self._poll_pinned_fleet_sessions(cm)
                 with self._lock:
                     pending_scan = set(self._pending_live_scan)
                     self._pending_live_scan.clear()
                 if pending_scan:
                     self._check_live_fleet_logs(logs_path, pending_scan)
+                self._poll_pinned_fleet_sessions(cm)
             except Exception:
-                log.debug("[member] chat poll failed", exc_info=True)
+                log.warning("[member] chat poll failed", exc_info=True)
             stop_ev.wait(1.0)
 
     def _poll_pinned_fleet_sessions(self, cm: chat_monitor.ChatMonitor) -> None:
@@ -828,6 +989,8 @@ class MemberLinkManager:
             if fp != prev_fp:
                 with self._lock:
                     self._prev_fleet_file[key] = (fp, cur_size, now_m)
+                if not prev_fp and is_old_fleet_log(fp):
+                    continue
                 try:
                     latest = chat_monitor.read_latest_motd(fp)
                 except Exception:
@@ -877,10 +1040,14 @@ class MemberLinkManager:
             need = [k for k in live_keys if k not in self._slots and k not in self._disabled_keys()]
         if not need:
             return
-        matched = scan_newest_fleet_logs(logs_path, channel="Fleet", wanted=need)
+        local_index: dict[str, Any] = {}
+        matched = scan_newest_fleet_logs(
+            logs_path, channel="Fleet", wanted=need, local_stamps_out=local_index
+        )
         for ln_cf, (fp, ch_id) in matched.items():
             with self._lock:
                 prev_fp = self._prev_fleet_file.get(ln_cf, ("", -1, 0.0))[0]
+                disp_name = self._seen_chars.get(ln_cf, ln_cf)
             if fp == prev_fp:
                 continue
             try:
@@ -889,9 +1056,14 @@ class MemberLinkManager:
                 cur_size = -1
             with self._lock:
                 self._prev_fleet_file[ln_cf] = (fp, cur_size, time.monotonic())
+            if is_old_fleet_log(fp) or has_later_local_login(fp, disp_name, local_index):
+                continue
             try:
                 ev = chat_monitor.read_latest_motd(fp)
                 if ev is not None:
+                    ev_name = str(getattr(ev, "listener", "") or disp_name)
+                    if has_later_local_login(fp, ev_name, local_index):
+                        continue
                     self.observe_motd(ev)
             except Exception:
                 continue
@@ -905,19 +1077,29 @@ class MemberLinkManager:
                     self._pending_live_scan.discard(k)
         if wanted is not None and not wanted:
             return
-        matched = scan_newest_fleet_logs(logs_path, channel="Fleet", wanted=wanted)
+        local_index: dict[str, Any] = {}
+        matched = scan_newest_fleet_logs(
+            logs_path, channel="Fleet", wanted=wanted, local_stamps_out=local_index
+        )
         for ln_cf, (fp, _cid) in matched.items():
             if self._chat_stop.is_set():
                 return
+            with self._lock:
+                disp_name = self._seen_chars.get(ln_cf, ln_cf)
             try:
                 cur_size = os.path.getsize(fp)
             except OSError:
                 cur_size = -1
             with self._lock:
                 self._prev_fleet_file[ln_cf] = (fp, cur_size, time.monotonic())
+            if is_old_fleet_log(fp) or has_later_local_login(fp, disp_name, local_index):
+                continue
             try:
                 ev = chat_monitor.read_latest_motd(fp)
                 if ev is not None:
+                    ev_name = str(getattr(ev, "listener", "") or disp_name)
+                    if has_later_local_login(fp, ev_name, local_index):
+                        continue
                     self.observe_motd(ev)
             except Exception:
                 continue

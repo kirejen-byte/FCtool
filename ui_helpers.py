@@ -245,7 +245,7 @@ def _window_size(win):
     return None
 
 
-def _monitor_work_rect(x, y):
+def monitor_work_rect(x, y):
     """Work-area EDGES ``(l, t, r, b)`` of the monitor containing ``(x, y)``.
 
     Delegates to ``monitor_pin`` — the repo's ONE monitor enumerator
@@ -283,7 +283,10 @@ def _monitor_work_rect(x, y):
         return None
 
 
-def _virtual_bounds(win):
+_monitor_work_rect = monitor_work_rect
+
+
+def virtual_bounds(win):
     """Tk's own virtual-desktop EDGES ``(l, t, r, b)``, or None.
 
     ``winfo_vroot*`` spans EVERY monitor; ``winfo_screenwidth/height`` report
@@ -298,6 +301,9 @@ def _virtual_bounds(win):
     except Exception:
         return None
     return (l, t, r, b) if r > l and b > t else None
+
+
+_virtual_bounds = virtual_bounds
 
 
 def _clamp_into(v, lo, hi):

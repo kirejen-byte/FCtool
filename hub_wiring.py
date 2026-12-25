@@ -2625,6 +2625,16 @@ class HubWiringMixin:
             and (time.monotonic() - snap_at) <= 30.0
         ):
             panel.update_snapshot(self._hub_latest_snapshot)
+        elif (
+            self._hub_room
+            and isinstance(self._hub_latest_snapshot, dict)
+            and self._hub_latest_snapshot.get("status", "open") == "open"
+            and self._hub_supports_fast_calls()
+            and getattr(panel, "_calls_strip", None) is not None
+        ):
+            panel._calls_strip.set_connected(True)
+            if "message_reach" in self._hub_latest_snapshot:
+                panel._calls_strip.update_reach(self._hub_latest_snapshot.get("message_reach"))
         if getattr(self, "_hub_key_unreadable", False):
             panel.set_message("Enter your hub key again in Hub > Setup.", FG_ORANGE)
         elif getattr(self, "_hub_roster_sync_pending_motd", False):
@@ -4144,6 +4154,19 @@ class HubWiringMixin:
         ):
             self._hub_schedule_role_state_publish(immediate=True)
 
+    def _hub_is_connected_legacy_without_fast_calls(self) -> bool:
+        if not getattr(self, "_hub_room", None):
+            return False
+        if getattr(self, "_hub_state", "") != "connected":
+            return False
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if not isinstance(snap, dict):
+            return False
+        feats = snap.get("features")
+        if isinstance(feats, (list, tuple, set, frozenset)):
+            return "fast_calls" not in feats
+        return snap.get("status") == "open" or "features" not in snap
+
     def _hub_toggle_calls_tile(self) -> None:
         if not self._hub_is_enabled():
             return
@@ -4151,7 +4174,7 @@ class HubWiringMixin:
         if ctrl is None:
             return
         cur = bool(getattr(ctrl, "_tile_enabled", lambda _k: False)("calls"))
-        if not cur and not self._hub_supports_fast_calls():
+        if not cur and self._hub_is_connected_legacy_without_fast_calls():
             return
         try:
             ctrl.set_tile_enabled("calls", not cur)
@@ -4655,10 +4678,10 @@ class HubWiringMixin:
 
         if not self._hub_is_enabled():
             return
-        if not getattr(self, "_hub_room", None):
+        if self._hub_is_connected_legacy_without_fast_calls():
             return
-        if not self._hub_supports_fast_calls():
-            return
+        has_room = bool(getattr(self, "_hub_room", None))
+        is_connected = has_room and self._hub_supports_fast_calls()
         dlg = getattr(self, "_hub_call_popup_dlg", None)
         if dlg is not None and dlg.exists():
             try:
@@ -4679,10 +4702,11 @@ class HubWiringMixin:
             parent,
             get_reach=_get_reach,
             on_send=self._hub_send_fc_message,
-            prefill_call=prefill_call,
+            prefill_call=(prefill_call if is_connected else None),
             on_close=lambda: setattr(self, "_hub_call_popup_dlg", None),
             on_focus_failed=lambda msg: self._hub_set_calls_error(msg),
             get_doctrine_context=self._hub_message_doctrine_context,
+            connected=is_connected,
         )
 
     def _hub_close_calls_dialogs(self) -> None:

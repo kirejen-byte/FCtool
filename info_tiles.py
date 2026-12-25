@@ -3440,7 +3440,7 @@ class CallsRenderer:
 
         self._body = body
         self._pal = palette
-        self._strip = CallsStrip(body, compact=True, palette=palette)
+        self._strip = CallsStrip(body, compact=True, palette=palette, connected=False)
         self._strip.pack(fill="both", expand=True)
 
     @property
@@ -3465,11 +3465,20 @@ class CallsRenderer:
 
     def update(self, snap) -> None:
         if not isinstance(snap, dict):
+            self._strip.set_connected(False)
             self._strip.update_reach({})
             return
-        if "message_reach" in snap:
-            self._strip.update_reach(snap.get("message_reach"))
-        self._strip.update_status_from_snapshot(snap)
+        stream_state = str(snap.get("_stream_state") or "connected").lower()
+        is_open = snap.get("status") == "open" and stream_state not in (
+            "closed", "left", "not_found", "auth_error",
+        )
+        self._strip.set_connected(is_open)
+        if is_open:
+            if "message_reach" in snap:
+                self._strip.update_reach(snap.get("message_reach"))
+            self._strip.update_status_from_snapshot(snap)
+        else:
+            self._strip.update_reach({})
 
 
 TILE_SPECS = {
@@ -3525,7 +3534,7 @@ TILE_SPECS = {
                "render": CombatRenderer},
     "ewar": {"title": "Live EWAR", "default_size": (260, 140),
              "render": EwarRenderer},
-    "calls": {"title": "Message", "default_size": (400, 220),
+    "calls": {"title": "Message", "default_size": (420, 245),
               "min_size": (280, 150), "match_preview": False,
               "independent_of_master": True,
               "render": CallsRenderer},
@@ -4222,13 +4231,17 @@ class InfoTileController:
         if key == "calls":
             snap = _call(getattr(self._host, "hub_snapshot", None),
                          default=_UNKNOWN)
-            if snap is _UNKNOWN:
+            if snap is _UNKNOWN or snap is None or not isinstance(snap, dict):
                 return True
-            if not isinstance(snap, dict) or snap.get("status") != "open":
-                return False
+            if snap.get("status") != "open":
+                return True
             feats = snap.get("features")
-            return (isinstance(feats, (list, tuple, set, frozenset))
-                    and "fast_calls" in feats)
+            if isinstance(feats, (list, tuple, set, frozenset)):
+                return "fast_calls" in feats
+            stream_state = str(snap.get("_stream_state") or "").lower()
+            if stream_state in ("connecting", "reconnecting", "disconnected", "idle", ""):
+                return True
+            return False
         return True
 
     def _wants_visible(self, key) -> bool:
