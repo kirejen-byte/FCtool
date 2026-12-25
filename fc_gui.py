@@ -32394,32 +32394,37 @@ $bmp.Dispose()
                     result, trend=trend, resolve_name=_resolve_name,
                 )
 
+                # Resolve tickers and org names on the worker thread so Tk stays responsive.
+                aff_map = {}
+                try:
+                    c_ids = sorted({int(cid) for _n, cid, _a in result.hostile_pilots if cid})
+                    a_ids = sorted({int(aid) for _n, _c, aid in result.hostile_pilots if aid})
+                    tickers = {}
+                    get_tickers = getattr(auth, "get_org_tickers", None)
+                    if callable(get_tickers) and (c_ids or a_ids):
+                        try:
+                            tickers = get_tickers(c_ids, a_ids) or {}
+                        except Exception:
+                            tickers = {}
+                    for p_name, p_cid, p_aid in result.hostile_pilots:
+                        cid_i = int(p_cid or 0)
+                        aid_i = int(p_aid or 0)
+                        aff_map[p_name.casefold()] = {
+                            "character_id": 0,
+                            "corporation_id": cid_i,
+                            "alliance_id": aid_i,
+                            "corporation_name": _resolve_name(cid_i, "corporation") if cid_i else "",
+                            "alliance_name": _resolve_name(aid_i, "alliance") if aid_i else "",
+                            "corporation_ticker": str(tickers.get(cid_i, "") or ""),
+                            "alliance_ticker": str(tickers.get(aid_i, "") or ""),
+                        }
+                except Exception:
+                    aff_map = {}
+
                 def _finish():
                     self._set_paste_result(text_out)
                     # Record FC's own Local paste in the local report store (never to hub).
                     try:
-                        aff_map = {}
-                        c_ids = sorted({int(cid) for _n, cid, _a in result.hostile_pilots if cid})
-                        a_ids = sorted({int(aid) for _n, _c, aid in result.hostile_pilots if aid})
-                        tickers = {}
-                        get_tickers = getattr(auth, "get_org_tickers", None)
-                        if callable(get_tickers) and (c_ids or a_ids):
-                            try:
-                                tickers = get_tickers(c_ids, a_ids) or {}
-                            except Exception:
-                                tickers = {}
-                        for p_name, p_cid, p_aid in result.hostile_pilots:
-                            cid_i = int(p_cid or 0)
-                            aid_i = int(p_aid or 0)
-                            aff_map[p_name.casefold()] = {
-                                "character_id": 0,
-                                "corporation_id": cid_i,
-                                "alliance_id": aid_i,
-                                "corporation_name": _resolve_name(cid_i, "corporation") if cid_i else "",
-                                "alliance_name": _resolve_name(aid_i, "alliance") if aid_i else "",
-                                "corporation_ticker": str(tickers.get(cid_i, "") or ""),
-                                "alliance_ticker": str(tickers.get(aid_i, "") or ""),
-                            }
                         sys_for_store = "" if (not system or system.casefold() == "unknown") else system
                         self._hub_record_local_paste_report(
                             sys_for_store, parsed.pilot_names, affiliations=aff_map
