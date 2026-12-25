@@ -5526,6 +5526,36 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._lbl_beacon_stats.configure(text=cad_txt)
         FCToolPilotGUI._refresh_scout_send_status(self, st)
 
+    @staticmethod
+    def _summarize_outbound_packet(pilot_nm: str, payload: Any) -> str:
+        """UX-28: plain-English summary built from an outbound telemetry packet."""
+        if not isinstance(payload, dict):
+            return f"Sent for {pilot_nm or 'pilot'}: telemetry update."
+        parts: list[str] = []
+        if payload.get("ship") or payload.get("ship_type_id") or payload.get("ship_name"):
+            parts.append("ship")
+        dmg_out = bool(payload.get("dps_out") or payload.get("damage_out") or payload.get("combat_out"))
+        dmg_in = bool(payload.get("dps_in") or payload.get("damage_in") or payload.get("combat_in"))
+        if dmg_out and dmg_in:
+            parts.append("damage out/in")
+        elif dmg_out:
+            parts.append("damage out")
+        elif dmg_in:
+            parts.append("damage in")
+        elif payload.get("combat"):
+            parts.append("damage out/in")
+        if payload.get("ewar") or payload.get("ewar_active"):
+            parts.append("EWAR")
+        if payload.get("cyno_up") or payload.get("events"):
+            parts.append("events")
+        if payload.get("fit_check") is not None:
+            parts.append("fit check")
+        if payload.get("skill_check") is not None:
+            parts.append("skill check")
+        who = pilot_nm or str(payload.get("pilot_name") or payload.get("character_name") or "pilot")
+        detail = ", ".join(parts) if parts else "status heartbeat"
+        return f"Sent for {who}: {detail}."
+
     def _open_inspector(self) -> None:
         if self._inspector_win is not None:
             try:
@@ -5540,8 +5570,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         win.geometry("760x500")
         win.configure(bg=BG_DARK)
         self._inspector_win = win
+        summary_lbl = tk.Label(
+            win, text="No packets sent yet.", font=("Consolas", 9, "bold"),
+            fg=FG_ACCENT, bg=BG_PANEL, anchor="w", justify=tk.LEFT, wraplength=720,
+            padx=8, pady=4,
+        )
+        summary_lbl.pack(fill=tk.X, padx=10, pady=(10, 2))
+        also_lbl = tk.Label(
+            win,
+            text=(
+                "Also sent while linked: pass/fail fit and skill check results "
+                "(when checked) and any scout intel reports you send. "
+                "Raw skills, implants, and EVE logins stay on this PC."
+            ),
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
+            anchor="w", justify=tk.LEFT, wraplength=720,
+        )
+        also_lbl.pack(fill=tk.X, padx=10, pady=(0, 4))
         txt = tk.Text(win, bg=BG_ENTRY, fg=FG_TEXT, font=("Consolas", 9), relief=tk.RIDGE, bd=1)
-        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 6))
 
         def _refresh():
             slots = getattr(self, "_pilot_slots", None)
@@ -5558,6 +5605,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 pilot_nm = str(self.config.get("tracked_character") or "")
                 for item in reversed(self.beacon.inspect_recent()):
                     tagged.append((pilot_nm, item))
+            if tagged:
+                p0, item0 = tagged[0]
+                summary_lbl.configure(
+                    text=self._summarize_outbound_packet(p0, item0.get("payload"))
+                )
+            else:
+                summary_lbl.configure(text="No packets sent yet (beacon is silent while idle).")
             txt.configure(state=tk.NORMAL)
             txt.delete("1.0", tk.END)
             if not tagged:
