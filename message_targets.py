@@ -14,30 +14,43 @@ from typing import Any
 import ship_classes
 import type_catalog
 
-# ── Fixed 10 buttons (exact order & labels on Hub tab, HUD tile & editor) ────
+# ── Fixed 14 buttons (exact order & labels on Hub tab, HUD tile & editor) ────
 
 @dataclass(frozen=True)
 class TargetChoice:
-    kind: str  # "everyone" | "role" | "cyno" | "class" | "dreads" | "category" | "ship"
+    kind: str  # "everyone" | "role" | "cyno" | "class" | "dreads" | "carriers" | "category" | "ship"
     name: str
 
 
 FIXED_BUTTONS: tuple[tuple[str, str, str], ...] = (
     # (kind, canonical_name, button_label)
+    # Row 1
     ("everyone", "Everyone", "Everyone"),
     ("role", "DPS", "DPS"),
     ("role", "Logi", "Logi"),
     ("role", "EWAR", "EWAR"),
     ("role", "Webs", "Webs"),
+    # Row 2
     ("role", "Tackle", "Tackle"),
+    ("class", "Interdictor", "Dictors"),
+    ("class", "Heavy Interdiction Cruiser", "HICs"),
     ("cyno", "Cyno", "Cyno"),
-    ("class", "Titan", "Titans"),
+    # Row 3
     ("dreads", "Dreads", "Dreads"),
+    ("carriers", "Carriers", "Carriers"),
     ("category", "Capitals", "Capitals"),
+    ("class", "Titan", "Titans"),
+    ("category", "Supercapitals", "Supercapitals"),
+)
+
+FIXED_BUTTON_ROWS: tuple[tuple[int, ...], ...] = (
+    (0, 1, 2, 3, 4),
+    (5, 6, 7, 8),
+    (9, 10, 11, 12, 13),
 )
 
 VALID_TARGET_KINDS: frozenset[str] = frozenset(
-    {"everyone", "role", "cyno", "class", "dreads", "category", "ship"}
+    {"everyone", "role", "cyno", "class", "dreads", "carriers", "category", "ship"}
 )
 
 CATEGORIES: tuple[str, ...] = ("Subcapitals", "Capitals", "Supercapitals")
@@ -48,6 +61,8 @@ _GROUP_CAPSULE = 29
 _GROUP_TITAN = 30
 _GROUP_DREAD = 485
 _GROUP_LANCER = 4594
+_GROUP_CARRIER = 547
+_GROUP_COMMAND_CARRIER = 5120
 _GROUP_SUPERCARRIER = 659
 _GROUP_FORCE_RECON = 833
 _GROUP_COMBAT_RECON = 906
@@ -133,6 +148,8 @@ SHORT_ALIASES: dict[str, tuple[tuple[str, str], ...]] = {
     "lancers": (("class", "Lancer Dreadnought"),),
     "cc": (("class", "Command Carrier"),),
     "ca": (("class", "Carrier"),),
+    "carrier": (("carriers", "Carriers"),),
+    "carriers": (("carriers", "Carriers"),),
     "dread": (("dreads", "Dreads"),),
     "dreads": (("dreads", "Dreads"),),
     "titan": (("class", "Titan"),),
@@ -202,14 +219,13 @@ _QUICK_EXACT_MAP: dict[str, tuple[tuple[str, str], ...]] = {
     "hic": (("class", "Heavy Interdiction Cruiser"),),
     "hics": (("class", "Heavy Interdiction Cruiser"),),
     "carriers_supers": (
-        ("class", "Carrier"),
+        ("carriers", "Carriers"),
         ("class", "Supercarrier"),
-        ("class", "Command Carrier"),
     ),
     "cc": (("class", "Command Carrier"),),
     "ca": (("class", "Carrier"),),
-    "carrier": (("class", "Carrier"),),
-    "carriers": (("class", "Carrier"),),
+    "carrier": (("carriers", "Carriers"),),
+    "carriers": (("carriers", "Carriers"),),
     "super": (("class", "Supercarrier"),),
     "supers": (("class", "Supercarrier"),),
     "hac": (("class", "Heavy Assault Cruiser"),),
@@ -227,6 +243,7 @@ _KIND_ORDER: dict[str, int] = {
     "role": 1,
     "cyno": 1,
     "dreads": 2,
+    "carriers": 2,
     "class": 2,
     "ship": 3,
 }
@@ -334,6 +351,8 @@ def normalize_target(raw: Any) -> tuple[str, str] | None:
         return ("cyno", "Cyno")
     if k == "dreads":
         return ("dreads", "Dreads")
+    if k == "carriers":
+        return ("carriers", "Carriers")
     if not n:
         return None
     if k == "category":
@@ -385,7 +404,7 @@ def target_key(kind: str, name: str) -> tuple[str, str]:
 
 
 def fixed_button_index(kind: str, name: str) -> int | None:
-    """Return 0..9 if ``(kind, name)`` maps to one of the 10 fixed buttons."""
+    """Return 0..13 if ``(kind, name)`` maps to one of the 14 fixed buttons."""
     want = target_key(kind, name)
     for idx, (bk, bn, _bl) in enumerate(FIXED_BUTTONS):
         if (bk, bn.casefold()) == want:
@@ -449,10 +468,11 @@ def migrate_legacy_targets(
             raw.append(("class", "Black Ops"))
         elif gk == "carriers_supers":
             raw.extend([
-                ("class", "Carrier"),
+                ("carriers", "Carriers"),
                 ("class", "Supercarrier"),
-                ("class", "Command Carrier"),
             ])
+        elif gk == "carriers":
+            raw.append(("carriers", "Carriers"))
         elif gk == "dictors_hics":
             raw.extend([
                 ("class", "Interdictor"),
@@ -548,6 +568,13 @@ def hull_matches_target(
     if kind == "dreads":
         # Dreadnoughts + Lancer Dreadnoughts.
         return tid in ship_classes.DREADNOUGHTS or gid in (_GROUP_DREAD, _GROUP_LANCER)
+    if kind == "carriers":
+        # Carriers + Command Carriers (without Supercarriers).
+        return (
+            tid in ship_classes.CARRIERS
+            or tid in ship_classes.COMMAND_CARRIERS
+            or gid in (_GROUP_CARRIER, _GROUP_COMMAND_CARRIER)
+        )
     if kind == "category":
         if name == "Supercapitals":
             return gid in _SUPERCAP_GROUPS or tid in ship_classes.TITANS or tid in ship_classes.SUPERCARRIERS
@@ -657,6 +684,8 @@ def tooltip_for_target(
     prefix = ""
     if kind == "category" and name == "Capitals":
         prefix = "Without Titans and Supercarriers."
+    elif kind == "carriers":
+        prefix = "With Command Carriers. Without Supercarriers."
     if kind == "everyone":
         linked, total = compute_targets_reach([norm], message_reach, doctrine_tag_index)
         return f"Everyone in fleet ({linked}/{total})" if total else "Everyone in fleet"
@@ -747,6 +776,7 @@ def search_targets(
 
     pool.append(("cyno", "Cyno", "role, by ship"))
     pool.append(("dreads", "Dreads", "class"))
+    pool.append(("carriers", "Carriers", "class"))
 
     for cname in classes:
         pool.append(("class", cname, "class"))

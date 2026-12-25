@@ -1133,8 +1133,8 @@ class HubTelemetryPanel:
             self._summary_box.grid_forget()
             self._msg_bar.grid_forget()
             if two_col:
-                self._middle_frame.columnconfigure(0, weight=7, uniform="hubmid")
-                self._middle_frame.columnconfigure(1, weight=13, uniform="hubmid")
+                self._middle_frame.columnconfigure(0, weight=6, uniform="hubmid")
+                self._middle_frame.columnconfigure(1, weight=14, uniform="hubmid")
                 self._summary_box.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=0)
                 self._msg_bar.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=0)
                 self._lbl_combat_head.configure(wraplength=310)

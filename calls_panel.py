@@ -231,7 +231,7 @@ class _FlowFrame(tk.Frame):
 
 
 class _TargetSelector(tk.Frame):
-    """Reusable 10 fixed buttons + optional search box + scrollable Added chips.
+    """Reusable 14 fixed buttons (3 rows) + optional search box + scrollable Added chips.
 
     Used by ``CallsStrip`` (Hub tab: search ON; HUD tile: search OFF) and
     ``CallsEditorDialog`` (search ON).
@@ -261,12 +261,17 @@ class _TargetSelector(tk.Frame):
         self._fixed_btns: dict[tuple[str, str], tk.Button] = {}
         self._fixed_btn_order: list[tk.Button] = []
         self._added_chips: list[tk.Widget] = []
-        self._group_rebuild_count: int = 1  # fixed 10 built once at init
+        self._group_rebuild_count: int = 1  # fixed 14 built once at init
         self._search_placeholder_active: bool = False
         self._search_entry: autocomplete.AutocompleteEntry | None = None
         self._added_max_h: int = 44 if self._compact else 52
-        self._btn_font = ("Consolas", 7) if self._compact else _FONT
-        self._btn_font_bold = ("Consolas", 7, "bold") if self._compact else _FONT_BOLD
+        try:
+            tk_scaling = float(self.tk.call("tk", "scaling"))
+        except Exception:
+            tk_scaling = 1.3333
+        use_small_font = self._compact or (tk_scaling >= 1.5)
+        self._btn_font = ("Consolas", 7) if use_small_font else _FONT
+        self._btn_font_bold = ("Consolas", 7, "bold") if use_small_font else _FONT_BOLD
 
         # Compact tile keeps a thin header row (To: + [keep] [edit]).
         # Non-compact (Hub tab / Editor) saves a whole row by putting [keep] [edit]
@@ -284,47 +289,61 @@ class _TargetSelector(tk.Frame):
                 fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
             ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
 
-        # Non-compact (Hub tab / Editor): two separate rows, each button locked to
-        # its own fixed pixel width so 150% Windows DPI (tk scaling 2.0) fits cleanly
-        # in two rows with zero X-shift across 250 / 99 / 9 / 0 pilots (J5-8).
+        # Three explicit fixed rows ([5, 4, 5]) for all modes so every button stays
+        # in the exact same place across 250 / 99 / 9 / 0 pilots. Compact HUD tiles
+        # wrap the rows in a canvas with auto-appearing scrollbars when resized small.
         self._row_btns2 = tk.Frame(self, bg=bg)
         self._row_btns2.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
-        self._btn_grid_cols: int = 0
+        self._btn_grid_cols: int = 5
         self._btn_widths, self._btn_h = self._measure_fixed_button_sizes()
         self._btn_col_w: int = max(self._btn_widths)
+        self._btns_canvas: tk.Canvas | None = None
+        self._btns_hsb: ttk.Scrollbar | None = None
+        self._btns_vsb: ttk.Scrollbar | None = None
+        self._btns_inner: tk.Frame | None = None
+        self._btns_req_w: int = 0
+        self._btns_req_h: int = 0
 
         if self._compact:
-            for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
-                tk_key = mt.target_key(kind, name)
-                btn = tk.Button(
-                    self._row_btns2,
-                    text=f"{label} 0",
-                    command=lambda _k=kind, _n=name: self.toggle_target(_k, _n),
-                    **self._btn_opts(active=False, fg=palette["FG_DIM"]),
-                )
-                ui_helpers.attach_tooltip(
-                    btn,
-                    mt.tooltip_for_target((kind, name), {}, {}),
-                    topmost=True,
-                )
-                self._fixed_btns[tk_key] = btn
-                self._fixed_btn_order.append(btn)
-            self._apply_fixed_grid(5)
-            self._row_btns2.bind("<Configure>", self._on_btns_grid_configure)
+            btns_canvas = tk.Canvas(
+                self._row_btns2, bg=bg, bd=0, highlightthickness=0, height=self._btn_h * 3 + 2
+            )
+            btns_vsb = ttk.Scrollbar(
+                self._row_btns2, orient=tk.VERTICAL, command=btns_canvas.yview
+            )
+            btns_hsb = ttk.Scrollbar(
+                self._row_btns2, orient=tk.HORIZONTAL, command=btns_canvas.xview
+            )
+            btns_canvas.configure(yscrollcommand=btns_vsb.set, xscrollcommand=btns_hsb.set)
+            btns_inner = tk.Frame(btns_canvas, bg=bg, bd=0, highlightthickness=0)
+            btns_canvas.create_window((0, 0), window=btns_inner, anchor="nw")
+            btns_canvas.pack(side=tk.TOP, fill=tk.X, expand=True)
+            self._btns_canvas = btns_canvas
+            self._btns_hsb = btns_hsb
+            self._btns_vsb = btns_vsb
+            self._btns_inner = btns_inner
+            row_host = btns_inner
         else:
-            row_top = tk.Frame(self._row_btns2, bg=bg)
-            row_top.pack(side=tk.TOP, fill=tk.X)
-            row_bot = tk.Frame(self._row_btns2, bg=bg)
-            row_bot.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
-            self._btn_grid_cols = 5
-            for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
-                host_row = row_top if idx < 5 else row_bot
+            row_host = self._row_btns2
+
+        max_row_w = 0
+        total_rows_h = 0
+        btn_slots_by_idx: dict[int, tk.Button] = {}
+        for r_idx, row_indices in enumerate(mt.FIXED_BUTTON_ROWS):
+            row_frame = tk.Frame(row_host, bg=bg)
+            row_frame.pack(side=tk.TOP, fill=tk.X, pady=(0 if r_idx == 0 else 1, 0))
+            row_w = 0
+            for c_idx, btn_idx in enumerate(row_indices):
+                kind, name, label = mt.FIXED_BUTTONS[btn_idx]
+                bw = self._btn_widths[btn_idx]
+                pad_l = 0 if c_idx == 0 else 1
+                row_w += bw + pad_l
                 slot = tk.Frame(
-                    host_row, bg=bg, bd=0, highlightthickness=0,
-                    width=self._btn_widths[idx], height=self._btn_h,
+                    row_frame, bg=bg, bd=0, highlightthickness=0,
+                    width=bw, height=self._btn_h,
                 )
                 slot.pack_propagate(False)
-                slot.pack(side=tk.LEFT, padx=(0 if (idx % 5) == 0 else 1, 0))
+                slot.pack(side=tk.LEFT, padx=(pad_l, 0))
                 tk_key = mt.target_key(kind, name)
                 btn = tk.Button(
                     slot,
@@ -336,10 +355,30 @@ class _TargetSelector(tk.Frame):
                 ui_helpers.attach_tooltip(
                     btn,
                     mt.tooltip_for_target((kind, name), {}, {}),
-                    topmost=False,
+                    topmost=self._compact,
                 )
                 self._fixed_btns[tk_key] = btn
-                self._fixed_btn_order.append(btn)
+                btn_slots_by_idx[btn_idx] = btn
+            max_row_w = max(max_row_w, row_w)
+            total_rows_h += self._btn_h + (0 if r_idx == 0 else 1)
+        self._fixed_btn_order = [btn_slots_by_idx[i] for i in range(len(mt.FIXED_BUTTONS))]
+        self._btns_req_w = max(1, max_row_w)
+        self._btns_req_h = max(1, total_rows_h)
+
+        if self._compact and self._btns_canvas is not None:
+            self._btns_canvas.configure(
+                height=self._btns_req_h,
+                scrollregion=(0, 0, self._btns_req_w, self._btns_req_h),
+            )
+            self._row_btns2.bind("<Configure>", self._sync_compact_btns_scroll)
+            self._btns_canvas.bind("<MouseWheel>", self._on_btns_wheel)
+            self._btns_canvas.bind("<Shift-MouseWheel>", self._on_btns_shift_wheel)
+            if self._btns_inner is not None:
+                self._btns_inner.bind("<MouseWheel>", self._on_btns_wheel)
+                self._btns_inner.bind("<Shift-MouseWheel>", self._on_btns_shift_wheel)
+            for b in self._fixed_btn_order:
+                b.bind("<MouseWheel>", self._on_btns_wheel, add="+")
+                b.bind("<Shift-MouseWheel>", self._on_btns_shift_wheel, add="+")
 
         # Row 3 (Hub tab / Editor only): Search autocomplete entry (+ [keep] [edit] on right)
         self._row_search: tk.Frame | None = None
@@ -400,16 +439,14 @@ class _TargetSelector(tk.Frame):
     def _measure_fixed_button_sizes(self) -> tuple[list[int], int]:
         """Measure fixed pixel width for each button & common height once (independent of live counts).
 
-        On non-compact Hub tab / Editor, Everyone & DPS reserve ``250/250`` and the
-        other 8 reserve ``99/99`` so two rows of 5 fit at real Windows 150% (tk scaling 2.0).
+        Everyone & DPS reserve ``250/250`` and the other 12 reserve ``99/99`` so all
+        14 buttons in 3 rows ([5, 4, 5]) stay at identical X positions across counts.
         """
         widths: list[int] = []
         max_h = 16
         opts = self._btn_opts(active=True)
         for _k, _n, label in mt.FIXED_BUTTONS:
-            if self._compact:
-                sample = f"{label} 250/250"
-            elif label in ("Everyone", "DPS"):
+            if label in ("Everyone", "DPS"):
                 sample = f"{label} 250/250"
             else:
                 sample = f"{label} 99/99"
@@ -424,57 +461,83 @@ class _TargetSelector(tk.Frame):
                     pass
         return widths, max_h
 
-    def _col_widths_for(self, cols: int) -> list[int]:
-        out = [0] * cols
-        for idx, bw in enumerate(self._btn_widths):
-            c = idx % cols
-            if bw > out[c]:
-                out[c] = bw
-        return out
-
-    def _choose_btn_cols(self, avail_w: int) -> int:
-        gap = 2
-        for n in (5, 4, 3):
-            cws = self._col_widths_for(n)
-            if avail_w >= (sum(cws) + (n - 1) * gap):
-                return n
-        return 3
-
-    def _apply_fixed_grid(self, cols: int) -> None:
-        if cols == self._btn_grid_cols:
-            return
-        self._btn_grid_cols = cols
-        cws = self._col_widths_for(cols)
-        for c in range(5):
-            if c < cols:
-                self._row_btns2.grid_columnconfigure(
-                    c,
-                    minsize=cws[c],
-                    uniform=("msg_tgt_btn" if self._compact else ""),
-                    weight=0,
-                )
-            else:
-                self._row_btns2.grid_columnconfigure(c, minsize=0, uniform="", weight=0)
-        for idx, btn in enumerate(self._fixed_btn_order):
-            r, c = divmod(idx, cols)
-            btn.grid(
-                row=r,
-                column=c,
-                sticky="ew",
-                padx=(0 if c == 0 else 2, 0),
-                pady=(0 if r == 0 else 1, 0),
-            )
-
-    def _on_btns_grid_configure(self, event: Any = None) -> None:
-        if event is not None and event.widget is not self._row_btns2:
+    def _sync_compact_btns_scroll(self, _event: Any = None) -> None:
+        canvas = self._btns_canvas
+        hsb = self._btns_hsb
+        vsb = self._btns_vsb
+        if canvas is None or hsb is None or vsb is None:
             return
         try:
-            avail_w = int(event.width if event is not None else self._row_btns2.winfo_width())
-        except tk.TclError:
+            avail_w = int(self._row_btns2.winfo_width())
+            if avail_w <= 20:
+                return
+            need_h = avail_w < self._btns_req_w
+            hsb_shown = bool(hsb.winfo_manager())
+            if need_h and not hsb_shown:
+                hsb.pack(side=tk.BOTTOM, fill=tk.X, after=canvas)
+            elif not need_h and hsb_shown:
+                hsb.pack_forget()
+                canvas.xview_moveto(0.0)
+            # Check vertical space from the enclosing strip if realized.
+            avail_h = self._btns_req_h
+            parent = self.master
+            if parent is not None:
+                try:
+                    strip_h = int(parent.winfo_height())
+                except (tk.TclError, ValueError):
+                    strip_h = 0
+                if strip_h > 40:
+                    reserved = 10
+                    for sib in parent.winfo_children():
+                        if sib is self or not sib.winfo_manager():
+                            continue
+                        try:
+                            sh = int(sib.winfo_height())
+                            if sh <= 1:
+                                sh = int(sib.winfo_reqheight())
+                            reserved += sh + 2
+                        except (tk.TclError, ValueError):
+                            pass
+                    if self._row_btns1 is not None and self._row_btns1.winfo_manager():
+                        try:
+                            reserved += max(int(self._row_btns1.winfo_height()), int(self._row_btns1.winfo_reqheight())) + 2
+                        except (tk.TclError, ValueError):
+                            pass
+                    if hsb.winfo_manager():
+                        reserved += max(12, int(hsb.winfo_reqheight()))
+                    avail_h = max(self._btn_h + 2, strip_h - reserved)
+            vis_h = min(self._btns_req_h, avail_h)
+            need_v = self._btns_req_h > vis_h
+            vsb_shown = bool(vsb.winfo_manager())
+            if need_v and not vsb_shown:
+                vsb.pack(side=tk.RIGHT, fill=tk.Y, before=canvas)
+            elif not need_v and vsb_shown:
+                vsb.pack_forget()
+                canvas.yview_moveto(0.0)
+            canvas.configure(
+                height=vis_h,
+                scrollregion=(0, 0, self._btns_req_w, self._btns_req_h),
+            )
+        except (tk.TclError, ValueError):
+            pass
+
+    def _on_btns_wheel(self, event: Any) -> None:
+        if self._btns_canvas is None or self._btns_vsb is None:
             return
-        if avail_w <= 20:
+        if not self._btns_vsb.winfo_manager():
             return
-        self._apply_fixed_grid(self._choose_btn_cols(avail_w))
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self._btns_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+    def _on_btns_shift_wheel(self, event: Any) -> None:
+        if self._btns_canvas is None or self._btns_hsb is None:
+            return
+        if not self._btns_hsb.winfo_manager():
+            return
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self._btns_canvas.xview_scroll(-1 if delta > 0 else 1, "units")
 
     def _btn_opts(self, *, active: bool = False, fg: str | None = None) -> dict[str, Any]:
         pal = self._pal
@@ -847,7 +910,7 @@ class CallsStrip(tk.Frame):
     Safety invariants:
     - Clicking ANY target, text, or saved-message button NEVER sends. Only ``[ SEND ]`` sends.
     - Sending clears selected targets and text UNLESS ``[keep]`` is ON.
-    - 10 fixed buttons stay in the exact same order & place at all fleet sizes.
+    - 14 fixed buttons stay in the exact same order & place at all fleet sizes.
     """
 
     def __init__(
@@ -1505,6 +1568,7 @@ class CallsStrip(tk.Frame):
             return
         if h > 1 and h != self._last_strip_h:
             self._last_strip_h = h
+            self._selector._sync_compact_btns_scroll()
             self._sync_saved_scroll()
 
     def _saved_available_max_h(self) -> int:
@@ -2015,8 +2079,8 @@ class CallsEditorDialog:
         win = tk.Toplevel(parent)
         self.win = win
         win.title("Edit saved messages")
-        win.geometry("680x580")
-        win.minsize(560, 480)
+        win.geometry("680x610")
+        win.minsize(560, 500)
         win.configure(bg=BG_DARK)
         if not parent_iconic:
             try:

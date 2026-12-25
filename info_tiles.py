@@ -3534,7 +3534,7 @@ TILE_SPECS = {
                "render": CombatRenderer},
     "ewar": {"title": "Live EWAR", "default_size": (260, 140),
              "render": EwarRenderer},
-    "calls": {"title": "Message", "default_size": (400, 220),
+    "calls": {"title": "Message", "default_size": (420, 245),
               "min_size": (280, 150), "match_preview": False,
               "independent_of_master": True,
               "render": CallsRenderer},
