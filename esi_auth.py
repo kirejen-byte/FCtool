@@ -613,6 +613,7 @@ class ESIAuth:
             self._access_token = other._access_token
             self._expires_at = other._expires_at
             self._last_scopes = getattr(other, "_last_scopes", None)
+            self._reauth_required = False
             self._clear_refresh_backoff()
 
     # ── PKCE Helpers ──────────────────────────────────────────────────────────
