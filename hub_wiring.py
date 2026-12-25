@@ -5900,6 +5900,12 @@ class HubWiringMixin:
                 if store.update_affiliations(aff_map):
                     store.schedule_save(self._hub_intel_state_path())
                     self._hub_schedule_intel_refresh()
+                    refresh_fn = getattr(self, "_intel_refresh_url_summaries", None)
+                    if callable(refresh_fn):
+                        try:
+                            refresh_fn()
+                        except Exception:
+                            pass
             self._post_ui(_apply)
 
         resolver = hub_intel_reports.BoundedAffiliationResolver(

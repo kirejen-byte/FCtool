@@ -906,8 +906,27 @@ def parse_dscan_text(text: str) -> dict:
 
     Returns: {ships: {name: count}, total: int, capital_count: int}
     """
-    # If it looks like HTML, use the HTML table parser
+    # If it looks like HTML, try dscan.info <ul id="ships"> first, then Alliance Auth tables.
     if _IS_HTML.search(text[:500]):
+        if re.search(r'id=["\']?ships["\']?', text, re.IGNORECASE):
+            try:
+                import dscan_links
+                page = dscan_links.parse_dscan_info_html(text)
+                if page is not None and page.kind == "dscan" and isinstance(page.dscan, dict):
+                    ships_map: dict[str, int] = {}
+                    total = 0
+                    cap_cnt = 0
+                    for entry in page.dscan.get("ships") or ():
+                        nm = str(entry.get("ship") or "").strip()
+                        cnt = int(entry.get("count", 0) or 0)
+                        if nm and cnt > 0:
+                            ships_map[nm] = ships_map.get(nm, 0) + cnt
+                            total += cnt
+                            if nm in CAPITAL_SHIP_NAMES:
+                                cap_cnt += cnt
+                    return {"ships": ships_map, "total": total, "capital_count": cap_cnt}
+            except Exception:
+                pass
         return _parse_dscan_html(text)
 
     ships: dict[str, int] = {}
