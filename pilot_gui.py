@@ -5248,9 +5248,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         hcfg["url"] = raw
         if hasattr(self, "_hub_url_var"):
             self._hub_url_var.set(raw)
+        # AY5: propagate the new URL to already-running pilot slots & idle beacon.
+        hub_enabled = bool(hcfg.get("enabled", True))
+        slots = self._pilot_slots
+        for slot in list(slots.values()):
+            slot.beacon.configure(hub_url=raw, pilot_name=slot.name, enabled=hub_enabled)
+        self._idle_beacon.configure(hub_url=raw, pilot_name="", enabled=hub_enabled)
         self._save_config()
-        if hasattr(self, "_pilot_status_rows"):
-            self._pilot_status_rows.clear()
+        self._pilot_status_rows.clear()
+        self._refresh_hub_status_ui()
         gen = getattr(self, "_monitor_gen", 0) + 1
         self._monitor_gen = gen
 
@@ -5366,6 +5372,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         slot.fit_check_needs_resend = False
         if frame is not None:
             want_keys = [slot.key for slot, _st in snaps]
+            if hub_url_empty:
+                want_keys.append("__onboard_url__")
             if list(row_cache.keys()) != want_keys:
                 for child in frame.winfo_children():
                     child.destroy()
@@ -5389,6 +5397,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     )
                     lbl_counts.pack(side=tk.RIGHT)
                     row_cache[slot.key] = (row, lbl_name, lbl_state, lbl_counts)
+                if hub_url_empty:
+                    # AY5: keep step 2 (hub address) visible even after pilot is chosen.
+                    obox = tk.Frame(frame, bg=BG_PANEL)
+                    obox.pack(fill=tk.X, pady=(4, 2))
+                    self._build_onboarding_steps(obox, need_pilot=False, need_url=True)
+                    dummy = tk.Label(obox, bg=BG_PANEL)
+                    row_cache["__onboard_url__"] = (obox, dummy, dummy, dummy)
             for slot, st in snaps:
                 label_txt, color = self._slot_status_summary(slot, st)
                 _row, lbl_name, lbl_state, lbl_counts = row_cache[slot.key]
