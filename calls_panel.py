@@ -268,23 +268,28 @@ class _TargetSelector(tk.Frame):
         self._btn_font = ("Consolas", 7) if self._compact else _FONT
         self._btn_font_bold = ("Consolas", 7, "bold") if self._compact else _FONT_BOLD
 
-        # Header row: To:   [keep] [edit]
-        self._row_btns1 = tk.Frame(self, bg=bg)
-        self._row_btns1.pack(side=tk.TOP, fill=tk.X)
-        if right_controls_factory is not None:
-            rc = tk.Frame(self._row_btns1, bg=bg)
-            rc.pack(side=tk.RIGHT, anchor="n", padx=(3, 0))
-            right_controls_factory(rc)
-        tk.Label(
-            self._row_btns1, text="To:", font=_FONT_BOLD,
-            fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
-        ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
+        # Compact tile keeps a thin header row (To: + [keep] [edit]).
+        # Non-compact (Hub tab / Editor) saves a whole row by putting [keep] [edit]
+        # on the right end of the search row and skipping the separate header row.
+        self._row_btns1: tk.Frame | None = None
+        if not self._show_search:
+            self._row_btns1 = tk.Frame(self, bg=bg)
+            self._row_btns1.pack(side=tk.TOP, fill=tk.X)
+            if right_controls_factory is not None:
+                rc = tk.Frame(self._row_btns1, bg=bg)
+                rc.pack(side=tk.RIGHT, anchor="n", padx=(3, 0))
+                right_controls_factory(rc)
+            tk.Label(
+                self._row_btns1, text="To:", font=self._btn_font_bold,
+                fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
+            ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
 
-        # Fixed equal-width grid for the 10 target buttons (5, 4, or 3 columns by width only).
+        # Fixed per-button-width grid for the 10 target buttons (5, 4, or 3 cols by width only).
         self._row_btns2 = tk.Frame(self, bg=bg)
         self._row_btns2.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
         self._btn_grid_cols: int = 0
-        self._btn_col_w: int = self._measure_fixed_button_width()
+        self._btn_widths: list[int] = self._measure_fixed_button_widths()
+        self._btn_col_w: int = max(self._btn_widths)
 
         for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
             tk_key = mt.target_key(kind, name)
@@ -305,11 +310,15 @@ class _TargetSelector(tk.Frame):
         self._apply_fixed_grid(5)
         self._row_btns2.bind("<Configure>", self._on_btns_grid_configure)
 
-        # Row 3 (Hub tab / Editor only): Search autocomplete entry
+        # Row 3 (Hub tab / Editor only): Search autocomplete entry (+ [keep] [edit] on right)
         self._row_search: tk.Frame | None = None
         if self._show_search:
             self._row_search = tk.Frame(self, bg=bg)
             self._row_search.pack(side=tk.TOP, fill=tk.X, pady=(2, 0))
+            if right_controls_factory is not None:
+                rc = tk.Frame(self._row_search, bg=bg)
+                rc.pack(side=tk.RIGHT, padx=(4, 0))
+                right_controls_factory(rc)
             self._search_entry = autocomplete.AutocompleteEntry(
                 self._row_search,
                 completions=[],
@@ -323,7 +332,7 @@ class _TargetSelector(tk.Frame):
                 relief=tk.RIDGE,
                 bd=1,
             )
-            self._search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(24, 0))
+            self._search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
             self._search_entry.bind("<FocusIn>", self._on_search_focus_in, add="+")
             self._search_entry.bind("<FocusOut>", self._on_search_focus_out, add="+")
             self._search_entry.bind("<Return>", self._on_search_return, add="+")
@@ -357,26 +366,44 @@ class _TargetSelector(tk.Frame):
 
         self.refresh_visuals()
 
-    def _measure_fixed_button_width(self) -> int:
-        """Measure pixel width of the longest fixed button text once (independent of live counts)."""
-        max_w = 0
+    def _measure_fixed_button_widths(self) -> list[int]:
+        """Measure fixed pixel width for each button once (independent of live counts).
+
+        On non-compact Hub tab / Editor, Everyone & DPS reserve ``250/250`` and the
+        other 8 reserve ``99/99`` so two rows of 5 fit comfortably at 150% scaling.
+        """
+        widths: list[int] = []
         opts = self._btn_opts(active=True)
         for _k, _n, label in mt.FIXED_BUTTONS:
-            probe = tk.Button(self._row_btns2, text=f"{label} 250/250", **opts)
+            if self._compact:
+                sample = f"{label} 250/250"
+            elif label in ("Everyone", "DPS"):
+                sample = f"{label} 250/250"
+            else:
+                sample = f"{label} 99/99"
+            probe = tk.Button(self._row_btns2, text=sample, **opts)
             try:
-                max_w = max(max_w, int(probe.winfo_reqwidth()))
+                widths.append(max(36, int(probe.winfo_reqwidth())))
             finally:
                 try:
                     probe.destroy()
                 except tk.TclError:
                     pass
-        return max(40, max_w)
+        return widths
+
+    def _col_widths_for(self, cols: int) -> list[int]:
+        out = [0] * cols
+        for idx, bw in enumerate(self._btn_widths):
+            c = idx % cols
+            if bw > out[c]:
+                out[c] = bw
+        return out
 
     def _choose_btn_cols(self, avail_w: int) -> int:
-        cw = max(1, self._btn_col_w)
         gap = 2
         for n in (5, 4, 3):
-            if avail_w >= (n * cw + (n - 1) * gap):
+            cws = self._col_widths_for(n)
+            if avail_w >= (sum(cws) + (n - 1) * gap):
                 return n
         return 3
 
@@ -384,10 +411,15 @@ class _TargetSelector(tk.Frame):
         if cols == self._btn_grid_cols:
             return
         self._btn_grid_cols = cols
-        cw = max(40, self._btn_col_w)
+        cws = self._col_widths_for(cols)
         for c in range(5):
             if c < cols:
-                self._row_btns2.grid_columnconfigure(c, minsize=cw, uniform="msg_tgt_btn", weight=0)
+                self._row_btns2.grid_columnconfigure(
+                    c,
+                    minsize=cws[c],
+                    uniform=("msg_tgt_btn" if self._compact else ""),
+                    weight=0,
+                )
             else:
                 self._row_btns2.grid_columnconfigure(c, minsize=0, uniform="", weight=0)
         for idx, btn in enumerate(self._fixed_btn_order):
@@ -421,7 +453,7 @@ class _TargetSelector(tk.Frame):
             "activeforeground": pal["BG_DARK"] if active else pal["FG_WHITE"],
             "relief": tk.RIDGE,
             "bd": 1,
-            "padx": 2 if self._compact else 5,
+            "padx": 2,
             "pady": 0 if self._compact else 1,
             "highlightthickness": 0,
             "takefocus": 0,
