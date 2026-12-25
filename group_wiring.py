@@ -107,8 +107,9 @@ MSG_NO_RESTART = ("FCTool could not restart - close it and start it again to see
 MSG_TAG_NOT_SAVED = "The group tag could not be saved - try again in a moment."
 
 # -- the first-run offer -------------------------------------------------------
-WELCOME_TEXT = ("New here? If your group gave you a settings file, import it to set FCTool "
-                "up in one step.")
+WELCOME_TEXT = ("New here? If your group gave you a settings file, import it. "
+                "No file? Start with Log in with EVE, then set your staging system.")
+WELCOME_LOGIN = "Log in with EVE"
 WELCOME_HIDE = "Hide this"
 
 # -- the tag under the logo ----------------------------------------------------
@@ -124,6 +125,8 @@ SETTINGS_TAB = "  Settings  "
 # than the smallest window at a large text size, and the mark must not add to that
 # (measured, real styles: +4 px at tk scaling 1.33, +5 px at 1.51; a test holds it to 6).
 SETTINGS_TAB_MARKED = MARK + " Settings "
+SETTINGS_TAB_COMPACT = "Settings"
+SETTINGS_TAB_MARKED_COMPACT = MARK + " Settings"
 SECTION_MARKET = "Market"
 SECTION_TRACKING = "Tracking"
 # The sections an item of a group file can flag (every ``Item.sections`` of the registry;
@@ -214,9 +217,11 @@ def flagged_sections(flags) -> list:
     return found
 
 
-def settings_tab_text(flags) -> str:
-    """The Settings tab's text: marked while any flag exists."""
-    return SETTINGS_TAB_MARKED if flagged_sections(flags) else SETTINGS_TAB
+def settings_tab_text(flags, *, compact: bool = False) -> str:
+    """The Settings tab's text: marked while any flag exists; stripped when compact."""
+    if flagged_sections(flags):
+        return SETTINGS_TAB_MARKED_COMPACT if compact else SETTINGS_TAB_MARKED
+    return SETTINGS_TAB_COMPACT if compact else SETTINGS_TAB
 
 
 def toc_row_text(title, flagged) -> str:
@@ -645,8 +650,13 @@ class GroupConfigMixin:
             ttk.Button(strip, text=IMPORT_LABEL, style=_PLAIN_STYLE,
                        command=lambda: self._open_group_window("import", pick=True)
                        ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
+            login_cmd = self._esi_login
+            ttk.Button(strip, text=WELCOME_LOGIN, style=_PLAIN_STYLE,
+                       command=login_cmd
+                       ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
             tk.Label(strip, text=WELCOME_TEXT, font=_LABEL_FONT, fg=FG_TEXT, bg=BG_PANEL,
-                     anchor=tk.W).pack(side=tk.LEFT, padx=(15, 0))
+                     anchor=tk.W, justify=tk.LEFT, wraplength=640).pack(
+                         side=tk.LEFT, fill=tk.X, expand=True, padx=(15, 0))
             strip.pack(fill=tk.X, before=notebook)
         except tk.TclError:
             strip.destroy()
@@ -933,7 +943,9 @@ class GroupConfigMixin:
         tab = getattr(self, "_settings_toc_tab", None)
         if notebook is not None and tab is not None:
             try:
-                text = settings_tab_text(flags)
+                text = settings_tab_text(
+                    flags, compact=bool(getattr(self, "_notebook_compact_tabs", False))
+                )
                 if str(notebook.tab(tab, "text")) != text:
                     notebook.tab(tab, text=text)
             except tk.TclError:

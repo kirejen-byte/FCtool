@@ -671,6 +671,7 @@ class HubTelemetryPanel:
             anchor="w", justify="left", wraplength=920,
         )
         self._msg_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._msg_lbl.bind("<Button-1>", self._on_msg_lbl_click)
 
     def _build_own_fleet_bar(self) -> None:
         self._own_fleet_bar = tk.Frame(
@@ -758,7 +759,7 @@ class HubTelemetryPanel:
         self._lbl_in_dps.pack(side=tk.LEFT)
 
         self._lbl_combat_head = tk.Label(
-            box, text="Waiting for room snapshot...", font=("Consolas", 8),
+            box, text="Waiting for the first data from your pilots...", font=("Consolas", 8),
             fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=340,
         )
         self._lbl_combat_head.pack(fill=tk.X, padx=6, pady=(0, 1))
@@ -1505,6 +1506,10 @@ class HubTelemetryPanel:
         if self._calls_strip is not None:
             self._calls_strip.update_config(quick_texts, saved_calls)
 
+    def set_calls_hotkey_hint(self, has_hotkey: bool) -> None:
+        if self._calls_strip is not None:
+            self._calls_strip.set_calls_hotkey_hint(bool(has_hotkey))
+
     def clear_calls_after_send(self) -> None:
         if not self.exists() or self._calls_strip is None:
             return
@@ -1697,22 +1702,13 @@ class HubTelemetryPanel:
         )
         self._lbl_ewar_note.grid(row=4, column=0, sticky="ew", padx=6, pady=(1, 2))
 
-        # 3. Pilots — weighted 1:2 grid so conformity and beacons both stay usable.
+        # 3. Pilots (SYS-15: dead "Wrong weapon or ammo" section removed).
         t_beacons = tk.Frame(nb, bg=BG_DARK)
         nb.add(t_beacons, text="Pilots")
         t_beacons.columnconfigure(0, weight=1)
-        t_beacons.rowconfigure(1, weight=1, uniform="pilots_tbl")
-        t_beacons.rowconfigure(3, weight=2, uniform="pilots_tbl")
-        tk.Label(t_beacons, text="Wrong weapon or ammo", font=("Consolas", 8, "bold"),
-                 fg=FG_YELLOW, bg=BG_DARK, anchor="w").grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
-        self._tree_conf = self._make_tree(
-            t_beacons,
-            (("pilot", "Pilot", 200), ("ship", "Ship", 140), ("issue", "Mismatch", 340)),
-            height=2,
-            grid_row=1,
-        )
+        t_beacons.rowconfigure(1, weight=1)
         b_head = tk.Frame(t_beacons, bg=BG_DARK)
-        b_head.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
+        b_head.grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
         tk.Label(b_head, text="Connected pilots", font=("Consolas", 8, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
         ttk.Button(b_head, text="Mute / unmute pilot", style="HubCompact.TButton",
@@ -1722,8 +1718,8 @@ class HubTelemetryPanel:
             (("pilot", "Pilot", 180), ("ship", "Ship", 120), ("role", "Role", 100),
              ("fleet", "In Fleet", 70), ("state", "State", 90),
              ("age", "Age s", 70), ("pkts", "Packets", 70)),
-            height=5,
-            grid_row=3,
+            height=8,
+            grid_row=1,
         )
 
         # 4. Events
@@ -2085,7 +2081,6 @@ class HubTelemetryPanel:
             self._tree_incoming,
             self._tree_ewar_out,
             self._tree_ewar_in,
-            self._tree_conf,
             self._tree_beacons,
         ):
             tree.delete(*tree.get_children())
@@ -2252,10 +2247,22 @@ class HubTelemetryPanel:
         except tk.TclError:
             pass
 
+    def _on_msg_lbl_click(self, _event: Any = None) -> None:
+        try:
+            txt = str(self._msg_lbl.cget("text") or "")
+        except Exception:
+            return
+        if "Hub > Setup" in txt or "Set Hub URL" in txt:
+            self._on_open_setup()
+
     def set_message(self, text: str, color: str = FG_DIM) -> None:
         if not self.exists():
             return
-        self._msg_lbl.configure(text=str(text or ""), fg=color)
+        s = str(text or "")
+        clickable = ("Hub > Setup" in s or "Set Hub URL" in s)
+        self._msg_lbl.configure(
+            text=s, fg=color, cursor=("hand2" if clickable else "")
+        )
 
     def update_room_meta(self, meta: dict[str, Any] | None, state: str = "") -> None:
         if not self.exists():
@@ -2537,12 +2544,6 @@ class HubTelemetryPanel:
                 f"{r.get('neut_gjs', 0):.0f}",
             ))
         self._replace_rows(self._tree_ewar_in, ei_rows)
-
-        conf_rows = [
-            (c.get("pilot", ""), c.get("ship", ""), c.get("issue", ""))
-            for c in (combat.get("conformity_flags") or ())
-        ]
-        self._replace_rows(self._tree_conf, conf_rows)
 
         beacon_rows: list[tuple[str, tuple[Any, ...]]] = []
         for idx, b in enumerate(snap.get("beacons") or ()):

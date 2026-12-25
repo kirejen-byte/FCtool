@@ -1,0 +1,34 @@
+# Exact runtime + PyInstaller dependency versions from the main release-build PC (Python 3.13).
+# Excludes test tools. Install with: pip install -r requirements.lock
+aiohappyeyeballs==2.6.1
+aiohttp==3.13.3
+aiosignal==1.4.0
+altgraph==0.17.5
+attrs==26.1.0
+certifi==2026.2.25
+charset-normalizer==3.4.6
+edge-tts==7.2.8
+flatbuffers==25.12.19
+frozenlist==1.8.0
+idna==3.11
+mpmath==1.3.0
+multidict==6.7.1
+numpy==2.4.3
+onnxruntime==1.24.4
+packaging==26.0
+pefile==2024.8.26
+pillow==12.1.1
+propcache==0.4.1
+protobuf==6.33.6
+pygame==2.6.1
+pyinstaller==6.19.0
+pyinstaller-hooks-contrib==2026.3
+pywin32-ctypes==0.2.3
+PyYAML==6.0.3
+requests==2.32.5
+setuptools==81.0.0
+sympy==1.14.0
+tabulate==0.10.0
+typing_extensions==4.15.0
+urllib3==2.6.3
+yarl==1.23.0

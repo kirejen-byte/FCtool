@@ -728,7 +728,7 @@ def open_gap_dialog(parent, *, doctrine_name, picks, doctrine_target,
     tree_wrap = tk.Frame(body, bg=BG_DARK)
     tree_wrap.pack(fill=tk.BOTH, expand=True)
     tree = ttk.Treeview(tree_wrap, columns=COLUMNS, show="headings",
-                        selectmode="extended", height=12)
+                        selectmode="extended", height=12, style="Dark.Treeview")
     for col in COLUMNS:
         tree.heading(col, text=HEADINGS[col])
         tree.column(col, width=_COL_WIDTH[col],

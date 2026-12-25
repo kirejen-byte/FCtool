@@ -59,7 +59,7 @@ _NON_BOSS_ROSTER_MSG = (
 )
 _BOSS_HANDOFF_ROSTER_MSG = "Taking over the fleet list, about 1 minute."
 _CLOSED_BY_HAND_MSG = (
-    "This fleet's room was closed. Click Start / Join Room to open a new one."
+    "This fleet's room was closed. Click Start / Join to open a new one."
 )
 _MOTD_EMBED_INTERVAL_S = 60.0
 _FLEET_LOG_NUDGE_WINDOW_S = 120.0
@@ -509,7 +509,7 @@ class HubWiringMixin:
         # FCHUB-4: mark roster stale when primary lost boss and schedule one alt check.
         self._hub_roster_stale_non_boss = True
         if getattr(self, "_hub_roster_sync_pending_motd", False):
-            self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
+            self._hub_set_badge("HUB: waiting for fleet list", FG_ORANGE)
             panel = getattr(self, "_hub_panel", None)
             if panel is not None and panel.exists():
                 panel.set_message(_NON_BOSS_ROSTER_MSG, FG_ORANGE)
@@ -1414,8 +1414,8 @@ class HubWiringMixin:
         return True
 
     def _hub_notify_key_unreadable(self) -> None:
-        self._hub_set_badge("HUB: KEY", FG_ORANGE)
-        msg = "Enter your hub key again on this PC."
+        self._hub_set_badge("HUB: check key", FG_ORANGE)
+        msg = "Enter your hub key again in Hub > Setup."
         tab_host = getattr(self, "_hub_tab_host", None)
         if tab_host is not None:
             tab_host.set_message(msg, FG_ORANGE)
@@ -1507,9 +1507,9 @@ class HubWiringMixin:
                     pass
             return
         if getattr(self, "_hub_key_unreadable", False):
-            self._hub_set_badge("HUB: KEY", FG_ORANGE)
+            self._hub_set_badge("HUB: check key", FG_ORANGE)
         elif getattr(self, "_hub_auth_failed", False):
-            self._hub_set_badge("HUB: KEY", FG_RED)
+            self._hub_set_badge("HUB: check key", FG_RED)
         elif not getattr(self, "_hub_room", None):
             if getattr(self, "_hub_auto_retry_after_id", None) is not None:
                 self._hub_set_badge("HUB: RETRY", FG_ORANGE)
@@ -1528,7 +1528,7 @@ class HubWiringMixin:
                 )
                 self._hub_set_badge(label, FG_ORANGE)
             elif getattr(self, "_hub_roster_sync_pending_motd", False):
-                self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
+                self._hub_set_badge("HUB: waiting for fleet list", FG_ORANGE)
             elif isinstance(snap, dict) and snap.get("fleet_ended") is True:
                 self._hub_set_badge("HUB: ended", FG_ORANGE)
             else:
@@ -1594,7 +1594,7 @@ class HubWiringMixin:
         if preserve_unreadable:
             self._hub_notify_key_unreadable()
         elif self._hub_auth_failed:
-            self._hub_set_badge("HUB: KEY", FG_RED)
+            self._hub_set_badge("HUB: check key", FG_RED)
         elif self._hub_room:
             if new_url.rstrip("/") != old_url.rstrip("/"):
                 self._hub_detach_room(mark_ended=False)
@@ -2026,6 +2026,8 @@ class HubWiringMixin:
         )
 
     def _hub_hydrate_panel(self, panel) -> None:
+        if hasattr(panel, "set_calls_hotkey_hint"):
+            panel.set_calls_hotkey_hint(bool(self._hub_get_calls_hotkey()))
         if self._hub_room:
             panel.update_room_meta(self._hub_room, self._hub_state)
         if getattr(self, "_hub_pending_own_fleet", None) is not None:
@@ -2054,7 +2056,7 @@ class HubWiringMixin:
         ):
             panel.update_snapshot(self._hub_latest_snapshot)
         if getattr(self, "_hub_key_unreadable", False):
-            panel.set_message("Enter your hub key again on this PC.", FG_ORANGE)
+            panel.set_message("Enter your hub key again in Hub > Setup.", FG_ORANGE)
         elif getattr(self, "_hub_roster_sync_pending_motd", False):
             panel.set_message(self._hub_pending_roster_message(), FG_ORANGE)
         elif not self._hub_room and getattr(self, "_hub_closed_notice", ""):
@@ -2065,7 +2067,7 @@ class HubWiringMixin:
                 getattr(self, "_hub_last_error_color", FG_RED) or FG_RED,
             )
         elif not self._hub_room and getattr(self, "_hub_auth_failed", False):
-            panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
+            panel.set_message("The hub did not accept your FC key. Open Hub > Setup and enter it again.", FG_RED)
         buf = getattr(self, "_hub_event_buffer", None)
         if buf:
             for ev_line in list(buf):
@@ -2101,7 +2103,7 @@ class HubWiringMixin:
                         tok = str(getattr(self, "_hub_room_token_override", "") or "").strip()
                         if not tok:
                             self._hub_detach_room(mark_ended=False)
-                            self._hub_set_badge("HUB: KEY", FG_ORANGE)
+                            self._hub_set_badge("HUB: check key", FG_ORANGE)
                             msg = "Co-FC session secret missing. Paste the co-FC invite to rejoin."
                             if tab_host is not None:
                                 tab_host.set_message(msg, FG_ORANGE)
@@ -2121,7 +2123,7 @@ class HubWiringMixin:
                             return True
                         if not tok:
                             self._hub_state = "unconfigured"
-                            self._hub_set_badge("HUB: NO CFG", FG_DIM)
+                            self._hub_set_badge("HUB: set up", FG_DIM)
                             if tab_host is not None:
                                 tab_host.update_room_meta(room, "unconfigured")
                             return True
@@ -2262,7 +2264,7 @@ class HubWiringMixin:
             if not using_room_secret and getattr(self, "_hub_key_unreadable", False):
                 self._hub_notify_key_unreadable()
             else:
-                self._hub_set_badge("HUB: NO CFG", FG_ORANGE)
+                self._hub_set_badge("HUB: set up", FG_ORANGE)
                 if self._hub_panel and self._hub_panel.exists():
                     self._hub_panel.set_message("Set Hub URL and Org FC Key first.", FG_ORANGE)
             return
@@ -2537,7 +2539,7 @@ class HubWiringMixin:
 
         code = meta.get("member_code") or ""
         if self._hub_roster_sync_pending_motd:
-            self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
+            self._hub_set_badge("HUB: waiting for fleet list", FG_ORANGE)
         else:
             self._hub_set_badge(f"HUB: {code}" if code else "HUB: ON", FG_GREEN)
         if self._hub_panel and self._hub_panel.exists():
@@ -2636,9 +2638,9 @@ class HubWiringMixin:
             if self._hub_room:
                 self._hub_restore_normal_badge()
             elif getattr(self, "_hub_key_unreadable", False):
-                self._hub_set_badge("HUB: KEY", FG_ORANGE)
+                self._hub_set_badge("HUB: check key", FG_ORANGE)
             elif getattr(self, "_hub_auth_failed", False):
-                self._hub_set_badge("HUB: KEY", FG_RED)
+                self._hub_set_badge("HUB: check key", FG_RED)
             else:
                 self._hub_set_badge("HUB: --", FG_DIM)
             return
@@ -2646,11 +2648,11 @@ class HubWiringMixin:
         self._hub_auto_retry_fleet_id = None
         if is_auth:
             self._hub_cancel_auto_retry()
-            self._hub_last_error_msg = "Your hub key was refused. Check Settings."
+            self._hub_last_error_msg = "The hub did not accept your FC key. Open Hub > Setup and enter it again."
             self._hub_last_error_color = FG_RED
-            self._hub_set_badge("HUB: KEY", FG_RED)
+            self._hub_set_badge("HUB: check key", FG_RED)
             if self._hub_panel and self._hub_panel.exists():
-                self._hub_panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
+                self._hub_panel.set_message("The hub did not accept your FC key. Open Hub > Setup and enter it again.", FG_RED)
             self._hub_auth_failed = True
             self._hub_refresh_motd_preview()
             log.warning("[hub] room auth failed (%s): %s", status, message)
@@ -2711,7 +2713,7 @@ class HubWiringMixin:
         self._hub_boss_auth = None
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.set_message(
-                "You left this room. Click Start / Join Room to return.",
+                "You left this room. Click Start / Join to return.",
                 FG_ORANGE,
             )
 
@@ -4097,6 +4099,11 @@ class HubWiringMixin:
             self._hub_stop_calls_hotkeys()
             return ""
         self._hub_calls_hotkey_map = mapping
+        _panel = getattr(self, "_hub_panel", None)
+        if _panel is not None:
+            _ap = getattr(_panel, "active_panel", None)
+            if _ap is not None:
+                _ap.set_calls_hotkey_hint(bool(self._hub_get_calls_hotkey()))
         svc = getattr(self, "_hub_calls_hotkey_svc", None)
         if svc is None:
             svc = hotkey_service.HotkeyService()
@@ -4223,17 +4230,17 @@ class HubWiringMixin:
             if bool(room.get("is_cofc_secret")):
                 self._hub_last_error_msg = "Ask your FC for the new code."
                 self._hub_last_error_color = FG_RED
-                self._hub_set_badge("HUB: KEY", FG_RED)
+                self._hub_set_badge("HUB: check key", FG_RED)
                 if self._hub_panel and self._hub_panel.exists():
                     self._hub_panel.set_message("Ask your FC for the new code.", FG_RED)
             else:
                 self._hub_auth_failed = True
-                self._hub_last_error_msg = "Your hub key was refused. Check Settings."
+                self._hub_last_error_msg = "The hub did not accept your FC key. Open Hub > Setup and enter it again."
                 self._hub_last_error_color = FG_RED
                 self._hub_refresh_motd_preview()
-                self._hub_set_badge("HUB: KEY", FG_RED)
+                self._hub_set_badge("HUB: check key", FG_RED)
                 if self._hub_panel and self._hub_panel.exists():
-                    self._hub_panel.set_message("Your hub key was refused. Check Settings.", FG_RED)
+                    self._hub_panel.set_message("The hub did not accept your FC key. Open Hub > Setup and enter it again.", FG_RED)
         elif state == "not_found":
             fid = room.get("eve_fleet_id")
             if fid is None:
@@ -4279,15 +4286,15 @@ class HubWiringMixin:
                 self._hub_set_badge("HUB: --", FG_DIM)
             return
         elif state == "unconfigured":
-            self._hub_set_badge("HUB: NO CFG", FG_ORANGE)
+            self._hub_set_badge("HUB: set up", FG_ORANGE)
             if self._hub_panel and self._hub_panel.exists():
                 self._hub_panel.set_message("Set Hub URL and Org FC Key first.", FG_ORANGE)
         elif state == "error":
-            self._hub_last_error_msg = "Hub connection error. Check Settings or network."
+            self._hub_last_error_msg = "Cannot reach the hub. Check your internet, then the address in Hub > Setup."
             self._hub_last_error_color = FG_RED
             self._hub_set_badge("HUB: offline", FG_RED)
             if self._hub_panel and self._hub_panel.exists():
-                self._hub_panel.set_message("Hub connection error. Check Settings or network.", FG_RED)
+                self._hub_panel.set_message("Cannot reach the hub. Check your internet, then the address in Hub > Setup.", FG_RED)
         elif state == "closed":
             pending = getattr(self, "_hub_pending_own_fleet", None)
             self._hub_auto_fleet_id = None
@@ -4984,7 +4991,7 @@ class HubWiringMixin:
             )
             self._hub_push_doctrine_fits()
         else:
-            self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
+            self._hub_set_badge("HUB: waiting for fleet list", FG_ORANGE)
             if self._hub_panel and self._hub_panel.exists():
                 msg = self._hub_pending_roster_message(forbidden=forbidden)
                 self._hub_panel.set_message(msg, FG_ORANGE)

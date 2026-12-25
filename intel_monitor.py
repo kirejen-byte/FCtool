@@ -309,6 +309,7 @@ def parse_intel_message(
                 if sid and tok:
                     unique_sys[int(sid)] = tok
         if not unique_sys:
+            wh_hits: dict[str, str] = {}
             for raw_tok in text.split():
                 tok = raw_tok.strip("*!?.,;:")
                 if not tok:
@@ -316,6 +317,12 @@ def parse_intel_message(
                 sid = resolve(tok)
                 if sid:
                     unique_sys[int(sid)] = tok
+                elif _WORMHOLE_J_RE.match(tok):
+                    wh_hits[tok.upper()] = tok.upper()
+            if not unique_sys and len(wh_hits) == 1:
+                only_wh = next(iter(wh_hits.values()))
+                system_name = only_wh
+                remaining = re.sub(re.escape(only_wh), " ", text, count=1, flags=re.IGNORECASE).strip()
         if len(unique_sys) == 1:
             only_sid, only_name = next(iter(unique_sys.items()))
             system_name = only_name
@@ -381,6 +388,9 @@ def parse_intel_message(
     return report
 
 
+_WORMHOLE_J_RE = re.compile(r"^J\d{6}$", re.IGNORECASE)
+
+
 def _extract_system_name(
     text: str,
     resolve_system: Callable[[str], int | None],
@@ -407,6 +417,9 @@ def _extract_system_name(
         if system_id:
             remaining = " ".join(tokens[n:])
             return candidate_clean, remaining
+        if n == 1 and _WORMHOLE_J_RE.match(candidate_clean):
+            remaining = " ".join(tokens[n:])
+            return candidate_clean.upper(), remaining
 
     return "", text
 
@@ -424,7 +437,7 @@ def _strip_system_refs(
     i = 0
     while i < len(tokens):
         token = tokens[i].strip("*!?.,;:")
-        if token and resolve_system(token):
+        if token and (resolve_system(token) or _WORMHOLE_J_RE.match(token)):
             i += 1  # skip this token — it's a system name
             continue
         result.append(tokens[i])

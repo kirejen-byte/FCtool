@@ -345,6 +345,14 @@ def _is_wine() -> bool:
         return False
 
 
+def _show_async(u, hwnd, cmd):
+    """PREV-4: always POST ShowWindowAsync when available so hung clients never block."""
+    fn = getattr(u, "show_window_async", None)
+    if fn is not None:
+        return fn(hwnd, cmd)
+    return u.show_window(hwnd, cmd)
+
+
 def _show(u, hwnd, cmd):
     """Change a window's show-state: POSTed under Wine, SENT on Windows.
 
@@ -676,7 +684,7 @@ def activate(hwnd: int, win32=None) -> bool:
 
 
 def minimize(hwnd: int, win32=None) -> None:
-    _show(win32 or _real_user32(), hwnd, SW_MINIMIZE)
+    _show_async(win32 or _real_user32(), hwnd, SW_MINIMIZE)
 
 
 def restore_no_focus(hwnd: int, win32=None) -> None:

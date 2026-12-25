@@ -902,6 +902,7 @@ _role_default_presets = role_presets.default_presets
 
 _ROLE_AREA_BASE_HEIGHT = 300    # px at tk scaling 96/72 (the tuned layout)
 _ROLE_AREA_MIN_HEIGHT = 184     # px floor: ~2 role-card rows at tk scaling 2.0
+_ROLE_AREA_EMPTY_HEIGHT = 60    # UX-5: compact empty state so ship list stays visible
 _TK_BASE_SCALING = 96.0 / 72.0
 
 
@@ -3023,6 +3024,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         is needed (mirrors _save_staging_systems)."""
         self.config["intel_filter"] = self._intel_filter
         self._save_config()
+        hdr = getattr(self, "_intel_filter_header", None)
+        if hdr is not None:
+            arrow = "▼ " if getattr(self, "_intel_filter_expanded", False) else "▶ "
+            hdr.config(text=arrow + self._intel_filter_summary())
 
     def _rebind_intel_filter(self):
         """Restore the invariant ``self._intel_filter is self.config["intel_filter"]``.
@@ -3374,7 +3379,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         ttl_s = 3.0
         log_every_s = 60.0
         try:
-            clients = getattr(self, "_preview_clients", None)
+            clients = getattr(self, "_preview_all_clients", None) or getattr(self, "_preview_clients", None)
             if clients:
                 # Fast path. It must write the cache too: a client that
                 # appears and then drops out of the dict within the TTL (mode
@@ -3656,12 +3661,24 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Track zkill alert notifications
         self._zkill_has_unread = False
         self._last_tab_pad_x = 12
+        self._notebook_compact_tabs = False
         self._tab_measure_font = None
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.notebook.bind("<Configure>", self._on_notebook_configure)
 
+    @staticmethod
+    def _format_tab_title(raw_text: str, *, compact: bool) -> str:
+        """UX-8: strip outer spaces in compact mode; preserve leading warning mark."""
+        base = str(raw_text or "").strip()
+        if not base:
+            return ""
+        if base.startswith("\u26A0"):
+            rest = base[1:].strip()
+            return f"\u26A0 {rest}" if compact else f"\u26A0 {rest} "
+        return base if compact else f"  {base}  "
+
     def _on_notebook_configure(self, event=None) -> None:
-        """Step down notebook tab horizontal padding when tabs would overflow."""
+        """Step down notebook tab horizontal padding (and strip outer spaces at pad=3)."""
         if event is not None and event.widget is not self.notebook:
             return
         try:
@@ -3674,18 +3691,29 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if self._tab_measure_font is None:
                 import tkinter.font as tkfont
                 self._tab_measure_font = tkfont.Font(root=self.root, family="Consolas", size=10)
-            texts = [
-                str(self.notebook.tab(tid, "text") or "")
-                for tid in self.notebook.tabs()
+            visible_tids = [
+                tid for tid in self.notebook.tabs()
                 if str(self.notebook.tab(tid, "state") or "normal") != "hidden"
             ]
-            text_w = sum(self._tab_measure_font.measure(t) for t in texts)
-            n = max(1, len(texts))
+            padded_texts = [
+                self._format_tab_title(str(self.notebook.tab(tid, "text") or ""), compact=False)
+                for tid in visible_tids
+            ]
+            text_w = sum(self._tab_measure_font.measure(t) for t in padded_texts)
+            n = max(1, len(visible_tids))
             pad_x = 3
             for cand in (12, 6, 3):
                 if text_w + n * (2 * cand + 4) <= avail - 8:
                     pad_x = cand
                     break
+            compact = (pad_x == 3)
+            if compact != getattr(self, "_notebook_compact_tabs", False):
+                self._notebook_compact_tabs = compact
+                for tid in self.notebook.tabs():
+                    cur = str(self.notebook.tab(tid, "text") or "")
+                    want = self._format_tab_title(cur, compact=compact)
+                    if cur != want:
+                        self.notebook.tab(tid, text=want)
             if pad_x != getattr(self, "_last_tab_pad_x", None):
                 self._last_tab_pad_x = pad_x
                 ttk.Style(self.root).configure("Dark.TNotebook.Tab", padding=[pad_x, 4])
@@ -3732,6 +3760,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                                     bg=BG_DARK, cursor="hand2")
         self._hub_status.bind("<Button-1>", lambda e: self._hub_open_panel())
         self._hub_status.bind("<Button-3>", lambda e: self._hub_toggle_calls_tile())
+        attach_tooltip(self._hub_status, "Click: Hub tab. Right-click: Calls tile.")
 
         # The logo block: a frame so the group tag ("by <tag>", group_wiring)
         # can sit under the word. With no tag it requests exactly what the bare
@@ -3769,8 +3798,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._status_frame = tk.Frame(title_frame, bg=BG_DARK)
         self._status_frame.pack(side=tk.RIGHT, padx=15)
         self._chat_status = tk.Label(self._status_frame, text="CHAT: --",
-                                      font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
+                                      font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
+                                      cursor="hand2")
         self._chat_status.pack(side=tk.LEFT, padx=8)
+        self._chat_status.bind("<Button-1>", lambda _e: self._open_settings_chat_logs())
+        attach_tooltip(self._chat_status, "Click to open Chat Logs in Settings")
         self._zkill_status = tk.Label(self._status_frame, text="ZKILL: --",
                                        font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
         self._zkill_status.pack(side=tk.LEFT, padx=8)
@@ -4738,12 +4770,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                              width=-10, command=self._add_role_slot)
         reset_btn = ttk.Button(role_header, text="Reset All", style="Red.TButton",
                                width=-9, command=self._reset_all_roles)
-        collapse_btn = ttk.Button(
-            role_header, text="Collapse All", style="Dark.TButton",
-            command=lambda: self._set_all_roles_collapsed(True))
-        expand_btn = ttk.Button(
-            role_header, text="Expand All", style="Dark.TButton", width=-10,
-            command=lambda: self._set_all_roles_collapsed(False))
+        self._roles_all_collapsed = False
+        self._roles_toggle_btn = ttk.Button(
+            role_header, text="Collapse", style="Dark.TButton", width=-8,
+            command=self._toggle_all_roles_collapsed)
         shot_btn = ttk.Button(role_header, text="Screenshot", style="Dark.TButton",
                               width=-10, command=self._take_screenshot)
         templates_btn = ttk.Button(role_header, text="Fleet Templates",
@@ -4770,7 +4800,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 (role_title, tk.LEFT, 0), (add_btn, tk.LEFT, 8),
                 (reset_btn, tk.LEFT, 3),
                 (close_btn, tk.RIGHT, 3),
-                (collapse_btn, tk.LEFT, 3), (expand_btn, tk.LEFT, 3),
+                (self._roles_toggle_btn, tk.LEFT, 3),
                 (self._screenshot_link, tk.RIGHT, 5)):
             _w.pack(side=_side, padx=_padx)
 
@@ -4812,9 +4842,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             _scaling = None
         self._ROLE_AREA_MAX_HEIGHT = _role_area_height(_scaling)  # pixels
 
-        role_outer = tk.Frame(tab, bg=BG_DARK, height=self._ROLE_AREA_MAX_HEIGHT)
+        role_outer = tk.Frame(tab, bg=BG_DARK, height=_ROLE_AREA_EMPTY_HEIGHT)
         role_outer.pack(fill=tk.X, padx=10, pady=2)
         role_outer.pack_propagate(False)  # Respect height even if empty
+        self._role_outer = role_outer
 
         self._role_canvas = tk.Canvas(role_outer, bg=BG_DARK, highlightthickness=0)
         role_scrollbar = ttk.Scrollbar(
@@ -4823,8 +4854,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._role_container = tk.Frame(self._role_canvas, bg=BG_DARK)
         self._role_container.bind(
             "<Configure>",
-            lambda e: self._role_canvas.configure(
-                scrollregion=self._role_canvas.bbox("all")
+            lambda e: (
+                self._role_canvas.configure(
+                    scrollregion=self._role_canvas.bbox("all")
+                ),
+                self._sync_role_area_height(),
             ),
         )
         self._role_canvas_window = self._role_canvas.create_window(
@@ -4860,6 +4894,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._role_waiting_panel.grid_remove()
 
+        self._role_empty_label = tk.Label(
+            self._role_container,
+            text="No roles tracked. Choose a preset or add one.",
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
+        )
+        self._role_empty_label.grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=6, pady=12
+        )
+
         # Mouse-wheel scrolling handled by the global router (_on_global_mousewheel).
         self._register_scroll_canvas(self._role_canvas)
 
@@ -4880,7 +4923,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._loss_section, text="Losses: —", anchor=tk.W,
             font=("Consolas", 10), fg=FG_DIM, bg=BG_PANEL, cursor="question_arrow",
         )
-        self._loss_status_label.pack(side=tk.LEFT, padx=(0, 10))
+        self._loss_status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         # Static copy covering every scope the label can show — the shared
         # leak-proof helper, never a bespoke tooltip Toplevel.
         _loss_tip_scope = (
@@ -4895,12 +4938,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             "characters lands in it too."
         )
         # The label's tail is clipped at the minsize, so the tip leads with the
-        # label's LIVE text: re-worded on <Enter>, bound BEFORE attach_tooltip
-        # so it runs before the tip's own <Enter> reads `_tooltip_text`.
+        # label's LIVE text: re-worded on every update AND on <Enter>, bound
+        # BEFORE attach_tooltip so it runs before the tip's own <Enter> reads
+        # `_tooltip_text`.
+        self._loss_tip_scope = _loss_tip_scope
         self._loss_status_label.bind(
             "<Enter>", lambda e, w=self._loss_status_label: update_tooltip(
-                w, f"{w.cget('text')}\n\n{_loss_tip_scope}"), add="+")
-        attach_tooltip(self._loss_status_label, _loss_tip_scope)
+                w, f"{w.cget('text')}\n\n{self._loss_tip_scope}"), add="+")
+        attach_tooltip(self._loss_status_label,
+                       f"Losses: —\n\n{self._loss_tip_scope}")
 
         self._loss_audio_var = tk.BooleanVar(value=self._loss_audio_enabled)
 
@@ -5357,6 +5403,30 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     # ── Config-driven intel filter panel ──────────────────────────────────────
 
+    def _intel_filter_summary(self) -> str:
+        """UX-7: one-line summary shown on the collapsed Filters header."""
+        flt = getattr(self, "_intel_filter", None)
+        if not isinstance(flt, dict):
+            flt = self.config.get("intel_filter", {}) if isinstance(self.config, dict) else {}
+        try:
+            min_p = int(flt.get("min_pilots", 25))
+        except (TypeError, ValueError):
+            min_p = 25
+        parts = [f"{min_p}+ pilots"]
+        loc_any = bool(flt.get("location_anywhere", True))
+        if loc_any:
+            parts.append("anywhere")
+        else:
+            n_loc = sum(
+                len(flt.get(k, []) or [])
+                for k in ("systems", "regions", "constellations", "location")
+            )
+            parts.append(f"{n_loc} location(s)" if n_loc else "filtered location")
+        par_any = bool(flt.get("parties_anyone", True))
+        if not par_any:
+            parts.append("selected parties")
+        return "Filters: " + ", ".join(parts)
+
     def _build_intel_filter_panel(self, parent):
         """Build the criteria-based fight-alert filter panel.
 
@@ -5378,12 +5448,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         filter_frame.pack(fill=tk.X, padx=10, pady=(2, 5))
 
         # ── Collapsible header (always visible) ────────────────────────────
-        # Mirrors the "Paste Intel" drawer on this tab: a clickable label with
-        # a ▼/▶ arrow that pack/forgets the body frame so the user can reclaim
-        # vertical space for the live feed. Default = expanded.
-        self._intel_filter_expanded = True
+        # UX-7: collapsed by default and persisted via config["intel_filter_open"]
+        # without changing any actual filter settings.
+        self._intel_filter_expanded = bool(self.config.get("intel_filter_open", False))
         self._intel_filter_header = tk.Label(
-            filter_frame, text="▼ Filters",
+            filter_frame,
+            text=("▼ " if self._intel_filter_expanded else "▶ ") + self._intel_filter_summary(),
             font=("Consolas", 10, "bold"), fg=FG_ACCENT, bg=BG_PANEL,
             cursor="hand2",
         )
@@ -5393,7 +5463,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         # Body holds all filter content; collapsing it pack_forgets this frame.
         self._intel_filter_body = tk.Frame(filter_frame, bg=BG_PANEL)
-        self._intel_filter_body.pack(fill=tk.X)
+        if self._intel_filter_expanded:
+            self._intel_filter_body.pack(fill=tk.X)
 
         # ── Top row: Min Pilots, Max Jumps, Combine ────────────────────────
         top = tk.Frame(self._intel_filter_body, bg=BG_PANEL)
@@ -5496,8 +5567,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # K-space; pair with Max Jumps to bound the firehose.
         tk.Label(
             self._intel_filter_body,
-            text="(bypass + Max Jumps=0 → hostile-cap alerts from all of "
-                 "K-space; set Max Jumps to bound it)",
+            text="With this on and Max Jumps 0 you get capital alerts from everywhere.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
         ).pack(anchor="w", padx=12, pady=(0, 2))
 
@@ -5566,10 +5636,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             loc_add, list(self._system_names), width=18,
             font=("Consolas", 10), bg=BG_ENTRY, fg=FG_WHITE,
             insertbackground=FG_WHITE, borderwidth=1, relief=tk.RIDGE,
-            # Disabled/readonly (when "Anywhere" is checked) shows a dark muted
-            # red tint instead of Tk's default white, signalling "can't type
-            # here right now" against the dark theme.
-            disabledbackground="#3a1620", readonlybackground="#3a1620",
+            # Disabled/readonly (when "Anywhere" is checked) uses neutral grey
+            # rather than dark red so it does not look like an error state.
+            disabledbackground=BG_PANEL, readonlybackground=BG_PANEL,
             disabledforeground=FG_DIM,
         )
         self._loc_add_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
@@ -5629,10 +5698,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             par_add, [], width=16, font=("Consolas", 10), bg=BG_ENTRY,
             fg=FG_WHITE, insertbackground=FG_WHITE, borderwidth=1,
             relief=tk.RIDGE,
-            # Disabled/readonly (when "Anyone" is checked) shows a dark muted
-            # red tint instead of Tk's default white, signalling "can't type
-            # here right now" against the dark theme.
-            disabledbackground="#3a1620", readonlybackground="#3a1620",
+            # Disabled/readonly (when "Anyone" is checked) uses neutral grey
+            # rather than dark red so it does not look like an error state.
+            disabledbackground=BG_PANEL, readonlybackground=BG_PANEL,
             disabledforeground=FG_DIM,
         )
         self._par_add_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
@@ -5760,8 +5828,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """
         anywhere = bool(self._loc_anywhere_var.get())
         try:
-            self._loc_add_entry.config(
-                state=tk.DISABLED if anywhere else tk.NORMAL)
+            if anywhere:
+                self._loc_add_entry.config(state=tk.NORMAL)
+                self._loc_add_entry.delete(0, tk.END)
+                self._loc_add_entry.insert(0, "untick Anywhere to choose")
+                self._loc_add_entry.config(state=tk.DISABLED)
+            else:
+                self._loc_add_entry.config(state=tk.NORMAL)
+                if self._loc_add_entry.get() == "untick Anywhere to choose":
+                    self._loc_add_entry.delete(0, tk.END)
         except Exception:
             pass
         # Rebuild chips so their dim/normal styling and the ignored hint match.
@@ -5770,8 +5845,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _sync_parties_enabled(self):
         anyone = bool(self._par_anyone_var.get())
         try:
-            self._par_add_entry.config(
-                state=tk.DISABLED if anyone else tk.NORMAL)
+            if anyone:
+                self._par_add_entry.config(state=tk.NORMAL)
+                self._par_add_entry.delete(0, tk.END)
+                self._par_add_entry.insert(0, "untick Anyone to choose")
+                self._par_add_entry.config(state=tk.DISABLED)
+            else:
+                self._par_add_entry.config(state=tk.NORMAL)
+                if self._par_add_entry.get() == "untick Anyone to choose":
+                    self._par_add_entry.delete(0, tk.END)
         except Exception:
             pass
         self._refresh_intel_filter_lists()
@@ -6701,13 +6783,20 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         header = tk.Frame(body, bg=BG_DARK)
         header.pack(fill=tk.X, padx=10, pady=(10, 2))
-        tk.Label(header, text="Live Engagement Feed",
+        tk.Label(header, text="Intelligence",
                  font=("Consolas", 13, "bold"), fg=FG_ACCENT, bg=BG_DARK
                  ).pack(side=tk.LEFT)
 
-        tk.Label(header, text="  LIVE",
-                 font=("Consolas", 10, "bold"),
-                 fg=FG_GREEN, bg=BG_DARK).pack(side=tk.LEFT, padx=10)
+        _zk_on = bool(
+            getattr(self, "zkill_monitor", None)
+            and FCToolGUI._zkill_is_running(self.zkill_monitor)
+        )
+        self._zkill_live_label = tk.Label(
+            header, text=("  LIVE" if _zk_on else "  OFF"),
+            font=("Consolas", 10, "bold"),
+            fg=(FG_GREEN if _zk_on else FG_DIM), bg=BG_DARK,
+        )
+        self._zkill_live_label.pack(side=tk.LEFT, padx=10)
 
         # Mute all alert sounds on this tab (persists across restarts)
         self._intel_mute_var = tk.BooleanVar(
@@ -6726,6 +6815,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         build_fir = getattr(self, "_hub_build_intel_reports_panel", None)
         if callable(build_fir):
             build_fir(self._intel_reports_slot)
+
+        # UX-7: slot for the live kill feed directly beneath fleet reports.
+        self._intel_feed_slot = tk.Frame(body, bg=BG_DARK)
+        self._intel_feed_slot.pack(fill=tk.BOTH, expand=True)
 
         # ── Config-driven intel filter panel ───────────────────────────────
         self._build_intel_filter_panel(body)
@@ -7023,10 +7116,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # ── Split pane: zKill (left) | Intel (right) ─────────────────────
         # height= is a REQUEST, not a cap (measured): pack's expand still
         # stretches it to fill the tab. See _INTEL_FEED_MIN_H.
-        self._paned = tk.PanedWindow(body, orient=tk.HORIZONTAL, bg=BG_DARK,
+        self._paned = tk.PanedWindow(self._intel_feed_slot, orient=tk.HORIZONTAL, bg=BG_DARK,
                                       sashwidth=4, sashrelief=tk.RIDGE,
                                       height=self._INTEL_FEED_MIN_H)
-        self._paned.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self._paned.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 6))
 
         # Left pane — zKillboard
         left_frame = tk.Frame(self._paned, bg=BG_DARK)
@@ -7045,6 +7138,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._zkill_log.pack(fill=tk.BOTH, expand=True)
         self._theme_scrolledtext_bar(self._zkill_log)
+        self._zkill_has_placeholder = False
+        self._render_zkill_empty_placeholder()
         self._paned.add(left_frame, stretch="always")
 
         # Right pane — Intel Channels (initially hidden)
@@ -8732,6 +8827,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             title = f"  Intelligence ({unread_reports})  "
         else:
             title = "  Intelligence  "
+        title = self._format_tab_title(
+            title, compact=bool(getattr(self, "_notebook_compact_tabs", False))
+        )
         try:
             nb.tab(tid, text=title)
         except tk.TclError:
@@ -12421,7 +12519,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         if not has_caps:
             tk.Label(panel._cap_frame,
-                     text="No capabilities detected (asset scope may not be granted)",
+                     text="Nothing found (cyno, dictor and so on). If that is wrong, log this character in again.",
                      font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
                      ).pack(anchor=tk.W)
 
@@ -15243,20 +15341,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             bg=BG_PANEL, width=2)
         self._motd_dirty_label.pack(side=tk.LEFT)
 
-        brow = tk.Frame(cstrip, bg=BG_PANEL)
-        brow.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(brow, text="Save", style="Green.TButton", width=6,
+        brow1 = tk.Frame(cstrip, bg=BG_PANEL)
+        brow1.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(brow1, text="Save", style="Green.TButton", width=-5,
                    command=self._motd_save_template).pack(side=tk.LEFT, padx=(0, 2))
-        ttk.Button(brow, text="Save as…", style="Dark.TButton", width=8,
+        ttk.Button(brow1, text="Save as…", style="Dark.TButton", width=-8,
                    command=self._link_motd_to_doctrine).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Rename", style="Dark.TButton", width=7,
+        ttk.Button(brow1, text="Rename", style="Dark.TButton", width=-6,
                    command=self._rename_linked_motd).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Delete", style="Red.TButton", width=7,
-                   command=self._delete_linked_motd).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Reset", style="Dark.TButton", width=6,
+        brow2 = tk.Frame(cstrip, bg=BG_PANEL)
+        brow2.pack(fill=tk.X, pady=(2, 0))
+        ttk.Button(brow2, text="Import MOTD", style="Dark.TButton", width=-11,
+                   command=self._import_current_motd).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(brow2, text="Delete", style="Red.TButton", width=-6,
+                   command=self._delete_linked_motd).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Button(brow2, text="Reset", style="Dark.TButton", width=-5,
                    command=self._motd_reset_to_default).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Import current MOTD", style="Dark.TButton",
-                   command=self._import_current_motd).pack(side=tk.RIGHT)
 
         # Palette (search bar + Quick-Add tray) then the pill canvas below it.
         providers = self._motd_build_palette_providers()
@@ -21181,6 +21281,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         ok = self._hub_set_enabled(want)
         if not ok:
             self._hub_enabled_var.set(self._hub_is_enabled())
+        btn = getattr(self, "_hub_setup_settings_btn", None)
+        if btn is not None:
+            btn.configure(state=(tk.NORMAL if self._hub_is_enabled() else tk.DISABLED))
 
     def _build_settings_tab(self):
         tab = tk.Frame(self.notebook, bg=BG_DARK)
@@ -21190,12 +21293,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         save_bar = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
                             highlightbackground=BORDER_COLOR, highlightthickness=1)
         save_bar.pack(fill=tk.X, padx=10, pady=(5, 0))
-        ttk.Button(save_bar, text="Save Settings",
-                   style="Green.TButton",
-                   command=self._save_settings).pack(side=tk.LEFT, padx=10, pady=5)
+        self._save_settings_btn = ttk.Button(
+            save_bar, text="Save Settings",
+            style="Green.TButton",
+            command=self._save_settings,
+        )
+        self._save_settings_btn.pack(side=tk.LEFT, padx=10, pady=5)
         self._save_status = tk.Label(save_bar, text="",
                                       font=("Consolas", 10), fg=FG_GREEN, bg=BG_PANEL)
         self._save_status.pack(side=tk.LEFT, padx=15)
+        self._save_status_clear_id = None
+        self._settings_dirty = False
 
         canvas = tk.Canvas(tab, bg=BG_DARK, highlightthickness=0)
         scrollbar = ttk.Scrollbar(tab, orient=tk.VERTICAL, command=canvas.yview)
@@ -21226,6 +21334,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         path_frame.pack(fill=tk.X, padx=20, pady=2)
         self._logs_path_var = tk.StringVar(
             value=self.config.get("eve_logs_path", ""))
+        self._logs_path_var.trace_add("write", self._mark_settings_dirty)
         tk.Entry(path_frame, textvariable=self._logs_path_var,
                  font=("Consolas", 10), bg=BG_ENTRY, fg=FG_WHITE,
                  insertbackground=FG_WHITE, width=60,
@@ -21326,21 +21435,34 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hud_button = info_tiles.build_hud_button(
             self._hud_button_frame, self._open_hud_settings)
         self._hud_button.pack(side=tk.LEFT)
+
+        # ── Fleet hub (UX-22: own section so it's findable when disabled) ─
+        self._add_section(scroll_frame, "Fleet hub", toc_title="Fleet hub")
+        self._hub_settings_frame = tk.Frame(scroll_frame, bg=BG_DARK)
+        self._hub_settings_frame.pack(fill=tk.X, padx=20, pady=(2, 4))
         self._hub_enabled_var = tk.BooleanVar(value=self._hub_is_enabled())
         self._hub_enabled_check = tk.Checkbutton(
-            self._hud_button_frame, text="Use a fleet hub",
+            self._hub_settings_frame, text="Use a fleet hub",
             variable=self._hub_enabled_var,
             command=self._on_hub_enabled_toggle,
             font=("Consolas", 10), fg=FG_TEXT, bg=BG_DARK,
             selectcolor=BG_ENTRY, activebackground=BG_DARK,
             activeforeground=FG_TEXT,
         )
-        self._hub_enabled_check.pack(side=tk.LEFT, padx=(12, 0))
+        self._hub_enabled_check.pack(side=tk.LEFT)
+        self._hub_setup_settings_btn = ttk.Button(
+            self._hub_settings_frame, text="Open hub setup",
+            style="Dark.TButton",
+            state=(tk.NORMAL if self._hub_is_enabled() else tk.DISABLED),
+            command=self._open_hub_setup_from_settings,
+        )
+        self._hub_setup_settings_btn.pack(side=tk.LEFT, padx=(12, 0))
 
         # ── Autostart ────────────────────────────────────────────────────
         # Seeded from the ACTUAL Startup shortcut, not config["autostart"]'s
         # claim -- see _autostart_is_active.
         self._autostart_var = tk.BooleanVar(value=self._autostart_is_active())
+        self._autostart_var.trace_add("write", self._mark_settings_dirty)
         auto_frame = tk.Frame(scroll_frame, bg=BG_DARK)
         auto_frame.pack(fill=tk.X, padx=20, pady=2)
         # Autostart + Sound share one un-headered block; anchor "Autostart & Sound".
@@ -21369,6 +21491,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # persisted by _save_settings, so there is nothing to react to.
         self._update_check_var = tk.BooleanVar(
             value=self.config.get("update_check_enabled", True))
+        self._update_check_var.trace_add("write", self._mark_settings_dirty)
         update_frame = tk.Frame(scroll_frame, bg=BG_DARK)
         update_frame.pack(fill=tk.X, padx=20, pady=2)
         update_cb = tk.Checkbutton(update_frame, text="Check GitHub for updates",
@@ -21410,6 +21533,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         for pair in self.config.get("ansiblex_connections", []):
             if len(pair) == 2:
                 self._ansiblex_text.insert(tk.END, f"{pair[0]}, {pair[1]}\n")
+        self._ansiblex_text.bind("<KeyRelease>", self._mark_settings_dirty)
 
         # ── Channels (tagged registry) ────────────────────────────────────
         self._build_channels_settings(scroll_frame)
@@ -21426,6 +21550,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         zk = self.config.get("zkillboard", {})
 
         self._zkill_enabled_var = tk.BooleanVar(value=zk.get("enabled", True))
+        self._zkill_enabled_var.trace_add("write", self._mark_settings_dirty)
         cb_frame2 = tk.Frame(scroll_frame, bg=BG_DARK)
         cb_frame2.pack(fill=tk.X, padx=20, pady=2)
         tk.Checkbutton(cb_frame2, text="Enable zKillboard Monitoring",
@@ -24773,10 +24898,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # full TOC. pack_propagate(False) pins it to the narrow fixed width.
         ribbon = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
                           highlightbackground=BORDER_COLOR, highlightthickness=1,
-                          width=_SETTINGS_TOC_RIBBON_W)
+                          width=max(_SETTINGS_TOC_RIBBON_W, 24))
         ribbon.pack_propagate(False)
-        glyph = tk.Label(ribbon, text="≡", font=("Consolas", 11, "bold"),
-                         fg=FG_DIM, bg=BG_PANEL, cursor="hand2")
+        glyph = tk.Label(
+            ribbon, text="≡\nS\ne\nc\nt\ni\no\nn\ns",
+            font=("Consolas", 8, "bold"),
+            fg=FG_TEXT, bg=BG_PANEL, cursor="hand2",
+        )
         glyph.pack(fill=tk.BOTH, expand=True)
 
         def _ribbon_enter(e):
@@ -25085,6 +25213,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                          width=40, borderwidth=1, relief=tk.RIDGE)
         entry.pack(side=tk.LEFT, padx=5)
         self._setting_entries[key] = var
+        var.trace_add("write", self._mark_settings_dirty)
         if tooltip:
             for _w in (lbl, entry):
                 _w.bind("<Enter>",
@@ -25102,6 +25231,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         infra_cfg = self.config.setdefault("infra", {})
         self._infra_auto_scan_var = tk.BooleanVar(
             value=bool(infra_cfg.get("auto_scan_on_start", False)))
+        self._infra_auto_scan_var.trace_add("write", self._mark_settings_dirty)
 
         row = tk.Frame(parent, bg=BG_DARK)
         row.pack(fill=tk.X, padx=20, pady=(4, 0))
@@ -25176,7 +25306,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             frame = tk.Frame(parent, bg=BG_DARK)
             frame.pack(fill=tk.X, padx=20, pady=(4, 0))
             tk.Label(frame, text=label, font=("Consolas", 10), fg=FG_TEXT,
-                     bg=BG_DARK, width=17, anchor=tk.W).pack(side=tk.LEFT)
+                     bg=BG_DARK, width=19, anchor=tk.W).pack(side=tk.LEFT)
             return frame
 
         # ── Staging system autocomplete (local, instant) ──────────────────────
@@ -25303,6 +25433,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # structure display) from the saved config name keys — network-free, so a
         # previously-chosen system/station/structure shows on rebuild.
         self._market_restore_saved_pickers()
+        # AZ2: wire dirty traces AFTER prime/restore so initial fill never trips "*".
+        for _mvar in self._market_setting_vars.values():
+            _mvar.trace_add("write", self._mark_settings_dirty)
+        self._market_scan_contracts_var.trace_add("write", self._mark_settings_dirty)
+        self._market_alliance_contracts_var.trace_add("write", self._mark_settings_dirty)
+        self._market_scan_on_startup_var.trace_add("write", self._mark_settings_dirty)
 
         cb_frame = tk.Frame(parent, bg=BG_DARK)
         cb_frame.pack(fill=tk.X, padx=20, pady=2)
@@ -25949,10 +26085,130 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except tk.TclError:
             pass
 
+    def _mark_settings_dirty(self, *_args):
+        """UX-10: mark Save Settings button when a Save-only field changes."""
+        self._settings_dirty = True
+        btn = getattr(self, "_save_settings_btn", None)
+        if btn is not None:
+            try:
+                btn.config(text="Save Settings *")
+            except Exception:
+                pass
+        lbl = getattr(self, "_save_status", None)
+        if lbl is not None:
+            try:
+                if str(lbl.cget("text") or "") == "Saved!":
+                    lbl.config(text="")
+            except Exception:
+                pass
+
+    def _schedule_save_status_clear(self, delay_ms: int = 5000):
+        """UX-10: clear the 'Saved!' label after 5 seconds."""
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        prev = getattr(self, "_save_status_clear_id", None)
+        if prev is not None:
+            try:
+                root.after_cancel(prev)
+            except Exception:
+                pass
+            self._save_status_clear_id = None
+
+        def _clear():
+            self._save_status_clear_id = None
+            lbl = getattr(self, "_save_status", None)
+            if lbl is not None:
+                try:
+                    if str(lbl.cget("text") or "") == "Saved!":
+                        lbl.config(text="")
+                except Exception:
+                    pass
+
+        try:
+            self._save_status_clear_id = root.after(delay_ms, _clear)
+        except Exception:
+            pass
+
+    def _open_hub_setup_from_settings(self):
+        """AY10/UX-22: open the Hub Setup dialog on the real HubTabHost (_hub_panel)."""
+        if not self._hub_is_enabled():
+            self._save_status.config(
+                text="Turn on 'Use a fleet hub' first.", fg=FG_ORANGE
+            )
+            return
+        self._hub_panel.open_setup()
+
+    def _open_settings_chat_logs(self):
+        """AY11/UX-12: switch to Settings tab and scroll to Chat Logs."""
+        tab = self._settings_toc_tab
+        self.notebook.select(tab)
+        for title, widget in self._settings_toc_anchors:
+            if title == "Chat Logs":
+                self._settings_toc_jump(
+                    self._settings_toc_canvas,
+                    self._settings_toc_scroll_frame,
+                    widget,
+                )
+                break
+
     def _browse_logs(self):
         path = filedialog.askdirectory(title="Select EVE Chat Logs Folder", parent=getattr(self, "root", None))
         if path:
+            was_dirty = bool(getattr(self, "_settings_dirty", False))
             self._logs_path_var.set(path)
+            resolved = resolve_eve_logs_path(path)
+            self.config["eve_logs_path"] = resolved
+            saved_ok = bool(self._save_config())
+            if saved_ok and not was_dirty:
+                self._settings_dirty = False
+                btn = getattr(self, "_save_settings_btn", None)
+                if btn is not None:
+                    try:
+                        btn.config(text="Save Settings")
+                    except Exception:
+                        pass
+            if resolved and os.path.isdir(resolved):
+                self._apply_logs_path_now(resolved)
+                self._save_status.config(text="Saved!", fg=FG_GREEN)
+                self._schedule_save_status_clear()
+            else:
+                self._chat_status.config(text="CHAT: folder not found", fg=FG_ORANGE)
+
+    def _apply_logs_path_now(self, logs_path: str):
+        channel = self.config.get("xup", {}).get("channel_name", "Fleet")
+        tracked_char = self.config.get("tracked_character", "").strip() or None
+        chat_flush = getattr(getattr(self, "chat_monitor", None), "flush_state", None)
+        if callable(chat_flush):
+            chat_flush()
+        self.chat_monitor = ChatMonitor(
+            logs_path=logs_path,
+            poll_interval=self.config.get("poll_interval_seconds", 1.0),
+            channel_filter=channel,
+            listener_filter=tracked_char,
+        )
+        self.chat_monitor.on_message(self._on_chat_message)
+        self._build_range_monitor(logs_path, channel)
+        self._chat_tail_sig = FCToolGUI._chat_tail_signature(
+            self.config, logs_path, channel, tracked_char)
+        self._chat_initial_pass_done = False
+        # AY4: ensure the chat poll thread is actually running so x-ups work right after Browse.
+        prev_t = self._chat_thread
+        prev_stop = getattr(self, "_chat_stop", None)
+        if prev_t is None or not prev_t.is_alive() or (prev_stop is not None and prev_stop.is_set()):
+            self._running = True
+            stop = threading.Event()
+            self._chat_stop = stop
+            self._chat_thread = threading.Thread(
+                target=self._chat_poll_loop, args=(stop,),
+                name=CHAT_POLL_THREAD_NAME, daemon=True,
+            )
+            self._chat_thread.start()
+        char_label = f" ({tracked_char})" if tracked_char else ""
+        self._chat_status.config(text=f"CHAT: ON{char_label}", fg=FG_GREEN)
+        self._ensure_intel_monitor()
+        self._auto_scan_characters_if_needed()
+        self._auto_scan_intel_channels_if_needed()
 
     def _on_tracked_character_change(self):
         """Apply tracked character change instantly — restart chat monitor
@@ -26170,7 +26426,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Suggested panel: discovered intel-named channels not yet tracked,
         # each addable in one click. Populated/rebuilt by
         # _refresh_intel_channel_suggestions().
-        tk.Label(right_col, text="Suggested (intel channels):",
+        tk.Label(right_col, text="Suggested intel:",
                  font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
                  ).pack(anchor=tk.W)
         self._intel_suggested_frame = tk.Frame(
@@ -26544,39 +26800,78 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return bool(self.config.get("autostart", False))
 
     def _set_autostart(self, enabled: bool):
-        """Add or remove FCTool from Windows startup via Start Menu shortcut."""
+        """GUI2-11: add or remove FCTool from Windows startup off the Tk thread."""
         try:
-            import subprocess
             shortcut_path = self._autostart_shortcut_path()
-
-            if enabled:
-                # When frozen as EXE, link directly to the executable
-                if getattr(sys, "frozen", False):
-                    target_path = sys.executable
-                else:
-                    target_path = os.path.join(app_dir(), "FCTool.bat")
-                if not os.path.exists(target_path):
-                    print(f"[FCTool] {target_path} not found, cannot create startup shortcut")
-                    return
-
-                # Create shortcut via PowerShell
-                ps_cmd = (
-                    f'$ws = New-Object -ComObject WScript.Shell; '
-                    f'$s = $ws.CreateShortcut("{shortcut_path}"); '
-                    f'$s.TargetPath = "{target_path}"; '
-                    f'$s.WorkingDirectory = "{os.path.dirname(target_path)}"; '
-                    f'$s.WindowStyle = 7; '
-                    f'$s.Save()'
-                )
-                subprocess.run(["powershell", "-Command", ps_cmd],
-                               capture_output=True, timeout=10)
-                print(f"[FCTool] Startup shortcut created: {shortcut_path}")
-            else:
-                if os.path.exists(shortcut_path):
-                    os.remove(shortcut_path)
-                    print("[FCTool] Startup shortcut removed")
         except Exception as e:
-            print(f"[FCTool] Error setting autostart: {e}")
+            self._autostart_report_result(enabled, False, str(e))
+            return
+
+        if enabled:
+            if getattr(sys, "frozen", False):
+                target_path = sys.executable
+            else:
+                target_path = os.path.join(app_dir(), "FCTool.bat")
+            if not os.path.exists(target_path):
+                self._autostart_report_result(
+                    enabled, False, f"{os.path.basename(target_path)} not found"
+                )
+                return
+        else:
+            target_path = ""
+
+        def _worker():
+            import subprocess
+            try:
+                if enabled:
+                    ps_cmd = (
+                        f'$ws = New-Object -ComObject WScript.Shell; '
+                        f'$s = $ws.CreateShortcut("{shortcut_path}"); '
+                        f'$s.TargetPath = "{target_path}"; '
+                        f'$s.WorkingDirectory = "{os.path.dirname(target_path)}"; '
+                        f'$s.WindowStyle = 7; '
+                        f'$s.Save()'
+                    )
+                    res = subprocess.run(
+                        ["powershell", "-Command", ps_cmd],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if res.returncode != 0:
+                        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:120]
+                        self._post_ui(self._autostart_report_result, enabled, False, err)
+                        return
+                    print(f"[FCTool] Startup shortcut created: {shortcut_path}")
+                else:
+                    if os.path.exists(shortcut_path):
+                        os.remove(shortcut_path)
+                        print("[FCTool] Startup shortcut removed")
+                self._post_ui(self._autostart_report_result, enabled, True, "")
+            except Exception as exc:
+                self._post_ui(self._autostart_report_result, enabled, False, str(exc)[:120])
+
+        threading.Thread(target=_worker, daemon=True, name="autostart-toggle").start()
+
+    def _autostart_report_result(self, requested: bool, ok: bool, err: str) -> None:
+        if ok:
+            return
+        print(f"[FCTool] Error setting autostart: {err}")
+        try:
+            actual = self._autostart_is_active()
+            self.config["autostart"] = actual
+            var = getattr(self, "_autostart_var", None)
+            if var is not None:
+                var.set(actual)
+        except Exception:
+            pass
+        lbl = getattr(self, "_save_status", None)
+        if lbl is not None:
+            try:
+                lbl.config(
+                    text=f"Autostart failed: {err}" if err else "Autostart failed.",
+                    fg=FG_ORANGE,
+                )
+            except Exception:
+                pass
 
     def _save_settings(self):
         """Gather all settings and save to config.json."""
@@ -26613,6 +26908,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Ansiblex connections
         ansiblex_lines = self._ansiblex_text.get("1.0", tk.END).strip().split("\n")
         ansiblex_pairs = []
+        skipped_ansiblex = []
         for line in ansiblex_lines:
             line = line.strip()
             if not line:
@@ -26620,7 +26916,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             parts = [p.strip() for p in line.split(",")]
             if len(parts) == 2 and parts[0] and parts[1]:
                 ansiblex_pairs.append(parts)
+            else:
+                skipped_ansiblex.append(line)
         self.config["ansiblex_connections"] = ansiblex_pairs
+        self._last_skipped_ansiblex = skipped_ansiblex
         # Re-resolve Ansiblex IDs
         self._resolve_ansiblex_async()
 
@@ -26672,7 +26971,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self.config.setdefault("infra", {})["auto_scan_on_start"] = bool(
                 infra_var.get())
 
-        if self._save_config():
+        saved_ok = bool(self._save_config())
+        if saved_ok:
             self._save_status.config(text="Saved!", fg=FG_GREEN)
         else:
             self._save_status.config(
@@ -26713,7 +27013,25 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # via the Channels registry, the Intel-tagged set), so re-point it here.
         # Idempotent: unchanged inputs cost one dict read.
         self._ensure_intel_monitor()
-        self._save_status.config(text="Saved!", fg=FG_GREEN)
+        _skipped_ax = list(getattr(self, "_last_skipped_ansiblex", None) or ())
+        if not saved_ok:
+            # AY8: preserve save-failure message instead of overwriting with "Saved!".
+            self._save_status.config(
+                text="Used until you close FCTool, but not saved.", fg=FG_ORANGE
+            )
+        elif _skipped_ax:
+            shown = ", ".join(_skipped_ax[:3])
+            extra = f" (+{len(_skipped_ax) - 3} more)" if len(_skipped_ax) > 3 else ""
+            self._save_status.config(
+                text=f"Saved! Skipped invalid Ansiblex: {shown}{extra}",
+                fg=FG_ORANGE,
+            )
+        else:
+            self._save_status.config(text="Saved!", fg=FG_GREEN)
+            self._schedule_save_status_clear()
+        if saved_ok:
+            self._settings_dirty = False
+            self._save_settings_btn.config(text="Save Settings")
 
         # First-run auto-setup on a newly-set/browsed logs path: if the user just
         # pointed FCTool at a valid Chatlogs folder and the caches are still
@@ -27035,7 +27353,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # force say nothing about.
             self._links_backfill_key = None
             self._links_backfill_attempts = 0
-            self._chat_status.config(text="CHAT: NO PATH", fg=FG_ORANGE)
+            self._chat_status.config(text="CHAT: folder not found", fg=FG_ORANGE)
 
         # zKillboard
         zk_cfg = self.config.get("zkillboard", {})
@@ -27148,6 +27466,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._loss_reconciler.set_started_at()
             self._battle_ledger.set_started_at()
             self.zkill_monitor.start()
+        self._sync_zkill_live_label()
 
     def _stop_monitoring(self, keep_zkill=False):
         self._running = False
@@ -27192,6 +27511,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # unchanged (see _save_settings). Shutdown stops everything.
         if self.zkill_monitor and not keep_zkill:
             self.zkill_monitor.stop()
+        self._sync_zkill_live_label()
         if hasattr(self, '_intel_monitor') and self._intel_monitor:
             # Deliberately NOT _intel_stop: this also runs on Settings->Save,
             # which must not end intel ingest — _save_settings re-points it via
@@ -27221,6 +27541,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 monitor = self.chat_monitor
                 if monitor:
                     monitor.poll()
+                    self._chat_initial_pass_done = True
             except Exception:
                 pass
             # A successor generation already owns the tails (this thread
@@ -27264,18 +27585,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     # ── Callbacks (threadsafe via root.after) ─────────────────────────────────
 
     def _show_clock_skew_notice(self, message: str) -> None:
-        """AX9/MAP-5: show a quiet one-line warning at the x-up counter when PC clock looks fast."""
-        lbl = getattr(self, "_xup_status_label", None) or getattr(self, "_xup_label", None)
-        if lbl is not None:
-            try:
-                lbl.config(text=message, fg=FG_ORANGE)
-            except Exception:
-                pass
+        """AY7/AX9/MAP-5: show a quiet one-line warning on the real _xup_status label."""
+        self._xup_status.config(text=message, fg=FG_ORANGE)
 
     def _on_chat_message(self, msg: ChatMessage):
-        # MAP-5/AX9: ignore replayed old fleet chat lines; warn once if PC clock looks fast.
+        # AY7/MAP-5/AX9: ignore replayed old fleet chat lines; warn once if PC clock
+        # looks fast ONLY for lines written after the first full poll pass.
         ts = getattr(msg, "timestamp", None)
         if not form_command.is_fresh(ts):
+            if not getattr(self, "_chat_initial_pass_done", False):
+                return
             age = form_command.message_age_s(ts)
             if age is not None and not getattr(self, "_fleet_chat_stale_warned", False):
                 self._fleet_chat_stale_warned = True
@@ -29552,6 +29871,47 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._role_slots.append(slot)
         self._relayout_role_slots()
 
+    def _sync_role_area_height(self):
+        """UX-5: keep Role Tracker compact (60px) when empty; grow up to max height."""
+        outer = getattr(self, "_role_outer", None)
+        if outer is None:
+            return
+        slots = getattr(self, "_role_slots", ()) or ()
+        waiting = getattr(self, "_role_waiting_panel", None)
+        has_waiting = False
+        if waiting is not None:
+            try:
+                has_waiting = bool(waiting.winfo_ismapped() or waiting.grid_info())
+            except Exception:
+                has_waiting = False
+        empty_lbl = getattr(self, "_role_empty_label", None)
+        if not slots and not has_waiting:
+            if empty_lbl is not None:
+                try:
+                    empty_lbl.grid(
+                        row=1, column=0, columnspan=2, sticky="ew", padx=6, pady=12
+                    )
+                except Exception:
+                    pass
+            target_h = _ROLE_AREA_EMPTY_HEIGHT
+        else:
+            if empty_lbl is not None:
+                try:
+                    empty_lbl.grid_remove()
+                except Exception:
+                    pass
+            max_h = getattr(self, "_ROLE_AREA_MAX_HEIGHT", _ROLE_AREA_BASE_HEIGHT)
+            try:
+                req_h = int(self._role_container.winfo_reqheight())
+            except Exception:
+                req_h = max_h
+            target_h = max(_ROLE_AREA_EMPTY_HEIGHT, min(max_h, req_h + 4))
+        try:
+            if int(outer.cget("height")) != target_h:
+                outer.configure(height=target_h)
+        except Exception:
+            pass
+
     def _relayout_role_slots(self):
         """Arrange role slots in the grid — 1 column when few slots, 2 when many.
 
@@ -29578,6 +29938,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             else:
                 frame.grid(row=i + 1, column=0, columnspan=2,
                            sticky="nsew", padx=2, pady=2)
+        self._sync_role_area_height()
 
     def _add_person_to_slot(
         self, slot, sender, timestamp, note=None, *, placed_by_chat: bool = False
@@ -30219,15 +30580,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         gear_btn.bind("<Button-1>", show_menu)
 
+    def _set_loss_status(self, text: str, fg=None):
+        """Update the Losses status label and keep its tooltip synced."""
+        lbl = getattr(self, "_loss_status_label", None)
+        if lbl is None:
+            return
+        if fg is not None:
+            lbl.config(text=text, fg=fg)
+        else:
+            lbl.config(text=text)
+        scope = getattr(self, "_loss_tip_scope", "")
+        update_tooltip(lbl, f"{text}\n\n{scope}" if scope else text)
+
     def _reset_loss_tracker(self):
         """Manually reset the fleet loss tracker."""
         self._loss_tracker.reset()
         self._loss_reconciler.reset()
         self._loss_zkill_logged = 0
-        if hasattr(self, "_loss_status_label"):
-            self._loss_status_label.config(
-                text="Losses: (reset — waiting for next poll)", fg=FG_DIM
-            )
+        self._set_loss_status(
+            "Losses: (reset — waiting for next poll)", fg=FG_DIM
+        )
         self._append_xup_log("[Loss Tracker] Reset\n", "info")
 
     def _process_loss_tracking(self, fleet_id, members: list[dict]):
@@ -30261,8 +30633,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # very thing the user opted out of. Thresholds are untouched — they
             # stay the tracker's below and the reconciler never fires one.
             zk_lost = rec.death_count
-            self._loss_status_label.config(
-                text=f"Losses: {zk_lost} [zKill]{self._loss_recon_summary()}",
+            self._set_loss_status(
+                f"Losses: {zk_lost} [zKill]{self._loss_recon_summary()}",
                 fg=FG_RED if zk_lost else FG_DIM,
             )
         elif hasattr(self, "_loss_status_label"):
@@ -30288,11 +30660,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             f"[{mode_label}] (+{extra} tackle)")
                 else:
                     text = f"Losses: {relevant} / {baseline} ({pct:.1f}%) [{mode_label}]"
-                self._loss_status_label.config(
-                    text=text + self._loss_recon_summary(), fg=color)
+                self._set_loss_status(
+                    text + self._loss_recon_summary(), fg=color)
             else:
-                self._loss_status_label.config(
-                    text="Losses: (waiting for fleet)" + self._loss_recon_summary(),
+                self._set_loss_status(
+                    "Losses: (waiting for fleet)" + self._loss_recon_summary(),
                     fg=FG_DIM,
                 )
 
@@ -30582,11 +30954,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             rec.set_fleet_roster(
                 a.character_id for a in self.esi_accounts if a.character_id)
         lost = rec.death_count
-        if hasattr(self, "_loss_status_label"):
-            self._loss_status_label.config(
-                text=f"Losses: {lost} [{_LOSS_NONBOSS_SCOPE}]"
-                     f"{self._loss_recon_summary(zkill_headline=True)}",
-                fg=FG_RED if lost else FG_DIM)
+        self._set_loss_status(
+            f"Losses: {lost} [{_LOSS_NONBOSS_SCOPE}]"
+            f"{self._loss_recon_summary(zkill_headline=True)}",
+            fg=FG_RED if lost else FG_DIM)
         self._log_zkill_only_losses()
 
     def _apply_fleet_locations(self, locations: dict[str, tuple[str, str, str]]):
@@ -30891,8 +31262,27 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             status=lambda text: self._screenshot_link.config(text=text,
                                                              fg=FG_DIM))
 
+    def _toggle_all_roles_collapsed(self):
+        """Toggle between collapsing and expanding all role slots."""
+        any_expanded = None
+        for slot in self._role_slots:
+            expanded = slot.get("expanded_var")
+            if expanded is None:
+                continue
+            if expanded.get():
+                any_expanded = True
+                break
+            any_expanded = False
+        if any_expanded is None:
+            want_collapse = not bool(getattr(self, "_roles_all_collapsed", False))
+        else:
+            want_collapse = any_expanded
+        self._set_all_roles_collapsed(want_collapse)
+
     def _set_all_roles_collapsed(self, collapsed: bool):
         """Expand or collapse all role slots at once."""
+        collapsed = bool(collapsed)
+        self._roles_all_collapsed = collapsed
         for slot in self._role_slots:
             expanded = slot.get("expanded_var")
             people_frame = slot.get("people_frame")
@@ -30907,6 +31297,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 people_frame.pack(fill=tk.X, padx=8, pady=(0, 3))
                 arrow.config(text="\u25BC")
                 expanded.set(True)
+        btn = getattr(self, "_roles_toggle_btn", None)
+        if btn is not None:
+            try:
+                btn.config(text="Expand" if collapsed else "Collapse")
+            except Exception:
+                pass
 
     def _take_screenshot(self):
         """Capture window screenshot and save to clipboard."""
@@ -31095,12 +31491,21 @@ $bmp.Dispose()
                 )
                 return
 
+    _XUP_LOG_MAX_LINES = 1000
+
     def _append_xup_log(self, text, tag=None):
         self._xup_log.config(state=tk.NORMAL)
         if tag:
             self._xup_log.insert(tk.END, text, tag)
         else:
             self._xup_log.insert(tk.END, text)
+        try:
+            line_count = int(str(self._xup_log.index("end-1c")).split(".")[0])
+            if line_count > self._XUP_LOG_MAX_LINES:
+                excess = line_count - self._XUP_LOG_MAX_LINES
+                self._xup_log.delete("1.0", f"{excess + 1}.0")
+        except Exception:
+            pass
         self._xup_log.see(tk.END)
         self._xup_log.config(state=tk.DISABLED)
 
@@ -31109,11 +31514,11 @@ $bmp.Dispose()
         webbrowser.open(url)
 
     def _theme_scrolledtext_bar(self, st):
-        """Dark-theme the classic tk.Scrollbar inside a scrolledtext.ScrolledText.
+        """Dark-theme the scrollbar inside a scrolledtext.ScrolledText.
 
-        ScrolledText builds a CLASSIC tk.Scrollbar (reachable as st.vbar) that
-        ttk styles do NOT reach, so it must be coloured directly to match the
-        ttk scrollbars themed in the style block above.
+        UX-26: on Windows classic ``tk.Scrollbar`` ignores colour options and
+        renders white/light grey, so swap the visible scrollbar to a themed
+        ``ttk.Scrollbar`` inside ``st.frame`` while keeping ``st.vbar`` valid.
         """
         st.vbar.configure(
             bg=BG_ENTRY, troughcolor=BG_DARK, activebackground=BG_SELECT,
@@ -31121,6 +31526,17 @@ $bmp.Dispose()
             highlightthickness=0, borderwidth=0, relief="flat",
             elementborderwidth=0,
         )
+        if getattr(st, "_dark_vbar", None) is None:
+            try:
+                dark_sb = ttk.Scrollbar(
+                    st.frame, orient=tk.VERTICAL, command=st.yview,
+                )
+                st.vbar.pack_forget()
+                dark_sb.pack(side=tk.RIGHT, fill=tk.Y, before=st)
+                st.configure(yscrollcommand=dark_sb.set)
+                st._dark_vbar = dark_sb
+            except Exception:
+                pass
 
     def _tip_widget(self, widget, text):
         """Bind the app-wide hover tooltip (``_show_tooltip``/``_hide_tooltip``)
@@ -31819,19 +32235,70 @@ $bmp.Dispose()
             self._cyno_result.insert("1.0", text)
         self._cyno_result.config(state=tk.DISABLED)
 
+    def _sync_zkill_live_label(self):
+        """UX-7: keep the Intelligence LIVE/OFF badge synced with zKill state."""
+        zk_on = bool(
+            getattr(self, "zkill_monitor", None)
+            and FCToolGUI._zkill_is_running(self.zkill_monitor)
+        )
+        lbl = getattr(self, "_zkill_live_label", None)
+        if lbl is not None:
+            try:
+                lbl.config(
+                    text=("  LIVE" if zk_on else "  OFF"),
+                    fg=(FG_GREEN if zk_on else FG_DIM),
+                )
+            except Exception:
+                pass
+        if getattr(self, "_zkill_has_placeholder", False) or (
+            hasattr(self, "_zkill_log")
+            and not getattr(self, "_zkill_block_marks", None)
+        ):
+            self._render_zkill_empty_placeholder()
+
+    def _render_zkill_empty_placeholder(self):
+        w = getattr(self, "_zkill_log", None)
+        if w is None:
+            return
+        zk_on = bool(
+            getattr(self, "zkill_monitor", None)
+            and FCToolGUI._zkill_is_running(self.zkill_monitor)
+        )
+        msg = (
+            "Waiting for fights that match your filters."
+            if zk_on
+            else "zKillboard is off. Turn it on in Settings > zKillboard."
+        )
+        try:
+            w.config(state=tk.NORMAL)
+            w.delete("1.0", tk.END)
+            w.insert("1.0", msg + "\n", "dim")
+            w.config(state=tk.DISABLED)
+            self._zkill_has_placeholder = True
+        except Exception:
+            pass
+
     def _toggle_intel_filter_panel(self):
         """Collapse/expand the fight-alert filter body to free up feed space.
 
-        Session-only — the collapse state is intentionally not persisted, so the
-        panel starts expanded on every launch. The header stays visible when
-        collapsed so the user can re-expand.
+        UX-7: persists only the open/closed state (``intel_filter_open``); the
+        filter settings themselves are untouched.
         """
         self._intel_filter_expanded = not self._intel_filter_expanded
+        if isinstance(self.config, dict):
+            self.config["intel_filter_open"] = bool(self._intel_filter_expanded)
+            save = getattr(self, "_save_config", None)
+            if callable(save):
+                try:
+                    save()
+                except Exception:
+                    pass
+        summary = self._intel_filter_summary()
         if self._intel_filter_expanded:
-            self._intel_filter_header.config(text="▼ Filters")
+            self._intel_filter_header.config(text="▼ " + summary)
             self._intel_filter_body.pack(fill=tk.X)
         else:
-            self._intel_filter_header.config(text="▶ Filters")
+            self._intel_filter_header.config(text="▶ " + summary)
             self._intel_filter_body.pack_forget()
         self._resync_scroll(getattr(self, "_sync_intel_scroll", None))
 
@@ -33497,6 +33964,9 @@ $bmp.Dispose()
         """Begin a new alert block at the top of the log (newest-first)."""
         w = log_widget or self._zkill_log
         w.config(state=tk.NORMAL)
+        if w is getattr(self, "_zkill_log", None) and getattr(self, "_zkill_has_placeholder", False):
+            w.delete("1.0", tk.END)
+            self._zkill_has_placeholder = False
         w.mark_set("alert_ins", "1.0")
         w.mark_gravity("alert_ins", tk.RIGHT)
         self._current_log = w
@@ -33558,6 +34028,7 @@ $bmp.Dispose()
         # delete the NEXT alert instead of an old one.
         self._zkill_log.mark_unset(*self._zkill_block_marks)
         self._zkill_block_marks.clear()
+        self._render_zkill_empty_placeholder()
 
     def _clear_intel_log(self):
         """Clear the Intel Channels pane."""
@@ -34189,7 +34660,7 @@ $bmp.Dispose()
         source = self._market_source()
         if source is None:
             return ("market not configured — set a staging structure or "
-                    "station+region below", FG_DIM)
+                    "station+region above", FG_DIM)
         # Structure configured but the primary char lacks the citadel scope →
         # a clear re-auth hint, not an exception (public/station paths still run).
         if source.kind == "structure":
@@ -34200,8 +34671,23 @@ $bmp.Dispose()
                 return ("structure market needs re-auth (⚠ in the SSO list) — "
                         "using public data only", FG_ORANGE)
         if self._market_scan_ts is not None:
-            hhmm = self._market_scan_ts.strftime("%H:%M")
-            when = "cached" if self._market_from_cache else "scanned"
+            if self._market_from_cache:
+                now_dt = (
+                    datetime.now(self._market_scan_ts.tzinfo)
+                    if self._market_scan_ts.tzinfo is not None
+                    else datetime.now()
+                )
+                age_s = max(0.0, (now_dt - self._market_scan_ts).total_seconds())
+                if age_s >= 86400:
+                    days = int(age_s // 86400)
+                    when_str = f"cached, {days} day{'s' if days != 1 else ''} old"
+                elif age_s >= 3600:
+                    hours = int(age_s // 3600)
+                    when_str = f"cached, {hours} hour{'s' if hours != 1 else ''} old"
+                else:
+                    when_str = f"cached {self._market_scan_ts.strftime('%H:%M')}"
+            else:
+                when_str = f"scanned {self._market_scan_ts.strftime('%H:%M')}"
             snap = self._market_snapshot
             n = len(snap.depth) if snap else 0
             # A doctrine-scoped snapshot says so (its coverage is limited to that
@@ -34209,9 +34695,9 @@ $bmp.Dispose()
             if snap is not None and getattr(snap, "scope", "full") == "doctrine":
                 label = getattr(snap, "scope_label", "") or ""
                 tag = f"{label} scope" if label else "doctrine scope"
-                base = f"{when} {hhmm} · {n} types · {tag}"
+                base = f"{when_str} · {n} types · {tag}"
             else:
-                base = f"{when} {hhmm} · {n} types on market"
+                base = f"{when_str} · {n} types on market"
             # Surface a contract-phase degradation (e.g. the ESI error-limit abort)
             # inline so an aborted contract pass isn't user-silent. (The structure-
             # market 403 has its OWN dedicated re-auth banner, so it is deliberately

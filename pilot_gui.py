@@ -129,7 +129,7 @@ _MOTD_MISSING_HELP_AFTER_S = 30.0
 _MOTD_MISSING_HELP_TEXT = (
     "EVE hasn't logged the MOTD yet. Type the code below, or ask your FC to set the MOTD again."
 )
-_MOTD_NO_CODE_TEXT = "No code in the Fleet MOTD."
+_MOTD_NO_CODE_TEXT = "This fleet has no hub code. Nothing to do, or ask your FC."
 _MAX_SEEN_EVERYONE_MSG_IDS = 256
 _MAX_FC_MESSAGE_HISTORY = 10
 _FC_MESSAGE_TOAST_SECONDS = 10.0
@@ -797,10 +797,26 @@ def _normalize_pilot_list(raw: Any) -> list[str]:
     return out
 
 
+def _is_allowed_hub_url(url: str) -> bool:
+    """AY11/UX-3: allow https:// always; allow http:// ONLY for localhost."""
+    from urllib.parse import urlparse
+    clean = str(url or "").strip()
+    if not clean:
+        return True
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        return bool(parsed.hostname)
+    if scheme == "http":
+        host = (parsed.hostname or "").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    return False
+
+
 def _format_pilot_header_text(names: list[str]) -> str:
-    """Header label text: '(no character set)', 'Name', or 'Name +N'."""
+    """Header label text: 'Choose your pilot...', 'Name', or 'Name +N'."""
     if not names:
-        return "(no character set)"
+        return "Choose your pilot..."
     if len(names) == 1:
         return names[0]
     return f"{names[0]} +{len(names) - 1}"
@@ -1741,6 +1757,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._discovery_running = False
         self._pilot_suggestions = _normalize_pilot_list(found)
         self._refresh_pilot_pickers()
+        if not self._configured_pilots():
+            self._pilot_status_rows = {}
+            self._refresh_hub_status_ui()
 
     def _open_pilot_picker(self) -> None:
         win = getattr(self, "_pilot_picker_win", None)
@@ -1783,7 +1802,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
         tk.Label(
             win,
-            text="EVE-authed characters appear first. Arbitrary names can be typed and added with Enter.",
+            text="Logged-in characters come first. You can also type a name and press Enter.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, wraplength=320, justify=tk.LEFT,
         ).pack(side=tk.BOTTOM, anchor="w", padx=10, pady=(0, 4))
         picker = _PilotChipPicker(
@@ -1814,7 +1833,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         hdr = getattr(self, "_lbl_pilot_hdr", None)
         if hdr is not None:
             try:
-                hdr.configure(text=_format_pilot_header_text(new_names))
+                hdr.configure(
+                    text=_format_pilot_header_text(new_names),
+                    fg=(FG_ACCENT if not new_names else FG_DIM),
+                )
             except Exception:
                 pass
 
@@ -1936,7 +1958,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         style.configure("TNotebook.Tab", background=BG_PANEL, foreground=FG_TEXT, padding=(10, 4))
         style.map("TNotebook.Tab", background=[("selected", BG_ENTRY)],
                   foreground=[("selected", FG_ACCENT)])
-        style.configure("Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT, padding=(8, 3))
+        style.configure(
+            "Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT,
+            font=("Consolas", 9), padding=(8, 3),
+        )
+        style.configure("TButton", font=("Consolas", 9))
+        for _sb in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            style.configure(
+                _sb,
+                troughcolor=BG_DARK, background=BG_ENTRY, arrowcolor=FG_TEXT,
+                bordercolor=BORDER_COLOR, darkcolor=BG_ENTRY, lightcolor=BG_ENTRY,
+                troughrelief="flat", relief="flat", borderwidth=0,
+            )
+            style.map(
+                _sb,
+                background=[("active", BG_PANEL), ("disabled", BG_DARK)],
+                arrowcolor=[("active", FG_WHITE), ("disabled", FG_DIM)],
+            )
         style.configure(
             "RoleSignup.TButton",
             background=BG_ENTRY,
@@ -2073,23 +2111,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         )
 
                         def _apply_cap_sys() -> None:
-                            if getattr(self, "_intel_sys_typed", False):
-                                return
-                            # AX7: never overwrite a system already filled (e.g. from D-scan).
-                            cur_box = self._intel_rep_sys_var.get().strip() if hasattr(self, "_intel_rep_sys_var") else ""
-                            if cur_box:
-                                return
-                            if hasattr(self, "_intel_rep_sys_var"):
-                                self._intel_rep_sys_var.set(sn)
-                            d_cur = getattr(self, "_intel_draft", None)
-                            if d_cur is not None and not d_cur.system:
-                                d_cur.system = sn
-                                d_cur.system_from = "log" if sn else ""
-                                if isinstance(d_cur.capture, dict) and not d_cur.capture.get("system"):
-                                    d_cur.capture["system"] = sn
-                            src_w = getattr(self, "_lbl_intel_sys_src", None)
-                            if src_w is not None:
-                                src_w.configure(text=sl)
+                            try:
+                                if not getattr(self, "_intel_sys_typed", False):
+                                    cur_box = self._intel_rep_sys_var.get().strip() if hasattr(self, "_intel_rep_sys_var") else ""
+                                    if not cur_box:
+                                        if hasattr(self, "_intel_rep_sys_var"):
+                                            self._intel_rep_sys_var.set(sn)
+                                        d_cur = getattr(self, "_intel_draft", None)
+                                        if d_cur is not None and not d_cur.system:
+                                            d_cur.system = sn
+                                            d_cur.system_from = "log" if sn else ""
+                                            if isinstance(d_cur.capture, dict) and not d_cur.capture.get("system"):
+                                                d_cur.capture["system"] = sn
+                                        src_w = getattr(self, "_lbl_intel_sys_src", None)
+                                        if src_w is not None:
+                                            src_w.configure(text=sl)
+                            finally:
+                                if getattr(self, "_intel_send_when_sys_ready", False):
+                                    self._flush_pending_intel_send()
 
                         self._post_ui(_apply_cap_sys)
 
@@ -2122,9 +2161,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         bar.pack(fill=tk.X, padx=12)
         tk.Label(bar, text="FCToolPilot", font=("Consolas", 14, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
+        _init_pilots = self._configured_pilots()
         self._lbl_pilot_hdr = tk.Label(
-            bar, text=_format_pilot_header_text(self._configured_pilots()),
-            font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, cursor="hand2",
+            bar, text=_format_pilot_header_text(_init_pilots),
+            font=("Consolas", 9), fg=(FG_ACCENT if not _init_pilots else FG_DIM),
+            bg=BG_DARK, cursor="hand2",
         )
         self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(10, 8))
         self._lbl_pilot_hdr.bind("<Button-1>", lambda _e: self._open_pilot_picker())
@@ -3261,22 +3302,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             fg=FG_YELLOW, bg=BG_PANEL,
         )
         self._lbl_beacon_status.pack(side=tk.LEFT, padx=(12, 0))
+        attach_tooltip(self._lbl_beacon_status, "Sent: 0 | Fail: 0")
         self._lbl_beacon_stats = tk.Label(
-            r1, text="Sent: 0 | Updates every 1.5 s", font=("Consolas", 9),
+            r1, text="Updates every 1.5 s", font=("Consolas", 9),
             fg=FG_DIM, bg=BG_PANEL,
         )
         self._lbl_beacon_stats.pack(side=tk.RIGHT)
 
         r2 = tk.Frame(hub_box, bg=BG_PANEL)
         r2.pack(fill=tk.X, padx=8, pady=(2, 6))
-        tk.Label(r2, text="Manual code:", font=("Consolas", 9),
+        self._manual_code_wrap = tk.Frame(r2, bg=BG_PANEL)
+        self._manual_code_wrap.pack(side=tk.LEFT)
+        tk.Label(self._manual_code_wrap, text="Fleet code:", font=("Consolas", 9),
                  fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._manual_code_var = tk.StringVar()
-        tk.Entry(r2, textvariable=self._manual_code_var, font=("Consolas", 9),
+        tk.Entry(self._manual_code_wrap, textvariable=self._manual_code_var, font=("Consolas", 9),
                  bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE, width=14,
                  relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 6))
-        ttk.Button(r2, text="Link", style="Dark.TButton",
-                   command=self._on_manual_link).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(self._manual_code_wrap, text="Link", style="Dark.TButton",
+                   command=self._on_manual_link).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(r2, text="Unlink", style="Dark.TButton",
                    command=self._on_manual_unlink).pack(side=tk.LEFT, padx=(0, 10))
         self._btn_cyno = ttk.Button(r2, text="Cyno up", style="Dark.TButton",
@@ -3285,8 +3329,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._lbl_cyno_hint = tk.Label(r2, text="", font=("Consolas", 8),
                                        fg=FG_ORANGE, bg=BG_PANEL)
         self._lbl_cyno_hint.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(r2, text="Inspect Outbound Data...", style="Dark.TButton",
-                   command=self._open_inspector).pack(side=tk.RIGHT)
 
         self._pilot_status_frame = tk.Frame(hub_box, bg=BG_PANEL)
         self._pilot_status_frame.pack(fill=tk.X, padx=8, pady=(0, 6))
@@ -3299,11 +3341,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         xup_box.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 5))
         tk.Label(xup_box, text="X-up Counter", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
-        self._lbl_xup = tk.Label(xup_box, text="0 / 30", font=("Consolas", 18, "bold"),
+        self._lbl_xup = tk.Label(xup_box, text="X-ups: 0", font=("Consolas", 16, "bold"),
                                  fg=FG_TEXT, bg=BG_PANEL)
         self._lbl_xup.pack(padx=14, pady=4)
-        ttk.Button(xup_box, text="Reset X-ups", style="Dark.TButton",
-                   command=self._reset_xup).pack(pady=(0, 6))
+        _btn_reset_xup = ttk.Button(xup_box, text="Reset X-ups", style="Dark.TButton",
+                                    command=self._reset_xup)
+        _btn_reset_xup.pack(pady=(0, 6))
+        attach_tooltip(_btn_reset_xup, "Only on this PC")
 
         links_box = tk.Frame(mid, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         links_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5, 0))
@@ -3311,27 +3355,29 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         lk_head.pack(fill=tk.X, padx=8, pady=(6, 2))
         tk.Label(lk_head, text="Command-Burst Links", font=("Consolas", 10, "bold"),
                  fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
-        ttk.Button(lk_head, text="Clear", style="Dark.TButton",
-                   command=self._clear_links).pack(side=tk.RIGHT)
+        _btn_clear_links = ttk.Button(lk_head, text="Clear", style="Dark.TButton",
+                                      command=self._clear_links)
+        _btn_clear_links.pack(side=tk.RIGHT)
+        attach_tooltip(_btn_clear_links, "Only on this PC")
         self._booster_strip = tk.Frame(links_box, bg=BG_PANEL)
         self._booster_strip.pack(fill=tk.X, padx=8, pady=(4, 2))
         self._links_pilots_frame = tk.Frame(links_box, bg=BG_PANEL)
         self._links_pilots_frame.pack(fill=tk.X, padx=8, pady=(2, 6))
         self._refresh_links_ui()
 
-        # 4. Recent FC Messages (last 10) — packed BEFORE role_box with side=BOTTOM
-        # so it stays visible at 780x560 and with multiple tracked pilots.
+        # UX-13: FC Messages placed ABOVE Role Tracker with 10pt font so
+        # messages from the FC are immediately prominent and readable.
         msg_box = tk.LabelFrame(
-            parent, text="FC Messages", font=("Consolas", 9, "bold"),
+            parent, text="FC Messages", font=("Consolas", 10, "bold"),
             fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=BORDER_COLOR, highlightthickness=1,
         )
-        msg_box.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 10))
+        msg_box.pack(fill=tk.X, padx=10, pady=(4, 4))
         msg_wrap = tk.Frame(msg_box, bg=BG_PANEL)
         msg_wrap.pack(fill=tk.X, padx=6, pady=4)
         self._fc_messages_list = tk.Listbox(
             msg_wrap, height=4, bg=BG_ENTRY, fg=FG_TEXT,
-            font=("Consolas", 8), relief=tk.FLAT, bd=0,
+            font=("Consolas", 10), relief=tk.FLAT, bd=0,
             activestyle="none", highlightthickness=0,
         )
         msg_sb = ttk.Scrollbar(msg_wrap, orient=tk.VERTICAL, command=self._fc_messages_list.yview)
@@ -3465,10 +3511,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         # Overview Scan (reuses v7.9.0 IntelFlowMixin panel!)
         self._intelflow_build_panel(parent)
 
-        send_bar = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        send_bar = tk.LabelFrame(parent, text="From a capture", font=("Consolas", 9, "bold"),
+                                 fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         send_bar.pack(fill=tk.X, padx=10, pady=(0, 6))
-        ttk.Button(send_bar, text="Send Selected Capture to FC", style="Dark.TButton",
-                   command=self._send_selected_episode).pack(side=tk.LEFT, padx=8, pady=6)
+        ttk.Button(
+            send_bar, text="Send capture", style="Dark.TButton",
+            command=self._send_selected_episode,
+        ).pack(side=tk.LEFT, padx=(8, 4), pady=4)
         self._auto_send_ep_var = tk.BooleanVar(
             value=bool(self.config.get("hub", {}).get("auto_send_episodes", False))
         )
@@ -3476,33 +3525,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             send_bar, text="Auto-send finished captures to FC",
             variable=self._auto_send_ep_var,
             command=self._on_privacy_toggle,
-            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
             activebackground=BG_PANEL, activeforeground=FG_TEXT,
-        ).pack(side=tk.LEFT, padx=8)
+        ).pack(side=tk.LEFT, padx=8, pady=4)
         self._lbl_intel_send = tk.Label(send_bar, text="", font=("Consolas", 9),
                                         fg=FG_DIM, bg=BG_PANEL)
         self._lbl_intel_send.pack(side=tk.RIGHT, padx=8)
 
-        # Quick scout intel reporter
-        qbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
-        qbox.pack(fill=tk.X, padx=10, pady=(0, 6))
-        tk.Label(qbox, text="Quick Scout Report to FC", font=("Consolas", 10, "bold"),
-                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
-        qr = tk.Frame(qbox, bg=BG_PANEL)
-        qr.pack(fill=tk.X, padx=8, pady=(0, 6))
-        tk.Label(qr, text="System:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        # UX-14: unified System field and one "Send to FC" button.
         sys_names, _sys_canon = self._pilot_system_names()
-        self._scout_sys_var = tk.StringVar()
-        self._scout_sys_entry = autocomplete.AutocompleteEntry(
-            qr,
-            completions=sys_names,
-            on_select=self._on_scout_sys_selected,
-            textvariable=self._scout_sys_var,
-            font=("Consolas", 9),
-            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-            width=16, relief=tk.RIDGE, bd=1,
-        )
-        self._scout_sys_entry.pack(side=tk.LEFT, padx=(4, 10))
+        self._intel_rep_sys_var = tk.StringVar()
+        self._scout_sys_var = self._intel_rep_sys_var
+
+        qbox = tk.LabelFrame(parent, text="By hand", font=("Consolas", 9, "bold"),
+                             fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        qbox.pack(fill=tk.X, padx=10, pady=(0, 6))
+        qr = tk.Frame(qbox, bg=BG_PANEL)
+        qr.pack(fill=tk.X, padx=8, pady=(4, 6))
         tk.Label(qr, text="Intel:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._scout_msg_var = tk.StringVar()
         self._scout_msg_entry = tk.Entry(
@@ -3512,10 +3551,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
         self._scout_msg_entry.pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
         self._scout_msg_entry.bind("<Return>", self._on_scout_msg_return)
-        ttk.Button(qr, text="Send Intel to FC", style="Dark.TButton",
-                   command=self._send_quick_intel).pack(side=tk.RIGHT)
 
-        # Structured Send Intel panel (Step 4: Local / D-scan / Capture -> FC)
+        # Structured Send Intel panel (shared System + unified "Send to FC")
         sibox = tk.LabelFrame(parent, text="Send intel", font=("Consolas", 10, "bold"),
                               fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         sibox.pack(fill=tk.X, padx=10, pady=(0, 6))
@@ -3547,7 +3584,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         sir_sys = tk.Frame(sibox, bg=BG_PANEL)
         sir_sys.pack(fill=tk.X, padx=8, pady=(0, 4))
         tk.Label(sir_sys, text="System:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
-        self._intel_rep_sys_var = tk.StringVar()
         self._intel_rep_sys_entry = autocomplete.AutocompleteEntry(
             sir_sys,
             completions=sys_names,
@@ -3557,6 +3593,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
             width=16, relief=tk.RIDGE, bd=1,
         )
+        self._scout_sys_entry = self._intel_rep_sys_entry
         self._intel_rep_sys_entry.bind("<KeyRelease>", lambda _e: self._on_intel_sys_edited())
         self._intel_rep_sys_entry.pack(side=tk.LEFT, padx=(4, 8))
         self._lbl_intel_sys_src = tk.Label(
@@ -3578,7 +3615,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             relief=tk.RIDGE, bd=1,
         ).pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
         ttk.Button(sir_note, text="Send to FC", style="Dark.TButton",
-                   command=self._send_intel_report).pack(side=tk.RIGHT)
+                   command=self._on_unified_intel_send).pack(side=tk.RIGHT)
 
         tk.Label(
             sibox,
@@ -4286,7 +4323,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         btn_bar = tk.Frame(parent, bg=BG_DARK)
         btn_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(4, 8))
         ttk.Button(btn_bar, text="Save & Apply Settings", style="Dark.TButton",
-                   command=self._save_and_apply_settings).pack(anchor="w", padx=2)
+                   command=self._save_and_apply_settings).pack(side=tk.LEFT, padx=(2, 8))
+        self._settings_save_status = tk.Label(
+            btn_bar, text="", font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
+        )
+        self._settings_save_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Scrollable body so all settings remain reachable at small sizes / high DPI.
         scroll_wrap = tk.Frame(parent, bg=BG_DARK)
@@ -4343,7 +4384,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         pbox.columnconfigure(1, weight=1)
         tk.Label(
             pbox,
-            text="Note: English EVE client required for gamelog telemetry. Pilot selection applies immediately.",
+            text="Damage and EWAR data need the EVE client in English. Pilot selection applies immediately.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
         ).grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 6))
 
@@ -4358,7 +4399,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         row_opt = tk.Frame(mbox, bg=BG_PANEL)
         row_opt.pack(fill=tk.X, padx=8, pady=(0, 6))
         for txt, var in (
-            ("Intelligence tab (OCR + Scout)", self._opt_intel_var),
+            ("Intel: send scout reports to the FC", self._opt_intel_var),
             ("Navigation & star map", self._opt_map_var),
         ):
             tk.Checkbutton(
@@ -4400,7 +4441,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ):
             tk.Checkbutton(
                 hr2, text=txt, variable=var, command=self._on_privacy_toggle,
-                font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
                 activebackground=BG_PANEL, activeforeground=FG_TEXT,
             ).pack(side=tk.LEFT, padx=(0, 10))
 
@@ -4415,6 +4456,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
             activebackground=BG_PANEL, activeforeground=FG_TEXT,
         ).pack(side=tk.LEFT)
+        ttk.Button(
+            hr3, text="Inspect Outbound Data...", style="Dark.TButton",
+            command=self._open_inspector,
+        ).pack(side=tk.RIGHT)
 
         # 4. Pilot Fleet Command Line (excludes FC-only refit & form)
         cbox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
@@ -4425,15 +4470,54 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             cbox, PILOT_CMD_CATEGORIES, padx=8
         )
         for key, desc in (
-            ("xup", "Type your trigger word (default 'x') in fleet chat to increment x-ups."),
+            ("xup", "Type x in fleet chat to be counted."),
             ("help", "Type 'help FCT' in fleet chat to list active pilot commands."),
             ("fcmap", "Type 'fcmap' in fleet chat (requires Navigation & Map tab enabled)."),
-            ("intel", "Type 'intel' in any chat channel to open OCR capture popup (Intelligence tab ON)."),
+            ("intel", "Type 'intel' in any chat channel to open the capture popup (needs the Intel tab on)."),
         ):
             tk.Label(
                 self._pilot_cmd_pills.panels[key], text=desc,
                 font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
             ).pack(fill=tk.X, padx=8, pady=6)
+        self._build_intel_enable_offer(self._pilot_cmd_pills.panels["intel"])
+
+    def _offer_enable_intel_tab(self) -> None:
+        """UX-15: turn on the Intel optional tab when requested from Intel command."""
+        if hasattr(self, "_opt_intel_var"):
+            self._opt_intel_var.set(True)
+        opt = self.config.setdefault("optional_modules", {})
+        opt["intel"] = True
+        self._save_config()
+        if callable(getattr(self, "_sync_optional_tabs", None)):
+            self._sync_optional_tabs()
+        lbl = getattr(self, "_lbl_intel_enable_offer", None)
+        if lbl is not None:
+            try:
+                lbl.pack_forget()
+            except Exception:
+                pass
+        btn = getattr(self, "_btn_intel_enable_offer", None)
+        if btn is not None:
+            try:
+                btn.pack_forget()
+            except Exception:
+                pass
+
+    def _build_intel_enable_offer(self, panel: tk.Frame) -> None:
+        if bool((self.config.get("optional_modules") or {}).get("intel", False)):
+            return
+        row = tk.Frame(panel, bg=BG_DARK)
+        row.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._lbl_intel_enable_offer = tk.Label(
+            row, text="The Intel tab is currently off.",
+            font=("Consolas", 9), fg=FG_ORANGE, bg=BG_DARK,
+        )
+        self._lbl_intel_enable_offer.pack(side=tk.LEFT, padx=(0, 8))
+        self._btn_intel_enable_offer = ttk.Button(
+            row, text="Turn on Intel tab", style="Dark.TButton",
+            command=self._offer_enable_intel_tab,
+        )
+        self._btn_intel_enable_offer.pack(side=tk.LEFT)
 
     def _browse_dir(self, var: tk.StringVar) -> None:
         chosen = filedialog.askdirectory(parent=self.root)
@@ -4580,18 +4664,88 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             )
         self._save_config()
 
+    def _set_settings_save_feedback(self, text: str, color: str = FG_GREEN) -> None:
+        lbl = getattr(self, "_settings_save_status", None)
+        if lbl is not None:
+            try:
+                lbl.configure(text=text, fg=color)
+            except Exception:
+                pass
+
+    def _refresh_settings_save_hub_state(self) -> None:
+        lbl = getattr(self, "_settings_save_status", None)
+        if lbl is None:
+            return
+        try:
+            if not str(lbl.cget("text") or "").startswith("Saved. Hub:"):
+                return
+        except Exception:
+            return
+        badge = getattr(self, "_lbl_hub_badge", None)
+        b_txt = ""
+        b_fg = FG_GREEN
+        if badge is not None:
+            try:
+                b_txt = str(badge.cget("text") or "").strip()
+                b_fg = str(badge.cget("fg") or FG_GREEN)
+            except Exception:
+                pass
+        if not b_txt:
+            return
+        state_lbl = getattr(self, "_lbl_beacon_status", None)
+        detail = ""
+        if state_lbl is not None:
+            try:
+                detail = str(state_lbl.cget("text") or "").strip()
+            except Exception:
+                pass
+        if detail and len(detail) <= 50:
+            self._set_settings_save_feedback(f"Saved. Hub: {detail}", b_fg)
+        else:
+            self._set_settings_save_feedback(f"Saved. {b_txt}", b_fg)
+
     def _save_and_apply_settings(self) -> None:
         self.config["eve_logs_path"] = self._set_chat_var.get().strip()
         self.config["gamelogs_path"] = self._set_game_var.get().strip()
         hcfg = self.config.setdefault("hub", {})
         old_url = str(hcfg.get("url") or "").strip().rstrip("/")
         new_url = self._hub_url_var.get().strip()
+        if new_url and not _is_allowed_hub_url(new_url):
+            self._set_settings_save_feedback(
+                "Hub address must start with https:// (http:// only for localhost).", FG_ORANGE
+            )
+            return
         hcfg["url"] = new_url
         if new_url.rstrip("/") != old_url:
             refused_set = getattr(self, "_refused_motd_codes", None)
             if refused_set is not None:
                 refused_set.clear()
         want_prefix = (self._hub_prefix_var.get().strip().upper() or "MC")
+        hub_on = bool(
+            self._hub_enabled_var.get()
+            if hasattr(self, "_hub_enabled_var")
+            else hcfg.get("enabled", True)
+        )
+        if not new_url:
+            self._set_settings_save_feedback("Saved. No hub address set.", FG_ORANGE)
+        elif not hub_on:
+            self._set_settings_save_feedback("Saved. Hub sending is off.", FG_DIM)
+        else:
+            self._set_settings_save_feedback("Saved. Hub: connecting...", FG_ACCENT)
+            root = getattr(self, "root", None)
+            if root is not None:
+                prev = getattr(self, "_save_status_after_id", None)
+                if prev is not None:
+                    try:
+                        root.after_cancel(prev)
+                    except Exception:
+                        pass
+                try:
+                    self._save_status_after_id = root.after(
+                        1500, self._refresh_settings_save_hub_state
+                    )
+                except Exception:
+                    pass
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
             self._idle_motd_linker.set_prefix(want_prefix)
@@ -4635,7 +4789,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if callable(_set_prefix_var):
             _set_prefix_var(self.motd_linker.prefix)
         self._lbl_pilot_hdr.configure(
-            text=new_tracked or "(no character set)"
+            text=new_tracked or "Choose your pilot...",
+            fg=(FG_ACCENT if not new_tracked else FG_DIM),
         )
         # R15: changing tracked pilot clears the old fleet link so the new pilot
         # never appears in the previous pilot's room.
@@ -5095,6 +5250,102 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return (_MOTD_MISSING_HELP_TEXT, FG_YELLOW)
         return ("waiting for Fleet MOTD", FG_YELLOW)
 
+    def _onboarding_connect_hub(self, url_var: tk.StringVar, err_lbl: tk.Label | None = None) -> None:
+        raw = str(url_var.get() or "").strip()
+        if not raw:
+            if err_lbl is not None:
+                err_lbl.configure(text="Paste the hub address from your FC.", fg=FG_ORANGE)
+            return
+        if not _is_allowed_hub_url(raw):
+            if err_lbl is not None:
+                err_lbl.configure(
+                    text="Hub address must start with https:// (http:// only for localhost).",
+                    fg=FG_ORANGE,
+                )
+            return
+        hcfg = self.config.setdefault("hub", {})
+        hcfg["url"] = raw
+        if hasattr(self, "_hub_url_var"):
+            self._hub_url_var.set(raw)
+        # AY5: propagate the new URL to already-running pilot slots & idle beacon.
+        hub_enabled = bool(hcfg.get("enabled", True))
+        slots = self._pilot_slots
+        for slot in list(slots.values()):
+            slot.beacon.configure(hub_url=raw, pilot_name=slot.name, enabled=hub_enabled)
+        self._idle_beacon.configure(hub_url=raw, pilot_name="", enabled=hub_enabled)
+        self._save_config()
+        self._pilot_status_rows.clear()
+        self._refresh_hub_status_ui()
+        gen = getattr(self, "_monitor_gen", 0) + 1
+        self._monitor_gen = gen
+
+        def _start_if_current() -> None:
+            if getattr(self, "_running", True) and getattr(self, "_monitor_gen", 0) == gen:
+                self._start_monitors()
+
+        self._detach_and_stop_monitors_async(on_done=_start_if_current)
+
+    def _build_onboarding_steps(self, frame: tk.Frame, *, need_pilot: bool, need_url: bool) -> None:
+        if need_pilot:
+            sugs = self._pilot_suggestions_cached()
+            found = sugs[0] if sugs else ""
+            r1 = tk.Frame(frame, bg=BG_PANEL)
+            r1.pack(fill=tk.X, pady=1)
+            if found:
+                tk.Label(
+                    r1, text=f"1. Your pilot: {found}",
+                    font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+                ).pack(side=tk.LEFT, padx=(0, 6))
+                ttk.Button(
+                    r1, text="Use this pilot", style="Dark.TButton",
+                    command=lambda _nm=found: self._apply_tracked_pilots([_nm]),
+                ).pack(side=tk.LEFT, padx=(0, 4))
+                ttk.Button(
+                    r1, text="Other...", style="Dark.TButton",
+                    command=self._open_pilot_picker,
+                ).pack(side=tk.LEFT)
+            else:
+                tk.Label(
+                    r1, text="1. Your pilot:",
+                    font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+                ).pack(side=tk.LEFT, padx=(0, 6))
+                ttk.Button(
+                    r1, text="Choose your pilot...", style="Dark.TButton",
+                    command=self._open_pilot_picker,
+                ).pack(side=tk.LEFT)
+                if not getattr(self, "_discovery_running", False):
+                    try:
+                        self._refresh_pilot_suggestions_async()
+                    except Exception:
+                        pass
+        if need_url:
+            r2 = tk.Frame(frame, bg=BG_PANEL)
+            r2.pack(fill=tk.X, pady=2)
+            tk.Label(
+                r2, text="2. Hub address: ask your FC, paste it here",
+                font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+            ).pack(side=tk.LEFT, padx=(0, 6))
+            url_var = tk.StringVar(value=str(self.config.get("hub", {}).get("url", "") or ""))
+            err_lbl = tk.Label(frame, text="", font=("Consolas", 9), fg=FG_ORANGE, bg=BG_PANEL, anchor="w")
+            entry = tk.Entry(
+                r2, textvariable=url_var, font=("Consolas", 9),
+                bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+                width=26, relief=tk.RIDGE, bd=1,
+            )
+            entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+            entry.bind("<Return>", lambda _e: self._onboarding_connect_hub(url_var, err_lbl))
+            ttk.Button(
+                r2, text="Connect", style="Dark.TButton",
+                command=lambda: self._onboarding_connect_hub(url_var, err_lbl),
+            ).pack(side=tk.LEFT)
+            err_lbl.pack(fill=tk.X)
+        r3 = tk.Frame(frame, bg=BG_PANEL)
+        r3.pack(fill=tk.X, pady=1)
+        tk.Label(
+            r3, text="3. Join the fleet. The rest happens by itself.",
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        ).pack(side=tk.LEFT)
+
     def _refresh_hub_status_ui(self) -> None:
         slots = getattr(self, "_pilot_slots", None)
         if slots is None:
@@ -5110,18 +5361,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             row_cache = {}
             self._pilot_status_rows = row_cache
 
+        hub_url_empty = not str(self.config.get("hub", {}).get("url", "") or "").strip()
         if not slot_list:
             if frame is not None:
-                if list(row_cache.keys()) != ["__empty__"]:
+                found_name = (self._pilot_suggestions_cached() or [""])[0]
+                key = f"__onboard__{int(hub_url_empty)}__{found_name}"
+                if list(row_cache.keys()) != [key]:
                     for child in frame.winfo_children():
                         child.destroy()
                     row_cache.clear()
-                    empty_lbl = tk.Label(
-                        frame, text="No pilots selected - click the pilot name in the top bar or Settings to add one.",
-                        font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
-                    )
-                    empty_lbl.pack(fill=tk.X)
-                    row_cache["__empty__"] = (frame, empty_lbl, empty_lbl, empty_lbl)
+                    box = tk.Frame(frame, bg=BG_PANEL)
+                    box.pack(fill=tk.X, pady=2)
+                    self._build_onboarding_steps(box, need_pilot=True, need_url=hub_url_empty)
+                    dummy = tk.Label(box, bg=BG_PANEL)
+                    row_cache[key] = (box, dummy, dummy, dummy)
             self._apply_beacon_status(self._idle_beacon.status_snapshot())
             return
 
@@ -5138,6 +5391,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         slot.fit_check_needs_resend = False
         if frame is not None:
             want_keys = [slot.key for slot, _st in snaps]
+            if hub_url_empty:
+                want_keys.append("__onboard_url__")
             if list(row_cache.keys()) != want_keys:
                 for child in frame.winfo_children():
                     child.destroy()
@@ -5155,20 +5410,37 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         fg=FG_DIM, bg=BG_PANEL, anchor="w",
                     )
                     lbl_state.pack(side=tk.LEFT, fill=tk.X, expand=True)
+                    attach_tooltip(lbl_state, "")
                     lbl_counts = tk.Label(
                         row, text="", font=("Consolas", 8),
                         fg=FG_DIM, bg=BG_PANEL, anchor="e",
                     )
                     lbl_counts.pack(side=tk.RIGHT)
                     row_cache[slot.key] = (row, lbl_name, lbl_state, lbl_counts)
+                if hub_url_empty:
+                    # AY5: keep step 2 (hub address) visible even after pilot is chosen.
+                    obox = tk.Frame(frame, bg=BG_PANEL)
+                    obox.pack(fill=tk.X, pady=(4, 2))
+                    self._build_onboarding_steps(obox, need_pilot=False, need_url=True)
+                    dummy = tk.Label(obox, bg=BG_PANEL)
+                    row_cache["__onboard_url__"] = (obox, dummy, dummy, dummy)
             for slot, st in snaps:
                 label_txt, color = self._slot_status_summary(slot, st)
                 _row, lbl_name, lbl_state, lbl_counts = row_cache[slot.key]
                 lbl_name.configure(text=slot.name)
                 lbl_state.configure(text=label_txt, fg=color)
-                lbl_counts.configure(
-                    text=f"sent {st.get('packets_sent', 0)}  fail {st.get('packets_failed', 0)}"
-                )
+                # AY11/UX-27: keep sent/fail out of row text; show as tooltip instead.
+                lbl_counts.configure(text="")
+                row_tip = f"Sent: {st.get('packets_sent', 0)} | Fail: {st.get('packets_failed', 0)}"
+                update_tooltip(lbl_state, row_tip)
+            # AY11/UX-27: keep manual fleet code field visible while ANY pilot is unlinked.
+            mwrap = getattr(self, "_manual_code_wrap", None)
+            if mwrap is not None:
+                all_linked = bool(snaps) and all(self._slot_is_linked(st) for _s, st in snaps)
+                if all_linked and mwrap.winfo_manager():
+                    mwrap.pack_forget()
+                elif not all_linked and not mwrap.winfo_manager():
+                    mwrap.pack(side=tk.LEFT, before=self._btn_cyno)
 
         if len(snaps) == 1:
             slot0, st0 = snaps[0]
@@ -5201,7 +5473,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 status_lbl.configure(text=f"Waiting for Fleet MOTD ({total} pilots)", fg=FG_YELLOW)
         stats_lbl = getattr(self, "_lbl_beacon_stats", None)
         if stats_lbl is not None:
-            stats_lbl.configure(text=f"Sent: {total_sent} | Fail: {total_fail} | Pilots: {total}")
+            stats_lbl.configure(text=f"Pilots: {total}")
+        if status_lbl is not None:
+            update_tooltip(status_lbl, f"Sent: {total_sent} | Fail: {total_fail}")
         scout_slot = FCToolPilotGUI._primary_scout_slot(self)
         if scout_slot is not None:
             FCToolPilotGUI._refresh_scout_send_status(self, scout_slot.beacon.status_snapshot(), slot=scout_slot)
@@ -5267,13 +5541,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 )
         elif state == "disabled":
             self._lbl_hub_badge.configure(text="HUB: OFF", fg=FG_DIM)
-            self._lbl_beacon_status.configure(text="Beacon disabled", fg=FG_DIM)
+            self._lbl_beacon_status.configure(text="Sending is off (Settings > Send fleet data).", fg=FG_DIM)
         elif state == "no_url":
             self._lbl_hub_badge.configure(text="HUB: no address", fg=FG_ORANGE)
-            self._lbl_beacon_status.configure(text="Set Hub URL in Settings", fg=FG_ORANGE)
+            self._lbl_beacon_status.configure(text="No hub address yet. Ask your FC, then enter it in Settings.", fg=FG_ORANGE)
         elif state == "no_pilot":
             self._lbl_hub_badge.configure(text="HUB: NO PILOT", fg=FG_ORANGE)
-            self._lbl_beacon_status.configure(text="Set tracked pilot in Settings", fg=FG_ORANGE)
+            self._lbl_beacon_status.configure(text="Choose your pilot.", fg=FG_ORANGE)
         else:
             self._lbl_hub_badge.configure(text="HUB: WAIT", fg=FG_YELLOW)
             self._lbl_beacon_status.configure(text="Waiting for Fleet MOTD", fg=FG_YELLOW)
@@ -5284,12 +5558,53 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             cad_txt = f"Updates every {iv_txt} s"
         except (TypeError, ValueError):
             cad_txt = "Updates every --"
-        self._lbl_beacon_stats.configure(
-            text=f"Sent: {st.get('packets_sent', 0)} | "
-                 f"Fail: {st.get('packets_failed', 0)} | "
-                 f"{cad_txt}"
-        )
+        # AY11/UX-27: _refresh_hub_status_ui manages _manual_code_wrap for multi-pilot;
+        # keep single-pilot fallback consistent when _pilot_slots is absent.
+        if getattr(self, "_pilot_slots", None) is None:
+            mwrap = getattr(self, "_manual_code_wrap", None)
+            if mwrap is not None:
+                is_linked = (state == "linked")
+                if is_linked and mwrap.winfo_manager():
+                    mwrap.pack_forget()
+                elif not is_linked and not mwrap.winfo_manager():
+                    mwrap.pack(side=tk.LEFT, before=self._btn_cyno)
+        tip_txt = f"Sent: {st.get('packets_sent', 0)} | Fail: {st.get('packets_failed', 0)}"
+        try:
+            update_tooltip(self._lbl_beacon_status, tip_txt)
+        except Exception:
+            pass
+        self._lbl_beacon_stats.configure(text=cad_txt)
         FCToolPilotGUI._refresh_scout_send_status(self, st)
+
+    @staticmethod
+    def _summarize_outbound_packet(pilot_nm: str, payload: Any) -> str:
+        """UX-28: plain-English summary built from an outbound telemetry packet."""
+        if not isinstance(payload, dict):
+            return f"Sent for {pilot_nm or 'pilot'}: telemetry update."
+        parts: list[str] = []
+        if payload.get("ship") or payload.get("ship_type_id") or payload.get("ship_name"):
+            parts.append("ship")
+        dmg_out = bool(payload.get("dps_out") or payload.get("damage_out") or payload.get("combat_out"))
+        dmg_in = bool(payload.get("dps_in") or payload.get("damage_in") or payload.get("combat_in"))
+        if dmg_out and dmg_in:
+            parts.append("damage out/in")
+        elif dmg_out:
+            parts.append("damage out")
+        elif dmg_in:
+            parts.append("damage in")
+        elif payload.get("combat"):
+            parts.append("damage out/in")
+        if payload.get("ewar") or payload.get("ewar_active"):
+            parts.append("EWAR")
+        if payload.get("cyno_up") or payload.get("events"):
+            parts.append("events")
+        if payload.get("fit_check") is not None:
+            parts.append("fit check")
+        if payload.get("skill_check") is not None:
+            parts.append("skill check")
+        who = pilot_nm or str(payload.get("pilot_name") or payload.get("character_name") or "pilot")
+        detail = ", ".join(parts) if parts else "status heartbeat"
+        return f"Sent for {who}: {detail}."
 
     def _open_inspector(self) -> None:
         if self._inspector_win is not None:
@@ -5305,8 +5620,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         win.geometry("760x500")
         win.configure(bg=BG_DARK)
         self._inspector_win = win
+        summary_lbl = tk.Label(
+            win, text="No packets sent yet.", font=("Consolas", 9, "bold"),
+            fg=FG_ACCENT, bg=BG_PANEL, anchor="w", justify=tk.LEFT, wraplength=720,
+            padx=8, pady=4,
+        )
+        summary_lbl.pack(fill=tk.X, padx=10, pady=(10, 2))
+        also_lbl = tk.Label(
+            win,
+            text=(
+                "Also sent while linked: pass/fail fit and skill check results "
+                "(when checked) and any scout intel reports you send. "
+                "Raw skills, implants, and EVE logins stay on this PC."
+            ),
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
+            anchor="w", justify=tk.LEFT, wraplength=720,
+        )
+        also_lbl.pack(fill=tk.X, padx=10, pady=(0, 4))
         txt = tk.Text(win, bg=BG_ENTRY, fg=FG_TEXT, font=("Consolas", 9), relief=tk.RIDGE, bd=1)
-        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 6))
 
         def _refresh():
             slots = getattr(self, "_pilot_slots", None)
@@ -5323,6 +5655,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 pilot_nm = str(self.config.get("tracked_character") or "")
                 for item in reversed(self.beacon.inspect_recent()):
                     tagged.append((pilot_nm, item))
+            if tagged:
+                p0, item0 = tagged[0]
+                summary_lbl.configure(
+                    text=self._summarize_outbound_packet(p0, item0.get("payload"))
+                )
+            else:
+                summary_lbl.configure(text="No packets sent yet (beacon is silent while idle).")
             txt.configure(state=tk.NORMAL)
             txt.delete("1.0", tk.END)
             if not tagged:
@@ -5385,10 +5724,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _send_selected_episode(self) -> None:
         tree = getattr(self, "_intelflow_tree", None)
         store = getattr(self, "_intelflow_store", None)
+        lbl = getattr(self, "_lbl_intel_send", None)
         if tree is None or store is None:
+            if lbl is not None:
+                lbl.configure(text="Select a capture first", fg=FG_ORANGE)
             return
         sel = tree.selection()
         if not sel:
+            if lbl is not None:
+                lbl.configure(text="Select a capture first", fg=FG_ORANGE)
             return
         item_id = str(sel[0])
         ep_id = item_id[3:] if item_id.startswith("ep:") else item_id
@@ -5400,6 +5744,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 ep = store.get(parent_ep_id)
         if ep is not None:
             self._send_episode_to_fc(ep)
+        elif lbl is not None:
+            lbl.configure(text="Select a capture first", fg=FG_ORANGE)
 
     def _send_quick_intel(self) -> None:
         sys_name = self._canonicalize_system_name(self._scout_sys_var.get())
@@ -5420,6 +5766,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         bcn.trigger_flush()
         self._scout_msg_var.set("")
+        rep_lbl = getattr(self, "_lbl_intel_report_status", None)
+        if rep_lbl is not None and str(rep_lbl.cget("text") or "") == "Nothing to send yet":
+            rep_lbl.configure(text="")
         FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
 
     def _send_paste_intel(self) -> None:
@@ -5619,19 +5968,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 )
 
                 def _apply_paste_sys() -> None:
-                    if getattr(self, "_intel_sys_typed", False):
-                        return
-                    # AX7: never overwrite a system already filled (e.g. from D-scan).
-                    if self._intel_rep_sys_var.get().strip():
-                        return
-                    self._intel_rep_sys_var.set(sn)
-                    d_cur = getattr(self, "_intel_draft", None)
-                    if d_cur is not None and not d_cur.system:
-                        d_cur.system = sn
-                        d_cur.system_from = "log" if sn else ""
-                    src_w = getattr(self, "_lbl_intel_sys_src", None)
-                    if src_w is not None:
-                        src_w.configure(text=sl)
+                    try:
+                        if not getattr(self, "_intel_sys_typed", False):
+                            if not self._intel_rep_sys_var.get().strip():
+                                self._intel_rep_sys_var.set(sn)
+                                d_cur = getattr(self, "_intel_draft", None)
+                                if d_cur is not None and not d_cur.system:
+                                    d_cur.system = sn
+                                    d_cur.system_from = "log" if sn else ""
+                                src_w = getattr(self, "_lbl_intel_sys_src", None)
+                                if src_w is not None:
+                                    src_w.configure(text=sl)
+                    finally:
+                        if getattr(self, "_intel_send_when_sys_ready", False):
+                            self._flush_pending_intel_send()
 
                 self._post_ui(_apply_paste_sys)
 
@@ -5650,16 +6000,75 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._refresh_intel_draft_ui()
         return True
 
-    def _send_intel_report(self) -> None:
+    def _on_unified_intel_send(self) -> None:
+        """AY1/UX-14: send everything filled in; never silently send a selected capture."""
+        draft = self._intel_draft
+        has_draft = bool(draft is not None and draft.has_content())
+        scout_txt = self._scout_msg_var.get().strip()
+        note_txt = self._intel_rep_note_var.get().strip()
+        if has_draft:
+            rep_lbl = getattr(self, "_lbl_intel_report_status", None)
+            if rep_lbl is not None and str(rep_lbl.cget("text") or "") == "Nothing to send yet":
+                rep_lbl.configure(text="")
+            self._send_intel_report()
+            if scout_txt:
+                self._send_quick_intel()
+            return
+        if scout_txt or note_txt:
+            rep_lbl = getattr(self, "_lbl_intel_report_status", None)
+            if rep_lbl is not None and str(rep_lbl.cget("text") or "") == "Nothing to send yet":
+                rep_lbl.configure(text="")
+            if scout_txt and note_txt:
+                combined = f"{scout_txt} ({note_txt})"
+                self._scout_msg_var.set(combined)
+                self._intel_rep_note_var.set("")
+            elif note_txt:
+                self._scout_msg_var.set(note_txt)
+                self._intel_rep_note_var.set("")
+            self._send_quick_intel()
+            return
+        lbl = self._lbl_intel_report_status
+        lbl.configure(text="Nothing to send yet", fg=FG_ORANGE)
+
+    def _flush_pending_intel_send(self) -> None:
+        """AY2: resume a deferred intel send once system search finishes (or 1s elapsed)."""
+        if not getattr(self, "_intel_send_when_sys_ready", False):
+            return
+        self._intel_send_when_sys_ready = False
+        after_id = getattr(self, "_intel_sys_wait_after", None)
+        self._intel_sys_wait_after = None
+        if after_id is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        self._send_intel_report(_skip_sys_wait=True)
+
+    def _send_intel_report(self, *, _skip_sys_wait: bool = False) -> None:
         import json as _json
         import secrets as _secrets
 
         draft = getattr(self, "_intel_draft", None)
-        ev_done = getattr(self, "_intel_sys_detect_done", None)
-        # AX7: wait briefly (<= 1 s) for an in-flight system search before sending.
-        if draft is not None and not draft.system and isinstance(ev_done, threading.Event) and not ev_done.is_set():
-            ev_done.wait(timeout=1.0)
         lbl = getattr(self, "_lbl_intel_report_status", None)
+        # AY2: never block the Tk thread waiting for system detection (which posts
+        # its result via _post_ui). Defer to the callback, with a 1s fallback.
+        ev_done = getattr(self, "_intel_sys_detect_done", None)
+        cur_sys_txt = self._intel_rep_sys_var.get().strip() if hasattr(self, "_intel_rep_sys_var") else ""
+        if (
+            not _skip_sys_wait
+            and draft is not None
+            and draft.has_content()
+            and not draft.system
+            and not cur_sys_txt
+            and isinstance(ev_done, threading.Event)
+            and not ev_done.is_set()
+        ):
+            self._intel_send_when_sys_ready = True
+            if lbl is not None:
+                lbl.configure(text="Sending...", fg=FG_ACCENT)
+            if getattr(self, "_intel_sys_wait_after", None) is None and getattr(self, "root", None) is not None:
+                self._intel_sys_wait_after = self.root.after(1000, self._flush_pending_intel_send)
+            return
         # AN2: Ignore repeat clicks while a report is currently in flight.
         if getattr(self, "_pending_intel_report_id", ""):
             return
@@ -7448,9 +7857,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _refresh_xup_ui(self, state) -> None:
         cnt = getattr(state, "count", 0)
-        thr = self._xup_counter.threshold
         color = FG_GREEN if getattr(state, "ready", False) else FG_TEXT
-        self._lbl_xup.configure(text=f"{cnt} / {thr}", fg=color)
+        self._lbl_xup.configure(text=f"X-ups: {cnt}", fg=color)
 
     def _cancel_cyno_timer(self, pilot_key: str) -> None:
         timers = getattr(self, "_cyno_reset_afters", None)

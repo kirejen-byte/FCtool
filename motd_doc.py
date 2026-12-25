@@ -675,21 +675,33 @@ WARNING_LINES_SHOWN = 6
 
 
 def warning_lines(warnings, limit: int = WARNING_LINES_SHOWN) -> list:
-    """The warning lines to DISPLAY: de-duplicated, capped, with a count.
+    """The warning lines to DISPLAY: de-duplicated, grouped, capped, with a count.
 
-    :func:`resolve` reports one line per unresolved pill, and the composer shows
-    them all in ONE wrapped label -- unbounded, that label pushes the editor off
-    the window and its layout cost grows quadratically. So: duplicates collapse
-    (first-seen order kept), at most ``limit`` distinct lines are shown, and the
-    rest become a single ``"+<n> more"`` line counting the distinct lines left
-    out. Pure; never mutates or stores ``warnings`` -- callers that need the
-    full list keep their own (``ResolvedMotd.warnings`` is always complete).
+    UX-25: unresolved-pill omission warnings (``"<label> pill unresolved — its
+    line was omitted"``) are consolidated into a single compact line:
+    ``"Left out because empty: <labels>. Click one to fill it in."``
     """
     distinct = list(dict.fromkeys(str(w) for w in (warnings or ())))
+    suffix = " pill unresolved — its line was omitted"
+    omitted_labels: list[str] = []
+    other: list[str] = []
+    for w in distinct:
+        if w.endswith(suffix):
+            lbl = w[: -len(suffix)].strip()
+            if lbl and lbl not in omitted_labels:
+                omitted_labels.append(lbl)
+        else:
+            other.append(w)
+    combined: list[str] = []
+    if omitted_labels:
+        combined.append(
+            f"Left out because empty: {', '.join(omitted_labels)}. Click one to fill it in."
+        )
+    combined.extend(other)
     limit = max(0, limit)
-    if len(distinct) <= limit:
-        return distinct
-    return distinct[:limit] + [f"+{len(distinct) - limit} more"]
+    if len(combined) <= limit:
+        return combined
+    return combined[:limit] + [f"+{len(combined) - limit} more"]
 
 
 def token_label(tok: TokenRun, ctx: ResolveContext) -> TokenLabel:

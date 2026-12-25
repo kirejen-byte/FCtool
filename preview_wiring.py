@@ -1052,12 +1052,14 @@ class PreviewWiringMixin:
             fg_before = PreviewWiringMixin._preview_probe_foreground(self)
         cfg = self._preview_cfg()
         prev_key = self._preview_last_key
+        prev_other = None
         if (cfg.get("minimize_inactive", False)
                 and prev_key and prev_key != client.key
                 and prev_key not in set(cfg.get("never_minimize", []))):
-            for other in self._preview_clients.values():
+            pool = getattr(self, "_preview_all_clients", None) or self._preview_clients
+            for other in pool.values():
                 if other.key == prev_key:
-                    window_activator.minimize(other.hwnd)
+                    prev_other = other
                     break
         if not client.is_login:
             self._preview_last_key = client.key
@@ -1075,7 +1077,10 @@ class PreviewWiringMixin:
         # real foreground. An unknown reading (None / 0) arms nothing.
         self._preview_fresh_switch = (
             (client.hwnd, fg_before, time.monotonic()) if fg_before else None)
+        # PREV-4: bring new client to front FIRST, then async-minimize the old one.
         window_activator.activate(client.hwnd)
+        if prev_other is not None:
+            window_activator.minimize(prev_other.hwnd)
         # ...and move the highlight NOW rather than on the next tick. Guarded as
         # a whole: a paint failure must never cost the retop below.
         try:
@@ -1921,6 +1926,9 @@ class PreviewWiringMixin:
             return
         live = list(self._preview_clients.values())
         by_key = {c.key: c for c in live if not c.is_login}
+        # PREV-3: focus hotkeys resolve against ALL EVE clients (including unticked).
+        all_live = list((getattr(self, "_preview_all_clients", None) or self._preview_clients).values())
+        all_by_key = {c.key: c for c in all_live if not c.is_login}
         while True:
             try:
                 hk_id = svc.events.get_nowait()
@@ -1931,7 +1939,7 @@ class PreviewWiringMixin:
                 continue
             kind = action[0]
             if kind == "focus":
-                c = by_key.get(action[1])
+                c = all_by_key.get(action[1])
                 if c is not None:
                     # Hotkey path → records the pending switch so an immediately
                     # following cycle press anchors on where we are GOING, not on
@@ -3108,8 +3116,10 @@ class PreviewWiringMixin:
         if not fg:
             return info
         info.fg_hwnd = fg
-        if fg in cur:
-            info.active_hwnd = fg
+        # PREV-3: unticked EVE clients still count as EVE-focused.
+        all_cur = getattr(self, "_preview_all_clients", None) or cur
+        if fg in all_cur:
+            info.active_hwnd = fg if fg in cur else None
             info.focused = True
             return info
         our = set()
@@ -3428,6 +3438,7 @@ class PreviewWiringMixin:
                 _heal = getattr(self, "_preview_maybe_heal_account_slots", None)
                 if _heal is not None:
                     _heal(cfg, account_map)
+            all_cur = {c.hwnd: c for c in clients}
             cur = {c.hwnd: c for c in clients if c.key not in disabled}
             added, retitled, removed = eve_client_tracker.diff_clients(
                 self._preview_clients, cur)
@@ -3657,6 +3668,7 @@ class PreviewWiringMixin:
             # Publish the current client set BEFORE draining hotkeys / composing
             # captions: both resolve char keys against the live set (activation
             # by key needs the just-diffed `cur`, not the previous tick's set).
+            self._preview_all_clients = all_cur
             self._preview_clients = cur
             self._preview_diff_stale = False       # the diff base is fresh again
             _summary_keys = frozenset(
@@ -4050,6 +4062,7 @@ class PreviewWiringMixin:
             self._preview_eveo_resume = False     # the EVE-O respawn edge is session state
             self._preview_diff_stale = False
             self._preview_retire_all_tiles()
+            self._preview_all_clients = {}
             self._preview_clients = {}
             self._preview_summary_keys_last = None
             # The active-highlight anchor is an HWND, i.e. session state: hwnds do
@@ -5593,7 +5606,11 @@ class PreviewWiringMixin:
             if btn is None:
                 continue
             try:
-                if mode == active:
+                if mode == active and mode == "off":
+                    btn.configure(
+                        text=label, bg=BG_SELECT, fg=FG_WHITE,
+                        activebackground=BG_SELECT, activeforeground=FG_WHITE)
+                elif mode == active:
                     btn.configure(
                         text=f"✓ {label}", bg=FG_GREEN, fg=BG_DARK,
                         activebackground=FG_GREEN, activeforeground=BG_DARK)
@@ -7362,7 +7379,7 @@ class PreviewWiringMixin:
         # Cycle hotkeys are managed per-group in their own dialog now (Task 2);
         # this dialog keeps only per-character focus keys + minimize-all. The old
         # inline group-0 next/prev/order editor is replaced by a pointer button.
-        tk.Label(win, text="Cycle hotkeys are per-group now:", bg=BG_PANEL,
+        tk.Label(win, text="Keys for cycling through clients:", bg=BG_PANEL,
                  fg=FG_TEXT, font=("Consolas", 10, "bold")).pack(
                      anchor="w", padx=10, pady=(4, 2))
         win._btn_open_cycle_groups = ttk.Button(
@@ -7589,21 +7606,6 @@ class PreviewWiringMixin:
                  justify=tk.LEFT, wraplength=420).pack(
                      anchor="w", padx=10, pady=(10, 6))
 
-        self._preview_never_vars = {}
-        list_frame = tk.Frame(win, bg=BG_PANEL)
-        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
-        if not known:
-            tk.Label(list_frame, text="(no characters seen yet)", bg=BG_PANEL,
-                     fg=FG_DIM, font=("Consolas", 9)).pack(anchor="w")
-        for key in known:
-            var = tk.BooleanVar(value=(key in never))
-            self._preview_never_vars[key] = var
-            tk.Checkbutton(
-                list_frame, text=key, variable=var, font=("Consolas", 10),
-                fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
-                activebackground=BG_PANEL, activeforeground=FG_TEXT,
-                anchor="w").pack(anchor="w", fill=tk.X)
-
         def _ok():
             self._preview_apply_never_minimize()
             try:
@@ -7611,12 +7613,55 @@ class PreviewWiringMixin:
             except tk.TclError:
                 pass
 
+        # PREV-5: pack buttons FIRST at bottom so long character lists never clip OK/Cancel.
         btns = tk.Frame(win, bg=BG_PANEL)
-        btns.pack(fill=tk.X, pady=8)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=8)
         ttk.Button(btns, text="OK", style="Dark.TButton",
                    command=_ok).pack(side=tk.LEFT, padx=8)
         ttk.Button(btns, text="Cancel", style="Dark.TButton",
                    command=win.destroy).pack(side=tk.LEFT, padx=2)
+
+        self._preview_never_vars = {}
+        scroll_wrap = tk.Frame(win, bg=BG_PANEL)
+        scroll_wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        canvas = tk.Canvas(scroll_wrap, bg=BG_PANEL, highlightthickness=0, bd=0, height=280)
+        vsb = ttk.Scrollbar(scroll_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        list_frame = tk.Frame(canvas, bg=BG_PANEL)
+        win_id = canvas.create_window((0, 0), window=list_frame, anchor="nw")
+        list_frame.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfig(win_id, width=e.width),
+        )
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def _on_wheel(event):
+            delta = getattr(event, "delta", 0)
+            if delta:
+                canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        list_frame.bind("<MouseWheel>", _on_wheel)
+
+        if not known:
+            tk.Label(list_frame, text="(no characters seen yet)", bg=BG_PANEL,
+                     fg=FG_DIM, font=("Consolas", 9)).pack(anchor="w")
+        for key in known:
+            var = tk.BooleanVar(value=(key in never))
+            self._preview_never_vars[key] = var
+            cb = tk.Checkbutton(
+                list_frame, text=key, variable=var, font=("Consolas", 10),
+                fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                activebackground=BG_PANEL, activeforeground=FG_TEXT,
+                anchor="w",
+            )
+            cb.pack(anchor="w", fill=tk.X)
+            cb.bind("<MouseWheel>", _on_wheel)
         if not _test_no_wait:
             self.root.wait_window(win)
         return win
@@ -7720,14 +7765,32 @@ class PreviewWiringMixin:
         rebuild never sets `last_corrected` either (it discards Wine's rects
         for X's own, which need no valve) — the plan is returned untouched in
         both cases."""
-        plan = monitor_pin.plan_move_for_client(tuple(client.rect), monitors,
-                                                device)
+        rect = tuple(client.rect)
+        if bool(getattr(client, "is_iconic", False)):
+            # PREV-2: minimized windows report a ~160x28 iconic rect; plan from
+            # rcNormalPosition so restoring keeps the client's normal size.
+            u = getattr(self, "_preview_win32", None)
+            if u is None:
+                try:
+                    u = window_activator._real_user32()
+                except Exception:
+                    u = None
+            get_placement = getattr(u, "get_window_placement", None) if u is not None else None
+            if callable(get_placement):
+                try:
+                    _show_cmd, normal = get_placement(client.hwnd)
+                    nl, nt, nr, nb = (int(v) for v in normal)
+                    if nr > nl and nb > nt:
+                        rect = (nl, nt, nr, nb)
+                except Exception:
+                    pass
+        plan = monitor_pin.plan_move_for_client(rect, monitors, device)
         if plan is None:
             return None
         if not getattr(getattr(self, "_preview_monitor_win32", None),
                        "last_corrected", False):
             return plan
-        l, t, r, b = tuple(client.rect)
+        l, t, r, b = rect
         w, h = max(0, r - l), max(0, b - t)
         if w and h and (w, h) != (plan[2], plan[3]):
             log.info("[monitor-pin] scaled Wine layout: moving %s to "
@@ -8657,6 +8720,11 @@ class PreviewWiringMixin:
         win = tk.Toplevel(self.root)
         win.title("Monitor pinning")
         make_modal(win, self.root, base_bg=BG_DARK)
+        # AY11/PREV-5: pack Close at the very bottom BEFORE build_settings_section.
+        btns = tk.Frame(win, bg=BG_PANEL)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=8)
+        ttk.Button(btns, text="Close", style="Dark.TButton",
+                   command=win.destroy).pack(side=tk.LEFT, padx=8)
         self._preview_monitor_pin_section = monitor_pin.build_settings_section(
             win, monitors=monitors, assignments=assigns, default_device=default,
             chars=chars, on_default_change=self._preview_pin_set_default,
@@ -8672,10 +8740,6 @@ class PreviewWiringMixin:
                 font=("Consolas", 9), justify=tk.LEFT, wraplength=460)
             self._preview_pin_notice.pack(anchor="w", padx=10, pady=(0, 4))
 
-        btns = tk.Frame(win, bg=BG_PANEL)
-        btns.pack(fill=tk.X, pady=8)
-        ttk.Button(btns, text="Close", style="Dark.TButton",
-                   command=win.destroy).pack(side=tk.LEFT, padx=8)
         if not _test_no_wait:
             self.root.wait_window(win)
         return win
