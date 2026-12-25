@@ -4361,7 +4361,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         row_opt = tk.Frame(mbox, bg=BG_PANEL)
         row_opt.pack(fill=tk.X, padx=8, pady=(0, 6))
         for txt, var in (
-            ("Intelligence tab (OCR + Scout)", self._opt_intel_var),
+            ("Intel: send scout reports to the FC", self._opt_intel_var),
             ("Navigation & star map", self._opt_map_var),
         ):
             tk.Checkbutton(
@@ -4431,12 +4431,51 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             ("xup", "Type x in fleet chat to be counted."),
             ("help", "Type 'help FCT' in fleet chat to list active pilot commands."),
             ("fcmap", "Type 'fcmap' in fleet chat (requires Navigation & Map tab enabled)."),
-            ("intel", "Type 'intel' in any chat channel to open OCR capture popup (Intelligence tab ON)."),
+            ("intel", "Type 'intel' in any chat channel to open the capture popup (needs the Intel tab on)."),
         ):
             tk.Label(
                 self._pilot_cmd_pills.panels[key], text=desc,
                 font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
             ).pack(fill=tk.X, padx=8, pady=6)
+        self._build_intel_enable_offer(self._pilot_cmd_pills.panels["intel"])
+
+    def _offer_enable_intel_tab(self) -> None:
+        """UX-15: turn on the Intel optional tab when requested from Intel command."""
+        if hasattr(self, "_opt_intel_var"):
+            self._opt_intel_var.set(True)
+        opt = self.config.setdefault("optional_modules", {})
+        opt["intel"] = True
+        self._save_config()
+        if callable(getattr(self, "_sync_optional_tabs", None)):
+            self._sync_optional_tabs()
+        lbl = getattr(self, "_lbl_intel_enable_offer", None)
+        if lbl is not None:
+            try:
+                lbl.pack_forget()
+            except Exception:
+                pass
+        btn = getattr(self, "_btn_intel_enable_offer", None)
+        if btn is not None:
+            try:
+                btn.pack_forget()
+            except Exception:
+                pass
+
+    def _build_intel_enable_offer(self, panel: tk.Frame) -> None:
+        if bool((self.config.get("optional_modules") or {}).get("intel", False)):
+            return
+        row = tk.Frame(panel, bg=BG_DARK)
+        row.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._lbl_intel_enable_offer = tk.Label(
+            row, text="The Intel tab is currently off.",
+            font=("Consolas", 9), fg=FG_ORANGE, bg=BG_DARK,
+        )
+        self._lbl_intel_enable_offer.pack(side=tk.LEFT, padx=(0, 8))
+        self._btn_intel_enable_offer = ttk.Button(
+            row, text="Turn on Intel tab", style="Dark.TButton",
+            command=self._offer_enable_intel_tab,
+        )
+        self._btn_intel_enable_offer.pack(side=tk.LEFT)
 
     def _browse_dir(self, var: tk.StringVar) -> None:
         chosen = filedialog.askdirectory(parent=self.root)
