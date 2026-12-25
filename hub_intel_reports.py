@@ -368,9 +368,20 @@ class FleetIntelReportStore:
         """
         if not isinstance(item, dict):
             return (None, False)
+        if item.get("compact"):
+            return (None, False)
         rid = sanitize_single_line(item.get("report_id") or "", 40)
         if not rid:
             return (None, False)
+        # SYS-1 / FCHUB-11: check known or dismissed report_id BEFORE cleaning names.
+        key = ("intel_report", rid)
+        with self._lock:
+            dismissed = getattr(self, "_dismissed_report_ids", None)
+            if dismissed is not None and rid in dismissed:
+                return (None, False)
+            existing = self._by_key.get(key)
+            if existing is not None:
+                return (existing, False)
         now_ts = time.time() if now is None else float(now)
         age_s = _parse_age_s(item)
         if age_s > PERSIST_TTL_SECONDS:
@@ -713,7 +724,8 @@ class FleetIntelReportStore:
                 for cf, info in self._affiliations.items()
                 if cf in used_names
             }
-        return {"v": 2, "affiliations": shared_aff, "reports": entries}
+        dismissed = list((getattr(self, "_dismissed_report_ids", None) or {}).keys())[-500:]
+        return {"v": 2, "affiliations": shared_aff, "reports": entries, "dismissed_ids": dismissed}
 
     def save_state(self, path: str, *, now: float | None = None) -> bool:
         """Persist up to 200 structured reports (<24h old) atomically (v2 shared affiliations)."""
@@ -771,6 +783,15 @@ class FleetIntelReportStore:
         shared_aff = data.get("affiliations")
         if isinstance(shared_aff, dict):
             self.update_affiliations(shared_aff)
+        raw_dismissed = data.get("dismissed_ids")
+        if isinstance(raw_dismissed, list):
+            with self._lock:
+                if not hasattr(self, "_dismissed_report_ids"):
+                    self._dismissed_report_ids = {}
+                for drid in raw_dismissed[-500:]:
+                    clean_id = sanitize_single_line(drid or "", 40)
+                    if clean_id:
+                        self._dismissed_report_ids[clean_id] = True
         raw_reports = data.get("reports")
         if not isinstance(raw_reports, list):
             return 0
@@ -812,6 +833,12 @@ class FleetIntelReportStore:
         """Remove a single report by key and invalidate caches."""
         with self._lock:
             if key in self._by_key:
+                rep = self._by_key[key]
+                rid = str((getattr(rep, "extra", None) or {}).get("report_id") or "").strip()
+                if rid:
+                    if not hasattr(self, "_dismissed_report_ids"):
+                        self._dismissed_report_ids = {}
+                    self._dismissed_report_ids[rid] = True
                 del self._by_key[key]
                 self._rev += 1
                 self._sys_cache.clear()
@@ -823,6 +850,9 @@ class FleetIntelReportStore:
         target = str(system_name or "").strip().casefold()
         if not target:
             return 0
+        # FCHUB-11: UI displays "(unknown)" when stored system name is "".
+        if target == "(unknown)":
+            target = ""
         removed = 0
         with self._lock:
             to_del = [
@@ -830,6 +860,12 @@ class FleetIntelReportStore:
                 if r.kind == "intel_report" and r.system.casefold() == target
             ]
             for k in to_del:
+                rep = self._by_key[k]
+                rid = str((getattr(rep, "extra", None) or {}).get("report_id") or "").strip()
+                if rid:
+                    if not hasattr(self, "_dismissed_report_ids"):
+                        self._dismissed_report_ids = {}
+                    self._dismissed_report_ids[rid] = True
                 del self._by_key[k]
                 removed += 1
             if removed:

@@ -646,7 +646,12 @@ def aggregate_fleet_compliance(
     if not roster:
         off_doctrine_count = seen_off_from_checks
     mismatches.sort(key=lambda m: (m["missing_count"], m["pilot"].lower()))
-    light, pct = compliance_light(checked, matching, doctrine_fleet_total)
+    if not roster:
+        # FCHUB-7: never show green when there is no fleet roster to verify coverage.
+        pct = (matching / checked * 100.0) if checked > 0 else None
+        light = "grey"
+    else:
+        light, pct = compliance_light(checked, matching, doctrine_fleet_total)
     total_label = max(doctrine_fleet_total, checked)
     oldest_min = int(round(oldest_age_s / 60.0))
     if light == "grey":

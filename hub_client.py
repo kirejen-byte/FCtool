@@ -573,6 +573,7 @@ class HubClient:
         hulls: list[str] | tuple[str, ...],
         *,
         sender_character: str = "",
+        client_msg_id: str = "",
         token_override: str = "",
     ) -> tuple[bool, dict[str, Any]]:
         """Send a short FC message to selected ship groups/hulls.
@@ -591,6 +592,9 @@ class HubClient:
             sender = hub_protocol.sanitize_text(sender_character, hub_protocol.MAX_NAME_LEN)
             if sender:
                 body["sender_character"] = sender
+            cid = str(client_msg_id or "").strip()[:64]
+            if cid:
+                body["client_msg_id"] = cid
             data = self._request_json(
                 "POST",
                 f"/fc/v1/rooms/{rid}/messages",
@@ -681,6 +685,7 @@ class HubClient:
                 "Authorization": f"Bearer {tok}",
                 "Accept": "text/event-stream",
                 hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
+                hub_protocol.FC_COMPACT_INTEL_HEADER: "1",
             }
             # Dedicated Session on this worker thread avoids cross-thread pool races.
             sse_session = requests.Session()
