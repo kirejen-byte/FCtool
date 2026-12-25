@@ -27519,6 +27519,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 monitor = self.chat_monitor
                 if monitor:
                     monitor.poll()
+                    self._chat_initial_pass_done = True
             except Exception:
                 pass
             # A successor generation already owns the tails (this thread
@@ -27562,18 +27563,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     # ── Callbacks (threadsafe via root.after) ─────────────────────────────────
 
     def _show_clock_skew_notice(self, message: str) -> None:
-        """AX9/MAP-5: show a quiet one-line warning at the x-up counter when PC clock looks fast."""
-        lbl = getattr(self, "_xup_status_label", None) or getattr(self, "_xup_label", None)
-        if lbl is not None:
-            try:
-                lbl.config(text=message, fg=FG_ORANGE)
-            except Exception:
-                pass
+        """AY7/AX9/MAP-5: show a quiet one-line warning on the real _xup_status label."""
+        self._xup_status.config(text=message, fg=FG_ORANGE)
 
     def _on_chat_message(self, msg: ChatMessage):
-        # MAP-5/AX9: ignore replayed old fleet chat lines; warn once if PC clock looks fast.
+        # AY7/MAP-5/AX9: ignore replayed old fleet chat lines; warn once if PC clock
+        # looks fast ONLY for lines written after the first full poll pass.
         ts = getattr(msg, "timestamp", None)
         if not form_command.is_fresh(ts):
+            if not getattr(self, "_chat_initial_pass_done", False):
+                return
             age = form_command.message_age_s(ts)
             if age is not None and not getattr(self, "_fleet_chat_stale_warned", False):
                 self._fleet_chat_stale_warned = True
