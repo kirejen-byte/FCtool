@@ -2438,9 +2438,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             sr1, from_=160, to=960, increment=16, width=5,
             textvariable=self._preview_tilew_var, font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-            command=self._preview_apply_native_state,
+            command=lambda: self._preview_apply_native_state(debounce_save=True),
         )
-        self._preview_tilew_spin.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state())
+        self._preview_tilew_spin.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state(debounce_save=True))
         self._preview_tilew_spin.pack(side=tk.LEFT, padx=(4, 12))
         tk.Label(sr1, text="Height:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._preview_tileh_spin = tk.Spinbox(
@@ -2449,9 +2449,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             to=1600, increment=8, width=5,
             textvariable=self._preview_tileh_var, font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-            command=self._preview_apply_native_state,
+            command=lambda: self._preview_apply_native_state(debounce_save=True),
         )
-        self._preview_tileh_spin.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state())
+        self._preview_tileh_spin.bind("<KeyRelease>", lambda _e: self._preview_apply_native_state(debounce_save=True))
         self._preview_tileh_spin.configure(
             state="disabled" if self._preview_fit_height_var.get() else "normal"
         )
@@ -2471,7 +2471,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         tk.Scale(sr2, from_=0.20, to=1.00, resolution=0.05, orient=tk.HORIZONTAL,
                  variable=self._preview_opacity_var, length=200,
                  bg=BG_PANEL, fg=FG_TEXT, highlightthickness=0, troughcolor=BG_ENTRY,
-                 command=lambda _v: self._preview_apply_native_state()).pack(side=tk.LEFT, padx=(6, 0))
+                 command=lambda _v: self._preview_apply_native_state(debounce_save=True)).pack(side=tk.LEFT, padx=(6, 0))
 
         # Layout
         lay = tk.LabelFrame(body, text="Layout", font=("Consolas", 9, "bold"),
@@ -7989,6 +7989,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def shutdown(self) -> None:
         self._running = False
+        try:
+            self._preview_flush_save_config()
+        except Exception:
+            pass
         self._cancel_intel_send_timeout()
         self._close_autocomplete_dropdowns()
         cc = getattr(self, "_char_checks", None)

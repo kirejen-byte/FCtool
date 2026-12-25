@@ -4134,6 +4134,9 @@ class PreviewWiringMixin:
             # register against a service it never gated).
             self._preview_hotkeys_gated = False
             self._preview_gate_miss = 0     # ...and its Wine debounce counter
+            fl = getattr(self, "_preview_flush_save_config", None)
+            if callable(fl):
+                fl()
         finally:
             self._preview_release_owner_lock()
 
@@ -4525,8 +4528,8 @@ class PreviewWiringMixin:
         sw = tk.Spinbox(rowN, from_=160, to=960, increment=16, width=4,
                         textvariable=self._preview_tilew_var, font=("Consolas", 10),
                         bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-                        command=self._preview_apply_native_state)
-        sw.bind("<KeyRelease>", lambda e: self._preview_apply_native_state())
+                        command=lambda: self._preview_apply_native_state(debounce_save=True))
+        sw.bind("<KeyRelease>", lambda e: self._preview_apply_native_state(debounce_save=True))
         sw.grid(row=0, column=1, padx=(0, 2))
         w.append(sw)
         _tip(sw, "Width in pixels of each native preview tile. The box beside it "
@@ -4552,8 +4555,8 @@ class PreviewWiringMixin:
                         to=1600, increment=8, width=4,
                         textvariable=self._preview_tileh_var, font=("Consolas", 10),
                         bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-                        command=self._preview_apply_native_state)
-        sh.bind("<KeyRelease>", lambda e: self._preview_apply_native_state())
+                        command=lambda: self._preview_apply_native_state(debounce_save=True))
+        sh.bind("<KeyRelease>", lambda e: self._preview_apply_native_state(debounce_save=True))
         sh.grid(row=0, column=3, padx=(0, 10))
         w.append(sh)
         self._preview_tileh_spin = sh
@@ -4595,8 +4598,8 @@ class PreviewWiringMixin:
         so = tk.Spinbox(rowN, from_=0.2, to=1.0, increment=0.05, width=5,
                         textvariable=self._preview_opacity_var, font=("Consolas", 10),
                         bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-                        command=self._preview_apply_native_state)
-        so.bind("<KeyRelease>", lambda e: self._preview_apply_native_state())
+                        command=lambda: self._preview_apply_native_state(debounce_save=True))
+        so.bind("<KeyRelease>", lambda e: self._preview_apply_native_state(debounce_save=True))
         so.grid(row=0, column=6, padx=(0, 16))
         w.append(so)
         _tip(so, "Opacity of preview tiles for clients that are NOT the active "
@@ -5930,7 +5933,38 @@ class PreviewWiringMixin:
             return None                     # mid-typing garbage: leave cfg alone
         return preview_layout.body_h_from_full(raw, preview_tile.STRIP_H)
 
-    def _preview_apply_native_state(self):
+    def _preview_schedule_save_config(self, delay_ms: int = 500) -> None:
+        """Debounce config saves for high-frequency preview slider/spinbox edits (PREV-7)."""
+        root = getattr(self, "root", None)
+        after = getattr(root, "after", None)
+        if not callable(after):
+            self._save_config()
+            return
+        prev_id = getattr(self, "_preview_save_after_id", None)
+        if prev_id is not None:
+            try:
+                root.after_cancel(prev_id)
+            except Exception:
+                pass
+        def _flush() -> None:
+            self._preview_save_after_id = None
+            self._save_config()
+        self._preview_save_after_id = after(delay_ms, _flush)
+
+    def _preview_flush_save_config(self) -> None:
+        prev_id = getattr(self, "_preview_save_after_id", None)
+        if prev_id is None:
+            return
+        self._preview_save_after_id = None
+        root = getattr(self, "root", None)
+        if root is not None:
+            try:
+                root.after_cancel(prev_id)
+            except Exception:
+                pass
+        self._save_config()
+
+    def _preview_apply_native_state(self, *, debounce_save: bool = False):
         """Persist the native-row control values live. No path clears saved data.
 
         A key is written only when its var has MOVED since the last snapshot (build
@@ -6041,7 +6075,10 @@ class PreviewWiringMixin:
             self._preview_gate_miss = 0
             if getattr(self, "_preview_hotkeys", None) is not None:
                 self._preview_restart_hotkeys()
-        self._save_config()
+        if debounce_save:
+            self._preview_schedule_save_config(500)
+        else:
+            self._save_config()
 
     def _preview_apply_dmg_mode_visibility(self):
         """Show the pct + reference controls only in 'threshold' mode; hide them in
