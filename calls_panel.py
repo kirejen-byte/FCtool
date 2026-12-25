@@ -1,6 +1,6 @@
-"""Shared Fast Calls UI widgets (``CallsStrip``, ``CallsEditorDialog``, ``CallHotkeyPopup``).
+"""Shared Message UI widgets (``CallsStrip``, ``CallsEditorDialog``, ``CallHotkeyPopup``).
 
-Used in both the Hub tab's right-middle box and the HUD ``Calls`` tile.
+Used in both the Hub tab's right-middle box and the HUD ``Message`` tile.
 Never imports ``fc_gui``. Never calls ``grab_set()``.
 """
 from __future__ import annotations
@@ -11,15 +11,18 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
+import autocomplete
 import fast_calls
 import hotkey_service
 import hub_protocol
+import message_targets as mt
 import ui_helpers
 import window_activator
 from ui_theme import (
     BG_DARK,
     BG_ENTRY,
     BG_PANEL,
+    BG_SELECT,
     BORDER_COLOR,
     FG_ACCENT,
     FG_DIM,
@@ -50,7 +53,8 @@ _DEFAULT_PALETTE: dict[str, str] = {
     "FG_YELLOW": FG_YELLOW,
 }
 
-
+_SEARCH_PLACEHOLDER = "search ship, class, role..."
+_MSG_PLACEHOLDER = "type a message..."
 _USER32 = None
 
 
@@ -104,28 +108,34 @@ def _set_foreground_hwnd(hwnd: int) -> bool:
         return False
 
 
-def _load_valid_ship_hulls(active_hulls: Any = None) -> dict[str, str]:
-    """Return ``{hull.casefold(): canonical_hull}`` offline via TypeCatalog(esi=None)."""
-    out: dict[str, str] = {}
-    for h in (active_hulls or ()):
-        hs = str(h or "").strip()
-        if hs:
-            out.setdefault(hs.casefold(), hs)
-    try:
-        from type_catalog import TypeCatalog
+def _fmt_btn_count(linked: int, total: int) -> str:
+    if total <= 0:
+        return "0"
+    if linked == total:
+        return str(total)
+    return f"{linked}/{total}"
 
-        cat = TypeCatalog(esi=None)
-        for name in cat.ship_type_names(limit=10000):
-            ns = str(name or "").strip()
-            if ns:
-                out.setdefault(ns.casefold(), ns)
-    except Exception:
-        pass
-    return out
+
+def _targets_from_legacy_or_new(
+    targets: list[Any] | tuple[Any, ...] | None,
+    groups: list[str] | tuple[str, ...] | None,
+    hulls: list[str] | tuple[str, ...] | None,
+) -> list[tuple[str, str]]:
+    if targets is not None:
+        return mt.normalize_targets(targets)
+    return mt.normalize_targets(mt.migrate_legacy_targets(groups or (), hulls or ()))
+
+
+def _parse_value_key(raw: str) -> tuple[str, str] | None:
+    text = str(raw or "").strip()
+    if ":" not in text:
+        return None
+    kind, name = text.split(":", 1)
+    return mt.normalize_target((kind, name))
 
 
 class _FlowFrame(tk.Frame):
-    """Lightweight wrapping row container for flat Tk buttons."""
+    """Lightweight wrapping row container for flat Tk buttons/chips."""
 
     def __init__(self, parent: tk.Misc, *, bg: str, gap_x: int = 2, gap_y: int = 2) -> None:
         super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
@@ -133,44 +143,9 @@ class _FlowFrame(tk.Frame):
         self._gap_y = gap_y
         self._items: list[tk.Widget] = []
         self._layout_key: tuple[tuple[int, ...], int, tuple[int, ...]] | None = None
-        self._frozen: bool = False
-        self._frozen_rects: dict[tk.Widget, tuple[int, int, int, int]] = {}
         self.bind("<Configure>", self._on_configure)
 
-    def set_frozen(self, frozen: bool) -> None:
-        want = bool(frozen)
-        if want == self._frozen:
-            return
-        self._frozen = want
-        if want:
-            rects: dict[tk.Widget, tuple[int, int, int, int]] = {}
-            for w in self._items:
-                try:
-                    if not w.winfo_exists():
-                        continue
-                    bx = int(w.winfo_x())
-                    by = int(w.winfo_y())
-                    bw = max(int(w.winfo_width()), int(w.winfo_reqwidth()))
-                    bh = max(int(w.winfo_height()), int(w.winfo_reqheight()))
-                    rects[w] = (bx, by, bw, bh)
-                    w.place(x=bx, y=by, width=bw, height=bh)
-                except tk.TclError:
-                    continue
-            self._frozen_rects = rects
-        else:
-            for w, (bx, by, _bw, _bh) in self._frozen_rects.items():
-                try:
-                    if w.winfo_exists():
-                        w.place(x=bx, y=by, width="", height="")
-                except tk.TclError:
-                    pass
-            self._frozen_rects.clear()
-            self._layout_key = None
-            self.reflow()
-
     def set_items(self, widgets: list[tk.Widget]) -> None:
-        if self._frozen:
-            return
         old = set(self._items)
         new_set = set(widgets)
         for gone in old - new_set:
@@ -189,20 +164,16 @@ class _FlowFrame(tk.Frame):
         self.reflow()
 
     def invalidate_and_reflow(self) -> None:
-        if self._frozen:
-            return
         self._layout_key = None
         self.reflow()
 
     def _on_configure(self, event: Any = None) -> None:
         if event is not None and event.widget is not self:
             return
-        if self._frozen:
-            return
         self.reflow()
 
     def reflow(self) -> None:
-        if self._frozen or not self._items:
+        if not self._items:
             return
         try:
             raw_w = int(self.winfo_width())
@@ -237,7 +208,6 @@ class _FlowFrame(tk.Frame):
                 return
             self._layout_key = key
         else:
-            # Never cache an unmeasured fallback width as a real layout key.
             self._layout_key = None
         y = 0
         for r_idx, row_ws in enumerate(rows):
@@ -260,14 +230,480 @@ class _FlowFrame(tk.Frame):
             pass
 
 
+class _TargetSelector(tk.Frame):
+    """Reusable 10 fixed buttons + optional search box + scrollable Added chips.
+
+    Used by ``CallsStrip`` (Hub tab: search ON; HUD tile: search OFF) and
+    ``CallsEditorDialog`` (search ON).
+    """
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        palette: dict[str, str],
+        compact: bool = False,
+        show_search: bool = True,
+        on_change: Callable[[], None] | None = None,
+        get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None,
+        right_controls_factory: Callable[[tk.Frame], None] | None = None,
+    ) -> None:
+        self._pal = palette
+        self._compact = bool(compact)
+        self._show_search = bool(show_search) and not self._compact
+        self._on_change = on_change
+        self._get_doc_ctx = get_doctrine_context
+        bg = palette["BG_PANEL"]
+        super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
+
+        self._message_reach: dict[str, Any] = {}
+        self._selected: list[tuple[str, str]] = []  # ordered unique (kind, name)
+        self._fixed_btns: dict[tuple[str, str], tk.Button] = {}
+        self._fixed_btn_order: list[tk.Button] = []
+        self._added_chips: list[tk.Widget] = []
+        self._group_rebuild_count: int = 1  # fixed 10 built once at init
+        self._search_placeholder_active: bool = False
+        self._search_entry: autocomplete.AutocompleteEntry | None = None
+        self._added_max_h: int = 44 if self._compact else 52
+
+        # Row 1: To: [Everyone] [DPS] [Logi] [EWAR] [Webs]   [keep] [edit]
+        self._row_btns1 = tk.Frame(self, bg=bg)
+        self._row_btns1.pack(side=tk.TOP, fill=tk.X)
+        if right_controls_factory is not None:
+            rc = tk.Frame(self._row_btns1, bg=bg)
+            rc.pack(side=tk.RIGHT, anchor="n", padx=(3, 0))
+            right_controls_factory(rc)
+        tk.Label(
+            self._row_btns1, text="To:", font=_FONT_BOLD,
+            fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
+        ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
+        btns1_inner = tk.Frame(self._row_btns1, bg=bg)
+        btns1_inner.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Row 2: [Tackle] [Cyno] [Titans] [Dreads] [Capitals]
+        self._row_btns2 = tk.Frame(self, bg=bg)
+        self._row_btns2.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
+        tk.Label(
+            self._row_btns2, text="   ", font=_FONT_BOLD,
+            fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
+        ).pack(side=tk.LEFT, padx=(0, 3))
+        btns2_inner = tk.Frame(self._row_btns2, bg=bg)
+        btns2_inner.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
+            host_row = btns1_inner if idx < 5 else btns2_inner
+            tk_key = mt.target_key(kind, name)
+            btn = tk.Button(
+                host_row,
+                text=f"{label} 0",
+                command=lambda _k=kind, _n=name: self.toggle_target(_k, _n),
+                **self._btn_opts(active=False, fg=palette["FG_DIM"]),
+            )
+            btn.pack(side=tk.LEFT, padx=(0, 2))
+            ui_helpers.attach_tooltip(
+                btn,
+                mt.tooltip_for_target((kind, name), {}, {}),
+                topmost=self._compact,
+            )
+            self._fixed_btns[tk_key] = btn
+            self._fixed_btn_order.append(btn)
+
+        # Row 3 (Hub tab / Editor only): Search autocomplete entry
+        self._row_search: tk.Frame | None = None
+        if self._show_search:
+            self._row_search = tk.Frame(self, bg=bg)
+            self._row_search.pack(side=tk.TOP, fill=tk.X, pady=(2, 0))
+            self._search_entry = autocomplete.AutocompleteEntry(
+                self._row_search,
+                completions=[],
+                max_shown=12,
+                on_select=self._on_search_select,
+                matcher=self._match_search,
+                font=_FONT_ENTRY,
+                bg=palette["BG_ENTRY"],
+                fg=palette["FG_WHITE"],
+                insertbackground=palette["FG_WHITE"],
+                relief=tk.RIDGE,
+                bd=1,
+            )
+            self._search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(24, 0))
+            self._search_entry.bind("<FocusIn>", self._on_search_focus_in, add="+")
+            self._search_entry.bind("<FocusOut>", self._on_search_focus_out, add="+")
+            self._search_entry.bind("<Return>", self._on_search_return, add="+")
+            self._show_search_placeholder()
+
+        # Row 4: Added: [chip x] [chip x] ... (hidden when empty, scrollable past ~2 lines)
+        self._row_added = tk.Frame(self, bg=bg)
+        tk.Label(
+            self._row_added, text="Added:", font=_FONT,
+            fg=palette["FG_DIM"], bg=bg, bd=0, padx=0, pady=0,
+        ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(2, 0))
+        added_wrap = tk.Frame(self._row_added, bg=bg, bd=0, highlightthickness=0)
+        self._added_wrap = added_wrap
+        added_wrap.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._added_canvas = tk.Canvas(
+            added_wrap, bg=bg, bd=0, highlightthickness=0, height=22
+        )
+        self._added_sb = ttk.Scrollbar(
+            added_wrap, orient=tk.VERTICAL, command=self._added_canvas.yview
+        )
+        self._added_canvas.configure(yscrollcommand=self._added_sb.set)
+        self._added_flow = _FlowFrame(self._added_canvas, bg=bg, gap_x=2, gap_y=1)
+        self._added_canvas_win = self._added_canvas.create_window(
+            (0, 0), window=self._added_flow, anchor="nw"
+        )
+        self._added_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._added_canvas.bind("<Configure>", self._on_added_canvas_configure)
+        self._added_flow.bind("<Configure>", lambda _e: self._sync_added_scroll())
+        self._added_canvas.bind("<MouseWheel>", self._on_added_wheel)
+        self._added_flow.bind("<MouseWheel>", self._on_added_wheel)
+
+        self.refresh_visuals()
+
+    def _btn_opts(self, *, active: bool = False, fg: str | None = None) -> dict[str, Any]:
+        pal = self._pal
+        return {
+            "font": _FONT_BOLD if active else _FONT,
+            "bg": pal["FG_ACCENT"] if active else pal["BG_ENTRY"],
+            "fg": pal["BG_DARK"] if active else (fg or pal["FG_TEXT"]),
+            "activebackground": pal["FG_ACCENT"] if active else pal["BORDER_COLOR"],
+            "activeforeground": pal["BG_DARK"] if active else pal["FG_WHITE"],
+            "relief": tk.RIDGE,
+            "bd": 1,
+            "padx": 3 if self._compact else 5,
+            "pady": 0 if self._compact else 1,
+            "highlightthickness": 0,
+            "takefocus": 0,
+            "cursor": "hand2",
+        }
+
+    def _doc_ctx(self) -> tuple[str, dict[int, set[str]]]:
+        fn = self._get_doc_ctx
+        if callable(fn):
+            try:
+                res = fn()
+                if isinstance(res, tuple) and len(res) == 2:
+                    return (str(res[0] or ""), dict(res[1] or {}))
+            except Exception:
+                pass
+        return ("", {})
+
+    def set_doctrine_context_fn(
+        self, fn: Callable[[], tuple[str, dict[int, set[str]]]] | None
+    ) -> None:
+        self._get_doc_ctx = fn
+        self.refresh_visuals()
+
+    def _selected_keys(self) -> set[tuple[str, str]]:
+        return {mt.target_key(k, n) for k, n in self._selected}
+
+    def get_targets(self) -> list[tuple[str, str]]:
+        return list(self._selected)
+
+    def set_targets(self, targets: list[Any] | tuple[Any, ...] | None) -> None:
+        self._selected = mt.normalize_targets(targets)
+        self._render_added_chips()
+        self.refresh_visuals()
+
+    def clear_targets(self) -> None:
+        self._selected.clear()
+        self._render_added_chips()
+        self.refresh_visuals()
+
+    def toggle_target(self, kind: str, name: str) -> None:
+        norm = mt.normalize_target((kind, name))
+        if norm is None:
+            return
+        tk_key = mt.target_key(*norm)
+        if tk_key in self._selected_keys():
+            self._selected = [t for t in self._selected if mt.target_key(*t) != tk_key]
+        else:
+            self._selected.append(norm)
+        self._render_added_chips()
+        self.refresh_visuals()
+        if callable(self._on_change):
+            self._on_change()
+
+    def add_target(self, kind: str, name: str) -> None:
+        norm = mt.normalize_target((kind, name))
+        if norm is None:
+            return
+        tk_key = mt.target_key(*norm)
+        if tk_key not in self._selected_keys():
+            self._selected.append(norm)
+            self._render_added_chips()
+            self.refresh_visuals()
+            if callable(self._on_change):
+                self._on_change()
+
+    def remove_target(self, kind: str, name: str) -> None:
+        tk_key = mt.target_key(kind, name)
+        before = len(self._selected)
+        self._selected = [t for t in self._selected if mt.target_key(*t) != tk_key]
+        if len(self._selected) != before:
+            self._render_added_chips()
+            self.refresh_visuals()
+            if callable(self._on_change):
+                self._on_change()
+
+    def has_leftover_search_text(self) -> bool:
+        e = self._search_entry
+        if e is None or self._search_placeholder_active:
+            return False
+        try:
+            return bool(e.get().strip())
+        except tk.TclError:
+            return False
+
+    def clear_search(self) -> None:
+        e = self._search_entry
+        if e is None:
+            return
+        try:
+            e._close_dropdown()
+            e.delete(0, tk.END)
+            if e.focus_get() is not e:
+                self._show_search_placeholder()
+        except tk.TclError:
+            pass
+
+    def _show_search_placeholder(self) -> None:
+        e = self._search_entry
+        if e is None:
+            return
+        try:
+            self._search_placeholder_active = True
+            e.delete(0, tk.END)
+            e.insert(0, _SEARCH_PLACEHOLDER)
+            e.configure(fg=self._pal["FG_DIM"])
+        except tk.TclError:
+            pass
+
+    def _on_search_focus_in(self, _e: Any = None) -> None:
+        e = self._search_entry
+        if e is None or not self._search_placeholder_active:
+            return
+        try:
+            self._search_placeholder_active = False
+            e.delete(0, tk.END)
+            e.configure(fg=self._pal["FG_WHITE"])
+        except tk.TclError:
+            pass
+
+    def _on_search_focus_out(self, _e: Any = None) -> None:
+        e = self._search_entry
+        if e is None or self._search_placeholder_active:
+            return
+        try:
+            if not e.get():
+                self._show_search_placeholder()
+        except tk.TclError:
+            pass
+
+    def _match_search(self, text: str, max_shown: int) -> list[tuple[str, str]]:
+        if self._search_placeholder_active:
+            return []
+        dname, tag_idx = self._doc_ctx()
+        hits = mt.search_targets(
+            text, self._message_reach, dname, tag_idx, max_results=max_shown
+        )
+        return [(h["value_key"], h["display_label"]) for h in hits]
+
+    def _on_search_select(self) -> None:
+        e = self._search_entry
+        if e is None:
+            return
+        try:
+            raw = e.get()
+        except tk.TclError:
+            return
+        parsed = _parse_value_key(raw)
+        if parsed is None:
+            return
+        kind, name = parsed
+        # Fixed button items mark the existing button instead of adding an Added chip.
+        if mt.fixed_button_index(kind, name) is not None:
+            self.add_target(kind, name)
+        else:
+            self.add_target(kind, name)
+        try:
+            self._search_placeholder_active = False
+            e.delete(0, tk.END)
+            e.configure(fg=self._pal["FG_WHITE"])
+            e.focus_set()
+        except tk.TclError:
+            pass
+
+    def _on_search_return(self, _e: Any = None) -> str:
+        # Prevent Enter from triggering a dialog default or leaving text stuck.
+        return "break"
+
+    def update_reach(self, message_reach: Any) -> None:
+        self._message_reach = dict(message_reach) if isinstance(message_reach, dict) else {}
+        self._render_added_chips(update_only=True)
+        self.refresh_visuals()
+        if self._search_entry is not None and not self._search_placeholder_active:
+            self._search_entry.refresh_open_dropdown()
+
+    def refresh_visuals(self) -> None:
+        pal = self._pal
+        _dname, tag_idx = self._doc_ctx()
+        sel_keys = self._selected_keys()
+        everyone_on = ("everyone", "everyone") in sel_keys
+
+        for kind, name, label in mt.FIXED_BUTTONS:
+            tk_key = mt.target_key(kind, name)
+            btn = self._fixed_btns.get(tk_key)
+            if btn is None:
+                continue
+            linked, total = mt.compute_targets_reach([(kind, name)], self._message_reach, tag_idx)
+            btn_text = f"{label} {_fmt_btn_count(linked, total)}"
+            active = tk_key in sel_keys
+            is_dim_active = active and everyone_on and kind != "everyone"
+            if is_dim_active:
+                bg = pal["BORDER_COLOR"]
+                fg = pal["FG_DIM"]
+                font = _FONT_BOLD
+            elif active:
+                bg = pal["FG_ACCENT"]
+                fg = pal["BG_DARK"]
+                font = _FONT_BOLD
+            else:
+                bg = pal["BG_ENTRY"]
+                fg = pal["FG_DIM"] if total <= 0 else pal["FG_TEXT"]
+                font = _FONT
+            try:
+                btn.configure(
+                    text=btn_text,
+                    font=font,
+                    bg=bg,
+                    fg=fg,
+                    activebackground=bg if active else pal["BORDER_COLOR"],
+                    activeforeground=fg if active else pal["FG_WHITE"],
+                )
+            except tk.TclError:
+                pass
+            tip = mt.tooltip_for_target((kind, name), self._message_reach, tag_idx)
+            ui_helpers.update_tooltip(btn, tip)
+
+    def _added_targets(self) -> list[tuple[str, str]]:
+        return [t for t in self._selected if mt.fixed_button_index(*t) is None]
+
+    def _render_added_chips(self, *, update_only: bool = False) -> None:
+        added = self._added_targets()
+        _dname, tag_idx = self._doc_ctx()
+        everyone_on = ("everyone", "everyone") in self._selected_keys()
+        pal = self._pal
+
+        if not added:
+            if update_only and not self._added_chips:
+                return
+            for w in self._added_chips:
+                try:
+                    w.destroy()
+                except tk.TclError:
+                    pass
+            self._added_chips.clear()
+            self._added_flow.set_items([])
+            if self._row_added.winfo_manager():
+                self._row_added.pack_forget()
+            return
+
+        if not self._row_added.winfo_manager():
+            anchor_w = self._row_search if (self._row_search is not None and self._row_search.winfo_manager()) else self._row_btns2
+            self._row_added.pack(side=tk.TOP, fill=tk.X, pady=(2, 0), after=anchor_w)
+
+        if update_only and len(self._added_chips) == len(added):
+            for chip, (k, n) in zip(self._added_chips, added):
+                linked, total = mt.compute_targets_reach([(k, n)], self._message_reach, tag_idx)
+                lbl_txt = f"{n} {_fmt_btn_count(linked, total)} x"
+                try:
+                    chip.configure(
+                        text=lbl_txt,
+                        bg=pal["BORDER_COLOR"] if everyone_on else pal["FG_ACCENT"],
+                        fg=pal["FG_DIM"] if everyone_on else pal["BG_DARK"],
+                    )
+                except tk.TclError:
+                    pass
+            self._added_flow.invalidate_and_reflow()
+            self._sync_added_scroll()
+            return
+
+        for w in self._added_chips:
+            try:
+                w.destroy()
+            except tk.TclError:
+                pass
+        self._added_chips.clear()
+        for k, n in added:
+            linked, total = mt.compute_targets_reach([(k, n)], self._message_reach, tag_idx)
+            chip = tk.Button(
+                self._added_flow,
+                text=f"{n} {_fmt_btn_count(linked, total)} x",
+                command=lambda _k=k, _n=n: self.remove_target(_k, _n),
+                font=_FONT_BOLD,
+                bg=pal["BORDER_COLOR"] if everyone_on else pal["FG_ACCENT"],
+                fg=pal["FG_DIM"] if everyone_on else pal["BG_DARK"],
+                activebackground=pal["FG_RED"],
+                activeforeground=pal["FG_WHITE"],
+                relief=tk.RIDGE,
+                bd=1,
+                padx=4,
+                pady=0,
+                highlightthickness=0,
+                takefocus=0,
+                cursor="hand2",
+            )
+            tip = mt.tooltip_for_target((k, n), self._message_reach, tag_idx)
+            ui_helpers.attach_tooltip(chip, tip, topmost=self._compact)
+            self._added_chips.append(chip)
+        self._added_flow.set_items(list(self._added_chips))
+        self._sync_added_scroll()
+
+    def _on_added_canvas_configure(self, event: Any = None) -> None:
+        try:
+            wrap_w = int(self._added_wrap.winfo_width())
+            sb_shown = bool(self._added_sb.winfo_manager())
+            sb_w = int(self._added_sb.winfo_reqwidth()) if sb_shown else 0
+            raw_w = int(event.width if event is not None else self._added_canvas.winfo_width())
+            w = max(40, wrap_w - sb_w) if (wrap_w > 20 and sb_shown) else max(40, raw_w)
+            if raw_w > 1 or wrap_w > 1:
+                self._added_canvas.itemconfigure(self._added_canvas_win, width=w)
+                self._added_flow.configure(width=w)
+                self._added_flow.invalidate_and_reflow()
+            self._sync_added_scroll()
+        except tk.TclError:
+            pass
+
+    def _sync_added_scroll(self) -> None:
+        try:
+            req_h = max(18, int(self._added_flow.cget("height") or 18))
+            need_sb = req_h > self._added_max_h
+            sb_shown = bool(self._added_sb.winfo_manager())
+            if need_sb and not sb_shown:
+                self._added_sb.pack(side=tk.RIGHT, fill=tk.Y, before=self._added_canvas)
+            elif not need_sb and sb_shown:
+                self._added_sb.pack_forget()
+                self._added_canvas.yview_moveto(0.0)
+            vis_h = min(req_h, self._added_max_h)
+            cw = max(1, int(self._added_canvas.winfo_width() or 1))
+            self._added_canvas.configure(height=vis_h, scrollregion=(0, 0, cw, req_h))
+        except (tk.TclError, ValueError):
+            pass
+
+    def _on_added_wheel(self, event: Any) -> None:
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self._added_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+
 class CallsStrip(tk.Frame):
-    """Shared fast-call selector & Send strip (zero Entry widgets, zero focus steal).
+    """Shared Message selector & Send strip (zero Entry widgets on compact HUD tile).
 
     Safety invariants:
-    - Clicking ANY target, text, or saved-call button NEVER sends. Only ``[ SEND ]`` sends.
-    - Sending clears selected groups, hulls, and text UNLESS ``[pin]`` is ON.
-    - Pointer hover freezes target button order via ``fast_calls.stabilize_order``.
-    - Target buttons update in place when the key list is unchanged.
+    - Clicking ANY target, text, or saved-message button NEVER sends. Only ``[ SEND ]`` sends.
+    - Sending clears selected targets and text UNLESS ``[keep]`` is ON.
+    - 10 fixed buttons stay in the exact same order & place at all fleet sizes.
     """
 
     def __init__(
@@ -275,10 +711,11 @@ class CallsStrip(tk.Frame):
         parent: tk.Misc,
         *,
         compact: bool = False,
-        on_send: Callable[[str, list[str], list[str]], None] | None = None,
+        on_send: Callable[..., Any] | None = None,
         on_open_editor: Callable[[], None] | None = None,
         on_update_saved: Callable[[list[str], list[dict[str, Any]]], Any] | None = None,
-        on_open_type_popup: Callable[[list[str], list[str], str], Any] | None = None,
+        on_open_type_popup: Callable[..., Any] | None = None,
+        get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None,
         quick_texts: list[str] | tuple[str, ...] | None = None,
         saved_calls: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
         palette: dict[str, str] | None = None,
@@ -292,18 +729,14 @@ class CallsStrip(tk.Frame):
         self._on_open_editor_cb = on_open_editor
         self._on_update_saved_cb = on_update_saved
         self._on_open_type_popup_cb = on_open_type_popup
+        self._get_doc_ctx = get_doctrine_context
 
         bg = pal["BG_PANEL"]
         super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
 
         self._message_reach: dict[str, Any] = {}
-        self._selected_groups: set[str] = set()
-        self._selected_hulls: set[str] = set()
         self._selected_text: str = ""
         self._pinned: bool = False
-        self._show_all_hulls: bool = False
-        self._hovered: bool = False
-        self._hover_poll_id: str | None = None
         self._waiting: bool = False
         self._queued_count: int = 0
         self._status_is_error: bool = False
@@ -316,7 +749,6 @@ class CallsStrip(tk.Frame):
         self._pending_sent_call: dict[str, Any] | None = None
         self._placeholder_active: bool = False
         self._syncing_entry: bool = False
-        self._PLACEHOLDER_TEXT = "type a message..."
         self._text_var: tk.StringVar | None = None
         self._text_trace_id: str | None = None
         self._text_entry: tk.Entry | None = None
@@ -326,37 +758,29 @@ class CallsStrip(tk.Frame):
         self._saved_canvas: tk.Canvas | None = None
         self._saved_scrollbar: ttk.Scrollbar | None = None
         self._saved_canvas_win: int | None = None
-        self._saved_max_h: int = 56 if self._compact else 84
+        self._saved_max_h: int = 52 if self._compact else 72
         self._last_strip_h: int = 0
-
-        self._group_keys: list[str] = []
-        self._group_btns: dict[str, tk.Button] = {}
-        self._group_items_cache: dict[str, dict[str, Any]] = {}
-        self._group_rebuild_count: int = 0
-
-        self._hull_keys: list[str] = []
-        self._hull_btns: dict[str, tk.Button] = {}
-        self._hull_items_cache: dict[str, dict[str, Any]] = {}
-        self._hull_rebuild_count: int = 0
 
         self._quick_texts: list[str] = fast_calls.sanitize_quick_texts(quick_texts)
         self._quick_btns: dict[str, tk.Button] = {}
-        self._quick_keys: list[str] = []
-
         self._saved_calls: list[dict[str, Any]] = fast_calls.sanitize_saved_calls(saved_calls)
         self._saved_btns: list[tk.Button] = []
         self._saved_empty_lbl: tk.Label | None = None
         self._saved_menu: tk.Menu | None = None
 
         self._build_ui()
-        self.bind("<Enter>", self._on_enter)
-        self.bind("<Leave>", self._on_leave)
         self.bind("<Destroy>", self._on_destroy)
         self._render_saved_buttons()
         self._refresh_action_row()
         self._refresh_status_label()
 
-    # -- UI construction ----------------------------------------------------
+    @property
+    def _group_btns(self) -> dict[tuple[str, str], tk.Button]:
+        return self._selector._fixed_btns
+
+    @property
+    def _group_rebuild_count(self) -> int:
+        return self._selector._group_rebuild_count
 
     def _btn_opts(self, *, active: bool = False, fg: str | None = None) -> dict[str, Any]:
         pal = self._pal
@@ -383,8 +807,7 @@ class CallsStrip(tk.Frame):
         pad_x = 3 if self._compact else 5
         pad_y = 1 if self._compact else 2
 
-        # Pack status & action rows FIRST with side=BOTTOM so [ SEND ] and status
-        # are ALWAYS visible even at compact min_size and high DPI scaling (2.0).
+        # Pack bottom rows FIRST so [ SEND ] & status stay visible at small sizes / 1.5x scaling.
         self._row_status = tk.Frame(self, bg=bg)
         self._row_status.pack(side=tk.BOTTOM, fill=tk.X, padx=pad_x, pady=(0, pad_y))
         self._btn_save_last = tk.Button(
@@ -394,21 +817,14 @@ class CallsStrip(tk.Frame):
             **self._btn_opts(active=False, fg=pal["FG_TEXT"]),
         )
         self._lbl_status = tk.Label(
-            self._row_status,
-            text="",
-            font=_FONT,
-            fg=pal["FG_DIM"],
-            bg=bg,
-            anchor="w",
-            justify="left",
-            wraplength=220 if self._compact else 360,
+            self._row_status, text="", font=_FONT, fg=pal["FG_DIM"], bg=bg,
+            anchor="w", justify="left", wraplength=220 if self._compact else 360,
         )
         self._lbl_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._row_status.bind("<Configure>", self._on_status_configure)
 
         self._row_action = tk.Frame(self, bg=bg)
         self._row_action.pack(side=tk.BOTTOM, fill=tk.X, padx=pad_x, pady=(pad_y, 0))
-
         self._btn_send = tk.Button(
             self._row_action,
             text=" SEND ",
@@ -453,67 +869,43 @@ class CallsStrip(tk.Frame):
         if not self._compact:
             self._lbl_hk_tip = tk.Label(
                 self._row_action,
-                text="Tip: set a quick-call key in edit",
+                text="Tip: set a quick-message key in edit",
                 font=("Consolas", 8),
                 fg=pal["FG_DIM"],
                 bg=bg,
             )
             self._lbl_hk_tip.pack(side=tk.RIGHT, padx=(4, 6))
 
-        # Row 1: To: [groups...]   [keep] [edit]
-        self._row_groups = tk.Frame(self, bg=bg)
-        self._row_groups.pack(side=tk.TOP, fill=tk.X, padx=pad_x, pady=(pad_y, 0))
+        def _build_right_ctrls(rc: tk.Frame) -> None:
+            self._btn_pin = tk.Button(
+                rc, text="keep", command=self._toggle_pin,
+                **self._btn_opts(active=False, fg=pal["FG_DIM"]),
+            )
+            self._btn_keep = self._btn_pin
+            self._btn_pin.pack(side=tk.LEFT, padx=(0, 2))
+            ui_helpers.attach_tooltip(
+                self._btn_pin,
+                "Keep selected targets and text after sending.",
+                topmost=self._compact,
+            )
+            self._btn_edit = tk.Button(
+                rc, text="edit", command=self._on_edit_click,
+                **self._btn_opts(active=False, fg=pal["FG_DIM"]),
+            )
+            self._btn_edit.pack(side=tk.LEFT)
 
-        right_ctrl = tk.Frame(self._row_groups, bg=bg)
-        right_ctrl.pack(side=tk.RIGHT, anchor="n", padx=(3, 0))
-
-        self._btn_pin = tk.Button(
-            right_ctrl, text="keep", command=self._toggle_pin,
-            **self._btn_opts(active=False, fg=pal["FG_DIM"]),
+        self._selector = _TargetSelector(
+            self,
+            palette=pal,
+            compact=self._compact,
+            show_search=not self._compact,
+            on_change=self._refresh_action_row,
+            get_doctrine_context=self._get_doc_ctx,
+            right_controls_factory=_build_right_ctrls,
         )
-        self._btn_keep = self._btn_pin
-        self._btn_pin.pack(side=tk.LEFT, padx=(0, 2))
-        ui_helpers.attach_tooltip(
-            self._btn_pin,
-            "Keep selected targets and text after sending.",
-            topmost=self._compact,
-        )
+        self._selector.pack(side=tk.TOP, fill=tk.X, padx=pad_x, pady=(pad_y, 0))
 
-        self._btn_edit = tk.Button(
-            right_ctrl, text="edit", command=self._on_edit_click,
-            **self._btn_opts(active=False, fg=pal["FG_DIM"]),
-        )
-        self._btn_edit.pack(side=tk.LEFT)
-
-        tk.Label(
-            self._row_groups, text="To:", font=_FONT_BOLD,
-            fg=pal["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
-        ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
-
-        self._groups_flow = _FlowFrame(self._row_groups, bg=bg, gap_x=2, gap_y=1)
-        self._groups_flow.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self._lbl_no_targets = tk.Label(
-            self._groups_flow, text="Waiting for fleet list",
-            font=_FONT, fg=pal["FG_DIM"], bg=bg, anchor="w",
-        )
-        self._lbl_no_targets.grid(row=0, column=0, sticky="w")
-
-        # Row 2: Hulls + more...
-        self._row_hulls = tk.Frame(self, bg=bg)
-        self._row_hulls.pack(side=tk.TOP, fill=tk.X, padx=pad_x, pady=(1, 0))
-        self._btn_more_hulls = tk.Button(
-            self._row_hulls, text="more...", command=self._toggle_more_hulls,
-            **self._btn_opts(active=False, fg=pal["FG_DIM"]),
-        )
-        self._hulls_flow = _FlowFrame(self._row_hulls, bg=bg, gap_x=2, gap_y=1)
-        self._hulls_flow.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self._row_hulls.pack_forget()
-
-        # Row 3 (Hub tab only): Text: [entry] [Save]
-        # Calls tile (compact=True) MUST have zero Entry widgets so it never steals focus.
-        self._row_quick = tk.Frame(self, bg=bg)
-        self._quick_flow = _FlowFrame(self._row_quick, bg=bg, gap_x=2, gap_y=1)
+        # Text entry (Hub tab only; compact HUD tile has zero Entry widgets).
         self._row_text: tk.Frame | None = None
         if not self._compact:
             self._row_text = tk.Frame(self, bg=bg)
@@ -547,8 +939,7 @@ class CallsStrip(tk.Frame):
             self._text_entry.bind("<Return>", self._on_entry_return)
             self._show_placeholder()
 
-        # Row 4: Unified Saved: row (with-ships first, then text-only), scrollable
-        # in both Hub tab (AH5) and Calls tile (AH6).
+        # Saved: row (scrollable)
         self._row_saved = tk.Frame(self, bg=bg)
         tk.Label(
             self._row_saved, text="Saved:", font=_FONT,
@@ -570,7 +961,7 @@ class CallsStrip(tk.Frame):
         )
         self._saved_canvas.pack(side=tk.LEFT, fill=tk.BOTH if self._compact else tk.X, expand=True)
         self._saved_canvas.bind("<Configure>", self._on_saved_canvas_configure)
-        self._saved_flow.bind("<Configure>", self._on_saved_flow_configure)
+        self._saved_flow.bind("<Configure>", lambda _e: self._sync_saved_scroll())
         self._saved_canvas.bind("<MouseWheel>", self._on_saved_wheel)
         self._saved_flow.bind("<MouseWheel>", self._on_saved_wheel)
         if self._compact:
@@ -578,23 +969,44 @@ class CallsStrip(tk.Frame):
         self._saved_empty_lbl = tk.Label(
             self._saved_flow,
             text="Type a message and press Save to keep it here.",
-            font=_FONT,
-            fg=pal["FG_DIM"],
-            bg=bg,
-            anchor="w",
-            justify="left",
+            font=_FONT, fg=pal["FG_DIM"], bg=bg, anchor="w", justify="left",
             wraplength=200 if self._compact else 360,
         )
+
+    def _on_destroy(self, event: Any = None) -> None:
+        if event is not None and event.widget is self:
+            if self._text_var is not None and self._text_trace_id is not None:
+                try:
+                    self._text_var.trace_remove("write", self._text_trace_id)
+                except tk.TclError:
+                    pass
+                self._text_trace_id = None
+            self._on_send_cb = None
+            self._on_open_editor_cb = None
+            self._on_update_saved_cb = None
+            self._on_open_type_popup_cb = None
+
+    def _doc_ctx(self) -> tuple[str, dict[int, set[str]]]:
+        fn = self._get_doc_ctx
+        if callable(fn):
+            try:
+                res = fn()
+                if isinstance(res, tuple) and len(res) == 2:
+                    return (str(res[0] or ""), dict(res[1] or {}))
+            except Exception:
+                pass
+        return ("", {})
 
     # -- public API ---------------------------------------------------------
 
     def set_callbacks(
         self,
         *,
-        on_send: Callable[[str, list[str], list[str]], None] | None = None,
+        on_send: Callable[..., Any] | None = None,
         on_open_editor: Callable[[], None] | None = None,
         on_update_saved: Callable[[list[str], list[dict[str, Any]]], Any] | None = None,
-        on_open_type_popup: Callable[[list[str], list[str], str], Any] | None = None,
+        on_open_type_popup: Callable[..., Any] | None = None,
+        get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None,
     ) -> None:
         if on_send is not None:
             self._on_send_cb = on_send
@@ -604,6 +1016,9 @@ class CallsStrip(tk.Frame):
             self._on_update_saved_cb = on_update_saved
         if on_open_type_popup is not None:
             self._on_open_type_popup_cb = on_open_type_popup
+        if get_doctrine_context is not None:
+            self._get_doc_ctx = get_doctrine_context
+            self._selector.set_doctrine_context_fn(get_doctrine_context)
 
     def update_config(
         self,
@@ -622,33 +1037,7 @@ class CallsStrip(tk.Frame):
 
     def update_reach(self, message_reach: Any) -> None:
         self._message_reach = dict(message_reach) if isinstance(message_reach, dict) else {}
-        group_items, hull_items = fast_calls.build_call_targets(self._message_reach)
-
-        ordered_groups = fast_calls.stabilize_order(
-            self._group_keys,
-            group_items,
-            hovered=self._hovered,
-            prev_items=self._group_items_cache,
-        )
-        ordered_hulls = fast_calls.stabilize_order(
-            self._hull_keys,
-            hull_items,
-            hovered=self._hovered,
-            prev_items=self._hull_items_cache,
-        )
-
-        if not self._hovered:
-            active_g = {it["key"] for it in group_items}
-            active_h_map = {it["key"].casefold(): it["key"] for it in hull_items}
-            self._selected_groups.intersection_update(active_g)
-            self._selected_hulls = {
-                active_h_map[h.casefold()]
-                for h in self._selected_hulls
-                if h.casefold() in active_h_map
-            }
-
-        self._sync_group_buttons(ordered_groups)
-        self._sync_hull_buttons(ordered_hulls)
+        self._selector.update_reach(self._message_reach)
         self._refresh_action_row()
 
     def set_last_status(
@@ -668,7 +1057,6 @@ class CallsStrip(tk.Frame):
         self._refresh_status_label()
 
     def begin_send(self) -> None:
-        """Clear prior message tracking when starting a new send."""
         self._last_sent_msg_id = None
         self._last_sent_total = 0
         self._last_call_desc = ""
@@ -687,6 +1075,7 @@ class CallsStrip(tk.Frame):
         text: str = "",
         groups: list[str] | tuple[str, ...] = (),
         hulls: list[str] | tuple[str, ...] = (),
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> None:
         valid_id = (
             msg_id
@@ -696,42 +1085,37 @@ class CallsStrip(tk.Frame):
         self._status_is_error = False
         clean_text = hub_protocol.sanitize_fc_message_text(text)
         if clean_text:
+            resolved_t = _targets_from_legacy_or_new(targets, groups, hulls)
             self._last_sent_call = {
                 "text": clean_text,
+                "targets": mt.targets_to_dicts(resolved_t),
                 "groups": [str(g).strip().lower() for g in (groups or ()) if str(g).strip()],
                 "hulls": [str(h).strip() for h in (hulls or ()) if str(h).strip()],
             }
         elif self._pending_sent_call is not None:
             self._last_sent_call = dict(self._pending_sent_call)
         self._pending_sent_call = None
+        shown_i = max(0, int(shown or 0))
+        total_i = max(0, int(total or 0))
+        col = self._pal["FG_GREEN"] if (total_i > 0 and shown_i >= total_i) else self._pal["FG_YELLOW"]
         if valid_id is None:
             self._last_sent_msg_id = None
             self._last_sent_total = 0
             self._last_call_desc = ""
-            shown_i = max(0, int(shown or 0))
-            total_i = max(0, int(total or 0))
-            col = self._pal["FG_GREEN"] if (total_i > 0 and shown_i >= total_i) else self._pal["FG_YELLOW"]
             self.set_last_status(f"Last: shown to {shown_i} of {total_i}", col, is_error=False)
             self._refresh_save_last_btn()
             return
         self._last_sent_msg_id = valid_id
-        self._last_sent_total = max(0, int(total or 0))
+        self._last_sent_total = total_i
         if desc:
             self._last_call_desc = desc
-        shown_i = max(0, int(shown or 0))
-        total_i = max(0, int(total or 0))
         prefix = f"Last: {self._last_call_desc}, " if self._last_call_desc else "Last: "
-        col = self._pal["FG_GREEN"] if (total_i > 0 and shown_i >= total_i) else self._pal["FG_YELLOW"]
         self.set_last_status(f"{prefix}shown to {shown_i} of {total_i}", col, is_error=False)
         self._refresh_save_last_btn()
 
     def update_status_from_snapshot(self, snap: dict[str, Any]) -> None:
-        if not isinstance(snap, dict):
+        if not isinstance(snap, dict) or self._status_is_error:
             return
-        # Never overwrite an active error status until the next send click.
-        if self._status_is_error:
-            return
-        # Never display another call's or another FC's status when we have no msg_id.
         target_id = self._last_sent_msg_id
         if target_id is None:
             return
@@ -740,12 +1124,10 @@ class CallsStrip(tk.Frame):
             return
         matched_entry: dict[str, Any] | None = None
         if isinstance(status_obj, dict):
-            cand = status_obj.get(str(target_id))
-            if cand is None:
-                cand = status_obj.get(target_id)
+            cand = status_obj.get(str(target_id)) or status_obj.get(target_id)
             if isinstance(cand, dict):
                 matched_entry = cand
-        elif isinstance(status_obj, list) and status_obj:
+        elif isinstance(status_obj, list):
             for item in status_obj:
                 if isinstance(item, dict) and (
                     item.get("id") == target_id
@@ -769,41 +1151,27 @@ class CallsStrip(tk.Frame):
     def restore_failed_call(
         self,
         text: str,
-        groups: list[str] | tuple[str, ...],
-        hulls: list[str] | tuple[str, ...],
+        groups: list[str] | tuple[str, ...] = (),
+        hulls: list[str] | tuple[str, ...] = (),
+        *,
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> bool:
-        """Restore a failed call's targets & text if nothing new is selected."""
-        if self._selected_groups or self._selected_hulls or self._selected_text:
+        if self._selector.get_targets() or self._selected_text:
             return False
         clean_text = hub_protocol.sanitize_fc_message_text(text)
-        clean_groups = {
-            str(g).strip().lower() for g in (groups or ()) if str(g).strip()
-        }
-        clean_hulls = set(fast_calls.canonicalize_hulls(hulls or (), self._message_reach))
-        if not clean_text or (not clean_groups and not clean_hulls):
+        restored = _targets_from_legacy_or_new(targets, groups, hulls)
+        if not clean_text or not restored:
             return False
-        self._selected_groups = clean_groups
-        self._selected_hulls = clean_hulls
+        self._selector.set_targets(restored)
         self._set_entry_text(clean_text)
-        if not self._hovered:
-            self._sync_hull_buttons(
-                fast_calls.stabilize_order(
-                    self._hull_keys,
-                    fast_calls.build_call_targets(self._message_reach)[1],
-                    hovered=False,
-                )
-            )
-        self._update_button_highlights()
         self._refresh_action_row()
         return True
 
     def clear_after_send(self) -> None:
         if self._pinned:
             return
-        self._selected_groups.clear()
-        self._selected_hulls.clear()
+        self._selector.clear_targets()
         self._set_entry_text("")
-        self._update_button_highlights()
         self._refresh_action_row()
 
     def reset_room_state(self) -> None:
@@ -816,336 +1184,46 @@ class CallsStrip(tk.Frame):
         self._queued_count = 0
         self._status_is_error = False
         self._last_status_text = ""
-        self._selected_groups.clear()
-        self._selected_hulls.clear()
+        self._selector.clear_targets()
+        self._selector.clear_search()
         self._set_entry_text("")
         self.update_reach({})
-        self._update_button_highlights()
         self._refresh_status_label()
         self._refresh_action_row()
 
     def capture_draft_state(self) -> dict[str, Any]:
         return {
-            "groups": sorted(self._selected_groups),
-            "hulls": sorted(self._selected_hulls, key=str.casefold),
+            "targets": mt.targets_to_dicts(self._selector.get_targets()),
+            "groups": [],
+            "hulls": [],
             "text": self._selected_text,
             "pinned": bool(self._pinned),
-            "show_all_hulls": bool(self._show_all_hulls),
         }
 
     def restore_draft_state(self, state: dict[str, Any] | None) -> None:
         if not isinstance(state, dict):
             return
-        self._selected_groups = {
-            str(g).strip().lower()
-            for g in (state.get("groups") or ())
-            if str(g).strip()
-        }
-        self._selected_hulls = set(
-            fast_calls.canonicalize_hulls(state.get("hulls") or (), self._message_reach)
+        restored = _targets_from_legacy_or_new(
+            state.get("targets"), state.get("groups"), state.get("hulls")
         )
+        self._selector.set_targets(restored)
         self._set_entry_text(hub_protocol.sanitize_fc_message_text(state.get("text")))
         self._pinned = bool(state.get("pinned", False))
-        self._show_all_hulls = bool(state.get("show_all_hulls", False))
         self._apply_pin_visual()
-        self._sync_hull_buttons(
-            fast_calls.stabilize_order(
-                self._hull_keys,
-                fast_calls.build_call_targets(self._message_reach)[1],
-                hovered=False,
-            )
-        )
-        self._update_button_highlights()
         self._refresh_action_row()
 
-    # -- hover freeze -------------------------------------------------------
-
-    def _pointer_inside(self) -> bool:
-        try:
-            if not self.winfo_exists() or not self.winfo_ismapped():
-                return False
-            px, py = self.winfo_pointerxy()
-            rx = self.winfo_rootx()
-            ry = self.winfo_rooty()
-            rw = self.winfo_width()
-            rh = self.winfo_height()
-            return rx <= px < (rx + rw) and ry <= py < (ry + rh)
-        except tk.TclError:
-            return False
-
-    def _on_enter(self, _event: Any = None) -> None:
-        self._hovered = True
-        self._groups_flow.set_frozen(True)
-        self._hulls_flow.set_frozen(True)
-        self._saved_flow.set_frozen(True)
-        self._schedule_hover_poll()
-
-    def _on_leave(self, _event: Any = None) -> None:
-        if not self._pointer_inside():
-            self._hovered = False
-            self._groups_flow.set_frozen(False)
-            self._hulls_flow.set_frozen(False)
-            self._saved_flow.set_frozen(False)
-            self._cancel_hover_poll()
-            self.update_reach(self._message_reach)
-
-    def _schedule_hover_poll(self) -> None:
-        if self._hover_poll_id is not None:
+    def set_calls_hotkey_hint(self, has_hotkey: bool) -> None:
+        tip = getattr(self, "_lbl_hk_tip", None)
+        if tip is None:
             return
-        try:
-            self._hover_poll_id = self.after(180, self._poll_hover)
-        except tk.TclError:
-            self._hover_poll_id = None
-
-    def _cancel_hover_poll(self) -> None:
-        aid = self._hover_poll_id
-        self._hover_poll_id = None
-        if aid is not None:
-            try:
-                self.after_cancel(aid)
-            except tk.TclError:
-                pass
-
-    def _poll_hover(self) -> None:
-        self._hover_poll_id = None
-        if not self._hovered:
-            return
-        if self._pointer_inside():
-            self._schedule_hover_poll()
+        if has_hotkey:
+            if tip.winfo_manager():
+                tip.pack_forget()
         else:
-            self._hovered = False
-            self._groups_flow.set_frozen(False)
-            self._hulls_flow.set_frozen(False)
-            self._saved_flow.set_frozen(False)
-            self.update_reach(self._message_reach)
+            if not tip.winfo_manager():
+                tip.pack(side=tk.RIGHT, padx=(4, 6))
 
-    def _on_destroy(self, event: Any = None) -> None:
-        if event is not None and event.widget is self:
-            self._cancel_hover_poll()
-            if self._text_var is not None and self._text_trace_id is not None:
-                try:
-                    self._text_var.trace_remove("write", self._text_trace_id)
-                except tk.TclError:
-                    pass
-                self._text_trace_id = None
-            self._on_send_cb = None
-            self._on_open_editor_cb = None
-            self._on_update_saved_cb = None
-            self._on_open_type_popup_cb = None
-
-    # -- button syncing (in-place when key list matches!) -------------------
-
-    def _sync_group_buttons(self, items: list[dict[str, Any]]) -> None:
-        new_keys = [str(it["key"]) for it in items]
-        self._group_items_cache = {str(it["key"]): dict(it) for it in items}
-
-        if self._hovered:
-            # AD8: While hovered, NEVER add/remove/resize buttons or call reflow().
-            self._groups_flow.set_frozen(True)
-            for it in items:
-                k = str(it["key"])
-                btn = self._group_btns.get(k)
-                if btn is not None:
-                    self._apply_target_btn_visual(btn, it, k in self._selected_groups)
-            return
-
-        if not items:
-            if self._group_keys:
-                for b in self._group_btns.values():
-                    try:
-                        b.destroy()
-                    except tk.TclError:
-                        pass
-                self._group_btns.clear()
-                self._group_keys = []
-                self._group_rebuild_count += 1
-            self._groups_flow.set_items([self._lbl_no_targets])
-            return
-
-        if new_keys != self._group_keys:
-            try:
-                self._lbl_no_targets.grid_forget()
-            except tk.TclError:
-                pass
-            for b in self._group_btns.values():
-                try:
-                    b.destroy()
-                except tk.TclError:
-                    pass
-            self._group_btns.clear()
-            self._group_keys = list(new_keys)
-            self._group_rebuild_count += 1
-            widgets: list[tk.Widget] = []
-            for it in items:
-                k = str(it["key"])
-                btn = tk.Button(
-                    self._groups_flow,
-                    text=self._fmt_target_btn_text(it),
-                    command=lambda _k=k: self._toggle_group(_k),
-                    **self._btn_opts(active=(k in self._selected_groups)),
-                )
-                self._group_btns[k] = btn
-                widgets.append(btn)
-            self._groups_flow.set_items(widgets)
-        else:
-            # Update text & highlight IN PLACE — zero widget recreation!
-            text_changed = False
-            for it in items:
-                k = str(it["key"])
-                btn = self._group_btns.get(k)
-                if btn is not None:
-                    if self._apply_target_btn_visual(btn, it, k in self._selected_groups):
-                        text_changed = True
-            if text_changed:
-                self._groups_flow.invalidate_and_reflow()
-
-    def _visible_hull_cap(self) -> int:
-        return 4 if self._compact else 6
-
-    def _sync_hull_buttons(
-        self, items: list[dict[str, Any]], *, force: bool = False
-    ) -> None:
-        self._hull_items_cache = {str(it["key"]): dict(it) for it in items}
-        refreeze = False
-        if self._hovered and not force:
-            # AD8: While hovered, NEVER add/remove/resize buttons, pack/unpack rows, or reflow().
-            self._hulls_flow.set_frozen(True)
-            for it in items:
-                k = str(it["key"])
-                btn = self._hull_btns.get(k)
-                if btn is not None:
-                    self._apply_target_btn_visual(btn, it, self._is_hull_selected(k))
-            return
-        if self._hovered and force:
-            # Explicit user click (e.g. more.../less): unfreeze, rebuild, re-freeze.
-            self._hulls_flow.set_frozen(False)
-            refreeze = True
-        if not items:
-            if self._hull_keys:
-                for b in self._hull_btns.values():
-                    try:
-                        b.destroy()
-                    except tk.TclError:
-                        pass
-                self._hull_btns.clear()
-                self._hull_keys = []
-                self._hull_rebuild_count += 1
-            if self._row_hulls.winfo_manager():
-                self._row_hulls.pack_forget()
-            return
-
-        if not self._row_hulls.winfo_manager():
-            pack_kw: dict[str, Any] = {
-                "side": tk.TOP, "fill": tk.X,
-                "padx": 3 if self._compact else 5, "pady": (1, 0),
-            }
-            if self._row_text is not None and self._row_text.winfo_manager():
-                pack_kw["before"] = self._row_text
-            elif self._row_saved.winfo_manager():
-                pack_kw["before"] = self._row_saved
-            else:
-                pack_kw["after"] = self._row_groups
-            self._row_hulls.pack(**pack_kw)
-
-        cap = self._visible_hull_cap()
-        if self._show_all_hulls or len(items) <= cap:
-            shown_items = items
-        else:
-            shown_items = list(items[:cap])
-            # Always keep any currently selected hull visible so FC can unmark it.
-            shown_keys = {str(it["key"]) for it in shown_items}
-            for it in items[cap:]:
-                if self._is_hull_selected(str(it["key"])) and str(it["key"]) not in shown_keys:
-                    shown_items.append(it)
-                    shown_keys.add(str(it["key"]))
-
-        has_overflow = len(items) > cap
-        if has_overflow:
-            self._btn_more_hulls.configure(text="less" if self._show_all_hulls else "more...")
-            if not self._btn_more_hulls.winfo_manager():
-                self._btn_more_hulls.pack(side=tk.RIGHT, anchor="n", padx=(2, 0))
-        else:
-            if self._btn_more_hulls.winfo_manager():
-                self._btn_more_hulls.pack_forget()
-
-        new_keys = [str(it["key"]) for it in shown_items]
-        if new_keys != self._hull_keys:
-            for b in self._hull_btns.values():
-                try:
-                    b.destroy()
-                except tk.TclError:
-                    pass
-            self._hull_btns.clear()
-            self._hull_keys = list(new_keys)
-            self._hull_rebuild_count += 1
-            widgets: list[tk.Widget] = []
-            for it in shown_items:
-                k = str(it["key"])
-                btn = tk.Button(
-                    self._hulls_flow,
-                    text=self._fmt_target_btn_text(it),
-                    command=lambda _k=k: self._toggle_hull(_k),
-                    **self._btn_opts(active=self._is_hull_selected(k)),
-                )
-                self._hull_btns[k] = btn
-                widgets.append(btn)
-            self._hulls_flow.set_items(widgets)
-        else:
-            text_changed = False
-            for it in shown_items:
-                k = str(it["key"])
-                btn = self._hull_btns.get(k)
-                if btn is not None:
-                    if self._apply_target_btn_visual(btn, it, self._is_hull_selected(k)):
-                        text_changed = True
-            if text_changed:
-                self._hulls_flow.invalidate_and_reflow()
-        if refreeze and self._hovered:
-            try:
-                self._hulls_flow.update_idletasks()
-            except tk.TclError:
-                pass
-            self._hulls_flow.set_frozen(True)
-
-    def _is_hull_selected(self, key: str) -> bool:
-        want = str(key or "").strip().casefold()
-        return any(str(h).strip().casefold() == want for h in self._selected_hulls)
-
-    @staticmethod
-    def _fmt_target_btn_text(it: dict[str, Any]) -> str:
-        label = str(it.get("label") or it.get("key") or "")
-        linked = int(it.get("with_pilot") or 0)
-        total = int(it.get("total") or 0)
-        if total <= 0:
-            return f"{label} 0"
-        if linked == total:
-            return f"{label} {total}"
-        return f"{label} {linked}/{total}"
-
-    def _apply_target_btn_visual(
-        self, btn: tk.Button, it: dict[str, Any], active: bool
-    ) -> bool:
-        pal = self._pal
-        total = int(it.get("total") or 0)
-        fg = pal["FG_DIM"] if total <= 0 else pal["FG_TEXT"]
-        new_text = self._fmt_target_btn_text(it)
-        changed = False
-        try:
-            old_text = str(btn.cget("text") or "")
-            changed = (new_text != old_text)
-            btn.configure(
-                text=new_text,
-                font=_FONT_BOLD if active else _FONT,
-                bg=pal["FG_ACCENT"] if active else pal["BG_ENTRY"],
-                fg=pal["BG_DARK"] if active else fg,
-                activebackground=pal["FG_ACCENT"] if active else pal["BORDER_COLOR"],
-                activeforeground=pal["BG_DARK"] if active else pal["FG_WHITE"],
-            )
-        except tk.TclError:
-            pass
-        return changed
-
-    # -- text field & placeholder (Hub tab only) ----------------------------
+    # -- message text entry helpers (Hub tab only) --------------------------
 
     def _show_placeholder(self) -> None:
         if self._text_entry is None or self._text_var is None:
@@ -1153,7 +1231,7 @@ class CallsStrip(tk.Frame):
         self._syncing_entry = True
         try:
             self._placeholder_active = True
-            self._text_var.set(self._PLACEHOLDER_TEXT)
+            self._text_var.set(_MSG_PLACEHOLDER)
             self._text_entry.configure(fg=self._pal["FG_DIM"])
         except tk.TclError:
             pass
@@ -1161,9 +1239,7 @@ class CallsStrip(tk.Frame):
             self._syncing_entry = False
 
     def _hide_placeholder(self) -> None:
-        if self._text_entry is None or self._text_var is None:
-            return
-        if not self._placeholder_active:
+        if self._text_entry is None or self._text_var is None or not self._placeholder_active:
             return
         self._syncing_entry = True
         try:
@@ -1193,7 +1269,7 @@ class CallsStrip(tk.Frame):
             else:
                 focused = False
                 try:
-                    focused = (self._text_entry.focus_get() is self._text_entry)
+                    focused = self._text_entry.focus_get() is self._text_entry
                 except tk.TclError:
                     focused = False
                 if focused:
@@ -1202,20 +1278,18 @@ class CallsStrip(tk.Frame):
                     self._text_entry.configure(fg=self._pal["FG_WHITE"])
                 else:
                     self._placeholder_active = True
-                    self._text_var.set(self._PLACEHOLDER_TEXT)
+                    self._text_var.set(_MSG_PLACEHOLDER)
                     self._text_entry.configure(fg=self._pal["FG_DIM"])
         except tk.TclError:
             pass
         finally:
             self._syncing_entry = False
 
-    def _on_entry_focus_in(self, _event: Any = None) -> None:
+    def _on_entry_focus_in(self, _e: Any = None) -> None:
         self._hide_placeholder()
 
-    def _on_entry_focus_out(self, _event: Any = None) -> None:
-        if self._text_var is None:
-            return
-        if not self._placeholder_active and not self._text_var.get():
+    def _on_entry_focus_out(self, _e: Any = None) -> None:
+        if self._text_var is not None and not self._placeholder_active and not self._text_var.get():
             self._show_placeholder()
 
     def _on_text_var_changed(self, *_args: Any) -> None:
@@ -1230,50 +1304,15 @@ class CallsStrip(tk.Frame):
             finally:
                 self._syncing_entry = False
         self._selected_text = hub_protocol.sanitize_fc_message_text(val)
-        self._update_button_highlights()
+        self._update_quick_highlights()
         self._refresh_action_row()
 
-    def set_calls_hotkey_hint(self, has_hotkey: bool) -> None:
-        """AY11/UX-16: hide the quick-call tip once a global hotkey is configured."""
-        tip = getattr(self, "_lbl_hk_tip", None)
-        if tip is None:
-            return
-        if has_hotkey:
-            if tip.winfo_manager():
-                tip.pack_forget()
-        else:
-            if not tip.winfo_manager():
-                tip.pack(side=tk.RIGHT, padx=(4, 6))
-
-    def _blink_preview_hint(self) -> None:
-        """UX-16: briefly highlight 'Select target & message' when Enter cannot send."""
-        lbl = getattr(self, "_lbl_preview", None)
-        if lbl is None:
-            return
-        try:
-            orig_fg = str(lbl.cget("fg") or self._pal["FG_DIM"])
-            lbl.configure(fg=self._pal["FG_ORANGE"])
-            lbl.after(600, lambda: self._restore_preview_fg(orig_fg))
-        except Exception:
-            pass
-
-    def _restore_preview_fg(self, fg: str) -> None:
-        lbl = getattr(self, "_lbl_preview", None)
-        if lbl is not None:
-            try:
-                lbl.configure(fg=fg)
-            except Exception:
-                pass
-
-    def _on_entry_return(self, _event: Any = None) -> str:
-        # Enter sends only when ships are chosen and text is non-empty.
-        if (self._selected_groups or self._selected_hulls) and self._selected_text:
+    def _on_entry_return(self, _e: Any = None) -> str:
+        if self._selector.get_targets() and self._selected_text:
             self._on_send_click()
-        else:
-            self._blink_preview_hint()
         return "break"
 
-    # -- saved messages scroll & unified rendering --------------------------
+    # -- saved messages rendering & persistence -----------------------------
 
     def _on_saved_canvas_configure(self, event: Any = None) -> None:
         if self._saved_canvas is None or self._saved_canvas_win is None:
@@ -1285,10 +1324,7 @@ class CallsStrip(tk.Frame):
             sb_w = int(sb.winfo_reqwidth()) if (sb is not None and sb_shown) else 0
             wrap_w = int(wrap.winfo_width()) if wrap is not None else 0
             raw_w = int(event.width if event is not None else self._saved_canvas.winfo_width())
-            if wrap_w > 20 and sb_shown:
-                w = max(40, wrap_w - sb_w)
-            else:
-                w = max(40, raw_w)
+            w = max(40, wrap_w - sb_w) if (wrap_w > 20 and sb_shown) else max(40, raw_w)
             if raw_w > 1 or wrap_w > 1:
                 self._saved_canvas.itemconfigure(self._saved_canvas_win, width=w)
                 self._saved_flow.configure(width=w)
@@ -1298,9 +1334,6 @@ class CallsStrip(tk.Frame):
             self._sync_saved_scroll()
         except tk.TclError:
             pass
-
-    def _on_saved_flow_configure(self, _event: Any = None) -> None:
-        self._sync_saved_scroll()
 
     def _on_strip_configure(self, event: Any = None) -> None:
         if not self._compact:
@@ -1322,8 +1355,8 @@ class CallsStrip(tk.Frame):
             return self._saved_max_h
         if strip_h <= 40:
             return self._saved_max_h
-        used_h = 6
-        for row in (self._row_status, self._row_action, self._row_groups, self._row_hulls):
+        used_h = 8
+        for row in (self._row_status, self._row_action, self._selector):
             if row is not None and row.winfo_manager():
                 try:
                     rh = int(row.winfo_height())
@@ -1352,41 +1385,25 @@ class CallsStrip(tk.Frame):
                 sb.pack_forget()
                 sb_shown = False
                 canvas.yview_moveto(0.0)
-            # AH5: Reflow with the exact width available EXCLUDING the scrollbar.
             wrap_w = int(wrap.winfo_width()) if wrap is not None else 0
             canvas_w = int(canvas.winfo_width())
             sb_w = int(sb.winfo_reqwidth()) if sb_shown else 0
-            if wrap_w > 20:
-                inner_w = max(40, wrap_w - sb_w)
-            elif canvas_w > 20:
-                inner_w = max(40, canvas_w)
-            else:
-                inner_w = 0
+            inner_w = max(40, wrap_w - sb_w) if wrap_w > 20 else (max(40, canvas_w) if canvas_w > 20 else 0)
             if inner_w > 0 and self._saved_canvas_win is not None:
-                cur_flow_w = int(self._saved_flow.winfo_width())
-                if abs(cur_flow_w - inner_w) > 1 or int(self._saved_canvas.itemcget(self._saved_canvas_win, "width") or 0) != inner_w:
-                    canvas.itemconfigure(self._saved_canvas_win, width=inner_w)
-                    self._saved_flow.configure(width=inner_w)
-                    self._saved_flow.invalidate_and_reflow()
-                    req_h = max(20, int(self._saved_flow.cget("height") or 20))
+                canvas.itemconfigure(self._saved_canvas_win, width=inner_w)
+                self._saved_flow.configure(width=inner_w)
+                self._saved_flow.invalidate_and_reflow()
+                req_h = max(20, int(self._saved_flow.cget("height") or 20))
             vis_h = min(req_h, max_h)
-            canvas.configure(
-                height=vis_h,
-                scrollregion=(0, 0, max(1, inner_w or canvas_w), req_h),
-            )
+            canvas.configure(height=vis_h, scrollregion=(0, 0, max(1, inner_w or canvas_w), req_h))
         except (tk.TclError, ValueError):
             pass
 
     def _on_saved_wheel(self, event: Any) -> None:
-        canvas = self._saved_canvas
-        if canvas is None or not canvas.winfo_exists():
-            return
-        delta = getattr(event, "delta", 0)
-        if delta:
-            canvas.yview_scroll(-1 if delta > 0 else 1, "units")
-
-    def _render_quick_buttons(self) -> None:
-        self._render_saved_buttons()
+        if self._saved_canvas is not None:
+            delta = getattr(event, "delta", 0)
+            if delta:
+                self._saved_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
 
     def _render_saved_buttons(self) -> None:
         for b in self._saved_btns:
@@ -1396,7 +1413,6 @@ class CallsStrip(tk.Frame):
                 pass
         self._saved_btns.clear()
         self._quick_btns.clear()
-        self._quick_keys = list(self._quick_texts)
         if self._saved_empty_lbl is not None:
             try:
                 self._saved_empty_lbl.place_forget()
@@ -1410,10 +1426,7 @@ class CallsStrip(tk.Frame):
                     self._row_saved.pack_forget()
                 return
             if not self._row_saved.winfo_manager():
-                pack_kw: dict[str, Any] = {
-                    "side": tk.TOP, "fill": tk.X,
-                    "padx": 5, "pady": (2, 0),
-                }
+                pack_kw: dict[str, Any] = {"side": tk.TOP, "fill": tk.X, "padx": 5, "pady": (2, 0)}
                 if self._row_text is not None and self._row_text.winfo_manager():
                     pack_kw["after"] = self._row_text
                 self._row_saved.pack(**pack_kw)
@@ -1432,14 +1445,11 @@ class CallsStrip(tk.Frame):
             }
             if self._row_text is not None and self._row_text.winfo_manager():
                 pack_kw["after"] = self._row_text
-            elif self._row_hulls.winfo_manager():
-                pack_kw["after"] = self._row_hulls
             else:
-                pack_kw["after"] = self._row_groups
+                pack_kw["after"] = self._selector
             self._row_saved.pack(**pack_kw)
 
         widgets: list[tk.Widget] = []
-        # With-ships saved calls first
         for idx, entry in enumerate(self._saved_calls):
             lbl = str(entry.get("label") or entry.get("text") or "")
             hk = str(entry.get("hotkey") or "").strip()
@@ -1447,7 +1457,7 @@ class CallsStrip(tk.Frame):
             btn = tk.Button(
                 self._saved_flow,
                 text=btn_text,
-                command=lambda _e=dict(entry): self._fill_saved_call(_e),
+                command=lambda _e=dict(entry): self._fill_saved_message(_e),
                 **self._btn_opts(active=False, fg=self._pal["FG_YELLOW"]),
             )
             btn.bind("<Button-3>", lambda ev, _i=idx: self._open_saved_menu(ev, "ship", _i))
@@ -1455,7 +1465,6 @@ class CallsStrip(tk.Frame):
                 ui_helpers.attach_tooltip(btn, f"Hotkey: {hk}", topmost=self._compact)
             self._saved_btns.append(btn)
             widgets.append(btn)
-        # Text-only saved messages second
         for idx, txt in enumerate(self._quick_texts):
             active = (txt == self._selected_text)
             btn = tk.Button(
@@ -1496,63 +1505,54 @@ class CallsStrip(tk.Frame):
         if len(self._quick_texts) >= fast_calls.MAX_QUICK_TEXTS:
             self.set_last_status(
                 f"Text-only saved messages full (max {fast_calls.MAX_QUICK_TEXTS}).",
-                self._pal["FG_ORANGE"],
-                is_error=False,
+                self._pal["FG_ORANGE"], is_error=False,
             )
             return
         self._persist_saved_lists(list(self._quick_texts) + [clean], self._saved_calls)
         self.set_last_status("Saved.", self._pal["FG_GREEN"], is_error=False)
 
-    def _save_with_ships(
-        self, text: str, groups: list[str], hulls: list[str]
-    ) -> None:
+    def _save_with_targets(self, text: str, targets: list[tuple[str, str]]) -> None:
         clean = hub_protocol.sanitize_fc_message_text(text)
-        if not clean or (not groups and not hulls):
+        norm_t = mt.normalize_targets(targets)
+        if not clean or not norm_t:
             return
-        if fast_calls.is_saved_call_saved(clean, groups, hulls, self._saved_calls):
+        if fast_calls.is_saved_call_saved(clean, (), (), self._saved_calls, targets=norm_t):
             self.set_last_status("Already saved.", self._pal["FG_DIM"], is_error=False)
             return
         if len(self._saved_calls) >= fast_calls.MAX_SAVED_CALLS:
             self.set_last_status(
-                f"Saved messages with ships full (max {fast_calls.MAX_SAVED_CALLS}).",
-                self._pal["FG_ORANGE"],
-                is_error=False,
+                f"Saved messages full (max {fast_calls.MAX_SAVED_CALLS}).",
+                self._pal["FG_ORANGE"], is_error=False,
             )
             return
-        summary = fast_calls.format_target_summary(groups, hulls)
+        summary = mt.format_targets_summary(norm_t)
         label = hub_protocol.sanitize_text(
             f"{summary}: {clean}", fast_calls.MAX_SAVED_CALL_LABEL_LEN
         )
         new_entry = {
             "label": label,
             "text": clean,
-            "groups": list(groups),
-            "hulls": list(hulls),
+            "targets": mt.targets_to_dicts(norm_t),
+            "groups": [],
+            "hulls": [],
             "hotkey": "",
         }
         self._persist_saved_lists(self._quick_texts, list(self._saved_calls) + [new_entry])
         self.set_last_status("Saved.", self._pal["FG_GREEN"], is_error=False)
 
     def _show_save_choice_menu(
-        self, anchor: tk.Widget | None, text: str, groups: list[str], hulls: list[str]
+        self, anchor: tk.Widget | None, text: str, targets: list[tuple[str, str]]
     ) -> None:
-        summary = fast_calls.format_target_summary(groups, hulls)
+        summary = mt.format_targets_summary(targets)
         menu = tk.Menu(
-            self,
-            tearoff=0,
-            bg=self._pal["BG_ENTRY"],
-            fg=self._pal["FG_TEXT"],
-            activebackground=self._pal["BORDER_COLOR"],
-            activeforeground=self._pal["FG_WHITE"],
+            self, tearoff=0, bg=self._pal["BG_ENTRY"], fg=self._pal["FG_TEXT"],
+            activebackground=self._pal["BORDER_COLOR"], activeforeground=self._pal["FG_WHITE"],
             font=_FONT,
         )
-        menu.add_command(
-            label="Text only",
-            command=lambda _t=text: self._save_text_only(_t),
-        )
+        menu.add_command(label="Text only", command=lambda _t=text: self._save_text_only(_t))
         menu.add_command(
             label=f"With {summary}",
-            command=lambda _t=text, _g=list(groups), _h=list(hulls): self._save_with_ships(_t, _g, _h),
+            command=lambda _t=text, _tg=list(targets): self._save_with_targets(_t, _tg),
         )
         self._saved_menu = menu
         try:
@@ -1569,10 +1569,9 @@ class CallsStrip(tk.Frame):
         text = hub_protocol.sanitize_fc_message_text(self._selected_text)
         if not text:
             return
-        groups = sorted(self._selected_groups)
-        hulls = sorted(self._selected_hulls, key=str.casefold)
-        if groups or hulls:
-            self._show_save_choice_menu(self._btn_save_text, text, groups, hulls)
+        targets = self._selector.get_targets()
+        if targets:
+            self._show_save_choice_menu(self._btn_save_text, text, targets)
         else:
             self._save_text_only(text)
 
@@ -1583,40 +1582,32 @@ class CallsStrip(tk.Frame):
         text = hub_protocol.sanitize_fc_message_text(last.get("text"))
         if not text:
             return
-        groups = [str(g).strip().lower() for g in (last.get("groups") or ()) if str(g).strip()]
-        hulls = [str(h).strip() for h in (last.get("hulls") or ()) if str(h).strip()]
-        if groups or hulls:
-            self._show_save_choice_menu(self._btn_save_last, text, groups, hulls)
+        targets = _targets_from_legacy_or_new(
+            last.get("targets"), last.get("groups"), last.get("hulls")
+        )
+        if targets:
+            self._show_save_choice_menu(self._btn_save_last, text, targets)
         else:
             self._save_text_only(text)
 
     def _open_saved_menu(self, event: Any, kind: str, idx: int) -> None:
         menu = tk.Menu(
-            self,
-            tearoff=0,
-            bg=self._pal["BG_ENTRY"],
-            fg=self._pal["FG_TEXT"],
-            activebackground=self._pal["BORDER_COLOR"],
-            activeforeground=self._pal["FG_WHITE"],
+            self, tearoff=0, bg=self._pal["BG_ENTRY"], fg=self._pal["FG_TEXT"],
+            activebackground=self._pal["BORDER_COLOR"], activeforeground=self._pal["FG_WHITE"],
             font=_FONT,
         )
         items = self._saved_calls if kind == "ship" else self._quick_texts
         menu.add_command(label="Edit", command=self._on_edit_click)
         menu.add_command(
-            label="Move left",
-            state=(tk.NORMAL if idx > 0 else tk.DISABLED),
+            label="Move left", state=(tk.NORMAL if idx > 0 else tk.DISABLED),
             command=lambda: self._move_saved_item(kind, idx, -1),
         )
         menu.add_command(
-            label="Move right",
-            state=(tk.NORMAL if idx + 1 < len(items) else tk.DISABLED),
+            label="Move right", state=(tk.NORMAL if idx + 1 < len(items) else tk.DISABLED),
             command=lambda: self._move_saved_item(kind, idx, 1),
         )
         menu.add_separator()
-        menu.add_command(
-            label="Remove",
-            command=lambda: self._remove_saved_item(kind, idx),
-        )
+        menu.add_command(label="Remove", command=lambda: self._remove_saved_item(kind, idx))
         self._saved_menu = menu
         try:
             menu.tk_popup(int(event.x_root), int(event.y_root))
@@ -1658,18 +1649,13 @@ class CallsStrip(tk.Frame):
             return
         show = False
         last = self._last_sent_call
-        if (
-            isinstance(last, dict)
-            and not self._status_is_error
-            and not self._waiting
-            and last.get("text")
-        ):
+        if isinstance(last, dict) and not self._status_is_error and not self._waiting and last.get("text"):
+            targets = _targets_from_legacy_or_new(
+                last.get("targets"), last.get("groups"), last.get("hulls")
+            )
             show = not fast_calls.is_call_saved(
-                last.get("text", ""),
-                last.get("groups", ()),
-                last.get("hulls", ()),
-                self._quick_texts,
-                self._saved_calls,
+                last.get("text", ""), (), (), self._quick_texts, self._saved_calls,
+                targets=targets,
             )
         try:
             if show:
@@ -1682,14 +1668,8 @@ class CallsStrip(tk.Frame):
             pass
         self._on_status_configure()
 
-    def _update_button_highlights(self) -> None:
+    def _update_quick_highlights(self) -> None:
         pal = self._pal
-        for k, btn in self._group_btns.items():
-            it = self._group_items_cache.get(k, {"key": k, "label": k, "with_pilot": 0, "total": 0})
-            self._apply_target_btn_visual(btn, it, k in self._selected_groups)
-        for k, btn in self._hull_btns.items():
-            it = self._hull_items_cache.get(k, {"key": k, "label": k, "with_pilot": 0, "total": 0})
-            self._apply_target_btn_visual(btn, it, self._is_hull_selected(k))
         for txt, btn in self._quick_btns.items():
             active = (txt == self._selected_text)
             try:
@@ -1697,8 +1677,6 @@ class CallsStrip(tk.Frame):
                     font=_FONT_BOLD if active else _FONT,
                     bg=pal["FG_ACCENT"] if active else pal["BG_ENTRY"],
                     fg=pal["BG_DARK"] if active else pal["FG_TEXT"],
-                    activebackground=pal["FG_ACCENT"] if active else pal["BORDER_COLOR"],
-                    activeforeground=pal["BG_DARK"] if active else pal["FG_WHITE"],
                 )
             except tk.TclError:
                 pass
@@ -1710,20 +1688,16 @@ class CallsStrip(tk.Frame):
                 font=_FONT_BOLD if self._pinned else _FONT,
                 bg=pal["FG_YELLOW"] if self._pinned else pal["BG_ENTRY"],
                 fg=pal["BG_DARK"] if self._pinned else pal["FG_DIM"],
-                activebackground=pal["FG_YELLOW"] if self._pinned else pal["BORDER_COLOR"],
-                activeforeground=pal["BG_DARK"] if self._pinned else pal["FG_WHITE"],
             )
         except tk.TclError:
             pass
 
     def _refresh_action_row(self) -> None:
         pal = self._pal
-        groups = sorted(self._selected_groups)
-        hulls = sorted(self._selected_hulls, key=str.casefold)
-        preview = fast_calls.format_send_preview(
-            groups, hulls, self._selected_text, self._message_reach
-        )
-        can_send = bool((groups or hulls) and self._selected_text)
+        targets = self._selector.get_targets()
+        _dname, tag_idx = self._doc_ctx()
+        preview = mt.format_send_preview(targets, self._selected_text, self._message_reach, tag_idx)
+        can_send = bool(targets and self._selected_text)
         try:
             self._lbl_preview.configure(
                 text=preview,
@@ -1741,19 +1715,14 @@ class CallsStrip(tk.Frame):
         pal = self._pal
         try:
             if self._status_is_error and self._last_status_text:
-                self._lbl_status.configure(
-                    text=self._last_status_text, fg=self._last_status_color
-                )
+                self._lbl_status.configure(text=self._last_status_text, fg=self._last_status_color)
             elif self._waiting:
-                msg = (
-                    f"Waiting ({self._queued_count} queued)..."
-                    if self._queued_count >= 1
-                    else "Waiting..."
-                )
+                msg = f"Waiting ({self._queued_count} queued)..." if self._queued_count >= 1 else "Waiting..."
                 self._lbl_status.configure(text=msg, fg=pal["FG_ORANGE"])
             else:
                 self._lbl_status.configure(
-                    text=self._last_status_text, fg=pal["FG_DIM"] if not self._last_status_text else self._last_status_color
+                    text=self._last_status_text,
+                    fg=pal["FG_DIM"] if not self._last_status_text else self._last_status_color,
                 )
         except tk.TclError:
             pass
@@ -1782,101 +1751,69 @@ class CallsStrip(tk.Frame):
         except tk.TclError:
             pass
 
-    # -- interactions (NEVER send except _on_send_click!) -------------------
-
-    def _toggle_group(self, key: str) -> None:
-        if key in self._selected_groups:
-            self._selected_groups.discard(key)
-        else:
-            self._selected_groups.add(key)
-        self._update_button_highlights()
-        self._refresh_action_row()
-
-    def _toggle_hull(self, key: str) -> None:
-        want = str(key or "").strip().casefold()
-        existing = [h for h in self._selected_hulls if h.casefold() == want]
-        if existing:
-            for h in existing:
-                self._selected_hulls.discard(h)
-        else:
-            canon = fast_calls.canonicalize_hulls([key], self._message_reach)
-            self._selected_hulls.add(canon[0] if canon else key)
-        self._update_button_highlights()
-        self._refresh_action_row()
+    # -- interactions (ONLY _on_send_click sends!) --------------------------
 
     def _select_quick_text(self, text: str) -> None:
         self._set_entry_text(text)
-        self._update_button_highlights()
+        self._update_quick_highlights()
         self._refresh_action_row()
 
-    def _fill_saved_call(self, entry: dict[str, Any]) -> None:
-        # Filling a saved call NEVER sends! FC clicks [ SEND ] to confirm.
-        self._selected_groups = {
-            str(g).strip().lower()
-            for g in (entry.get("groups") or ())
-            if str(g).strip()
-        }
-        self._selected_hulls = set(
-            fast_calls.canonicalize_hulls(entry.get("hulls") or (), self._message_reach)
+    def _fill_saved_message(self, entry: dict[str, Any]) -> None:
+        targets = _targets_from_legacy_or_new(
+            entry.get("targets"), entry.get("groups"), entry.get("hulls")
         )
+        self._selector.set_targets(targets)
         self._set_entry_text(entry.get("text"))
-        self._sync_hull_buttons(
-            fast_calls.stabilize_order(
-                self._hull_keys,
-                fast_calls.build_call_targets(self._message_reach)[1],
-                hovered=self._hovered,
-                prev_items=self._hull_items_cache,
-            )
-        )
-        self._update_button_highlights()
         self._refresh_action_row()
 
     def _on_type_click(self) -> None:
         if self._on_open_type_popup_cb is None:
             return
-        groups = sorted(self._selected_groups)
-        hulls = sorted(self._selected_hulls, key=str.casefold)
-        self._on_open_type_popup_cb(groups, hulls, self._selected_text)
+        targets = mt.targets_to_dicts(self._selector.get_targets())
+        try:
+            self._on_open_type_popup_cb([], [], self._selected_text, targets=targets)
+        except TypeError:
+            self._on_open_type_popup_cb([], [], self._selected_text)
 
     def _toggle_pin(self) -> None:
         self._pinned = not self._pinned
         self._apply_pin_visual()
-
-    def _toggle_more_hulls(self) -> None:
-        self._show_all_hulls = not self._show_all_hulls
-        _, hull_items = fast_calls.build_call_targets(self._message_reach)
-        ordered = fast_calls.stabilize_order(
-            self._hull_keys,
-            hull_items,
-            hovered=self._hovered,
-            prev_items=self._hull_items_cache,
-        )
-        self._sync_hull_buttons(ordered, force=True)
 
     def _on_edit_click(self) -> None:
         if self._on_open_editor_cb is not None:
             self._on_open_editor_cb()
 
     def _on_send_click(self) -> None:
-        groups = sorted(self._selected_groups)
-        hulls = sorted(self._selected_hulls, key=str.casefold)
-        text = hub_protocol.sanitize_fc_message_text(self._selected_text)
-        if (not groups and not hulls) or not text:
+        # Leftover text in search box blocks sending so FC never drops an intended target.
+        if not self._compact and self._selector.has_leftover_search_text():
+            self.set_last_status(
+                "Pick one from the list or clear it",
+                self._pal["FG_RED"],
+                is_error=True,
+            )
             return
-        desc = f'{fast_calls.format_target_summary(groups, hulls)} "{text}"'
-        # AD1: Clear prior delivery tracking on click; do NOT set _last_call_desc yet.
+        targets = self._selector.get_targets()
+        text = hub_protocol.sanitize_fc_message_text(self._selected_text)
+        if not targets or not text:
+            return
+        desc = f'{mt.format_targets_summary(targets)} "{text}"'
         self.begin_send()
+        targets_dicts = mt.targets_to_dicts(targets)
         self._pending_sent_call = {
             "text": text,
-            "groups": list(groups),
-            "hulls": list(hulls),
+            "targets": targets_dicts,
+            "groups": [],
+            "hulls": [],
         }
         accepted = True
         if self._on_send_cb is not None:
             try:
-                res = self._on_send_cb(text, groups, hulls, desc=desc)  # type: ignore[call-arg]
+                res = self._on_send_cb(text, [], [], desc=desc, targets=targets_dicts)
             except TypeError:
-                res = self._on_send_cb(text, groups, hulls)
+                try:
+                    res = self._on_send_cb(text, [], [], desc=desc)
+                except TypeError:
+                    res = self._on_send_cb(text, [], [])
             if res is False:
                 accepted = False
         if accepted:
@@ -1884,7 +1821,7 @@ class CallsStrip(tk.Frame):
 
 
 class CallsEditorDialog:
-    """Non-grabbing editor for quick texts, saved calls (up to 8), and hotkeys."""
+    """Non-grabbing editor for saved messages (up to 8), text-only messages, and hotkeys."""
 
     def __init__(
         self,
@@ -1896,14 +1833,17 @@ class CallsEditorDialog:
         on_save: Callable[[list[str], list[dict[str, Any]], str], Any],
         on_close: Callable[[], None] | None = None,
         active_hulls: list[str] | tuple[str, ...] | None = None,
+        get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None,
+        get_reach: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._on_save = on_save
         self._on_close_cb = on_close
-        self._valid_hulls: dict[str, str] = _load_valid_ship_hulls(active_hulls)
+        self._get_doc_ctx = get_doctrine_context
+        self._get_reach = get_reach
         self._saved_calls: list[dict[str, Any]] = [
             dict(c) for c in fast_calls.sanitize_saved_calls(saved_calls)
         ]
-        self._capturing_target: str | None = None  # "global" or "saved"
+        self._capturing_target: str | None = None
 
         parent_iconic = False
         try:
@@ -1913,11 +1853,10 @@ class CallsEditorDialog:
 
         win = tk.Toplevel(parent)
         self.win = win
-        win.title("Edit Fast Calls")
-        win.geometry("620x520")
-        win.minsize(520, 440)
+        win.title("Edit saved messages")
+        win.geometry("680x580")
+        win.minsize(560, 480)
         win.configure(bg=BG_DARK)
-        # AD12: Never attach transient(parent) when parent is minimized (Windows hides it).
         if not parent_iconic:
             try:
                 win.transient(parent)
@@ -1926,12 +1865,9 @@ class CallsEditorDialog:
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", self._on_escape)
 
-        # Two groups matching spec: "With ships" on top, "Text only" below.
-        # Saved calls (With ships) section
         sc_box = tk.LabelFrame(
-            win, text="Messages for certain ships (a click fills them in, you press Send)",
-            font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL,
-            bd=1, relief=tk.RIDGE,
+            win, text="Saved messages for recipients (a click fills them in, you press Send)",
+            font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
         )
         sc_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(8, 4))
 
@@ -1954,9 +1890,23 @@ class CallsEditorDialog:
         ttk.Button(ord_col, text="Remove", style="Dark.TButton", width=7,
                    command=self._remove_saved).pack(pady=(6, 0))
 
+        # Shared fixed-button + search target selector
+        self._selector = _TargetSelector(
+            sc_box,
+            palette=dict(_DEFAULT_PALETTE),
+            compact=False,
+            show_search=True,
+            get_doctrine_context=self._get_doc_ctx,
+        )
+        self._selector.pack(fill=tk.X, padx=6, pady=(4, 2))
+        if callable(self._get_reach):
+            try:
+                self._selector.update_reach(self._get_reach())
+            except Exception:
+                pass
+
         form = tk.Frame(sc_box, bg=BG_PANEL)
         form.pack(fill=tk.X, padx=6, pady=4)
-
         tk.Label(form, text="Label:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).grid(row=0, column=0, sticky="w")
         self._sc_label_var = tk.StringVar()
         tk.Entry(form, textvariable=self._sc_label_var, font=_FONT_ENTRY,
@@ -1967,20 +1917,10 @@ class CallsEditorDialog:
         tk.Entry(form, textvariable=self._sc_text_var, font=_FONT_ENTRY,
                  bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE, width=22).grid(row=0, column=3, sticky="ew", padx=4, pady=1)
 
-        tk.Label(form, text="Groups:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).grid(row=1, column=0, sticky="w")
-        self._sc_groups_var = tk.StringVar()
-        tk.Entry(form, textvariable=self._sc_groups_var, font=_FONT_ENTRY,
-                 bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE).grid(row=1, column=1, sticky="ew", padx=4, pady=1)
-
-        tk.Label(form, text="Hulls:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).grid(row=1, column=2, sticky="w")
-        self._sc_hulls_var = tk.StringVar()
-        tk.Entry(form, textvariable=self._sc_hulls_var, font=_FONT_ENTRY,
-                 bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE).grid(row=1, column=3, sticky="ew", padx=4, pady=1)
-
-        tk.Label(form, text="Hotkey:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).grid(row=2, column=0, sticky="w")
+        tk.Label(form, text="Hotkey:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).grid(row=1, column=0, sticky="w")
         self._sc_hk_var = tk.StringVar()
         hk_cell = tk.Frame(form, bg=BG_PANEL)
-        hk_cell.grid(row=2, column=1, columnspan=3, sticky="ew", padx=4, pady=2)
+        hk_cell.grid(row=1, column=1, columnspan=3, sticky="ew", padx=4, pady=2)
         self._btn_update_saved = ttk.Button(
             hk_cell, text="Update", style="Dark.TButton", width=-8,
             state=tk.DISABLED, command=self._update_saved,
@@ -2000,15 +1940,12 @@ class CallsEditorDialog:
                    command=lambda: self._start_capture("saved")).pack(side=tk.LEFT, padx=(0, 3))
         ttk.Button(hk_left, text="Clear", style="Dark.TButton", width=-6,
                    command=lambda: self._sc_hk_var.set("")).pack(side=tk.LEFT)
-
         form.columnconfigure(1, weight=1)
         form.columnconfigure(3, weight=1)
 
-        # Text only section
         qt_box = tk.LabelFrame(
             win, text=f"Text only (one per line, max {fast_calls.MAX_QUICK_TEXTS})",
-            font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL,
-            bd=1, relief=tk.RIDGE,
+            font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
         )
         qt_box.pack(fill=tk.X, padx=10, pady=4)
         self._qt_text = tk.Text(
@@ -2018,33 +1955,26 @@ class CallsEditorDialog:
         self._qt_text.pack(fill=tk.X, padx=6, pady=6)
         self._qt_text.insert("1.0", "\n".join(fast_calls.sanitize_quick_texts(quick_texts)))
 
-        # Global quick-call input hotkey
         hk_box = tk.LabelFrame(
-            win, text="Global quick-call input hotkey (empty = disabled)",
-            font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL,
-            bd=1, relief=tk.RIDGE,
+            win, text="Global quick-message input hotkey (empty = disabled)",
+            font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
         )
         hk_box.pack(fill=tk.X, padx=10, pady=4)
         hk_row = tk.Frame(hk_box, bg=BG_PANEL)
         hk_row.pack(fill=tk.X, padx=6, pady=5)
         self._global_hk_var = tk.StringVar(value=fast_calls.sanitize_calls_hotkey(calls_hotkey))
-        self._global_hk_entry = tk.Entry(
+        tk.Entry(
             hk_row, textvariable=self._global_hk_var, font=_FONT_ENTRY,
             bg=BG_ENTRY, fg=FG_WHITE, state="readonly",
             readonlybackground=BG_ENTRY, width=22,
-        )
-        self._global_hk_entry.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            hk_row, text="Capture...", style="Dark.TButton",
-            command=lambda: self._start_capture("global"),
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            hk_row, text="Clear", style="Dark.TButton",
-            command=lambda: self._global_hk_var.set(""),
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(hk_row, text="Capture...", style="Dark.TButton",
+                   command=lambda: self._start_capture("global")).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(hk_row, text="Clear", style="Dark.TButton",
+                   command=lambda: self._global_hk_var.set("")).pack(side=tk.LEFT)
 
         self._status_lbl = tk.Label(
-            win, text="Groups: comma-separated keys (e.g. dreads, logi, everyone).",
+            win, text="Pick buttons or search recipients above, enter text, then Add or Update.",
             font=_FONT, fg=FG_DIM, bg=BG_DARK, anchor="w",
         )
         self._status_lbl.pack(fill=tk.X, padx=10, pady=(2, 2))
@@ -2056,19 +1986,7 @@ class CallsEditorDialog:
 
         self._refresh_saved_list()
         win.bind("<KeyPress>", self._on_capture_key)
-        if parent_iconic:
-            try:
-                win.update_idletasks()
-                sw = int(win.winfo_screenwidth())
-                sh = int(win.winfo_screenheight())
-                ww = max(520, int(win.winfo_width() or 620))
-                wh = max(440, int(win.winfo_height() or 520))
-                win.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2)}")
-                win.deiconify()
-                win.lift()
-            except tk.TclError:
-                pass
-        else:
+        if not parent_iconic:
             ui_helpers.center_over(win, parent)
 
     def exists(self) -> bool:
@@ -2078,14 +1996,13 @@ class CallsEditorDialog:
             return False
 
     def bring_to_front(self) -> None:
-        if not self.exists():
-            return
-        try:
-            self.win.deiconify()
-            self.win.lift()
-            self.win.focus_set()
-        except tk.TclError:
-            pass
+        if self.exists():
+            try:
+                self.win.deiconify()
+                self.win.lift()
+                self.win.focus_set()
+            except tk.TclError:
+                pass
 
     def close(self) -> None:
         try:
@@ -2099,7 +2016,7 @@ class CallsEditorDialog:
             except Exception:
                 pass
 
-    def _on_escape(self, _event: Any = None) -> str | None:
+    def _on_escape(self, _e: Any = None) -> str | None:
         if self._capturing_target is not None:
             self._capturing_target = None
             self._status_lbl.configure(text="Hotkey capture cancelled.", fg=FG_DIM)
@@ -2109,14 +2026,10 @@ class CallsEditorDialog:
 
     def _start_capture(self, target: str) -> None:
         self._capturing_target = target
-        self._status_lbl.configure(
-            text="Press a key combination (Escape to cancel)...", fg=FG_YELLOW
-        )
+        self._status_lbl.configure(text="Press a key combination (Escape to cancel)...", fg=FG_YELLOW)
 
     def _on_capture_key(self, event: Any) -> str | None:
-        if self._capturing_target is None:
-            return None
-        if event.keysym == "Escape":
+        if self._capturing_target is None or event.keysym == "Escape":
             return None
         hk = hotkey_service.event_to_hotkey(
             event.keysym, int(getattr(event, "state", 0) or 0), getattr(event, "keycode", None)
@@ -2139,8 +2052,11 @@ class CallsEditorDialog:
         self._sc_listbox.delete(0, tk.END)
         for entry in self._saved_calls:
             hk = f"  [{entry['hotkey']}]" if entry.get("hotkey") else ""
-            target = fast_calls.format_target_summary(entry.get("groups", ()), entry.get("hulls", ()))
-            self._sc_listbox.insert(tk.END, f"{entry['label']} ({target}){hk}")
+            tgts = _targets_from_legacy_or_new(
+                entry.get("targets"), entry.get("groups"), entry.get("hulls")
+            )
+            summary = mt.format_targets_summary(tgts)
+            self._sc_listbox.insert(tk.END, f"{entry['label']} ({summary}){hk}")
         if select_idx is not None and 0 <= select_idx < len(self._saved_calls):
             self._sc_listbox.selection_set(select_idx)
         self._sync_update_btn_state()
@@ -2148,9 +2064,7 @@ class CallsEditorDialog:
     def _sync_update_btn_state(self) -> None:
         has_sel = self._selected_idx() is not None
         try:
-            self._btn_update_saved.configure(
-                state=(tk.NORMAL if has_sel else tk.DISABLED)
-            )
+            self._btn_update_saved.configure(state=(tk.NORMAL if has_sel else tk.DISABLED))
         except tk.TclError:
             pass
 
@@ -2158,7 +2072,7 @@ class CallsEditorDialog:
         sel = self._sc_listbox.curselection()
         return int(sel[0]) if sel else None
 
-    def _on_select_saved(self, _event: Any = None) -> None:
+    def _on_select_saved(self, _e: Any = None) -> None:
         self._sync_update_btn_state()
         idx = self._selected_idx()
         if idx is None or idx >= len(self._saved_calls):
@@ -2166,47 +2080,31 @@ class CallsEditorDialog:
         entry = self._saved_calls[idx]
         self._sc_label_var.set(entry.get("label", ""))
         self._sc_text_var.set(entry.get("text", ""))
-        self._sc_groups_var.set(", ".join(entry.get("groups", ())))
-        self._sc_hulls_var.set(", ".join(entry.get("hulls", ())))
         self._sc_hk_var.set(entry.get("hotkey", ""))
+        tgts = _targets_from_legacy_or_new(
+            entry.get("targets"), entry.get("groups"), entry.get("hulls")
+        )
+        self._selector.set_targets(tgts)
 
     def _build_validated_entry(self) -> dict[str, Any] | None:
-        raw_groups = [g.strip() for g in self._sc_groups_var.get().split(",") if g.strip()]
-        raw_hulls = [h.strip() for h in self._sc_hulls_var.get().split(",") if h.strip()]
-        groups: list[str] = []
-        seen_g: set[str] = set()
-        for tok in raw_groups:
-            resolved = fast_calls.resolve_group_token(tok)
-            if resolved is None:
-                self._status_lbl.configure(text=f"Unknown target: {tok}", fg=FG_RED)
-                return None
-            if resolved not in seen_g:
-                seen_g.add(resolved)
-                groups.append(resolved)
-        hulls: list[str] = []
-        seen_h: set[str] = set()
-        for tok in raw_hulls:
-            canon = self._valid_hulls.get(tok.casefold())
-            if canon is None:
-                self._status_lbl.configure(text=f"Unknown target: {tok}", fg=FG_RED)
-                return None
-            ck = canon.casefold()
-            if ck not in seen_h:
-                seen_h.add(ck)
-                hulls.append(canon)
+        if self._selector.has_leftover_search_text():
+            self._status_lbl.configure(text="Pick one from the list or clear it", fg=FG_RED)
+            return None
+        targets = self._selector.get_targets()
         text = self._sc_text_var.get().strip()
         label = self._sc_label_var.get().strip()
         hotkey = self._sc_hk_var.get().strip()
         sanitized = fast_calls.sanitize_saved_calls([{
             "label": label,
             "text": text,
-            "groups": groups,
-            "hulls": hulls,
+            "targets": mt.targets_to_dicts(targets),
+            "groups": [],
+            "hulls": [],
             "hotkey": hotkey,
         }])
         if not sanitized:
             self._status_lbl.configure(
-                text="Enter message text and at least one valid group or hull.", fg=FG_RED
+                text="Enter message text and select at least one recipient.", fg=FG_RED
             )
             return None
         return sanitized[0]
@@ -2217,7 +2115,7 @@ class CallsEditorDialog:
             return
         if len(self._saved_calls) >= fast_calls.MAX_SAVED_CALLS:
             self._status_lbl.configure(
-                text=f"Maximum {fast_calls.MAX_SAVED_CALLS} saved calls reached.", fg=FG_ORANGE
+                text=f"Maximum {fast_calls.MAX_SAVED_CALLS} saved messages reached.", fg=FG_ORANGE
             )
             return
         self._saved_calls.append(entry)
@@ -2236,14 +2134,6 @@ class CallsEditorDialog:
         self._refresh_saved_list(idx)
         self._status_lbl.configure(text="Updated. Press Save to keep it.", fg=FG_GREEN)
 
-    def _add_or_update_saved(self) -> None:
-        # Back-compat helper for direct callers/tests.
-        idx = self._selected_idx()
-        if idx is not None and idx < len(self._saved_calls):
-            self._update_saved()
-        else:
-            self._add_saved()
-
     def _remove_saved(self) -> None:
         idx = self._selected_idx()
         if idx is None or idx >= len(self._saved_calls):
@@ -2256,13 +2146,11 @@ class CallsEditorDialog:
         if idx is None:
             return
         nxt = idx + delta
-        if not (0 <= nxt < len(self._saved_calls)):
-            return
-        self._saved_calls[idx], self._saved_calls[nxt] = (
-            self._saved_calls[nxt],
-            self._saved_calls[idx],
-        )
-        self._refresh_saved_list(nxt)
+        if 0 <= nxt < len(self._saved_calls):
+            self._saved_calls[idx], self._saved_calls[nxt] = (
+                self._saved_calls[nxt], self._saved_calls[idx]
+            )
+            self._refresh_saved_list(nxt)
 
     def _find_internal_hotkey_conflict(
         self, global_hk: str, saved_calls: list[dict[str, Any]]
@@ -2271,7 +2159,7 @@ class CallsEditorDialog:
         if global_hk:
             try:
                 spec = hotkey_service.parse_hotkey(global_hk)
-                seen[spec] = "quick-call hotkey"
+                seen[spec] = "quick-message hotkey"
             except ValueError:
                 return f"Invalid hotkey: {global_hk}"
         for entry in saved_calls:
@@ -2284,7 +2172,7 @@ class CallsEditorDialog:
                 return f"Invalid hotkey: {hk}"
             if spec in seen:
                 return f"Hotkey conflict: {hk} is already used by {seen[spec]}."
-            seen[spec] = str(entry.get("label") or entry.get("text") or "saved call")
+            seen[spec] = str(entry.get("label") or entry.get("text") or "saved message")
         return ""
 
     def _save_all(self) -> None:
@@ -2306,23 +2194,18 @@ class CallsEditorDialog:
 
 
 class CallHotkeyPopup:
-    """Compact keyboard-only quick-call input popup opened by global hotkey.
-
-    Captures the foreground HWND before displaying and restores it on both
-    ``<Return>`` (after sending when unambiguous) and ``<Escape>``.
-    Uses ``window_activator.activate`` and verifies foreground focus after
-    300 ms so typing can never leak into EVE.
-    """
+    """Compact keyboard-only quick-message popup opened by global hotkey."""
 
     def __init__(
         self,
         parent: tk.Misc,
         *,
         get_reach: Callable[[], dict[str, Any]],
-        on_send: Callable[[str, list[str], list[str]], None],
+        on_send: Callable[..., Any],
         prefill_call: dict[str, Any] | None = None,
         on_close: Callable[[], None] | None = None,
         on_focus_failed: Callable[[str], None] | None = None,
+        get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None,
         get_foreground_hwnd: Callable[[], int] = _get_foreground_hwnd,
         set_foreground_hwnd: Callable[[int], bool] = _set_foreground_hwnd,
         fg_hwnd_fn: Callable[[], int] | None = None,
@@ -2335,6 +2218,7 @@ class CallHotkeyPopup:
         self._on_send = on_send
         self._on_close_cb = on_close
         self._on_focus_failed = on_focus_failed
+        self._get_doc_ctx = get_doctrine_context
         self._fg_hwnd_fn = fg_hwnd_fn if fg_hwnd_fn is not None else get_foreground_hwnd
         self._root_hwnd_fn = root_hwnd_fn
         self._set_fg = set_foreground_hwnd
@@ -2345,15 +2229,17 @@ class CallHotkeyPopup:
         self._popup_hwnd: int = 0
         self._closed = False
         self._prefill_call: dict[str, Any] | None = dict(prefill_call) if isinstance(prefill_call, dict) else None
-        self._prefill_groups: list[str] = []
-        self._prefill_hulls: list[str] = []
+        self._prefill_targets: list[tuple[str, str]] = []
         self._prefill_text: str = ""
         self._prefill_initial: str = ""
         self._prefill_prefix: str = ""
+        self._suggest_items: list[dict[str, Any]] = []
+        self._suggest_win: tk.Toplevel | None = None
+        self._suggest_lb: tk.Listbox | None = None
 
         win = tk.Toplevel(parent)
         self.win = win
-        win.title("Quick Call")
+        win.title("Quick message")
         win.resizable(False, False)
         win.configure(bg=BG_DARK)
         try:
@@ -2370,26 +2256,19 @@ class CallHotkeyPopup:
 
         self._var = tk.StringVar()
         if self._prefill_call is not None:
-            self._prefill_groups = [
-                str(g).strip().lower()
-                for g in (self._prefill_call.get("groups") or ())
-                if str(g).strip()
-            ]
-            self._prefill_hulls = [
-                str(h).strip()
-                for h in (self._prefill_call.get("hulls") or ())
-                if str(h).strip()
-            ]
+            self._prefill_targets = _targets_from_legacy_or_new(
+                self._prefill_call.get("targets"),
+                self._prefill_call.get("groups"),
+                self._prefill_call.get("hulls"),
+            )
             self._prefill_text = hub_protocol.sanitize_fc_message_text(
                 self._prefill_call.get("text")
             )
-            summary = fast_calls.format_target_summary(
-                self._prefill_groups, self._prefill_hulls
-            )
-            if self._prefill_groups or self._prefill_hulls:
-                self._prefill_prefix = f"{summary} "
+            summary = mt.format_targets_summary(self._prefill_targets)
+            if self._prefill_targets:
+                self._prefill_prefix = f"{summary}: "
             if self._prefill_text:
-                self._prefill_initial = f"{summary} {self._prefill_text}".strip()
+                self._prefill_initial = f"{summary}: {self._prefill_text}".strip()
             else:
                 self._prefill_initial = self._prefill_prefix
             self._var.set(self._prefill_initial)
@@ -2397,16 +2276,19 @@ class CallHotkeyPopup:
         self._entry = tk.Entry(
             frame, textvariable=self._var, font=("Consolas", 11),
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-            relief=tk.RIDGE, bd=1, width=44,
+            relief=tk.RIDGE, bd=1, width=48,
         )
         self._entry.pack(fill=tk.X, padx=8, pady=(8, 4))
         self._entry.bind("<Return>", self._on_return)
+        self._entry.bind("<Tab>", self._on_tab)
+        self._entry.bind("<Down>", self._on_down)
+        self._entry.bind("<Up>", self._on_up)
         self._entry.bind("<Escape>", self._on_escape)
         self._entry.bind("<KeyRelease>", self._on_key_release)
 
         self._preview_lbl = tk.Label(
-            frame, text="Ships, then message. Example: logi align out",
-            font=_FONT_BOLD, fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=400,
+            frame, text="Ships, then message. Example: logi align out  or  logi, dps: align out",
+            font=_FONT_BOLD, fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=440,
         )
         self._preview_lbl.pack(fill=tk.X, padx=8, pady=(0, 8))
 
@@ -2427,6 +2309,17 @@ class CallHotkeyPopup:
         except tk.TclError:
             pass
 
+    def _doc_ctx(self) -> tuple[str, dict[int, set[str]]]:
+        fn = self._get_doc_ctx
+        if callable(fn):
+            try:
+                res = fn()
+                if isinstance(res, tuple) and len(res) == 2:
+                    return (str(res[0] or ""), dict(res[1] or {}))
+            except Exception:
+                pass
+        return ("", {})
+
     def _verify_focus(self) -> None:
         self._focus_check_after = None
         if self._closed or not self.exists():
@@ -2438,7 +2331,6 @@ class CallHotkeyPopup:
         fg_root = self._root_hwnd_fn(fg) if fg else 0
         pop_root = self._root_hwnd_fn(self._popup_hwnd) if self._popup_hwnd else 0
         if not self._popup_hwnd or not fg or fg_root != pop_root:
-            # AD4: Focus denied — close cleanly WITHOUT stealing focus later.
             self._close_internal(restore_fg=False)
             if self._on_focus_failed is not None:
                 try:
@@ -2454,97 +2346,216 @@ class CallHotkeyPopup:
         except tk.TclError:
             return False
 
+    def _close_suggestions(self) -> None:
+        if self._suggest_win is not None:
+            try:
+                self._suggest_win.destroy()
+            except tk.TclError:
+                pass
+            self._suggest_win = None
+            self._suggest_lb = None
+        self._suggest_items = []
+
+    def _refresh_suggestions(self) -> None:
+        raw = self._var.get()
+        if ":" in raw:
+            self._close_suggestions()
+            return
+        _prefix, active_tok = mt.split_quick_recipient_prefix(raw)
+        # Once user adds space after a full token (typing message body), stop popping list.
+        if not active_tok or (" " in active_tok and len(active_tok.split()) > 2):
+            self._close_suggestions()
+            return
+        reach = self._get_reach() if callable(self._get_reach) else {}
+        dname, tag_idx = self._doc_ctx()
+        hits = mt.search_targets(active_tok, reach, dname, tag_idx, max_results=10)
+        if not hits:
+            self._close_suggestions()
+            return
+        self._suggest_items = hits
+        if self._suggest_win is None or not self._suggest_win.winfo_exists():
+            sw = tk.Toplevel(self.win)
+            sw.wm_overrideredirect(True)
+            try:
+                sw.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            lb = tk.Listbox(
+                sw, font=("Consolas", 9), bg=BG_ENTRY, fg=FG_TEXT,
+                selectbackground=BG_SELECT, selectforeground=FG_WHITE,
+                borderwidth=1, relief=tk.RIDGE, activestyle="none",
+            )
+            lb.pack(fill=tk.BOTH, expand=True)
+            lb.bind("<ButtonRelease-1>", lambda _e: self._accept_suggestion())
+            self._suggest_win = sw
+            self._suggest_lb = lb
+        lb = self._suggest_lb
+        if lb is None:
+            return
+        lb.delete(0, tk.END)
+        for h in hits:
+            lb.insert(tk.END, h["display_label"])
+        lb.selection_set(0)
+        try:
+            self.win.update_idletasks()
+            x = self._entry.winfo_rootx()
+            y = self._entry.winfo_rooty() + self._entry.winfo_height()
+            w = max(self._entry.winfo_width(), 420)
+            h_px = min(len(hits), 10) * 18 + 4
+            self._suggest_win.geometry(f"{w}x{h_px}+{int(x)}+{int(y)}")
+            self._suggest_win.deiconify()
+        except tk.TclError:
+            pass
+
+    def _accept_suggestion(self) -> bool:
+        lb = self._suggest_lb
+        if lb is None or not self._suggest_items:
+            return False
+        sel = lb.curselection()
+        if not sel:
+            return False
+        idx = int(sel[0])
+        if idx >= len(self._suggest_items):
+            return False
+        picked = self._suggest_items[idx]
+        prefix, _tok = mt.split_quick_recipient_prefix(self._var.get())
+        chosen = mt.target_display_label(picked["kind"], picked["name"])
+        new_text = f"{prefix}{chosen}: "
+        self._var.set(new_text)
+        try:
+            self._entry.icursor(tk.END)
+            self._entry.focus_set()
+        except tk.TclError:
+            pass
+        self._close_suggestions()
+        self._update_preview()
+        return True
+
+    def _on_down(self, _e: Any = None) -> str | None:
+        if self._suggest_lb is not None and self._suggest_items:
+            sel = self._suggest_lb.curselection()
+            idx = (int(sel[0]) + 1) if sel else 0
+            idx = min(idx, len(self._suggest_items) - 1)
+            self._suggest_lb.selection_clear(0, tk.END)
+            self._suggest_lb.selection_set(idx)
+            self._suggest_lb.see(idx)
+            return "break"
+        return None
+
+    def _on_up(self, _e: Any = None) -> str | None:
+        if self._suggest_lb is not None and self._suggest_items:
+            sel = self._suggest_lb.curselection()
+            idx = (int(sel[0]) - 1) if sel else 0
+            idx = max(0, idx)
+            self._suggest_lb.selection_clear(0, tk.END)
+            self._suggest_lb.selection_set(idx)
+            self._suggest_lb.see(idx)
+            return "break"
+        return None
+
+    def _on_tab(self, _e: Any = None) -> str:
+        if self._accept_suggestion():
+            return "break"
+        return "break"
+
     def _on_key_release(self, event: Any = None) -> None:
-        if event is not None and getattr(event, "keysym", "") in ("Return", "Escape"):
+        if event is not None and getattr(event, "keysym", "") in ("Return", "Escape", "Tab", "Up", "Down"):
             return
         self._update_preview()
+        self._refresh_suggestions()
 
     def _resolve_current(self) -> dict[str, Any]:
         reach = self._get_reach() if callable(self._get_reach) else {}
+        dname, tag_idx = self._doc_ctx()
         if (
-            (self._prefill_groups or self._prefill_hulls)
+            self._prefill_targets
             and self._prefill_text
             and self._var.get() == self._prefill_initial
         ):
-            summary = fast_calls.format_target_summary(
-                self._prefill_groups, self._prefill_hulls
-            )
+            summary = mt.format_targets_summary(self._prefill_targets)
             return {
                 "status": "ok",
-                "groups": list(self._prefill_groups),
-                "hulls": list(self._prefill_hulls),
+                "targets": mt.targets_to_dicts(self._prefill_targets),
+                "groups": [],
+                "hulls": [],
                 "text": self._prefill_text,
                 "matches": [summary],
                 "label": summary,
             }
         if (
-            (self._prefill_groups or self._prefill_hulls)
+            self._prefill_targets
             and self._prefill_prefix
             and self._var.get().startswith(self._prefill_prefix)
         ):
-            summary = fast_calls.format_target_summary(
-                self._prefill_groups, self._prefill_hulls
-            )
+            summary = mt.format_targets_summary(self._prefill_targets)
             msg = hub_protocol.sanitize_fc_message_text(
                 self._var.get()[len(self._prefill_prefix):]
             )
             if not msg:
                 return {
                     "status": "no_text",
-                    "groups": list(self._prefill_groups),
-                    "hulls": list(self._prefill_hulls),
+                    "targets": mt.targets_to_dicts(self._prefill_targets),
+                    "groups": [],
+                    "hulls": [],
                     "text": "",
                     "matches": [summary],
                     "label": summary,
                 }
             return {
                 "status": "ok",
-                "groups": list(self._prefill_groups),
-                "hulls": list(self._prefill_hulls),
+                "targets": mt.targets_to_dicts(self._prefill_targets),
+                "groups": [],
+                "hulls": [],
                 "text": msg,
                 "matches": [summary],
                 "label": summary,
             }
-        return fast_calls.parse_quick_call_input(self._var.get(), reach)
+        return mt.parse_quick_message_input(self._var.get(), reach, dname, tag_idx)
 
     def _update_preview(self) -> dict[str, Any]:
         reach = self._get_reach() if callable(self._get_reach) else {}
+        _dname, tag_idx = self._doc_ctx()
         parsed = self._resolve_current()
         st = parsed["status"]
         if st == "ok":
-            txt = fast_calls.format_send_preview(
-                parsed["groups"], parsed["hulls"], parsed["text"], reach
-            )
+            txt = mt.format_send_preview(parsed["targets"], parsed["text"], reach, tag_idx)
             self._preview_lbl.configure(text=txt, fg=FG_GREEN)
         elif st == "ambiguous":
             self._preview_lbl.configure(
                 text="Ambiguous: " + ", ".join(parsed["matches"]), fg=FG_ORANGE
             )
         elif st == "no_match":
-            self._preview_lbl.configure(text="No matching class or hull in fleet.", fg=FG_RED)
+            self._preview_lbl.configure(text="No matching recipient found.", fg=FG_RED)
         elif st == "no_text":
             self._preview_lbl.configure(
                 text=f"To {parsed['label']}: enter message text", fg=FG_YELLOW
             )
         else:
             self._preview_lbl.configure(
-                text="Type: <class/hull> <message>  (Enter=send, Esc=cancel)", fg=FG_DIM
+                text="Type: <recipients> <message>  or  logi, dps: align out", fg=FG_DIM
             )
         return parsed
 
-    def _on_return(self, _event: Any = None) -> str:
+    def _on_return(self, _e: Any = None) -> str:
         parsed = self._update_preview()
         if parsed["status"] != "ok":
+            if self._suggest_lb is not None and self._suggest_items and self._accept_suggestion():
+                return "break"
             return "break"
         text = parsed["text"]
-        groups = list(parsed["groups"])
-        hulls = list(parsed["hulls"])
+        targets = list(parsed["targets"])
         self._close_and_restore()
         if self._on_send is not None:
-            self._on_send(text, groups, hulls)
+            try:
+                self._on_send(text, [], [], targets=targets)
+            except TypeError:
+                self._on_send(text, [], [])
         return "break"
 
-    def _on_escape(self, _event: Any = None) -> str:
+    def _on_escape(self, _e: Any = None) -> str:
+        if self._suggest_win is not None:
+            self._close_suggestions()
+            return "break"
         self.cancel()
         return "break"
 
@@ -2558,6 +2569,7 @@ class CallHotkeyPopup:
         if self._closed:
             return
         self._closed = True
+        self._close_suggestions()
         aid = self._focus_check_after
         self._focus_check_after = None
         if aid is not None:
