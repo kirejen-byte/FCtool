@@ -2026,6 +2026,8 @@ class HubWiringMixin:
         )
 
     def _hub_hydrate_panel(self, panel) -> None:
+        if hasattr(panel, "set_calls_hotkey_hint"):
+            panel.set_calls_hotkey_hint(bool(self._hub_get_calls_hotkey()))
         if self._hub_room:
             panel.update_room_meta(self._hub_room, self._hub_state)
         if getattr(self, "_hub_pending_own_fleet", None) is not None:
