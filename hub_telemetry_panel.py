@@ -397,7 +397,7 @@ class HubTelemetryPanel:
         self._middle_resize_after: str | None = None
         self._btn_popout: ttk.Button | None = None
         self._btn_calls: ttk.Button | None = None
-        self._using_fast_calls: bool = False
+        self._using_fast_calls: bool = True
         self._legacy_msg_frame: tk.Frame | None = None
         self._calls_strip: Any = None
         self._fleet_ended: bool = False
@@ -529,6 +529,8 @@ class HubTelemetryPanel:
                 self._calls_strip.capture_draft_state()
                 if self._calls_strip is not None else {}
             ),
+            "using_fast_calls": bool(self._using_fast_calls),
+            "calls_connected": bool(getattr(self._calls_strip, "_connected", False)),
             "active_subtab": subtab,
         }
 
@@ -561,8 +563,13 @@ class HubTelemetryPanel:
                 pass
         if "msg_collapsed" in state:
             self._toggle_message_bar(bool(state.get("msg_collapsed")))
-        if self._calls_strip is not None and isinstance(state.get("calls_draft"), dict):
-            self._calls_strip.restore_draft_state(state.get("calls_draft"))
+        if "using_fast_calls" in state:
+            self._set_fast_calls_mode(bool(state["using_fast_calls"]))
+        if self._calls_strip is not None:
+            if isinstance(state.get("calls_draft"), dict):
+                self._calls_strip.restore_draft_state(state.get("calls_draft"))
+            if "calls_connected" in state:
+                self._calls_strip.set_connected(bool(state["calls_connected"]))
         if "active_subtab" in state:
             try:
                 idx = int(state["active_subtab"])
@@ -629,6 +636,8 @@ class HubTelemetryPanel:
             right, text="Message", style="HubCompact.TButton",
             command=self._on_toggle_calls,
         )
+        if self._cb.on_toggle_calls is not None:
+            self._btn_calls.pack(side=tk.RIGHT, padx=(4, 0))
 
         self._btn_start_join = ttk.Button(
             right, text="Start / Join", style="HubCompact.TButton",
@@ -957,7 +966,6 @@ class HubTelemetryPanel:
 
         legacy = tk.Frame(box, bg=BG_PANEL)
         self._legacy_msg_frame = legacy
-        legacy.pack(fill=tk.X)
 
         initial_qt = (
             self._cb.get_quick_texts()
@@ -972,6 +980,7 @@ class HubTelemetryPanel:
         self._calls_strip = CallsStrip(
             box,
             compact=False,
+            connected=False,
             on_send=self._on_calls_strip_send,
             on_open_editor=self._on_open_calls_editor,
             on_update_saved=self._on_calls_update_saved,
@@ -979,6 +988,7 @@ class HubTelemetryPanel:
             quick_texts=initial_qt,
             saved_calls=initial_sc,
         )
+        self._calls_strip.pack(fill=tk.BOTH, expand=True)
 
         # Collapsible header row
         hdr = tk.Frame(legacy, bg=BG_PANEL)
@@ -2219,6 +2229,8 @@ class HubTelemetryPanel:
         self._fleet_ended = False
         self._update_conflict_bar([])
         if not clear_room_state:
+            if self._calls_strip is not None:
+                self._calls_strip.set_connected(False)
             return
         for var in self._msg_group_vars.values():
             try:
@@ -2233,7 +2245,7 @@ class HubTelemetryPanel:
         self._refresh_message_reach({})
         if self._calls_strip is not None:
             self._calls_strip.reset_room_state()
-        self._set_fast_calls_mode(False)
+        self._set_fast_calls_mode(True)
         self.clear_all_cynos()
 
     # -- lit cynos pinned at top of Scout & Events --------------------------
@@ -2408,9 +2420,16 @@ class HubTelemetryPanel:
                     _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret"))),
                     clear_room_state=(state in _ROOM_RESET_STATES),
                 )
+            if self._calls_strip is not None:
+                if state == "connected" and new_rid and self._using_fast_calls:
+                    self._calls_strip.set_connected(True)
+                elif not new_rid or state in _CLEAR_STATES:
+                    self._calls_strip.set_connected(False)
         elif room_changed:
             self._fleet_ended = False
             self._clear_telemetry_rows("Connecting to room...", clear_room_state=True)
+        elif not new_rid and self._calls_strip is not None:
+            self._calls_strip.set_connected(False)
 
     def append_event_line(self, line: str) -> None:
         if not self.exists():
@@ -2494,7 +2513,7 @@ class HubTelemetryPanel:
             return
         self._latest_snap = snap
         if not isinstance(snap, dict):
-            self._clear_telemetry_rows("Waiting for Hub data...")
+            self._clear_telemetry_rows("Waiting for Hub data...", clear_room_state=False)
             return
 
         if "is_owner" in snap and isinstance(snap["is_owner"], bool):
@@ -2545,12 +2564,22 @@ class HubTelemetryPanel:
             isinstance(raw_features, (list, tuple, set, frozenset))
             and "fc_readouts" in raw_features
         )
-        has_fast_calls = (
-            isinstance(raw_features, (list, tuple, set, frozenset))
-            and "fast_calls" in raw_features
-        )
-        self._set_fast_calls_mode(has_fast_calls)
+        if isinstance(raw_features, (list, tuple, set, frozenset)):
+            has_fast_calls = "fast_calls" in raw_features
+            self._set_fast_calls_mode(has_fast_calls)
+        elif (
+            (self._last_conn_state == "connected" or snap.get("status") == "open")
+            and self._last_conn_state not in ("connecting", "reconnecting", "disconnected", "error")
+        ):
+            # Connected legacy hub that does not send features at all.
+            has_fast_calls = False
+            self._set_fast_calls_mode(False)
+        else:
+            # Missing features while connecting or unknown: keep current bar.
+            has_fast_calls = self._using_fast_calls
         if has_fast_calls and self._calls_strip is not None:
+            if self._last_conn_state not in _CLEAR_STATES:
+                self._calls_strip.set_connected(True)
             if "message_reach" in snap:
                 self._calls_strip.update_reach(snap.get("message_reach"))
             self._calls_strip.update_status_from_snapshot(snap)

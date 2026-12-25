@@ -571,6 +571,31 @@ class _TargetSelector(tk.Frame):
         except tk.TclError:
             return False
 
+    def get_search_text(self) -> str:
+        e = self._search_entry
+        if e is None or self._search_placeholder_active:
+            return ""
+        try:
+            return str(e.get() or "")
+        except tk.TclError:
+            return ""
+
+    def set_search_text(self, text: str) -> None:
+        e = self._search_entry
+        if e is None:
+            return
+        raw = str(text or "")
+        try:
+            if raw:
+                self._search_placeholder_active = False
+                e.delete(0, tk.END)
+                e.insert(0, raw)
+                e.configure(fg=self._pal["FG_WHITE"])
+            else:
+                self.clear_search()
+        except tk.TclError:
+            pass
+
     def clear_search(self) -> None:
         e = self._search_entry
         if e is None:
@@ -830,6 +855,7 @@ class CallsStrip(tk.Frame):
         parent: tk.Misc,
         *,
         compact: bool = False,
+        connected: bool = True,
         on_send: Callable[..., Any] | None = None,
         on_open_editor: Callable[[], None] | None = None,
         on_update_saved: Callable[[list[str], list[dict[str, Any]]], Any] | None = None,
@@ -844,6 +870,7 @@ class CallsStrip(tk.Frame):
             pal.update(palette)
         self._pal = pal
         self._compact = bool(compact)
+        self._connected: bool = bool(connected)
         self._on_send_cb = on_send
         self._on_open_editor_cb = on_open_editor
         self._on_update_saved_cb = on_update_saved
@@ -1159,6 +1186,17 @@ class CallsStrip(tk.Frame):
         self._selector.update_reach(self._message_reach)
         self._refresh_action_row()
 
+    def set_connected(self, connected: bool) -> None:
+        want = bool(connected)
+        if want == self._connected:
+            return
+        self._connected = want
+        if not want:
+            self._waiting = False
+            self._queued_count = 0
+        self._refresh_action_row()
+        self._refresh_status_label()
+
     def set_last_status(
         self, text: str, color: str | None = None, *, is_error: bool | None = None
     ) -> None:
@@ -1294,6 +1332,7 @@ class CallsStrip(tk.Frame):
         self._refresh_action_row()
 
     def reset_room_state(self) -> None:
+        self._connected = False
         self._last_sent_msg_id = None
         self._last_sent_total = 0
         self._last_call_desc = ""
@@ -1316,6 +1355,7 @@ class CallsStrip(tk.Frame):
             "groups": [],
             "hulls": [],
             "text": self._selected_text,
+            "search_text": self._selector.get_search_text(),
             "pinned": bool(self._pinned),
         }
 
@@ -1327,6 +1367,8 @@ class CallsStrip(tk.Frame):
         )
         self._selector.set_targets(restored)
         self._set_entry_text(hub_protocol.sanitize_fc_message_text(state.get("text")))
+        if "search_text" in state:
+            self._selector.set_search_text(str(state.get("search_text") or ""))
         self._pinned = bool(state.get("pinned", False))
         self._apply_pin_visual()
         self._refresh_action_row()
@@ -1427,7 +1469,7 @@ class CallsStrip(tk.Frame):
         self._refresh_action_row()
 
     def _on_entry_return(self, _e: Any = None) -> str:
-        if self._selector.get_targets() and self._selected_text:
+        if self._connected and self._selector.get_targets() and self._selected_text:
             self._on_send_click()
         return "break"
 
@@ -1815,12 +1857,18 @@ class CallsStrip(tk.Frame):
         pal = self._pal
         targets = self._selector.get_targets()
         _dname, tag_idx = self._doc_ctx()
-        preview = mt.format_send_preview(targets, self._selected_text, self._message_reach, tag_idx)
-        can_send = bool(targets and self._selected_text)
+        preview = mt.format_send_preview(
+            targets,
+            self._selected_text,
+            self._message_reach,
+            tag_idx,
+            connected=self._connected,
+        )
+        can_send = bool(self._connected and targets and self._selected_text)
         try:
             self._lbl_preview.configure(
                 text=preview,
-                fg=pal["FG_TEXT"] if can_send else pal["FG_DIM"],
+                fg=pal["FG_TEXT"] if (targets and self._selected_text) else pal["FG_DIM"],
             )
             self._btn_send.configure(
                 state=(tk.NORMAL if can_send else tk.DISABLED),
@@ -1838,11 +1886,12 @@ class CallsStrip(tk.Frame):
             elif self._waiting:
                 msg = f"Waiting ({self._queued_count} queued)..." if self._queued_count >= 1 else "Waiting..."
                 self._lbl_status.configure(text=msg, fg=pal["FG_ORANGE"])
+            elif self._last_status_text:
+                self._lbl_status.configure(text=self._last_status_text, fg=self._last_status_color)
+            elif not self._connected:
+                self._lbl_status.configure(text="Connects when your fleet starts", fg=pal["FG_DIM"])
             else:
-                self._lbl_status.configure(
-                    text=self._last_status_text,
-                    fg=pal["FG_DIM"] if not self._last_status_text else self._last_status_color,
-                )
+                self._lbl_status.configure(text="", fg=pal["FG_DIM"])
         except tk.TclError:
             pass
         self._refresh_save_last_btn()
@@ -1900,6 +1949,8 @@ class CallsStrip(tk.Frame):
             self._on_open_editor_cb()
 
     def _on_send_click(self) -> None:
+        if not self._connected:
+            return
         # Leftover text in search box blocks sending so FC never drops an intended target.
         if not self._compact and self._selector.has_leftover_search_text():
             self.set_last_status(
@@ -2323,6 +2374,7 @@ class CallHotkeyPopup:
         popup_hwnd_fn: Callable[[tk.Misc], int] = _get_popup_hwnd,
         activate_fn: Callable[[int], Any] | None = None,
         focus_check_ms: int = 300,
+        connected: bool = True,
     ) -> None:
         self._get_reach = get_reach
         self._on_send = on_send
@@ -2335,6 +2387,8 @@ class CallHotkeyPopup:
         self._activate_fn = activate_fn if activate_fn is not None else window_activator.activate
         self._focus_check_ms = max(1, int(focus_check_ms))
         self._focus_check_after: str | None = None
+        self._auto_close_after: str | None = None
+        self._connected: bool = bool(connected)
         self._prev_hwnd: int = int(self._fg_hwnd_fn() or 0)
         self._popup_hwnd: int = 0
         self._closed = False
@@ -2403,19 +2457,29 @@ class CallHotkeyPopup:
         self._preview_lbl.pack(fill=tk.X, padx=8, pady=(0, 8))
 
         self._update_preview()
+        if not self._connected:
+            try:
+                self._entry.configure(state=tk.DISABLED)
+            except tk.TclError:
+                pass
         ui_helpers.center_over(win, parent)
         try:
             win.deiconify()
             win.lift()
-            self._popup_hwnd = int(popup_hwnd_fn(win) or 0)
-            if self._popup_hwnd:
-                try:
-                    self._activate_fn(self._popup_hwnd)
-                except Exception:
-                    pass
-            self._entry.focus_set()
-            self._entry.icursor(tk.END)
-            self._focus_check_after = win.after(self._focus_check_ms, self._verify_focus)
+            if self._connected:
+                self._popup_hwnd = int(popup_hwnd_fn(win) or 0)
+                if self._popup_hwnd:
+                    try:
+                        self._activate_fn(self._popup_hwnd)
+                    except Exception:
+                        pass
+                self._entry.focus_set()
+                self._entry.icursor(tk.END)
+                self._focus_check_after = win.after(self._focus_check_ms, self._verify_focus)
+            else:
+                win.bind("<Return>", self._on_return)
+                win.bind("<Escape>", self._on_escape)
+                self._auto_close_after = win.after(3500, self.cancel)
         except tk.TclError:
             pass
 
@@ -2623,6 +2687,19 @@ class CallHotkeyPopup:
         return mt.parse_quick_message_input(self._var.get(), reach, dname, tag_idx)
 
     def _update_preview(self) -> dict[str, Any]:
+        if not self._connected:
+            self._preview_lbl.configure(
+                text="Connects when your fleet starts", fg=FG_ORANGE
+            )
+            return {
+                "status": "disconnected",
+                "targets": [],
+                "groups": [],
+                "hulls": [],
+                "text": "",
+                "matches": [],
+                "label": "",
+            }
         reach = self._get_reach() if callable(self._get_reach) else {}
         _dname, tag_idx = self._doc_ctx()
         parsed = self._resolve_current()
@@ -2647,6 +2724,9 @@ class CallHotkeyPopup:
         return parsed
 
     def _on_return(self, _e: Any = None) -> str:
+        if not self._connected:
+            self.cancel()
+            return "break"
         # While the suggestion dropdown is open, Enter accepts the highlighted item (like Tab).
         if self._suggest_win is not None and self._suggest_lb is not None and self._suggest_items:
             if self._accept_suggestion():
@@ -2684,6 +2764,13 @@ class CallHotkeyPopup:
         if aid is not None:
             try:
                 self.win.after_cancel(aid)
+            except tk.TclError:
+                pass
+        caid = self._auto_close_after
+        self._auto_close_after = None
+        if caid is not None:
+            try:
+                self.win.after_cancel(caid)
             except tk.TclError:
                 pass
         try:

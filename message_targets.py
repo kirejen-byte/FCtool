@@ -996,6 +996,8 @@ def format_send_preview(
     text: str,
     message_reach: Any,
     doctrine_tag_index: Mapping[int, Iterable[str]] | None = None,
+    *,
+    connected: bool = True,
 ) -> str:
     """Format preview line: ``To Logi, Moa: "Align out"   reaches 16 of 19``."""
     norm = normalize_targets(targets)
@@ -1005,6 +1007,10 @@ def format_send_preview(
         return "Select target & message"
     if not summary:
         return f'Select target for: "{clean_text}"'
+    if not connected:
+        if not clean_text:
+            return f"To {summary}"
+        return f'To {summary}: "{clean_text}"'
     linked, total = compute_targets_reach(norm, message_reach, doctrine_tag_index)
     if not clean_text:
         return f"To {summary}   reaches {linked} of {total}"
