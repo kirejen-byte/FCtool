@@ -1815,7 +1815,6 @@ class HubTelemetryPanel:
     def _on_close_or_leave(self) -> None:
         if bool(self._room_meta.get("is_owner")):
             n = max(0, int(getattr(self, "_pilot_count", 0) or 0))
-            noun = "pilot" if n == 1 else "pilots"
             parent = None
             win_obj = getattr(self, "win", None) or getattr(self, "frame", None)
             if win_obj is not None:
@@ -1823,11 +1822,15 @@ class HubTelemetryPanel:
                     parent = win_obj.winfo_toplevel()
                 except Exception:
                     parent = win_obj
-            if not messagebox.askyesno(
-                "Close hub room",
-                f"Close the hub room for all {n} {noun}? They stop sending until you open a new one.",
-                parent=parent,
-            ):
+            if n == 0:
+                prompt = "Close the hub room?"
+            else:
+                noun = "pilot" if n == 1 else "pilots"
+                prompt = (
+                    f"Close the hub room for all {n} {noun}? "
+                    "They stop sending until you open a new one."
+                )
+            if not messagebox.askyesno("Close hub room", prompt, parent=parent):
                 return
             self._cb.close_room()
         elif self._cb.leave_room is not None:
