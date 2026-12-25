@@ -575,34 +575,31 @@ class MemberLinkManager:
             self._stop_all_slots()
 
         # Sync discovered live characters (never from FCTool's login list).
-        # If discover_chars_fn fails or returns empty while slots exist, keep slots
-        # for this pass (transient blip guard).
+        # None (or exception) keeps existing slots for this pass; an empty list
+        # means no clients are running and drops slots after 2 checks (J5a-11).
         live_keys: set[str] | None = None
         if callable(self._discover_chars_fn):
             try:
-                raw_live = list(self._discover_chars_fn() or ())
-                discover_ok = True
+                raw_live = self._discover_chars_fn()
+                discover_ok = raw_live is not None
             except Exception:
-                raw_live = []
+                raw_live = None
                 discover_ok = False
             if discover_ok:
                 live_set: dict[str, str] = {}
-                for nm in raw_live:
+                for nm in (raw_live or ()):
                     clean = str(nm or "").strip()
                     if clean:
                         live_set[clean.casefold()] = clean
                 with self._lock:
-                    if live_set or not self._slots:
-                        live_keys = set(live_set.keys())
-                        self._live_keys = set(live_keys)
-                        for lk, disp in live_set.items():
-                            self._seen_chars[lk] = disp
-                            slot_existing = self._slots.get(lk)
-                            if slot_existing is not None:
-                                slot_existing.seen_via_live_client = True
-                                slot_existing.missing_live_ticks = 0
-                    else:
-                        live_keys = None
+                    live_keys = set(live_set.keys())
+                    self._live_keys = set(live_keys)
+                    for lk, disp in live_set.items():
+                        self._seen_chars[lk] = disp
+                        slot_existing = self._slots.get(lk)
+                        if slot_existing is not None:
+                            slot_existing.seen_via_live_client = True
+                            slot_existing.missing_live_ticks = 0
 
         # Ensure Fleet chat monitor watches ALL listeners when a logs folder exists.
         logs_path = str(self._get_logs_path() or "").strip()

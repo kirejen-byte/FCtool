@@ -699,7 +699,7 @@ class HubWiringMixin:
             return raw
 
     @staticmethod
-    def _member_discover_live_clients() -> list[str]:
+    def _member_discover_live_clients() -> list[str] | None:
         try:
             import eve_client_tracker
             return [
@@ -709,7 +709,7 @@ class HubWiringMixin:
                 and str(getattr(c, "char_name", "") or getattr(c, "key", "")).strip()
             ]
         except Exception:
-            return []
+            return None
 
     def _member_sync(self) -> None:
         ml = getattr(self, "_member_link", None)
