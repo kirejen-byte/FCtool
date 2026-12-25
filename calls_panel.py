@@ -450,6 +450,15 @@ class CallsStrip(tk.Frame):
         )
         self._lbl_preview.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._row_action.bind("<Configure>", self._on_action_configure)
+        if not self._compact:
+            self._lbl_hk_tip = tk.Label(
+                self._row_action,
+                text="Tip: set a quick-call key in edit",
+                font=("Consolas", 8),
+                fg=pal["FG_DIM"],
+                bg=bg,
+            )
+            self._lbl_hk_tip.pack(side=tk.RIGHT, padx=(4, 6))
 
         # Row 1: To: [groups...]   [keep] [edit]
         self._row_groups = tk.Frame(self, bg=bg)
@@ -1224,10 +1233,32 @@ class CallsStrip(tk.Frame):
         self._update_button_highlights()
         self._refresh_action_row()
 
+    def _blink_preview_hint(self) -> None:
+        """UX-16: briefly highlight 'Select target & message' when Enter cannot send."""
+        lbl = getattr(self, "_lbl_preview", None)
+        if lbl is None:
+            return
+        try:
+            orig_fg = str(lbl.cget("fg") or self._pal["FG_DIM"])
+            lbl.configure(fg=self._pal["FG_ORANGE"])
+            lbl.after(600, lambda: self._restore_preview_fg(orig_fg))
+        except Exception:
+            pass
+
+    def _restore_preview_fg(self, fg: str) -> None:
+        lbl = getattr(self, "_lbl_preview", None)
+        if lbl is not None:
+            try:
+                lbl.configure(fg=fg)
+            except Exception:
+                pass
+
     def _on_entry_return(self, _event: Any = None) -> str:
         # Enter sends only when ships are chosen and text is non-empty.
         if (self._selected_groups or self._selected_hulls) and self._selected_text:
             self._on_send_click()
+        else:
+            self._blink_preview_hint()
         return "break"
 
     # -- saved messages scroll & unified rendering --------------------------
@@ -1886,7 +1917,7 @@ class CallsEditorDialog:
         # Two groups matching spec: "With ships" on top, "Text only" below.
         # Saved calls (With ships) section
         sc_box = tk.LabelFrame(
-            win, text=f"With ships (up to {fast_calls.MAX_SAVED_CALLS}, never auto-send)",
+            win, text="Messages for certain ships (a click fills them in, you press Send)",
             font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL,
             bd=1, relief=tk.RIDGE,
         )
@@ -2179,7 +2210,7 @@ class CallsEditorDialog:
             return
         self._saved_calls.append(entry)
         self._refresh_saved_list(len(self._saved_calls) - 1)
-        self._status_lbl.configure(text="Saved call added. Click Save to persist.", fg=FG_GREEN)
+        self._status_lbl.configure(text="Added. Press Save to keep it.", fg=FG_GREEN)
 
     def _update_saved(self) -> None:
         idx = self._selected_idx()
@@ -2191,7 +2222,7 @@ class CallsEditorDialog:
             return
         self._saved_calls[idx] = entry
         self._refresh_saved_list(idx)
-        self._status_lbl.configure(text="Saved call updated. Click Save to persist.", fg=FG_GREEN)
+        self._status_lbl.configure(text="Updated. Press Save to keep it.", fg=FG_GREEN)
 
     def _add_or_update_saved(self) -> None:
         # Back-compat helper for direct callers/tests.
@@ -2362,7 +2393,7 @@ class CallHotkeyPopup:
         self._entry.bind("<KeyRelease>", self._on_key_release)
 
         self._preview_lbl = tk.Label(
-            frame, text="Type: <class/hull> <message>  (Enter=send, Esc=cancel)",
+            frame, text="Ships, then message. Example: logi align out",
             font=_FONT_BOLD, fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=400,
         )
         self._preview_lbl.pack(fill=tk.X, padx=8, pady=(0, 8))
