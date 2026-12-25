@@ -2075,6 +2075,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         def _apply_cap_sys() -> None:
                             if getattr(self, "_intel_sys_typed", False):
                                 return
+                            # AX7: never overwrite a system already filled (e.g. from D-scan).
+                            cur_box = self._intel_rep_sys_var.get().strip() if hasattr(self, "_intel_rep_sys_var") else ""
+                            if cur_box:
+                                return
                             if hasattr(self, "_intel_rep_sys_var"):
                                 self._intel_rep_sys_var.set(sn)
                             d_cur = getattr(self, "_intel_draft", None)
@@ -2089,7 +2093,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
                         self._post_ui(_apply_cap_sys)
 
-                    threading.Thread(target=_detect_cap_sys, daemon=True, name="pilot-cap-sys").start()
+                    ev_done = threading.Event()
+                    self._intel_sys_detect_done = ev_done
+
+                    def _wrap_cap_sys() -> None:
+                        try:
+                            _detect_cap_sys()
+                        finally:
+                            ev_done.set()
+
+                    threading.Thread(target=_wrap_cap_sys, daemon=True, name="pilot-cap-sys").start()
                 else:
                     sys_for_cap = str(draft.system or "")
                 draft.capture = hub_protocol.serialize_episode(ep_to_use, system=sys_for_cap)
@@ -5608,6 +5621,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 def _apply_paste_sys() -> None:
                     if getattr(self, "_intel_sys_typed", False):
                         return
+                    # AX7: never overwrite a system already filled (e.g. from D-scan).
+                    if self._intel_rep_sys_var.get().strip():
+                        return
                     self._intel_rep_sys_var.set(sn)
                     d_cur = getattr(self, "_intel_draft", None)
                     if d_cur is not None and not d_cur.system:
@@ -5619,7 +5635,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
                 self._post_ui(_apply_paste_sys)
 
-            threading.Thread(target=_detect_paste_sys, daemon=True, name="pilot-paste-sys").start()
+            ev_done = threading.Event()
+            self._intel_sys_detect_done = ev_done
+
+            def _wrap_paste_sys() -> None:
+                try:
+                    _detect_paste_sys()
+                finally:
+                    ev_done.set()
+
+            threading.Thread(target=_wrap_paste_sys, daemon=True, name="pilot-paste-sys").start()
         if lbl is not None:
             lbl.configure(text=f"Added {parsed.kind}", fg=FG_DIM)
         self._refresh_intel_draft_ui()
@@ -5630,6 +5655,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         import secrets as _secrets
 
         draft = getattr(self, "_intel_draft", None)
+        ev_done = getattr(self, "_intel_sys_detect_done", None)
+        # AX7: wait briefly (<= 1 s) for an in-flight system search before sending.
+        if draft is not None and not draft.system and isinstance(ev_done, threading.Event) and not ev_done.is_set():
+            ev_done.wait(timeout=1.0)
         lbl = getattr(self, "_lbl_intel_report_status", None)
         # AN2: Ignore repeat clicks while a report is currently in flight.
         if getattr(self, "_pending_intel_report_id", ""):

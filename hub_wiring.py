@@ -5931,14 +5931,22 @@ class HubWiringMixin:
                     if is_new:
                         added_any = True
         if isinstance(raw_reports, (list, tuple)):
-            missing_compact = False
+            refetch_counts = getattr(self, "_hub_intel_refetch_counts", None)
+            if not isinstance(refetch_counts, dict):
+                refetch_counts = {}
+                self._hub_intel_refetch_counts = refetch_counts
+            missing_rids: list[str] = []
             for item in raw_reports:
                 if not isinstance(item, dict):
                     continue
                 if item.get("compact"):
                     rid_cmp = str(item.get("report_id") or "").strip()
-                    if rid_cmp and not store.has_or_dismissed_report(rid_cmp):
-                        missing_compact = True
+                    if (
+                        rid_cmp
+                        and not store.has_or_dismissed_report(rid_cmp)
+                        and refetch_counts.get(rid_cmp, 0) < 3
+                    ):
+                        missing_rids.append(rid_cmp)
                     continue
                 rep, is_new = store.add_intel_report(item)
                 if is_new:
@@ -5949,8 +5957,8 @@ class HubWiringMixin:
                             self._hub_ensure_intel_aff_resolver().enqueue(local_names)
                         except Exception:
                             pass
-            if missing_compact and isinstance(room, dict) and room.get("room_id"):
-                self._hub_refetch_full_intel_snapshot(str(room["room_id"]))
+            if missing_rids and isinstance(room, dict) and room.get("room_id"):
+                self._hub_refetch_full_intel_snapshot(str(room["room_id"]), missing_rids)
         if added_any:
             store.schedule_save(self._hub_intel_state_path())
             if panel is not None:
@@ -5960,14 +5968,21 @@ class HubWiringMixin:
                     pass
             self._hub_push_intel_markers_to_map()
 
-    def _hub_refetch_full_intel_snapshot(self, room_id: str) -> None:
-        """AW8/SYS-1: fetch full non-compact snapshot when a compact stub is missing locally."""
+    def _hub_refetch_full_intel_snapshot(self, room_id: str, missing_rids: list[str] | None = None) -> None:
+        """AW8/AX10/SYS-1: fetch full snapshot when a compact stub is missing (max 3 tries/report)."""
         now_m = time.monotonic()
         if getattr(self, "_hub_intel_refetch_inflight", False):
             return
         last_at = float(getattr(self, "_hub_intel_refetch_at", 0.0) or 0.0)
         if last_at > 0.0 and (now_m - last_at) < 10.0:
             return
+        refetch_counts = getattr(self, "_hub_intel_refetch_counts", None)
+        if not isinstance(refetch_counts, dict):
+            refetch_counts = {}
+            self._hub_intel_refetch_counts = refetch_counts
+        if missing_rids:
+            for r_id in missing_rids:
+                refetch_counts[r_id] = refetch_counts.get(r_id, 0) + 1
         self._hub_intel_refetch_at = now_m
         self._hub_intel_refetch_inflight = True
         tok_override = getattr(self, "_hub_room_token_override", "")
@@ -6045,8 +6060,8 @@ class HubWiringMixin:
             else:
                 try:
                     import intel_monitor
-                    import system_coords
-                    report = intel_monitor.parse_intel_message(msg, system_coords.resolve_name)
+                    import system_cache
+                    report = intel_monitor.parse_intel_message(msg, system_cache.resolve_system_offline)
                 except Exception as exc:
                     log.warning("[hub] scout intel parse failed: %s", exc)
                     report = None

@@ -1638,6 +1638,31 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 client_secret=esi_cfg.get("client_secret", ""),
                 callback_url=esi_cfg.get("callback_url", "http://localhost:8834/callback"),
             )
+        # AX4/NET-9: renew deferred logins on ONE background worker, then redraw UI.
+        if self.esi_accounts:
+            def _startup_refresh_worker(accts):
+                any_changed = False
+                for a in accts:
+                    if not getattr(a, "_refresh_token", None):
+                        continue
+                    try:
+                        if a._do_refresh():
+                            a._decode_character_info()
+                            any_changed = True
+                        elif not getattr(a, "_refresh_token", None):
+                            a._reauth_required = True
+                            any_changed = True
+                    except Exception:
+                        pass
+                if any_changed:
+                    self._post_ui(lambda: (self._rebuild_esi_char_list(), self._update_esi_status()))
+
+            threading.Thread(
+                target=_startup_refresh_worker,
+                args=(list(self.esi_accounts),),
+                daemon=True,
+                name="esi-startup-refresh",
+            ).start()
         # Primary character: saved primary_character_id first,
         # then tracked_character name, then first account available.
         primary_id = self.config.get("primary_character_id")
@@ -5756,10 +5781,30 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _on_location_type_change(self):
         kind = self._loc_type_var.get()
         if kind == "Region":
+            # AX5/NET-3: NEVER fetch the region map on the Tk main thread.
             try:
-                names = sorted(set(get_region_map().values()))
+                cached = system_cache.load_region_cache() or system_cache._mem_partial_region_map
             except Exception:
+                cached = None
+            if cached:
+                names = sorted(set(cached.values()))
+            else:
                 names = []
+
+                def _load_regions_bg():
+                    try:
+                        rmap = get_region_map()
+                        rnames = sorted(set(rmap.values()))
+                    except Exception:
+                        rnames = []
+                    if rnames:
+                        self._post_ui(lambda n=rnames: (
+                            self._loc_add_entry.update_completions(n)
+                            if self._loc_type_var.get() == "Region"
+                            else None
+                        ))
+
+                threading.Thread(target=_load_regions_bg, daemon=True, name="region-map-load").start()
         else:
             names = list(self._system_names)
         self._loc_add_entry.update_completions(names)
@@ -8792,6 +8837,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         fittings AND market scanner scopes). Falls back to the legacy single
         fittings-scope check for stand-ins that only implement ``has_scope`` so
         the ⚠ still appears for a fittings-only shortfall. Never raises."""
+        # AX4/NET-9: NEVER trigger a blocking SSO refresh on the Tk main thread.
+        if getattr(acct, "_access_token", None) is None and getattr(acct, "_last_scopes", None) is None:
+            return set()
         fn = getattr(acct, "missing_scopes", None)
         if callable(fn):
             try:
@@ -8869,7 +8917,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # replace the old full-width notice row. Re-logging in as the same
             # character refreshes its tokens with the full current SCOPES.
             missing = self._acct_missing_scopes(acct) if acct.is_authenticated else set()
-            needs_reauth = bool(missing)
+            needs_reauth = bool(missing) or bool(getattr(acct, "_reauth_required", False))
             if needs_reauth:
                 flag = tk.Label(self._esi_chars_frame, text="⚠",
                                 font=("Consolas", 10), fg=FG_ORANGE, bg=row_bg)
@@ -16665,7 +16713,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if not cleaned:
             return {}
         try:
-            raw = auth.resolve_names_to_ids(cleaned)   # {proper_name: id}, <=500/batch
+            if hasattr(auth, "resolve_names_to_ids_ex"):
+                raw, _failed, err = auth.resolve_names_to_ids_ex(cleaned)
+                if err:
+                    log.warning("[invite] resolve_names_to_ids failed: %s", err)
+            else:
+                raw = auth.resolve_names_to_ids(cleaned)   # {proper_name: id}, <=500/batch
         except Exception:
             return {}
         out = {}
@@ -27210,9 +27263,27 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     # ── Callbacks (threadsafe via root.after) ─────────────────────────────────
 
+    def _show_clock_skew_notice(self, message: str) -> None:
+        """AX9/MAP-5: show a quiet one-line warning at the x-up counter when PC clock looks fast."""
+        lbl = getattr(self, "_xup_status_label", None) or getattr(self, "_xup_label", None)
+        if lbl is not None:
+            try:
+                lbl.config(text=message, fg=FG_ORANGE)
+            except Exception:
+                pass
+
     def _on_chat_message(self, msg: ChatMessage):
-        # MAP-5: ignore replayed old fleet chat lines for x-up, charges, and role sign-ups.
-        if not form_command.is_fresh(getattr(msg, "timestamp", None)):
+        # MAP-5/AX9: ignore replayed old fleet chat lines; warn once if PC clock looks fast.
+        ts = getattr(msg, "timestamp", None)
+        if not form_command.is_fresh(ts):
+            age = form_command.message_age_s(ts)
+            if age is not None and not getattr(self, "_fleet_chat_stale_warned", False):
+                self._fleet_chat_stale_warned = True
+                log.warning("[fleet_chat] %s", form_command.stale_note(age))
+                mins = max(1, int(round(age / 60.0)))
+                self._post_ui(lambda m=mins: self._show_clock_skew_notice(
+                    f"PC clock looks {m} min fast, fleet chat is ignored"
+                ))
             return
         if self.xup_counter:
             self.xup_counter.process_message(msg)
@@ -32944,9 +33015,8 @@ $bmp.Dispose()
             spans = []
         report = None
         try:
-            # MAP-3: offline k-space system lookup (no per-token ESI calls).
-            import system_coords as _sc
-            report = parse_intel_message(msg, _sc.resolve_name)
+            # MAP-3/AX6: offline k-space + wormhole lookup (Thera, J-space), never ESI.
+            report = parse_intel_message(msg, system_cache.resolve_system_offline)
         except Exception:
             report = None
         # Enrich the report for priority/route/system_id (never gates).

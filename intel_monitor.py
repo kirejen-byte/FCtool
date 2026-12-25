@@ -96,10 +96,10 @@ HOSTILE_CONTEXT_PATTERN = re.compile(
 # "gang of 8" and short adjacency phrases like "clr 5".
 BARE_COUNT_PROXIMITY = 10
 
-# Regex for clear reports (MAP-4: "nv"/"nvi" mean no visual, NOT clear)
+# Regex for clear reports (MAP-4/AX8: "nv"/"nvi" mean no visual; negated clear is not clear)
 CLEAR_PATTERN = re.compile(r"\bclr\b|\bclear\b", re.IGNORECASE)
 _NEGATED_CLEAR_RE = re.compile(
-    r"\b(?:not|no\s+longer|isn'?t|isnt|ain'?t)\s+(?:clr|clear)\b",
+    r"\b(?:not|no\s+longer|isn'?t|isnt|ain'?t)\s+(?:\w+\s+)?(?:clr|clear)\b",
     re.IGNORECASE,
 )
 
@@ -328,7 +328,8 @@ def parse_intel_message(
         # Classify the remaining text
         remaining = remaining.strip()
 
-        if CLEAR_PATTERN.search(remaining) and not _NEGATED_CLEAR_RE.search(remaining):
+        is_question = remaining.rstrip().endswith("?")
+        if CLEAR_PATTERN.search(remaining) and not _NEGATED_CLEAR_RE.search(remaining) and not is_question:
             report.report_type = "clear"
         elif report.dscan_url:
             report.report_type = "dscan"

@@ -178,6 +178,11 @@ def download_system_names() -> dict[str, int]:
     # Step 1: Get all system IDs
     rate_limit("esi")
     resp = requests.get(f"{ESI_BASE}/universe/systems/", headers=HEADERS, timeout=30)
+    try:
+        from rate_limiter import note_esi_response
+        note_esi_response(resp, route_group="universe")
+    except Exception:
+        pass
     if not resp.ok:
         print(f"[SystemCache] Failed to fetch system IDs: {resp.status_code}")
         return {}
@@ -314,7 +319,10 @@ def get_sorted_names() -> list[str]:
 # ── Region Mapping ─────────────────────────────────────────────────────────
 # Maps system_id -> region_name, built top-down: regions -> constellations -> systems
 
-MIN_VALID_REGION_SYSTEMS = 5000
+MIN_VALID_REGION_SYSTEMS = 8000
+_mem_partial_region_map: dict[str, str] | None = None
+_mem_partial_region_ids: dict[str, int] | None = None
+_mem_partial_retry_at: float = 0.0
 
 
 def _download_region_data_ex() -> tuple[dict[str, str], dict[str, int], bool]:
@@ -328,6 +336,11 @@ def _download_region_data_ex() -> tuple[dict[str, str], dict[str, int], bool]:
     # Step 1: Get all region IDs
     rate_limit("esi")
     resp = requests.get(f"{ESI_BASE}/universe/regions/", headers=HEADERS, timeout=30)
+    try:
+        from rate_limiter import note_esi_response
+        note_esi_response(resp, route_group="universe")
+    except Exception:
+        pass
     if not resp.ok:
         print(f"[RegionCache] Failed to fetch region IDs: {resp.status_code}")
         return {}, {}, False
@@ -345,6 +358,11 @@ def _download_region_data_ex() -> tuple[dict[str, str], dict[str, int], bool]:
             return None
         try:
             r = requests.get(f"{ESI_BASE}/universe/regions/{rid}/", headers=HEADERS, timeout=10)
+            try:
+                from rate_limiter import note_esi_response
+                note_esi_response(r, route_group="universe")
+            except Exception:
+                pass
             if r.ok:
                 data = r.json()
                 return rid, data.get("name", ""), data.get("constellations", []), True
@@ -382,6 +400,11 @@ def _download_region_data_ex() -> tuple[dict[str, str], dict[str, int], bool]:
             return None
         try:
             r = requests.get(f"{ESI_BASE}/universe/constellations/{cid}/", headers=HEADERS, timeout=10)
+            try:
+                from rate_limiter import note_esi_response
+                note_esi_response(r, route_group="universe")
+            except Exception:
+                pass
             if r.ok:
                 return cid, r.json().get("systems", []), True
         except Exception:
@@ -431,6 +454,41 @@ def save_region_cache(region_map: dict[str, str],
     _invalidate_json_memo(REGION_CACHE_FILE)
 
 
+def resolve_system_offline(name: str) -> int | None:
+    """AX6/MAP-3: offline system lookup covering k-space AND wormholes (Thera, J-space).
+
+    Checks ``system_coords.resolve_name`` first, then locally cached
+    ``system_names.json``. NEVER makes any network/ESI request."""
+    clean = str(name or "").strip()
+    if not clean:
+        return None
+    try:
+        import system_coords as _sc
+        sid = _sc.resolve_name(clean)
+        if sid is not None:
+            return int(sid)
+    except Exception:
+        pass
+    try:
+        cached = load_cache()
+        if isinstance(cached, dict):
+            want = clean.casefold()
+            # Format is {name: id}; also tolerate {id: name}.
+            if clean in cached and isinstance(cached[clean], int):
+                return cached[clean]
+            for k, v in cached.items():
+                if isinstance(k, str) and k.casefold() == want and isinstance(v, int):
+                    return v
+                if isinstance(v, str) and v.casefold() == want:
+                    try:
+                        return int(k)
+                    except (TypeError, ValueError):
+                        pass
+    except Exception:
+        pass
+    return None
+
+
 def load_region_cache() -> dict[str, str] | None:
     """Load the system_id -> region_name map from disk (unchanged contract).
 
@@ -467,6 +525,10 @@ def load_region_ids_cache() -> dict[str, int] | None:
             "Failed to load region id cache %s; discarding", REGION_CACHE_FILE
         )
         return None
+    # AX5/NET-3: reject region_ids when the cached regions map is incomplete.
+    regions = data.get("regions", {})
+    if not isinstance(regions, dict) or len(regions) < MIN_VALID_REGION_SYSTEMS:
+        return None
     region_ids = data.get("region_ids")
     if isinstance(region_ids, dict) and region_ids:
         # JSON object keys are strings; coerce values to int defensively.
@@ -483,35 +545,50 @@ def load_region_ids_cache() -> dict[str, int] | None:
 def get_region_map() -> dict[str, str]:
     """
     Get system_id -> region_name mapping. Uses cache if available.
-    Returns {str(system_id): region_name}.
+    Keeps an incomplete map in memory for this session (AX5/NET-3) instead of
+    re-fetching all ~1,200 endpoints on every call.
     """
+    global _mem_partial_region_map, _mem_partial_region_ids, _mem_partial_retry_at
     cached = load_region_cache()
     if cached:
         return cached
+    if _mem_partial_region_map is not None and time.monotonic() < _mem_partial_retry_at:
+        return _mem_partial_region_map
 
     system_to_region, region_name_to_id, complete = _download_region_data_ex()
     if complete and len(system_to_region) >= MIN_VALID_REGION_SYSTEMS:
+        _mem_partial_region_map = None
+        _mem_partial_region_ids = None
+        _mem_partial_retry_at = 0.0
         save_region_cache(system_to_region, region_name_to_id)
+    elif system_to_region:
+        _mem_partial_region_map = system_to_region
+        _mem_partial_region_ids = region_name_to_id
+        _mem_partial_retry_at = time.monotonic() + 300.0
     return system_to_region
 
 
 def get_region_name_to_id() -> dict[str, int]:
     """
     Get region_name -> region_id mapping for instant/local region resolution.
-
-    Uses the local cache when available. If the cache exists but predates the
-    region_ids map (older file), rebuilds the full region data from ESI and
-    persists both maps. Returns {} on total failure.
     """
+    global _mem_partial_region_map, _mem_partial_region_ids, _mem_partial_retry_at
     cached = load_region_ids_cache()
     if cached:
         return cached
+    if _mem_partial_region_ids is not None and time.monotonic() < _mem_partial_retry_at:
+        return _mem_partial_region_ids
 
-    # Either no cache, or an old cache without region_ids — rebuild both maps
-    # and persist them together so subsequent calls are local.
     system_to_region, region_name_to_id, complete = _download_region_data_ex()
     if complete and region_name_to_id and len(system_to_region) >= MIN_VALID_REGION_SYSTEMS:
+        _mem_partial_region_map = None
+        _mem_partial_region_ids = None
+        _mem_partial_retry_at = 0.0
         save_region_cache(system_to_region, region_name_to_id)
+    elif region_name_to_id:
+        _mem_partial_region_map = system_to_region
+        _mem_partial_region_ids = region_name_to_id
+        _mem_partial_retry_at = time.monotonic() + 300.0
     return region_name_to_id
 
 
