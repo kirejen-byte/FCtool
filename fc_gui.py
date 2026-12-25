@@ -21518,6 +21518,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         for pair in self.config.get("ansiblex_connections", []):
             if len(pair) == 2:
                 self._ansiblex_text.insert(tk.END, f"{pair[0]}, {pair[1]}\n")
+        self._ansiblex_text.bind("<KeyRelease>", self._mark_settings_dirty)
 
         # ── Channels (tagged registry) ────────────────────────────────────
         self._build_channels_settings(scroll_frame)
@@ -25196,6 +25197,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                          width=40, borderwidth=1, relief=tk.RIDGE)
         entry.pack(side=tk.LEFT, padx=5)
         self._setting_entries[key] = var
+        var.trace_add("write", self._mark_settings_dirty)
         if tooltip:
             for _w in (lbl, entry):
                 _w.bind("<Enter>",
@@ -26951,7 +26953,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self.config.setdefault("infra", {})["auto_scan_on_start"] = bool(
                 infra_var.get())
 
-        if self._save_config():
+        saved_ok = bool(self._save_config())
+        if saved_ok:
             self._save_status.config(text="Saved!", fg=FG_GREEN)
         else:
             self._save_status.config(
@@ -26993,7 +26996,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Idempotent: unchanged inputs cost one dict read.
         self._ensure_intel_monitor()
         _skipped_ax = list(getattr(self, "_last_skipped_ansiblex", None) or ())
-        if _skipped_ax:
+        if not saved_ok:
+            # AY8: preserve save-failure message instead of overwriting with "Saved!".
+            self._save_status.config(
+                text="Used until you close FCTool, but not saved.", fg=FG_ORANGE
+            )
+        elif _skipped_ax:
             shown = ", ".join(_skipped_ax[:3])
             extra = f" (+{len(_skipped_ax) - 3} more)" if len(_skipped_ax) > 3 else ""
             self._save_status.config(
@@ -27003,13 +27011,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         else:
             self._save_status.config(text="Saved!", fg=FG_GREEN)
             self._schedule_save_status_clear()
-        self._settings_dirty = False
-        _btn = getattr(self, "_save_settings_btn", None)
-        if _btn is not None:
-            try:
-                _btn.config(text="Save Settings")
-            except Exception:
-                pass
+        if saved_ok:
+            self._settings_dirty = False
+            self._save_settings_btn.config(text="Save Settings")
 
         # First-run auto-setup on a newly-set/browsed logs path: if the user just
         # pointed FCTool at a valid Chatlogs folder and the caches are still
