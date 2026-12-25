@@ -703,9 +703,10 @@ class HubWiringMixin:
         try:
             import eve_client_tracker
             return [
-                str(c.key).strip()
+                str(getattr(c, "char_name", "") or getattr(c, "key", "")).strip()
                 for c in eve_client_tracker.find_clients()
-                if not getattr(c, "is_login", False) and str(getattr(c, "key", "") or "").strip()
+                if not getattr(c, "is_login", False)
+                and str(getattr(c, "char_name", "") or getattr(c, "key", "")).strip()
             ]
         except Exception:
             return []
@@ -776,7 +777,14 @@ class HubWiringMixin:
                     fn(summary)
                 except Exception:
                     pass
-        self._hub_restore_normal_badge()
+        # J5a-4: NEVER overwrite the FC/co-FC badge while a room or FC key exists.
+        cfg = (
+            self._hub_cfg(create=False, side_effects=False)
+            if isinstance(getattr(self, "config", None), dict)
+            else {}
+        )
+        if not getattr(self, "_hub_room", None) and not str(cfg.get("fc_api_key") or "").strip():
+            self._hub_restore_normal_badge()
 
     def _member_toggle_enabled(self, enabled: bool) -> None:
         cfg = self._hub_cfg(create=True)
@@ -825,33 +833,8 @@ class HubWiringMixin:
                 pass
 
         win.protocol("WM_DELETE_WINDOW", _close)
-        tk.Label(
-            win,
-            text="Untick any character you do not want to send:",
-            font=("Consolas", 8), fg=FG_TEXT, bg=BG_DARK, wraplength=290, justify="left",
-        ).pack(anchor="w", padx=10, pady=(8, 4))
-
-        body = tk.Frame(win, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
-        body.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
-        cfg = self._hub_cfg(create=True)
-        disabled_cf = {str(n or "").strip().casefold() for n in (cfg.get("member_disabled_chars") or ()) if str(n or "").strip()}
-        chars = ml.seen_characters()
+        # Pack buttons at BOTTOM FIRST so Save/Cancel are never pushed off by many pilots (J5a-7).
         vars_map: list[tuple[str, tk.BooleanVar]] = []
-        if not chars:
-            tk.Label(
-                body, text="No characters seen yet.", font=("Consolas", 8),
-                fg=FG_DIM, bg=BG_PANEL,
-            ).pack(anchor="w", padx=8, pady=8)
-        else:
-            for nm in chars:
-                v = tk.BooleanVar(value=(nm.casefold() not in disabled_cf))
-                vars_map.append((nm, v))
-                tk.Checkbutton(
-                    body, text=nm, variable=v, font=("Consolas", 8),
-                    fg=FG_TEXT, bg=BG_PANEL, activebackground=BG_PANEL,
-                    activeforeground=FG_WHITE, selectcolor=BG_ENTRY, bd=0,
-                    highlightthickness=0, anchor="w",
-                ).pack(fill=tk.X, padx=8, pady=2)
 
         def _save() -> None:
             # Save ONLY the unticked names so new characters default ON.
@@ -873,9 +856,56 @@ class HubWiringMixin:
             _close()
 
         btns = tk.Frame(win, bg=BG_DARK)
-        btns.pack(fill=tk.X, padx=10, pady=(4, 8))
+        btns.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(4, 8))
         ttk.Button(btns, text="Cancel", style="Dark.TButton", command=_close).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(btns, text="Save", style="Dark.TButton", command=_save).pack(side=tk.RIGHT)
+
+        tk.Label(
+            win,
+            text="Untick any character you do not want to send:",
+            font=("Consolas", 8), fg=FG_TEXT, bg=BG_DARK, wraplength=290, justify="left",
+        ).pack(side=tk.TOP, anchor="w", padx=10, pady=(8, 4))
+
+        wrap = tk.Frame(win, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=4)
+        canvas = tk.Canvas(wrap, bg=BG_PANEL, bd=0, highlightthickness=0)
+        sb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        body = tk.Frame(canvas, bg=BG_PANEL)
+        body_win = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(body_win, width=max(1, e.width)))
+
+        def _on_wheel(e: Any) -> None:
+            d = getattr(e, "delta", 0)
+            if d:
+                canvas.yview_scroll(-1 if d > 0 else 1, "units")
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        body.bind("<MouseWheel>", _on_wheel)
+
+        cfg = self._hub_cfg(create=True)
+        disabled_cf = {str(n or "").strip().casefold() for n in (cfg.get("member_disabled_chars") or ()) if str(n or "").strip()}
+        chars = ml.seen_characters()
+        if not chars:
+            tk.Label(
+                body, text="No characters seen yet.", font=("Consolas", 8),
+                fg=FG_DIM, bg=BG_PANEL,
+            ).pack(anchor="w", padx=8, pady=8)
+        else:
+            for nm in chars:
+                v = tk.BooleanVar(value=(nm.casefold() not in disabled_cf))
+                vars_map.append((nm, v))
+                chk = tk.Checkbutton(
+                    body, text=nm, variable=v, font=("Consolas", 8),
+                    fg=FG_TEXT, bg=BG_PANEL, activebackground=BG_PANEL,
+                    activeforeground=FG_WHITE, selectcolor=BG_ENTRY, bd=0,
+                    highlightthickness=0, anchor="w",
+                )
+                chk.pack(fill=tk.X, padx=8, pady=2)
+                chk.bind("<MouseWheel>", _on_wheel)
 
     def _member_show_fc_toast(self, _pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
         root = getattr(self, "root", None)

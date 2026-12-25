@@ -42,6 +42,8 @@ _MAX_SEEN_EVERYONE_IDS = 256
 _SLOW_CONFLICT_RETRY_S = 60.0
 
 _MUTEX_PREFIX = "Local\\FCTool.PilotSender."
+_MEMBER_MUTEX_PREFIX = "Local\\FCTool.MemberSender."
+TAKEOVER_WAIT_S = 62.0
 _SCOPE_ENV = "FCTOOL_INSTANCE_SCOPE"
 _SCOPE_MAX = 64
 _SYNCHRONIZE = 0x00100000
@@ -150,10 +152,17 @@ def _scope_suffix() -> str:
 
 
 def pilot_sender_mutex_name(pilot_name: str) -> str:
-    """Session-scoped Win32 named mutex path for a hashed character name."""
+    """Session-scoped Win32 named mutex path for a hashed character name (FCPilot)."""
     norm = str(pilot_name or "").strip().casefold()
     digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
     return f"{_MUTEX_PREFIX}{digest}{_scope_suffix()}"
+
+
+def member_sender_mutex_name(pilot_name: str) -> str:
+    """Session-scoped Win32 named mutex path for a hashed character name (FCTool member)."""
+    norm = str(pilot_name or "").strip().casefold()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    return f"{_MEMBER_MUTEX_PREFIX}{digest}{_scope_suffix()}"
 
 
 def _win32_kernel32():
@@ -174,10 +183,11 @@ def _win32_kernel32():
     return k32
 
 
-class PilotSenderMark:
-    """Held by FCPilot ONLY for characters it is actively sending telemetry for."""
+class _NamedSenderMark:
+    """Session-scoped Win32 mutex holder keyed by hashed character name."""
 
-    def __init__(self) -> None:
+    def __init__(self, name_fn: Callable[[str], str] = pilot_sender_mutex_name) -> None:
+        self._name_fn = name_fn
         self._lock = threading.RLock()
         self._handles: dict[str, Any] = {}  # casefold key -> HANDLE
         self._k32 = None
@@ -197,7 +207,7 @@ class PilotSenderMark:
         with self._lock:
             if key in self._handles:
                 return True
-            mname = pilot_sender_mutex_name(key)
+            mname = self._name_fn(key)
             try:
                 h = self._k32.CreateMutexW(None, True, mname)
                 if h:
@@ -245,11 +255,21 @@ class PilotSenderMark:
             pass
 
 
-def is_fcpilot_sending(pilot_name: str) -> bool:
-    """Non-owning check used by FCTool: True iff FCPilot holds the sender mark.
+class PilotSenderMark(_NamedSenderMark):
+    """Held by FCPilot ONLY for characters it is actively sending telemetry for."""
 
-    NEVER creates or acquires ownership of the mutex.
-    """
+    def __init__(self) -> None:
+        super().__init__(pilot_sender_mutex_name)
+
+
+class MemberSenderMark(_NamedSenderMark):
+    """Held by FCTool ONLY for characters it is actively sending telemetry for."""
+
+    def __init__(self) -> None:
+        super().__init__(member_sender_mutex_name)
+
+
+def _probe_sender_mutex(pilot_name: str, name_fn: Callable[[str], str]) -> bool:
     key = str(pilot_name or "").strip().casefold()
     if not key:
         return False
@@ -257,7 +277,7 @@ def is_fcpilot_sending(pilot_name: str) -> bool:
         k32 = _win32_kernel32()
         if k32 is None:
             return False
-        mname = pilot_sender_mutex_name(key)
+        mname = name_fn(key)
         h = k32.OpenMutexW(_SYNCHRONIZE, False, mname)
         if not h:
             return False
@@ -268,6 +288,16 @@ def is_fcpilot_sending(pilot_name: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def is_fcpilot_sending(pilot_name: str) -> bool:
+    """Non-owning check used by FCTool: True iff FCPilot holds the sender mark."""
+    return _probe_sender_mutex(pilot_name, pilot_sender_mutex_name)
+
+
+def is_fctool_sending(pilot_name: str) -> bool:
+    """Non-owning check used by FCPilot: True iff FCTool holds the sender mark."""
+    return _probe_sender_mutex(pilot_name, member_sender_mutex_name)
 
 
 # ── Character slot & manager for FCTool fleet-member mode ───────────────────
@@ -377,6 +407,7 @@ class MemberSlot:
     linked_fleet_file: str = ""
     motd_state: str = "none"          # "none" | "no_code" | "has_code"
     fcpilot_active: bool = False
+    takeover_until_mono: float = 0.0
     seen_via_live_client: bool = False
     missing_live_ticks: int = 0
     last_status_state: str = "idle"
@@ -389,6 +420,8 @@ def _classify_beacon_state(snap: dict[str, Any]) -> tuple[str, str]:
     err = str(snap.get("last_error") or "").strip().lower()
     http_status = int(snap.get("last_http_status") or 0)
     packets_sent = int(snap.get("packets_sent") or 0)
+    if http_status == 404:
+        return ("needs_update", "this hub needs an update")
     if snap.get("in_fleet") is False:
         return ("not_in_fleet", "not in this fleet")
     if st == "conflict" or bool(snap.get("conflict")):
@@ -457,6 +490,10 @@ class MemberLinkManager:
         self._slots: dict[str, MemberSlot] = {}
         self._seen_chars: dict[str, str] = {}   # casefold -> display name
         self._last_motds: dict[str, Any] = {}   # casefold -> latest MotdEvent
+        self._live_keys: set[str] | None = None
+        self._prev_fleet_file: dict[str, tuple[str, int, float]] = {}
+        self._member_marks = MemberSenderMark()
+        self._takeover_wait_s: float = TAKEOVER_WAIT_S
         self._refused = RefusedCodeTracker()
         self._closed = ClosedCodeTracker()
         self._own_sent_ids: OrderedDict[int, float] = OrderedDict()
@@ -538,24 +575,34 @@ class MemberLinkManager:
             self._stop_all_slots()
 
         # Sync discovered live characters (never from FCTool's login list).
+        # If discover_chars_fn fails or returns empty while slots exist, keep slots
+        # for this pass (transient blip guard).
         live_keys: set[str] | None = None
         if callable(self._discover_chars_fn):
             try:
-                live = list(self._discover_chars_fn() or ())
+                raw_live = list(self._discover_chars_fn() or ())
+                discover_ok = True
             except Exception:
-                live = []
-            live_keys = set()
-            with self._lock:
-                for nm in live:
+                raw_live = []
+                discover_ok = False
+            if discover_ok:
+                live_set: dict[str, str] = {}
+                for nm in raw_live:
                     clean = str(nm or "").strip()
                     if clean:
-                        lk = clean.casefold()
-                        live_keys.add(lk)
-                        self._seen_chars.setdefault(lk, clean)
-                        slot_existing = self._slots.get(lk)
-                        if slot_existing is not None:
-                            slot_existing.seen_via_live_client = True
-                            slot_existing.missing_live_ticks = 0
+                        live_set[clean.casefold()] = clean
+                with self._lock:
+                    if live_set or not self._slots:
+                        live_keys = set(live_set.keys())
+                        self._live_keys = set(live_keys)
+                        for lk, disp in live_set.items():
+                            self._seen_chars[lk] = disp
+                            slot_existing = self._slots.get(lk)
+                            if slot_existing is not None:
+                                slot_existing.seen_via_live_client = True
+                                slot_existing.missing_live_ticks = 0
+                    else:
+                        live_keys = None
 
         # Ensure Fleet chat monitor watches ALL listeners when a logs folder exists.
         logs_path = str(self._get_logs_path() or "").strip()
@@ -566,57 +613,99 @@ class MemberLinkManager:
         else:
             self._stop_chat_monitor()
 
-        # Sync per-character FCPilot sender marks, disabled filter, closed clients, and hub URL/prefix.
+        # Sync per-character FCPilot sender marks, takeover wait, disabled filter, closed clients.
+        now_m = time.monotonic()
         disabled = self._disabled_keys()
         to_stop: list[MemberSlot] = []
+        to_reconfig: list[tuple[MemberSlot, bool, str]] = []
         with self._lock:
             for key, slot in list(self._slots.items()):
                 if key in disabled:
                     to_stop.append(self._slots.pop(key))
+                    self._last_motds.pop(key, None)
+                    self._prev_fleet_file.pop(key, None)
                     continue
-                if live_keys is not None and slot.seen_via_live_client and key not in live_keys:
+                if live_keys is not None and key not in live_keys:
                     slot.missing_live_ticks += 1
                     if slot.missing_live_ticks >= 2:
                         to_stop.append(self._slots.pop(key))
                         self._seen_chars.pop(key, None)
+                        self._last_motds.pop(key, None)
+                        self._prev_fleet_file.pop(key, None)
                         continue
                 slot.motd_linker.set_prefix(prefix)
                 snap = slot.beacon.status_snapshot()
                 fc_active = bool(self._fcpilot_active_fn(slot.name))
+                if fc_active:
+                    slot.takeover_until_mono = 0.0
+                elif slot.fcpilot_active:
+                    # FCPilot just exited/released mark: wait 62s before first try (avoid 403 conflict).
+                    slot.takeover_until_mono = now_m + self._takeover_wait_s
+                waiting_takeover = (not fc_active) and (slot.takeover_until_mono > now_m)
+                if not fc_active and not waiting_takeover and slot.takeover_until_mono:
+                    slot.takeover_until_mono = 0.0
+                want_enabled = (not fc_active) and (not waiting_takeover)
                 need_cfg = (
                     snap.get("hub_url") != url
                     or fc_active != slot.fcpilot_active
+                    or (snap.get("state") == "disabled" and want_enabled)
+                    or (snap.get("state") != "disabled" and not want_enabled)
                 )
+                slot.fcpilot_active = fc_active
                 if need_cfg:
-                    slot.fcpilot_active = fc_active
-                    slot.beacon.configure(url, slot.name, enabled=not fc_active)
-                    if not fc_active:
-                        code = slot.motd_linker.effective_code
-                        if code:
-                            slot.beacon.link_code(
-                                code, from_motd=True, fleet_channel_id=slot.current_fleet_channel_id
-                            )
+                    code = slot.motd_linker.effective_code if want_enabled else ""
+                    to_reconfig.append((slot, want_enabled, code))
             cached_motds = list(self._last_motds.items())
 
         for slot in to_stop:
             self._stop_slot(slot)
+        for slot, want_enabled, code in to_reconfig:
+            slot.beacon.configure(url, slot.name, enabled=want_enabled)
+            if want_enabled and code:
+                slot.beacon.link_code(
+                    code, from_motd=True, fleet_channel_id=slot.current_fleet_channel_id
+                )
 
+        # Only re-observe cached MOTDs for characters that are currently LIVE (J5a-3).
         for key, ev in cached_motds:
             if key in disabled:
+                continue
+            if live_keys is not None and key not in live_keys:
                 continue
             with self._lock:
                 exists = key in self._slots
             if not exists:
                 self.observe_motd(ev)
 
-        # Re-check any live slot whose pilot was previously blocked by FCPilot.
+        # Also check newest Fleet log for any live character without a slot/file yet (J5a-2 / J5a-3).
+        if logs_path and os.path.isdir(logs_path) and live_keys:
+            self._check_live_fleet_logs(logs_path, live_keys)
+
+        self._sync_own_marks()
         self._notify_status()
+
+    def _sync_own_marks(self) -> None:
+        active: list[str] = []
+        with self._lock:
+            for slot in self._slots.values():
+                if slot.fcpilot_active or slot.takeover_until_mono > time.monotonic():
+                    continue
+                snap = slot.beacon.status_snapshot()
+                if (
+                    bool(snap.get("hub_url"))
+                    and bool(snap.get("room_code"))
+                    and str(snap.get("state") or "")
+                    not in ("disabled", "closed", "invalid_code", "insecure_url", "no_url", "no_pilot", "waiting", "conflict")
+                ):
+                    active.append(slot.name)
+        self._member_marks.sync_active(active)
 
     def stop(self, timeout: float = 1.0) -> None:
         """Stop chat monitor and all member beacons quickly and cleanly."""
         self._running = False
         self._stop_chat_monitor()
         self._stop_all_slots(timeout=timeout)
+        self._member_marks.close_all()
         self._notify_status()
 
     def _start_chat_monitor(self, logs_path: str) -> None:
@@ -658,15 +747,123 @@ class MemberLinkManager:
         while not stop_ev.is_set():
             try:
                 cm.poll()
+                self._poll_pinned_fleet_sessions(cm)
             except Exception:
                 log.debug("[member] chat poll failed", exc_info=True)
             stop_ev.wait(1.0)
 
+    def _poll_pinned_fleet_sessions(self, cm: chat_monitor.ChatMonitor) -> None:
+        """Detect newly created Fleet logs (MOTD written at file birth, J5a-2)
+        and new Fleet logs without a MOTD code (auto-unlink old room, J5a-6)."""
+        pin_fn = getattr(cm, "pinned_session_file", None)
+        if not callable(pin_fn):
+            return
+        with self._lock:
+            live_snapshot = list(self._live_keys) if self._live_keys is not None else list(self._slots.keys())
+            names_map = dict(self._seen_chars)
+        now_m = time.monotonic()
+        for key in live_snapshot:
+            name = names_map.get(key)
+            if not name:
+                continue
+            try:
+                pinned = pin_fn("Fleet", name)
+            except Exception:
+                continue
+            if not pinned:
+                continue
+            fp, ch_id = pinned
+            fp = str(fp or "")
+            ch_id = str(ch_id or "").strip()
+            if not fp or not ch_id.lower().startswith("fleet_"):
+                continue
+            try:
+                cur_size = os.path.getsize(fp)
+            except OSError:
+                cur_size = -1
+            with self._lock:
+                prev_fp, prev_size, last_probe = self._prev_fleet_file.get(key, ("", -1, 0.0))
+            if fp != prev_fp:
+                with self._lock:
+                    self._prev_fleet_file[key] = (fp, cur_size, now_m)
+                try:
+                    latest = chat_monitor.read_latest_motd(fp)
+                except Exception:
+                    latest = None
+                if latest is not None:
+                    self.observe_motd(latest)
+                elif prev_fp:
+                    # Genuinely new Fleet session without a MOTD code -> unlink old room (J5a-6).
+                    self._unlink_for_new_fleet(key, ch_id, fp)
+            elif prev_size >= 0 and cur_size > prev_size and (now_m - last_probe) >= 15.0:
+                with self._lock:
+                    slot = self._slots.get(key)
+                    has_code = bool(slot and slot.motd_linker.effective_code)
+                if not has_code:
+                    with self._lock:
+                        self._prev_fleet_file[key] = (fp, cur_size, now_m)
+                    try:
+                        latest = chat_monitor.read_latest_motd(fp)
+                    except Exception:
+                        latest = None
+                    if latest is not None:
+                        self.observe_motd(latest)
+
+    def _unlink_for_new_fleet(self, key: str, ch_id: str, fp: str) -> None:
+        with self._lock:
+            slot = self._slots.get(key)
+            self._last_motds.pop(key, None)
+        if slot is None:
+            return
+        log.info("[member] new Fleet session without code (%s); auto-unlinking", slot.name)
+        slot.motd_linker.clear_auto()
+        slot.motd_state = "no_code"
+        slot.current_fleet_channel_id = ch_id
+        slot.linked_fleet_file = fp
+        slot.collector.clear()
+        slot.beacon.unlink()
+        self._sync_own_marks()
+        self._notify_status()
+
+    def _check_live_fleet_logs(self, logs_path: str, live_keys: set[str]) -> None:
+        with self._lock:
+            need = [k for k in live_keys if k not in self._slots and k not in self._disabled_keys()]
+        if not need:
+            return
+        matched = scan_newest_fleet_logs(logs_path, channel="Fleet", wanted=need)
+        for ln_cf, (fp, ch_id) in matched.items():
+            with self._lock:
+                prev_fp = self._prev_fleet_file.get(ln_cf, ("", -1, 0.0))[0]
+            if fp == prev_fp:
+                continue
+            try:
+                cur_size = os.path.getsize(fp)
+            except OSError:
+                cur_size = -1
+            with self._lock:
+                self._prev_fleet_file[ln_cf] = (fp, cur_size, time.monotonic())
+            try:
+                ev = chat_monitor.read_latest_motd(fp)
+                if ev is not None:
+                    self.observe_motd(ev)
+            except Exception:
+                continue
+
     def _backfill_motds(self, logs_path: str) -> None:
-        matched = scan_newest_fleet_logs(logs_path, channel="Fleet", wanted=None)
-        for _ln_cf, (fp, _cid) in matched.items():
+        with self._lock:
+            wanted = list(self._live_keys) if self._live_keys is not None else None
+        if wanted is not None and not wanted:
+            return
+        matched = scan_newest_fleet_logs(logs_path, channel="Fleet", wanted=wanted)
+        for ln_cf, (fp, _cid) in matched.items():
             if self._chat_stop.is_set():
                 return
+            try:
+                cur_size = os.path.getsize(fp)
+            except OSError:
+                cur_size = -1
+            with self._lock:
+                self._prev_fleet_file[ln_cf] = (fp, cur_size, time.monotonic())
             try:
                 ev = chat_monitor.read_latest_motd(fp)
                 if ev is not None:
@@ -773,6 +970,9 @@ class MemberLinkManager:
             return
         key = listener.casefold()
         with self._lock:
+            # J5a-3: when client discovery is active, NEVER create slots for logged-off pilots.
+            if self._live_keys is not None and key not in self._live_keys:
+                return
             self._seen_chars.setdefault(key, listener)
             self._last_motds[key] = motd
 
@@ -805,15 +1005,22 @@ class MemberLinkManager:
             slot.current_fleet_channel_id = ch_id
 
         fc_active = bool(self._fcpilot_active_fn(listener))
-        slot.fcpilot_active = fc_active
-        slot.beacon.configure(url, listener, enabled=not fc_active)
+        now_m = time.monotonic()
         if fc_active:
+            slot.takeover_until_mono = 0.0
+        waiting_takeover = (not fc_active) and (slot.takeover_until_mono > now_m)
+        slot.fcpilot_active = fc_active
+        want_enabled = (not fc_active) and (not waiting_takeover)
+        slot.beacon.configure(url, listener, enabled=want_enabled)
+        if not want_enabled:
+            self._sync_own_marks()
             self._notify_status()
             return
         if code and action in ("linked", "changed"):
             slot.beacon.link_code(code, from_motd=True, fleet_channel_id=ch_id)
         elif action == "unlinked":
             slot.beacon.unlink()
+        self._sync_own_marks()
         self._notify_status()
 
     # ── Shared GamelogMonitor dispatch ──────────────────────────────────────
@@ -959,6 +1166,9 @@ class MemberLinkManager:
             if slot.fcpilot_active:
                 rows.append((display, "fcpilot", "sent by FCPilot"))
                 continue
+            if slot.takeover_until_mono > time.monotonic():
+                rows.append((display, "taking_over", "taking over from FCPilot"))
+                continue
             snap = slot.beacon.status_snapshot()
             st_code, label = _classify_beacon_state(snap)
             if st_code == "linked":
@@ -977,6 +1187,12 @@ class MemberLinkManager:
         elif any(sc == "fcpilot" for _, sc, _ in rows):
             line = "sent by FCPilot"
             badge = "HUB: FCPilot"
+        elif any(sc == "taking_over" for _, sc, _ in rows):
+            line = "taking over from FCPilot"
+            badge = "HUB: taking over"
+        elif any(sc == "needs_update" for _, sc, _ in rows):
+            line = "this hub needs an update"
+            badge = "HUB: update hub"
         elif any(sc == "conflict" for _, sc, _ in rows):
             line = "sent by another program"
             badge = "HUB: other"

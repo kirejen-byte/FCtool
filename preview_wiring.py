@@ -3723,19 +3723,34 @@ class PreviewWiringMixin:
             return False
 
     def _gamelog_dispatch(self, ev: Any, method_name: str) -> None:
-        # 1. Existing preview/ozone paths (unchanged when previews are active).
+        # 1. Existing preview/ozone paths (filtered to shown preview chars for J5a-8).
         preview_active = (
             getattr(self, "_preview_after_id", None) is not None
             or str(self._preview_cfg().get("mode", "off") or "off") == "native"
         )
-        if method_name == "observe_damage_in" and preview_active:
-            self._post_ui(self._preview_on_damage, ev)
-        elif method_name == "observe_decloak" and preview_active:
-            self._post_ui(self._preview_on_decloak, ev)
-        elif method_name == "observe_ewar_in" and preview_active:
-            self._post_ui(self._preview_on_ewar, ev)
-        elif method_name == "observe_cyno_active":
+        if method_name == "observe_cyno_active":
             self._post_ui(self._ozone_on_cyno_active, ev)
+        elif preview_active and method_name in ("observe_damage_in", "observe_decloak", "observe_ewar_in"):
+            ev_cf = str(getattr(ev, "character_name", "") or "").strip().casefold()
+            shown_cf = getattr(self, "_preview_shown_cf_cache", None)
+            if shown_cf is None:
+                try:
+                    shown_cf = frozenset(
+                        str(c).strip().casefold()
+                        for c in self._preview_shown_chars(
+                            self._preview_all_known_chars(),
+                            self._preview_cfg().get("disabled_chars", []),
+                        )
+                    )
+                except Exception:
+                    shown_cf = frozenset()
+            if not ev_cf or ev_cf in shown_cf:
+                if method_name == "observe_damage_in":
+                    self._post_ui(self._preview_on_damage, ev)
+                elif method_name == "observe_decloak":
+                    self._post_ui(self._preview_on_decloak, ev)
+                elif method_name == "observe_ewar_in":
+                    self._post_ui(self._preview_on_ewar, ev)
 
         # 2. Fleet-member mode (strictly gated inside member_link: unticked chars
         #    and FCPilot-owned chars never reach a collector).

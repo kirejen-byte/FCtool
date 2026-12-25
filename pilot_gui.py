@@ -5635,6 +5635,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         last_status = st.get("last_http_status")
         if state == "conflict":
             return ("conflict (another client sending)", FG_ORANGE)
+        if getattr(slot, "fctool_takeover_until", 0.0) > time.monotonic():
+            return ("taking over from FCTool", FG_YELLOW)
         if state == "linked" and code:
             if last_status == 429:
                 msg = last_err or "Rate limited by hub; retrying shortly."
@@ -5763,11 +5765,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ).pack(side=tk.LEFT)
 
     def _sync_sender_marks(self) -> None:
-        """Hold a session-scoped Win32 mutex ONLY for pilots FCPilot is really sending for."""
+        """Hold PilotSenderMark ONLY for pilots FCPilot is really sending for,
+        and wait 62s when taking over from FCTool's MemberSenderMark (J5a-5)."""
         marks = getattr(self, "_sender_marks", None)
         if marks is None:
             return
         active_names: list[str] = []
+        now_m = time.monotonic()
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
             for slot in list(slots.values()):
@@ -5775,11 +5779,30 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     st = slot.beacon.status_snapshot()
                 except Exception:
                     continue
+                fc_running = member_link.is_fctool_sending(slot.name)
+                was_waiting = getattr(slot, "fctool_takeover_until", 0.0)
+                hub_url = str(st.get("hub_url") or "")
+                code = slot.motd_linker.effective_code
+                if fc_running:
+                    slot.fctool_takeover_until = now_m + member_link.TAKEOVER_WAIT_S
+                    if st.get("state") != "disabled" and hub_url:
+                        slot.beacon.configure(hub_url, slot.name, enabled=False)
+                    continue
+                if was_waiting > now_m:
+                    if st.get("state") != "disabled" and hub_url:
+                        slot.beacon.configure(hub_url, slot.name, enabled=False)
+                    continue
+                if was_waiting:
+                    slot.fctool_takeover_until = 0.0
+                    if hub_url and code:
+                        slot.beacon.configure(hub_url, slot.name, enabled=True)
+                        slot.beacon.link_code(code, from_motd=True, fleet_channel_id=slot.current_fleet_channel_id)
+                        st = slot.beacon.status_snapshot()
                 if (
                     bool(st.get("hub_url"))
                     and bool(st.get("room_code"))
                     and str(st.get("state") or "")
-                    not in ("disabled", "closed", "invalid_code", "insecure_url", "no_url", "no_pilot", "waiting")
+                    not in ("disabled", "closed", "invalid_code", "insecure_url", "no_url", "no_pilot", "waiting", "conflict")
                 ):
                     active_names.append(slot.name)
         marks.sync_active(active_names)
