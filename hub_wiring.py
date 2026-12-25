@@ -5856,6 +5856,23 @@ class HubWiringMixin:
                     if isinstance(item, dict) and item.get("id") and item.get("name"):
                         org_cache[int(item["id"])] = str(item["name"])
 
+            tickers: dict[int, str] = {}
+            ticker_auth = getattr(self, "esi_auth", None)
+            if ticker_auth is None and callable(getattr(self, "_active_auth_for_intel", None)):
+                try:
+                    ticker_auth = self._active_auth_for_intel()
+                except Exception:
+                    ticker_auth = None
+            get_tickers = getattr(ticker_auth, "get_org_tickers", None) if ticker_auth is not None else None
+            if callable(get_tickers) and by_cid:
+                c_ids = sorted({int(r.get("corporation_id") or 0) for r in by_cid.values() if int(r.get("corporation_id") or 0) > 0})
+                a_ids = sorted({int(r.get("alliance_id") or 0) for r in by_cid.values() if int(r.get("alliance_id") or 0) > 0})
+                if c_ids or a_ids:
+                    try:
+                        tickers = get_tickers(c_ids, a_ids) or {}
+                    except Exception:
+                        tickers = {}
+
             out: dict[str, dict[str, Any]] = {}
             for nm, cid in name_to_id.items():
                 row = by_cid.get(int(cid))
@@ -5868,6 +5885,8 @@ class HubWiringMixin:
                         "alliance_id": ally_id,
                         "corporation_name": org_cache.get(corp_id, ""),
                         "alliance_name": org_cache.get(ally_id, ""),
+                        "corporation_ticker": str(tickers.get(corp_id, "") or ""),
+                        "alliance_ticker": str(tickers.get(ally_id, "") or ""),
                     }
             return out
 
@@ -5885,6 +5904,89 @@ class HubWiringMixin:
         )
         self._hub_intel_aff_resolver = resolver
         return resolver
+
+    def _hub_record_local_paste_report(
+        self,
+        system: str,
+        pilot_names: list[str],
+        *,
+        affiliations: dict[str, dict[str, Any]] | None = None,
+        report_id: str | None = None,
+        scout: str = "You",
+        ts: float | None = None,
+    ) -> str | None:
+        """Record a Local scan locally (FC paste or dscan.info link). NEVER sends to the hub."""
+        import secrets
+
+        clean_names = [str(n).strip() for n in (pilot_names or ()) if str(n).strip()][:3000]
+        if not clean_names:
+            return None
+        clean_sys = str(system or "").strip()
+        if clean_sys.casefold() == "unknown":
+            clean_sys = ""
+        rid = str(report_id or f"paste-local-{secrets.token_hex(6)}")
+        now_ts = time.time()
+        age_s = max(0.0, now_ts - float(ts)) if ts is not None else 0.0
+        store = self._hub_get_intel_reports_store()
+        item: dict[str, Any] = {
+            "report_id": rid,
+            "scout": str(scout or "You").strip() or "You",
+            "system": clean_sys,
+            "age_s": age_s,
+            "local": clean_names,
+        }
+        if affiliations:
+            item["affiliations"] = dict(affiliations)
+        rep, is_new = store.add_intel_report(item, now=now_ts)
+        if rep is not None:
+            unresolved = [
+                nm for nm in rep.extra.get("local_names") or []
+                if nm.casefold() not in (affiliations or {})
+            ]
+            if unresolved:
+                try:
+                    self._hub_ensure_intel_aff_resolver().enqueue(unresolved)
+                except Exception as exc:
+                    log.debug("[hub] local paste affiliation enqueue skipped: %s", exc)
+            store.schedule_save(self._hub_intel_state_path())
+            self._hub_after_intel_report(is_new)
+        return rid
+
+    def _hub_record_dscan_paste_report(
+        self,
+        system: str,
+        dscan: dict[str, Any],
+        *,
+        report_id: str | None = None,
+        scout: str = "You",
+        ts: float | None = None,
+    ) -> str | None:
+        """Record a D-scan locally (FC paste or dscan.info link). NEVER sends to the hub."""
+        import secrets
+
+        if not isinstance(dscan, dict):
+            return None
+        clean_sys = str(system or "").strip()
+        if clean_sys.casefold() == "unknown":
+            clean_sys = ""
+        rid = str(report_id or f"paste-dscan-{secrets.token_hex(6)}")
+        now_ts = time.time()
+        age_s = max(0.0, now_ts - float(ts)) if ts is not None else 0.0
+        store = self._hub_get_intel_reports_store()
+        rep, is_new = store.add_intel_report(
+            {
+                "report_id": rid,
+                "scout": str(scout or "You").strip() or "You",
+                "system": clean_sys,
+                "age_s": age_s,
+                "dscan": dscan,
+            },
+            now=now_ts,
+        )
+        if rep is not None:
+            store.schedule_save(self._hub_intel_state_path())
+            self._hub_after_intel_report(is_new)
+        return rid
 
     def _hub_on_intel_report(
         self, item: dict[str, Any], expected_room_id: str | None = None
