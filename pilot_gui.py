@@ -86,6 +86,7 @@ import role_signup
 import self_update
 import settings_fleet_cmdline
 import single_instance
+import ui_helpers
 import update_check
 import x11_thumbs
 import system_coords
@@ -125,6 +126,50 @@ _FLEET_LOG_MAX_IDLE_S = 2 * 3600
 _OLD_LOG_AGE_S = member_link.OLD_FLEET_LOG_AGE_S
 _QUIET_FLEET_LOG_S = 1800.0
 _UNSET = object()
+
+
+def _place_tooltip_xy(
+    mx: int,
+    my: int,
+    tw: int,
+    th: int,
+    bounds: tuple[int, int, int, int],
+    *,
+    dx: int = 12,
+    dy: int = 16,
+    pad: int = 4,
+) -> tuple[int, int]:
+    """Place a tooltip of size ``(tw, th)`` inside ``bounds`` near ``(mx, my)``.
+
+    Prefers right/below the cursor; flips left/above when there is no room so
+    the popup never covers the cursor (which causes flicker) and supports
+    monitors with negative coordinates.
+    """
+    l, t, r, b = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+    lo_x = l + pad
+    hi_x = r - pad - tw
+    x_right = max(lo_x, mx + dx)
+    if x_right + tw <= r - pad:
+        x = x_right
+    else:
+        x_left = min(hi_x, mx - dx - tw)
+        if x_left >= lo_x:
+            x = x_left
+        else:
+            x = ui_helpers._clamp_into(mx + dx, lo_x, hi_x)
+
+    lo_y = t + pad
+    hi_y = b - pad - th
+    y_below = max(lo_y, my + dy)
+    if y_below + th <= b - pad:
+        y = y_below
+    else:
+        y_above = min(hi_y, my - dy - th)
+        if y_above >= lo_y:
+            y = y_above
+        else:
+            y = ui_helpers._clamp_into(my + dy, lo_y, hi_y)
+    return (int(x), int(y))
 
 
 def _is_old_fleet_log(fp: str | None) -> bool:
@@ -8827,6 +8872,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         tip = tk.Toplevel(root)
         self._tooltip = tip
+        tip.wm_withdraw()
         tip.wm_overrideredirect(True)
         lbl = tk.Label(
             tip, text=text, font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL,
@@ -8836,10 +8882,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         lbl.pack()
         tip.update_idletasks()
         tw, th = tip.winfo_reqwidth(), tip.winfo_reqheight()
-        sw, sh = tip.winfo_screenwidth(), tip.winfo_screenheight()
-        x = min(max(0, getattr(event, "x_root", 0) + 12), max(0, sw - tw - 4))
-        y = min(max(0, getattr(event, "y_root", 0) + 16), max(0, sh - th - 4))
+        mx = int(getattr(event, "x_root", 0))
+        my = int(getattr(event, "y_root", 0))
+        bounds = ui_helpers.monitor_work_rect(mx, my)
+        if bounds is None:
+            bounds = ui_helpers.virtual_bounds(tip)
+        if bounds is None:
+            bounds = (0, 0, int(tip.winfo_screenwidth()), int(tip.winfo_screenheight()))
+        x, y = _place_tooltip_xy(mx, my, tw, th, bounds)
         tip.wm_geometry(f"+{x}+{y}")
+        tip.wm_deiconify()
 
     def _refresh_fc_messages_ui(self) -> None:
         lb = getattr(self, "_fc_messages_list", None)
