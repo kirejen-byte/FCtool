@@ -258,7 +258,14 @@ class RoleWaitingList:
         # Persisted room context and open slots across FCTool restarts (AE4).
         self._room_id: str = ""
         self._saved_slots: list[dict[str, Any]] = []
+        # AW6/FCHUB-10: True when sign-ups arrived during this session (before first room open).
+        self._has_session_signups: bool = False
         self._rev: int = 0
+
+    @property
+    def has_session_signups(self) -> bool:
+        with self._lock:
+            return self._has_session_signups
 
     @property
     def room_id(self) -> str:
@@ -401,6 +408,7 @@ class RoleWaitingList:
                 "source": "chat",
             }
             self._entries[key] = entry
+            self._has_session_signups = True
             self._bump_rev_locked()
             return True
 
@@ -492,6 +500,7 @@ class RoleWaitingList:
                         "left_fleet_ts": None,
                         "source": "app",
                     }
+                    self._has_session_signups = True
                     changed = True
 
             # Drop app part for entries that disappeared from Hub sign-ups.
@@ -953,6 +962,7 @@ class RoleWaitingList:
             self._applied_leave_ts.clear()
             self._room_id = ""
             self._saved_slots = []
+            self._has_session_signups = False
             if had_data:
                 self._bump_rev_locked()
 
@@ -1209,6 +1219,8 @@ class RoleWaitingList:
         """Load persisted state. Total: never raises on missing/corrupt file."""
         if not path or not os.path.isfile(path):
             return False
+        with self._lock:
+            self._has_session_signups = False
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)

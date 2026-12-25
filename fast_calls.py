@@ -40,6 +40,7 @@ class PendingCall:
     hulls: tuple[str, ...]
     room_id: str = ""
     desc: str = ""
+    client_msg_id: str = ""
 
 _GROUP_REACH_NOUNS: dict[str, str] = {
     "everyone": "pilots",
@@ -627,6 +628,7 @@ class CallSendQueue:
         *,
         room_id: str = "",
         desc: str = "",
+        client_msg_id: str = "",
     ) -> PendingCall | None:
         clean_text = hub_protocol.sanitize_fc_message_text(text)
         clean_groups = tuple(
@@ -646,6 +648,7 @@ class CallSendQueue:
             hulls=clean_hulls,
             room_id=str(room_id or ""),
             desc=clean_desc,
+            client_msg_id=str(client_msg_id or ""),
         )
 
     def enqueue(
@@ -657,12 +660,15 @@ class CallSendQueue:
         *,
         room_id: str = "",
         desc: str = "",
+        client_msg_id: str = "",
     ) -> bool:
         """Append a call to the FIFO queue. Returns ``False`` when invalid or full."""
         _ = now
         if len(self._pending) >= self._max_pending:
             return False
-        item = self._build_pending_call(text, groups, hulls, room_id=room_id, desc=desc)
+        item = self._build_pending_call(
+            text, groups, hulls, room_id=room_id, desc=desc, client_msg_id=client_msg_id
+        )
         if item is None:
             return False
         self._pending.append(item)
@@ -676,9 +682,12 @@ class CallSendQueue:
         *,
         room_id: str = "",
         desc: str = "",
+        client_msg_id: str = "",
     ) -> bool:
         """Re-insert a rate-limited call at the front of the FIFO queue."""
-        item = self._build_pending_call(text, groups, hulls, room_id=room_id, desc=desc)
+        item = self._build_pending_call(
+            text, groups, hulls, room_id=room_id, desc=desc, client_msg_id=client_msg_id
+        )
         if item is None:
             return False
         if self._pending:
@@ -688,6 +697,7 @@ class CallSendQueue:
                 and head.groups == item.groups
                 and head.hulls == item.hulls
                 and head.room_id == item.room_id
+                and head.client_msg_id == item.client_msg_id
             ):
                 return True
         if len(self._pending) >= self._max_pending:

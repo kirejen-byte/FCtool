@@ -829,6 +829,17 @@ class FleetIntelReportStore:
         with self._lock:
             return self._by_key.get(key)
 
+    def has_or_dismissed_report(self, report_id: str) -> bool:
+        """AW8/SYS-1: True if ``report_id`` is already stored or was dismissed."""
+        rid = sanitize_single_line(report_id or "", 40)
+        if not rid:
+            return False
+        with self._lock:
+            dismissed = getattr(self, "_dismissed_report_ids", None)
+            if dismissed is not None and rid in dismissed:
+                return True
+            return ("intel_report", rid) in self._by_key
+
     def remove_key(self, key: tuple[Any, ...]) -> int:
         """Remove a single report by key and invalidate caches."""
         with self._lock:

@@ -15,10 +15,11 @@ import math
 import os
 import queue
 import re
+import secrets
 import threading
 import time
 from collections import OrderedDict, deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import app_path
@@ -516,10 +517,43 @@ class HubWiringMixin:
             panel = getattr(self, "_hub_panel", None)
             if panel is not None and panel.exists():
                 panel.set_message("Fleet list is no longer updated.", FG_ORANGE)
-            # Trigger one scan of other signed-in characters for this fleet.
-            nudge_fn = getattr(self, "_hub_nudge_fleet_poll", None)
-            if callable(nudge_fn):
-                nudge_fn()
+            # AW5/FCHUB-4: trigger one scan of other signed-in characters per lost-boss fleet.
+            if getattr(self, "_hub_non_boss_nudged_fleet_id", None) != fleet_id:
+                self._hub_non_boss_nudged_fleet_id = fleet_id
+                self._hub_nudge_fleet_poll()
+
+    def _hub_nudge_fleet_poll(self) -> None:
+        """AW5/FCHUB-4: trigger a single check of all signed-in alt accounts."""
+        if getattr(self, "_hub_nudge_poll_inflight", False):
+            return
+        primary = getattr(self, "esi_auth", None)
+        primary_id = getattr(primary, "character_id", None) if primary is not None else None
+        primary_cf = str(getattr(primary, "character_name", "") or "").strip().casefold() if primary is not None else ""
+        alt_names: list[str] = []
+        for acct in getattr(self, "esi_accounts", None) or ():
+            if acct is None or not getattr(acct, "is_authenticated", False) or acct is primary:
+                continue
+            cid = getattr(acct, "character_id", None)
+            cname_cf = str(getattr(acct, "character_name", "") or "").strip().casefold()
+            if (primary_id is not None and cid == primary_id) or (primary_cf and cname_cf == primary_cf):
+                continue
+            if cname_cf:
+                alt_names.append(cname_cf)
+        if not alt_names:
+            return
+        with self._hub_get_fleet_log_lock():
+            startup_set = self._hub_startup_once_chars_set()
+            for nm in alt_names:
+                startup_set.add(nm)
+        self._hub_nudge_poll_inflight = True
+
+        def _work() -> None:
+            try:
+                self._hub_poll_alt_boss_fleet()
+            finally:
+                self._hub_nudge_poll_inflight = False
+
+        threading.Thread(target=_work, daemon=True, name="hub-alt-nudge").start()
 
     def _hub_init(self) -> None:
         self._hub_client = hub_client.HubClient()
@@ -548,6 +582,11 @@ class HubWiringMixin:
         self._hub_left_fleet_ids: set[int] = set()
         self._hub_last_error_msg: str = ""
         self._hub_last_error_color: str = FG_RED
+        self._hub_failed_call_retry: tuple[Any, ...] | None = None
+        self._hub_non_boss_nudged_fleet_id: int | None = None
+        self._hub_nudge_poll_inflight: bool = False
+        self._hub_intel_refetch_at: float = 0.0
+        self._hub_intel_refetch_inflight: bool = False
         self._hub_bind_forbidden_room_id: str = ""
         self._hub_manual_open_inflight: bool = False
         self._hub_roster_forbidden_room_id: str = ""
@@ -1137,6 +1176,8 @@ class HubWiringMixin:
         was_active = getattr(self, "_hub_boss_auth", None) is ended_auth
         if was_active:
             self._hub_boss_auth = None
+            self._hub_last_fleet_id = None
+            self._hub_last_boss_auth = None
         pending = getattr(self, "_hub_pending_own_fleet", None)
         if pending is not None and len(pending) >= 3 and pending[2] is ended_auth:
             self._hub_clear_pending_own_fleet()
@@ -2257,6 +2298,7 @@ class HubWiringMixin:
                         "eve_fleet_id": snap.get("eve_fleet_id"),
                         "owner_fc_id": str(snap.get("owner_fc_id") or ""),
                         "is_owner": snap.get("is_owner") if isinstance(snap.get("is_owner"), bool) else None,
+                        "can_manage_roles": snap.get("can_manage_roles") if isinstance(snap.get("can_manage_roles"), bool) else None,
                         "is_cofc_secret": using_room_secret,
                         "_joined_by_room_id": bool(room_id),
                         "_auto_created": _auto_created,
@@ -2277,6 +2319,7 @@ class HubWiringMixin:
                         "eve_fleet_id": res.get("eve_fleet_id"),
                         "owner_fc_id": str(res.get("owner_fc_id") or ""),
                         "is_owner": res.get("is_owner") if isinstance(res.get("is_owner"), bool) else None,
+                        "can_manage_roles": res.get("can_manage_roles") if isinstance(res.get("can_manage_roles"), bool) else None,
                         "is_cofc_secret": False,
                         "_joined_by_room_id": False,
                         "_auto_created": _auto_created,
@@ -2390,12 +2433,15 @@ class HubWiringMixin:
             self._hub_my_fc_id = owner_id
         if is_cofc:
             meta["is_owner"] = False
+            meta["can_manage_roles"] = False
         elif isinstance(meta.get("is_owner"), bool):
             pass
         elif owner_id and self._hub_my_fc_id:
             meta["is_owner"] = (self._hub_my_fc_id == owner_id)
         else:
             meta["is_owner"] = False
+        if not isinstance(meta.get("can_manage_roles"), bool):
+            meta["can_manage_roles"] = bool(meta["is_owner"])
 
         prev_room = getattr(self, "_hub_room", None)
         old_rid = str(prev_room.get("room_id") or "") if isinstance(prev_room, dict) else ""
@@ -2421,7 +2467,7 @@ class HubWiringMixin:
                 persisted_rid = getattr(wl, "room_id", "")
                 switching_room = bool(
                     (old_rid and old_rid != rid)
-                    or (not old_rid and persisted_rid and persisted_rid != rid and not getattr(wl, "has_session_signups", False))
+                    or (not old_rid and persisted_rid and persisted_rid != rid and not wl.has_session_signups)
                 )
                 if switching_room:
                     wl.reset_all()
@@ -2855,6 +2901,8 @@ class HubWiringMixin:
         self._hub_last_error_msg = ""
         self._hub_last_error_color = FG_DIM
         self._hub_last_call_desc = ""
+        self._hub_failed_call_retry = None
+        self._hub_non_boss_nudged_fleet_id = None
         self._hub_cancel_role_publish()
         self._hub_role_last_published_json = ""
         self._hub_role_publish_dirty = False
@@ -3260,6 +3308,8 @@ class HubWiringMixin:
             return True
         if room.get("is_cofc_secret"):
             return False
+        if isinstance(room.get("can_manage_roles"), bool):
+            return room["can_manage_roles"]
         return room.get("is_owner") is True
 
     def _hub_role_ship_map(self) -> tuple[set[str], dict[str, str]]:
@@ -3582,6 +3632,7 @@ class HubWiringMixin:
             list(item.groups),
             list(item.hulls),
             desc=item.desc,
+            client_msg_id=item.client_msg_id,
         )
 
     def _hub_dispatch_fc_message(
@@ -3592,6 +3643,7 @@ class HubWiringMixin:
         clean_hulls: list[str],
         *,
         desc: str = "",
+        client_msg_id: str = "",
     ) -> None:
         q = self._hub_get_call_queue()
         now = time.monotonic()
@@ -3606,16 +3658,14 @@ class HubWiringMixin:
             self._hub_set_calls_waiting(False, queued=0)
         tok_override = getattr(self, "_hub_room_token_override", "")
         sender_char = self._hub_active_sender_character()
-        sent_call = (clean_text, list(clean_groups), list(clean_hulls), call_desc)
-        # FCHUB-12: reuse a stable client_msg_id for the exact same retried call.
-        import hashlib
-        cid_raw = f"{rid}|{clean_text}|{','.join(sorted(clean_groups))}|{','.join(sorted(clean_hulls))}|{int(time.time() // 60)}"
-        client_msg_id = hashlib.sha256(cid_raw.encode("utf-8")).hexdigest()[:24]
+        # AW1/FCHUB-12: unique random client_msg_id per press; reused ONLY when retrying this failed call.
+        eff_msg_id = str(client_msg_id or "").strip() or secrets.token_hex(12)
+        sent_call = (clean_text, list(clean_groups), list(clean_hulls), call_desc, eff_msg_id)
 
         def _work() -> None:
             kwargs: dict[str, Any] = {
                 "token_override": tok_override,
-                "client_msg_id": client_msg_id,
+                "client_msg_id": eff_msg_id,
             }
             if sender_char:
                 kwargs["sender_character"] = sender_char
@@ -3653,6 +3703,14 @@ class HubWiringMixin:
             str(desc or "").strip()
             or f'{fast_calls.format_target_summary(clean_groups, clean_hulls)} "{clean_text}"'
         )
+        call_key = (rid, clean_text, tuple(sorted(clean_groups)), tuple(sorted(clean_hulls)))
+        retry_info = getattr(self, "_hub_failed_call_retry", None)
+        if retry_info is not None and len(retry_info) == 5 and retry_info[:4] == call_key:
+            eff_msg_id = str(retry_info[4])
+            self._hub_failed_call_retry = None
+        else:
+            self._hub_failed_call_retry = None
+            eff_msg_id = secrets.token_hex(12)
         q = self._hub_get_call_queue()
         now = time.monotonic()
         # Only reset retries when completely idle with no active 429 backoff.
@@ -3660,7 +3718,8 @@ class HubWiringMixin:
             q.reset_retries()
         if not q.can_send(now):
             if not q.enqueue(
-                clean_text, clean_groups, clean_hulls, now, room_id=rid, desc=call_desc
+                clean_text, clean_groups, clean_hulls, now,
+                room_id=rid, desc=call_desc, client_msg_id=eff_msg_id,
             ):
                 self._hub_set_calls_error("Wait a moment")
                 return False
@@ -3668,7 +3727,7 @@ class HubWiringMixin:
             self._hub_schedule_call_queue_drain(q.remaining_ms(now))
             return True
         self._hub_dispatch_fc_message(
-            rid, clean_text, clean_groups, clean_hulls, desc=call_desc
+            rid, clean_text, clean_groups, clean_hulls, desc=call_desc, client_msg_id=eff_msg_id
         )
         return True
 
@@ -3684,6 +3743,7 @@ class HubWiringMixin:
         sc_text = str(sent_call[0]) if sent_call is not None else ""
         sc_groups = list(sent_call[1]) if sent_call is not None else []
         sc_hulls = list(sent_call[2]) if sent_call is not None else []
+        sc_msg_id = str(sent_call[4]) if (sent_call is not None and len(sent_call) >= 5) else ""
         sc_desc = (
             str(sent_call[3])
             if (sent_call is not None and len(sent_call) >= 4 and sent_call[3])
@@ -3704,11 +3764,16 @@ class HubWiringMixin:
                 requeued = True
                 if sent_call is not None:
                     requeued = q.requeue_front(
-                        sc_text, sc_groups, sc_hulls, room_id=rid, desc=sc_desc
+                        sc_text, sc_groups, sc_hulls,
+                        room_id=rid, desc=sc_desc, client_msg_id=sc_msg_id,
                     )
                 if not requeued:
                     self._hub_set_calls_error("Wait a moment")
                     if sent_call is not None:
+                        if sc_msg_id:
+                            self._hub_failed_call_retry = (
+                                rid, sc_text, tuple(sorted(sc_groups)), tuple(sorted(sc_hulls)), sc_msg_id
+                            )
                         self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
                     return
                 hold_until = q.record_rate_limited(now, retry_after_s=retry_after)
@@ -3723,6 +3788,10 @@ class HubWiringMixin:
                     )
                     self._hub_set_calls_error(err_msg, is_rate_limit=False)
                     if sent_call is not None:
+                        if sc_msg_id:
+                            self._hub_failed_call_retry = (
+                                rid, sc_text, tuple(sorted(sc_groups)), tuple(sorted(sc_hulls)), sc_msg_id
+                            )
                         self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
                     return
                 self._hub_set_calls_waiting(True, queued=q.pending_count())
@@ -3730,8 +3799,13 @@ class HubWiringMixin:
                 return
             self._hub_set_calls_error(err, is_rate_limit=False)
             if sent_call is not None:
+                if sc_msg_id:
+                    self._hub_failed_call_retry = (
+                        rid, sc_text, tuple(sorted(sc_groups)), tuple(sorted(sc_hulls)), sc_msg_id
+                    )
                 self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
             return
+        self._hub_failed_call_retry = None
         q = self._hub_get_call_queue()
         q.reset_retries()
         raw_id = data.get("id")
@@ -4261,21 +4335,39 @@ class HubWiringMixin:
             return
         self._hub_latest_snapshot = snap
         self._hub_snapshot_at = time.monotonic()
-        # SYS-3: follow effective ownership promoted by the hub.
+        # SYS-3/AW2/AW13: follow role/doctrine ownership separately from hard room owner.
         cur_room = getattr(self, "_hub_room", None)
         if (
             cur_room is not None
             and not cur_room.get("is_cofc_secret", False)
             and isinstance(snap, dict)
-            and isinstance(snap.get("is_owner"), bool)
         ):
-            cur_room["is_owner"] = snap["is_owner"]
-        # SYS-13: reconcile active cynos from snapshot when hub provides the list.
+            if isinstance(snap.get("is_owner"), bool):
+                cur_room["is_owner"] = snap["is_owner"]
+            if isinstance(snap.get("can_manage_roles"), bool):
+                prev_can = bool(cur_room.get("can_manage_roles", cur_room.get("is_owner", False)))
+                cur_room["can_manage_roles"] = snap["can_manage_roles"]
+                if not prev_can and snap["can_manage_roles"]:
+                    self._hub_push_doctrine_fits()
+                    self._hub_schedule_role_state_publish()
+        # SYS-13/AW4: reconcile active cynos from snapshot with lit_mono and generator.
         if isinstance(snap, dict) and isinstance(snap.get("active_cynos"), list):
+            now_cy = time.monotonic()
             cynos: dict[str, Any] = {}
             for cy in snap["active_cynos"]:
                 if isinstance(cy, dict) and cy.get("pilot"):
-                    cynos[str(cy["pilot"]).strip().casefold()] = cy
+                    try:
+                        age_val = max(0.0, float(cy.get("age_s") or 0.0))
+                    except (TypeError, ValueError):
+                        age_val = 0.0
+                    cynos[str(cy["pilot"]).strip().casefold()] = {
+                        "pilot": str(cy["pilot"]),
+                        "system": str(cy.get("system") or ""),
+                        "generator": str(cy.get("generator") or ""),
+                        "kind": str(cy.get("kind") or "cyno_active"),
+                        "age_s": age_val,
+                        "lit_mono": now_cy - age_val,
+                    }
             self._hub_active_cynos = cynos
         if (
             getattr(self, "_hub_roster_sync_pending_motd", False)
@@ -4383,7 +4475,7 @@ class HubWiringMixin:
         client = getattr(self, "_hub_client", None)
         if not room or client is None:
             return
-        if not room.get("is_owner", True):
+        if not self._hub_is_role_owner():
             return
         # Never POST doctrine fits to an old hub lacking fit_check.
         snap = getattr(self, "_hub_latest_snapshot", None)
@@ -4523,7 +4615,7 @@ class HubWiringMixin:
             _hide_fits()
             return
         room = getattr(self, "_hub_room", None)
-        is_owner = bool((room or {}).get("is_owner", True))
+        is_owner = self._hub_is_role_owner()
         if is_owner:
             doc_fn = getattr(self, "_active_fleet_doctrine", None)
             fittings = getattr(self, "fittings", None)
@@ -4581,15 +4673,17 @@ class HubWiringMixin:
                 )
             is_exempt_fn = _is_ex
         roster = getattr(self, "_booster_roster", None)
-        # FCHUB-7: fall back to last fleet list sent to the hub when _booster_roster is empty.
+        # FCHUB-7/AW7: fall back to last enriched fleet list (real key: character_name).
         if not isinstance(roster, dict) or not roster:
             last_enriched = getattr(self, "_hub_last_enriched_members", None)
             if isinstance(last_enriched, list) and last_enriched:
-                roster = {
-                    str(m.get("name") or "").strip().casefold(): int(m.get("ship_type_id") or 0)
-                    for m in last_enriched
-                    if isinstance(m, dict) and m.get("name")
-                }
+                roster = {}
+                for m in last_enriched:
+                    if not isinstance(m, dict):
+                        continue
+                    nm = str(m.get("character_name") or m.get("name") or "").strip().casefold()
+                    if nm:
+                        roster[nm] = int(m.get("ship_type_id") or 0)
         agg = fit_compliance.aggregate_fleet_compliance(
             fit_checks,
             roster if isinstance(roster, dict) else None,
@@ -4943,6 +5037,7 @@ class HubWiringMixin:
         self._hub_boss_auth = boss_auth
         # FCHUB-4/FCHUB-8: remember last valid fleet/boss and mark roster fresh.
         self._hub_roster_stale_non_boss = False
+        self._hub_non_boss_nudged_fleet_id = None
         if fleet_id is not None:
             self._hub_last_fleet_id = fleet_id
             self._hub_last_boss_auth = boss_auth
@@ -5191,6 +5286,8 @@ class HubWiringMixin:
         ):
             return
         self._hub_boss_auth = None
+        self._hub_last_fleet_id = None
+        self._hub_last_boss_auth = None
         self._hub_detach_room(mark_ended=True)
 
     def _hub_on_fleet_disbanded(self, res: Any) -> None:
@@ -5220,6 +5317,8 @@ class HubWiringMixin:
                 except (TypeError, ValueError):
                     pass
             self._hub_auto_fleet_id = None
+            self._hub_last_fleet_id = None
+            self._hub_last_boss_auth = None
             self._hub_close_room(from_disband=True)
         else:
             log.info("[hub] disband incomplete; keeping room open")
@@ -5831,17 +5930,26 @@ class HubWiringMixin:
                     if is_new:
                         added_any = True
         if isinstance(raw_reports, (list, tuple)):
+            missing_compact = False
             for item in raw_reports:
-                if isinstance(item, dict):
-                    rep, is_new = store.add_intel_report(item)
-                    if is_new:
-                        added_any = True
-                        local_names = rep.extra.get("local_names") or [] if rep else []
-                        if local_names:
-                            try:
-                                self._hub_ensure_intel_aff_resolver().enqueue(local_names)
-                            except Exception:
-                                pass
+                if not isinstance(item, dict):
+                    continue
+                if item.get("compact"):
+                    rid_cmp = str(item.get("report_id") or "").strip()
+                    if rid_cmp and not store.has_or_dismissed_report(rid_cmp):
+                        missing_compact = True
+                    continue
+                rep, is_new = store.add_intel_report(item)
+                if is_new:
+                    added_any = True
+                    local_names = rep.extra.get("local_names") or [] if rep else []
+                    if local_names:
+                        try:
+                            self._hub_ensure_intel_aff_resolver().enqueue(local_names)
+                        except Exception:
+                            pass
+            if missing_compact and isinstance(room, dict) and room.get("room_id"):
+                self._hub_refetch_full_intel_snapshot(str(room["room_id"]))
         if added_any:
             store.schedule_save(self._hub_intel_state_path())
             if panel is not None:
@@ -5850,6 +5958,32 @@ class HubWiringMixin:
                 except Exception:
                     pass
             self._hub_push_intel_markers_to_map()
+
+    def _hub_refetch_full_intel_snapshot(self, room_id: str) -> None:
+        """AW8/SYS-1: fetch full non-compact snapshot when a compact stub is missing locally."""
+        now_m = time.monotonic()
+        if getattr(self, "_hub_intel_refetch_inflight", False):
+            return
+        last_at = float(getattr(self, "_hub_intel_refetch_at", 0.0) or 0.0)
+        if last_at > 0.0 and (now_m - last_at) < 10.0:
+            return
+        self._hub_intel_refetch_at = now_m
+        self._hub_intel_refetch_inflight = True
+        tok_override = getattr(self, "_hub_room_token_override", "")
+
+        def _work() -> None:
+            try:
+                full_snap = self._hub_client.get_snapshot(room_id, token_override=tok_override)
+                if isinstance(full_snap, dict):
+                    for rep in full_snap.get("recent_intel_reports") or ():
+                        if isinstance(rep, dict) and not rep.get("compact"):
+                            self._post_ui(self._hub_on_intel_report, rep, room_id)
+            except Exception:
+                log.debug("[hub] full intel snapshot refetch failed", exc_info=True)
+            finally:
+                self._hub_intel_refetch_inflight = False
+
+        threading.Thread(target=_work, daemon=True, name="hub-intel-refetch").start()
 
     def _hub_on_scout_intel(
         self, item: dict[str, Any], expected_room_id: str | None = None
