@@ -231,6 +231,9 @@ class PilotCharChecks:
         self._fit_check_lock = threading.Lock()
         self._doctrine_fits: dict[str, Any] | None = None
         self._doctrine_gen: int = 0
+        # PILOT-2: keep doctrine fits and generation per pilot_key.
+        self._doctrine_fits_by_pilot: dict[str, dict[str, Any] | None] = {}
+        self._doctrine_gen_by_pilot: dict[str, int] = {}
         self._fit_check_enabled: bool = True
         self._fit_check_last_key: dict[str, tuple[int, int, int]] = {}  # char_key -> (doc_gen, doc_ver, ship_item_id)
         self._fit_check_last_ts: dict[str, float] = {}
@@ -442,20 +445,39 @@ class PilotCharChecks:
 
     # -- polling ------------------------------------------------------------
 
-    def set_doctrine_fits(self, payload: dict[str, Any] | None) -> None:
+    def set_doctrine_fits(
+        self,
+        payload: dict[str, Any] | None,
+        *,
+        pilot_key: str | None = None,
+    ) -> None:
         """Update the downloaded active-doctrine fits payload for local comparison.
 
-        AP5: Always bumps ``_doctrine_gen`` when payload or version changes so
-        pilots re-compare from cached assets and re-send after a hub restart.
+        AP5: Always bumps generation when payload or version changes so pilots
+        re-compare from cached assets and re-send after a hub restart.
+        PILOT-2: When ``pilot_key`` is given, update only that pilot's doctrine.
         """
         with self._fit_check_lock:
             new_p = dict(payload) if isinstance(payload, dict) else None
+            if pilot_key is not None:
+                pk = str(pilot_key or "").strip().casefold()
+                prev = self._doctrine_fits_by_pilot.get(pk)
+                self._doctrine_fits_by_pilot[pk] = new_p
+                if new_p != prev or new_p is not None:
+                    self._doctrine_gen_by_pilot[pk] = self._doctrine_gen_by_pilot.get(pk, 0) + 1
+                return
             if new_p != self._doctrine_fits:
                 self._doctrine_fits = new_p
                 self._doctrine_gen += 1
             elif new_p is not None:
                 # Re-received after hub restart -> force re-send on next poll.
                 self._doctrine_gen += 1
+
+    def _doctrine_for_pilot_locked(self, key: str) -> tuple[dict[str, Any] | None, int]:
+        pk = str(key or "").strip().casefold()
+        if pk in self._doctrine_fits_by_pilot:
+            return self._doctrine_fits_by_pilot[pk], self._doctrine_gen_by_pilot.get(pk, 0)
+        return self._doctrine_fits, self._doctrine_gen
 
     def set_fit_check_enabled(self, enabled: bool) -> None:
         with self._fit_check_lock:
@@ -503,8 +525,7 @@ class PilotCharChecks:
             return
         w_now = time.time() if wall_now is None else float(wall_now)
         with self._fit_check_lock:
-            doc_payload = self._doctrine_fits
-            doc_gen = self._doctrine_gen
+            doc_payload, doc_gen = self._doctrine_for_pilot_locked(key)
             err_until = self._fit_check_err_until.get(key, 0.0)
         if not isinstance(doc_payload, dict) or now < err_until:
             return
@@ -786,7 +807,10 @@ class PilotCharChecks:
         ozone_on = ozone_watch.is_enabled(raw_ozone)
         # AP9: fit check runs on its own condition even when implant & ozone are both off!
         with self._fit_check_lock:
-            has_doc_fits = self._doctrine_fits is not None
+            has_doc_fits = (
+                self._doctrine_fits is not None
+                or any(v is not None for v in self._doctrine_fits_by_pilot.values())
+            )
         fit_on = self._fit_check_is_enabled() and has_doc_fits
 
         accounts = self._snapshot_accounts()
@@ -868,7 +892,9 @@ class PilotCharChecks:
                             )
                 else:
                     loc = self._read_location(auth) if has_loc else None
-                    need_fit = self._fit_check_is_enabled() and self._doctrine_fits is not None and has_assets
+                    with self._fit_check_lock:
+                        doc_for_key, _ = self._doctrine_for_pilot_locked(key)
+                    need_fit = self._fit_check_is_enabled() and doc_for_key is not None and has_assets
                     ship = self._read_ship(auth) if (has_ship and (need_ozone or need_fit)) else None
 
                     if loc:

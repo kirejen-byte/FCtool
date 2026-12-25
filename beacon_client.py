@@ -458,6 +458,7 @@ def _prepare_retry_payload(
         or trimmed.get("scout_intel")
         or trimmed.get("scout_episode")
         or trimmed.get("intel_report")
+        or trimmed.get("fit_check")
         or trimmed.get("heartbeat")
     )
     return trimmed if has_other else None
@@ -1149,18 +1150,27 @@ class BeaconClient:
         )
         self._thread.start()
 
-    def stop(self, timeout: float = 2.0) -> None:
+    def signal_stop(self) -> None:
+        """PILOT-11: signal worker loop to stop without blocking."""
         self._stop.set()
         self._wake.set()
+
+    def finish_stop(self, deadline: float) -> None:
+        """PILOT-11: join worker until shared monotonic deadline and close session."""
         t = self._thread
         self._thread = None
         if t is not None and t.is_alive():
-            t.join(timeout=timeout)
+            rem = max(0.0, float(deadline) - time.monotonic())
+            t.join(timeout=rem)
         if t is None or not t.is_alive():
             try:
                 self._session.close()
             except Exception:
                 pass
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self.signal_stop()
+        self.finish_stop(time.monotonic() + float(timeout))
 
     # -- worker -------------------------------------------------------------
 
@@ -1499,10 +1509,10 @@ class BeaconClient:
                 elif status == 401:
                     err = "This fleet code was not accepted. Waiting for a valid Fleet MOTD."
                     log.warning("[beacon] HTTP 401 invalid code")
-                elif status >= 500:
+                elif status == 408 or status >= 500:
                     transient = True
                     err = "Hub had a temporary problem. Retrying shortly."
-                    log.warning("[beacon] HTTP %d server error; will retry", status)
+                    log.warning("[beacon] HTTP %d server/timeout error; will retry", status)
                 else:
                     detail = _extract_error_detail(resp)
                     detail_low = detail.casefold()
@@ -1604,6 +1614,20 @@ class BeaconClient:
                             raw_rev = received_role_state.get("rev")
                             if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0:
                                 self._role_rev = raw_rev
+                            # SYS-11: seed role op counter from hub's highest known op_id.
+                            hub_max_op = 0
+                            try:
+                                hub_max_op = max(hub_max_op, int(received_role_state.get("max_op_id", 0) or 0))
+                            except (TypeError, ValueError):
+                                pass
+                            for r_item in received_role_state.get("my_roles") or ():
+                                if isinstance(r_item, dict):
+                                    try:
+                                        hub_max_op = max(hub_max_op, int(r_item.get("op_id", 0) or 0))
+                                    except (TypeError, ValueError):
+                                        pass
+                            if hub_max_op > self._role_op_seq:
+                                self._role_op_seq = hub_max_op
                         for ack_id in ack_ids_to_send:
                             self._pending_ack_ids.pop(ack_id, None)
                         if received_messages:

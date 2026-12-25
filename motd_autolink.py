@@ -33,6 +33,8 @@ class MotdAutoLinker:
         self.manual_code: str = ""
         self._suppressed_auto_code: str = ""
         self.last_channel: str = ""
+        self.last_channel_id: str = ""
+        self._manual_channel_id: str = ""
         self.last_motd_at: float = 0.0
 
     @property
@@ -65,12 +67,17 @@ class MotdAutoLinker:
         after = self.effective_code
         return self._transition(before, after), after
 
-    def set_manual_code(self, raw: str) -> tuple[str, str]:
+    def set_manual_code(self, raw: str, *, channel_id: str | None = None) -> tuple[str, str]:
         before = self.effective_code
         norm = hp.normalize_member_code(raw)
         self.manual_code = norm
         if norm:
             self._suppressed_auto_code = ""
+            self._manual_channel_id = (
+                str(channel_id).strip() if channel_id is not None else self.last_channel_id
+            )
+        else:
+            self._manual_channel_id = ""
         after = self.effective_code
         return self._transition(before, after), after
 
@@ -80,6 +87,7 @@ class MotdAutoLinker:
         bad = hp.normalize_member_code(bad_code)
         if self.manual_code and (not bad or self.manual_code == bad):
             self.manual_code = ""
+            self._manual_channel_id = ""
         after = self.effective_code
         return self._transition(before, after), after
 
@@ -98,6 +106,7 @@ class MotdAutoLinker:
         elif src == "manual":
             self._suppressed_auto_code = ""
         self.manual_code = ""
+        self._manual_channel_id = ""
         self.auto_code = ""
         after = self.effective_code
         return self._transition(before, after), after
@@ -106,6 +115,7 @@ class MotdAutoLinker:
         """Clear all linked/suppressed codes without suppressing any code."""
         self.auto_code = ""
         self.manual_code = ""
+        self._manual_channel_id = ""
         self._suppressed_auto_code = ""
 
     def clear_auto(self) -> tuple[str, str]:
@@ -122,6 +132,7 @@ class MotdAutoLinker:
         if isinstance(event, str):
             text = event
             channel = ""
+            channel_id = ""
         else:
             if self.tracked_character:
                 listener = str(getattr(event, "listener", "") or "").strip()
@@ -129,11 +140,24 @@ class MotdAutoLinker:
                     return "unchanged", self.effective_code
             text = str(getattr(event, "text", "") or "")
             channel = str(getattr(event, "channel", "") or "")
+            channel_id = str(getattr(event, "channel_id", "") or "").strip()
         before = self.effective_code
         self.last_channel = channel
+        if channel_id:
+            self.last_channel_id = channel_id
         self.last_motd_at = time.time()
 
         found = hp.extract_member_code(text, prefix=self.prefix)
+        # PILOT-5: drop a typed code when a MOTD with another code arrives from a new fleet channel.
+        if (
+            self.manual_code
+            and found
+            and found != self.manual_code
+            and channel_id
+            and channel_id != self._manual_channel_id
+        ):
+            self.manual_code = ""
+            self._manual_channel_id = ""
         if found:
             if found == self._suppressed_auto_code:
                 self.auto_code = ""

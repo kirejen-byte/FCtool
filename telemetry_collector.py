@@ -165,6 +165,7 @@ class TelemetryCollector:
         self._ewar.clear()
         self._events.clear()
         self._last_cyno_mono = None
+        self._fit_check_pending = None
         if not keep_scout:
             self._scout_intel.clear()
             self._scout_episodes.clear()
@@ -719,11 +720,20 @@ class TelemetryCollector:
             return True
 
     def set_fit_check(self, result: dict[str, Any] | None) -> None:
-        """Queue the latest privacy-safe ``fit_check`` status for the next beacon send."""
-        clean = hp.sanitize_fit_check(result) if result is not None else None
+        """Queue the latest privacy-safe ``fit_check`` status for the next beacon send.
+
+        PILOT-7: passing ``None`` clears any queued check; checks are ignored
+        while the collector is inactive."""
+        if result is None:
+            with self._lock:
+                self._fit_check_pending = None
+            return
+        clean = hp.sanitize_fit_check(result)
         if clean is None:
             return
         with self._lock:
+            if not self._active:
+                return
             self._fit_check_pending = clean
 
     def queue_intel_report_parts(self, parts: list[dict[str, Any]]) -> bool:
@@ -921,6 +931,11 @@ class TelemetryCollector:
                         row["_mono"] = item_mono
                     row["amount"] = min(_MAX_EWAR_AMOUNT, row["amount"] + _clamp_int(item.get("amount", 0), _MAX_EWAR_AMOUNT))
                     row["count"] = min(_MAX_EWAR_COUNT, row["count"] + _clamp_int(count_val, _MAX_EWAR_COUNT, lo=1))
+
+            if requeue_non_scout and isinstance(payload.get("fit_check"), dict) and self._fit_check_pending is None:
+                clean_fc = hp.sanitize_fit_check(payload["fit_check"])
+                if clean_fc is not None:
+                    self._fit_check_pending = clean_fc
 
             if requeue_non_scout and self.send_events:
                 fresh_events: list[dict[str, Any]] = []

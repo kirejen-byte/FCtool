@@ -5668,13 +5668,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if cc is not None:
             cc.set_fit_check_enabled(enabled)
         if not enabled:
+            slots = getattr(self, "_pilot_slots", None)
+            if isinstance(slots, dict):
+                for slot in slots.values():
+                    try:
+                        slot.collector.set_fit_check(None)
+                    except Exception:
+                        pass
             self._set_my_fit_status("")
 
     def _on_doctrine_version_changed(self, pilot_key: str, ver: int) -> None:
         cc = getattr(self, "_char_checks", None)
         if ver == 0:
             if cc is not None:
-                cc.set_doctrine_fits(None)
+                cc.set_doctrine_fits(None, pilot_key=pilot_key)
             self._post_ui(self._set_my_fit_status, "")
             return
         slots = getattr(self, "_pilot_slots", None)
@@ -5688,7 +5695,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             if isinstance(data, dict):
                 cc_now = getattr(self, "_char_checks", None)
                 if cc_now is not None:
-                    cc_now.set_doctrine_fits(data)
+                    cc_now.set_doctrine_fits(data, pilot_key=pilot_key)
 
         threading.Thread(target=_fetch, daemon=True, name="pilot-doc-fits").start()
 
@@ -6944,16 +6951,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             except Exception:
                 cur_room_code = ""
         active_code = str(getattr(self, "_role_state_room_code", "") or "")
-        if cur_room_code and active_code and cur_room_code != active_code:
-            # Ignore stale payload if another pilot slot is already on a newer room.
+        by_room = getattr(self, "_role_state_by_room", None)
+        if not isinstance(by_room, dict):
+            by_room = {}
+            self._role_state_by_room = by_room
+        room_key = cur_room_code or active_code or "__default__"
+        room_bucket = by_room.setdefault(
+            room_key,
+            {"presets": None, "slot_summary": None, "seeded": set(), "prev_states": {}},
+        )
+        if cur_room_code and not active_code:
             self._role_state_room_code = cur_room_code
-            self._role_auth_presets = None
-            self._role_slot_summary = None
-            seeded_reset = getattr(self, "_role_state_seeded", None)
-            if isinstance(seeded_reset, set):
-                seeded_reset.discard(pilot_key)
-        elif cur_room_code and not active_code:
-            self._role_state_room_code = cur_room_code
+            active_code = cur_room_code
+        is_active_room = (not active_code or not cur_room_code or cur_room_code == active_code)
 
         raw_presets = role_state.get("presets")
         if isinstance(raw_presets, list) and raw_presets:
@@ -6973,12 +6983,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     "cap": p.get("cap"),
                 })
             if clean_presets:
-                self._role_auth_presets = clean_presets
+                room_bucket["presets"] = clean_presets
+                if is_active_room:
+                    self._role_auth_presets = clean_presets
 
         raw_summary = role_state.get("slot_summary")
         if isinstance(raw_summary, list):
-            self._role_slot_summary = list(raw_summary)
-            self._render_authoritative_role_slots(self._role_slot_summary)
+            room_bucket["slot_summary"] = list(raw_summary)
+            if is_active_room:
+                self._role_slot_summary = list(raw_summary)
+                self._render_authoritative_role_slots(self._role_slot_summary)
 
         # H1: Real Hub key is "my_roles" (keep fallbacks for compatibility).
         statuses_raw = role_state.get("my_roles")
@@ -7025,14 +7039,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 if cur is None or str(cur.get("state") or "") not in ("waiting", "placed"):
                     pending.pop((pilot_key, rk), None)
 
-        prev_states = getattr(self, "_prev_pilot_role_states", None)
-        if prev_states is None:
-            prev_states = {}
-            self._prev_pilot_role_states = prev_states
-        seeded = getattr(self, "_role_state_seeded", None)
-        if seeded is None:
-            seeded = set()
-            self._role_state_seeded = seeded
+        prev_states = room_bucket["prev_states"]
+        seeded = room_bucket["seeded"]
         is_first_snapshot = pilot_key not in seeded
         seeded.add(pilot_key)
 
@@ -8034,21 +8042,29 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         except Exception:
             pass
         self._stop_monitors()
+        # PILOT-11: signal all beacons first, then wait once with a shared 2s deadline.
+        beacons: list[Any] = []
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
             for slot in list(slots.values()):
-                try:
-                    slot.beacon.stop()
-                except Exception:
-                    pass
+                beacons.append(slot.beacon)
         if hasattr(self, "_idle_beacon"):
+            beacons.append(self._idle_beacon)
+        elif hasattr(self, "beacon"):
+            beacons.append(self.beacon)
+        for b in beacons:
             try:
-                self._idle_beacon.stop()
+                if callable(getattr(b, "signal_stop", None)):
+                    b.signal_stop()
+                else:
+                    b.stop()
             except Exception:
                 pass
-        else:
+        deadline = time.monotonic() + 2.0
+        for b in beacons:
             try:
-                self.beacon.stop()
+                if callable(getattr(b, "finish_stop", None)):
+                    b.finish_stop(deadline)
             except Exception:
                 pass
         if self._map_tab_obj is not None:
