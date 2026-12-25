@@ -268,6 +268,7 @@ class FleetTemplateStore:
         self.ui: dict = {}
         self.save_blocked: bool = False
         self.load_status: str = "missing"
+        self.backup_path: str | None = None
 
     # ── persistence ──────────────────────────────────────────────────────────
     def load(self) -> None:
@@ -288,6 +289,7 @@ class FleetTemplateStore:
         )
         self.save_blocked = bool(res.save_blocked)
         self.load_status = res.status
+        self.backup_path = res.backup_path
         if res.status != "ok" or not isinstance(res.data, dict):
             if res.status == "corrupt":
                 log.warning(

@@ -63,7 +63,7 @@ from uuid import uuid4
 
 import fit_dna
 import fleet_guidance
-from app_io import atomic_write_json, read_bytes_retrying
+from app_io import atomic_write_json, load_json_safe, read_bytes_retrying
 from app_log import get_logger
 from fit_models import (
     DEFAULT_TAGS,
@@ -171,11 +171,13 @@ def doctrine_fit_ids(doctrine: Doctrine, include_refits: bool) -> list[str]:
 
 class ImportSummary(NamedTuple):
     """Result of `import_share`: how many fits were newly added vs reused
-    (content-hash de-dupe), and how many doctrines were added."""
+    (content-hash de-dupe), how many doctrines were added, and any validation
+    problem lines from `validate_share`."""
 
     fits_added: int
     fits_reused: int
     doctrines_added: int
+    problems: tuple[str, ...] = ()
 
 
 def _now() -> str:
@@ -519,7 +521,9 @@ def _share_doctrine(
     return doctrine_to_dict(doctrine), missing, tags_cut, refits_cut, refits_missing
 
 
-def validate_share(payload) -> tuple[dict | None, list[str]]:
+def validate_share(
+    payload, *, allow_duplicate_doctrine_names: bool = False
+) -> tuple[dict | None, list[str]]:
     """Check a share payload (`.fctdoc`-shaped: ``{schema_version, fits[],
     doctrines[]}``, either list optional) before it may be merged.
 
@@ -611,7 +615,9 @@ def validate_share(payload) -> tuple[dict | None, list[str]]:
     TOTAL: any input, never raises, never edits `payload`. Idempotent:
     ``validate_share(clean) == (clean, [])``."""
     try:
-        return _validate_share(payload)
+        return _validate_share(
+            payload, allow_duplicate_doctrine_names=allow_duplicate_doctrine_names
+        )
     except Exception:                                 # the contract, not a hope
         return None, ["not a fittings payload"]
 
@@ -813,7 +819,9 @@ def _counted(count: int, one: str, many: str) -> str:
     return f"{count} {one if count == 1 else many}"
 
 
-def _validate_share(payload) -> tuple[dict | None, list[str]]:
+def _validate_share(
+    payload, *, allow_duplicate_doctrine_names: bool = False
+) -> tuple[dict | None, list[str]]:
     if not isinstance(payload, dict):
         return None, ["not a fittings payload"]
     version = payload.get("schema_version")
@@ -925,7 +933,7 @@ def _validate_share(payload) -> tuple[dict | None, list[str]]:
         if out_of_range:
             problems.append(f"{label}: {out_of_range} is out of range")
             continue
-        if name in seen_names:
+        if name in seen_names and not allow_duplicate_doctrine_names:
             # One doctrine per name: the merge matches by name, so the second
             # copy would overwrite the first. The earlier one stands.
             problems.append(f"{label}: name used by an earlier doctrine")
@@ -1004,12 +1012,20 @@ class FittingsStore:
         # e.g. the preview-caption memo keys its doctrine/tag-index bundle on this
         # so it recomputes only when fits/doctrines change (OPTIMIZATION_REVIEW E3).
         self._rev = 0
+        self.save_blocked: bool = False
+        self.load_status: str = "missing"
+        self.backup_path: str | None = None
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
     def load(self) -> None:
-        """Load the library from disk. A missing or unreadable file seeds an
-        empty library with the default tag vocabulary.
+        """Load the library from disk using the shared safe loader.
+
+        Missing -> empty library with default tags, saving allowed.
+        Unreadable after retries -> empty library, ``save_blocked=True``.
+        Corrupt / wrong shape -> non-overwriting ``.corrupt`` backup (blocks
+        saves if backup write fails), empty library.
+        Newer schema version -> untouched, empty library, ``save_blocked=True``.
 
         Each fit/doctrine entry is constructed independently: valid JSON with
         the wrong shape (e.g. a required field missing) raises out of
@@ -1017,60 +1033,44 @@ class FittingsStore:
         skipped (logged via ``log.warning`` with the entry id and the error,
         plus a load-level summary line with the total skip count) rather than
         aborting the whole load — mirroring
-        ``fleet_template_store.load()``'s per-entry discipline. A doctrine
-        member left pointing at a skipped/missing fit id is NOT cleaned up
-        here: every consumer already treats an unresolvable ``get_fit`` as a
-        tolerated case (skip in `fleet_composer`/`fleet_guidance`, an explicit
-        "(missing fit ...)" label in the GUI), so leaving it as-is is
-        consistent with existing behavior.
-
-        In-memory migrations run after the entries load (never a write): the
-        tag renames every time, and — for a library stored below version 2 —
-        the one-time Command Carrier exemption upgrade."""
+        ``fleet_template_store.load()``'s per-entry discipline."""
         with self._lock:
-            if not os.path.exists(self.path):
-                self.load_data(None)
-                return
-            try:
-                # A refused open (AV / OneDrive hold) is retried before the
-                # library is called unreadable; decoding is strict UTF-8 as before.
-                data = json.loads(read_bytes_retrying(self.path).decode("utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-                # The file exists but is unreadable (corrupt JSON, locked, perms).
-                # Copy it aside BEFORE degrading to an empty store, otherwise the
-                # next save() would atomically overwrite the user's recoverable
-                # fits/doctrines/tags. The sidecar has a fixed name (no timestamp)
-                # and is overwritten on each corrupt load.
-                backup = f"{self.path}.corrupt"
-                try:
-                    shutil.copy2(self.path, backup)
+            res = load_json_safe(
+                self.path,
+                max_version=SCHEMA_VERSION,
+                version_key="schema_version",
+                require_dict=True,
+            )
+            self.save_blocked = bool(res.save_blocked)
+            self.load_status = res.status
+            self.backup_path = res.backup_path
+            if res.status != "ok" or not isinstance(res.data, dict):
+                if res.status == "corrupt":
                     log.warning(
-                        "Fittings library at %s is unreadable; backed up to %s "
+                        "Fittings library at %s is corrupt (%s); backed up to %s "
                         "before resetting to an empty store.",
                         self.path,
-                        backup,
+                        res.error,
+                        res.backup_path,
                     )
-                except OSError:
-                    log.exception(
-                        "Fittings library at %s is unreadable and could not be "
-                        "backed up to %s; resetting to an empty store.",
+                elif res.status == "unreadable":
+                    log.warning(
+                        "Fittings library at %s could not be read (%s); "
+                        "resetting to an empty store and blocking saves.",
                         self.path,
-                        backup,
+                        res.error,
+                    )
+                elif res.status == "newer_version":
+                    log.warning(
+                        "Fittings library at %s (%s) is newer than supported %s; "
+                        "leaving file untouched and blocking saves.",
+                        self.path,
+                        res.error,
+                        SCHEMA_VERSION,
                     )
                 self.load_data(None)
                 return
-            if data is None:
-                # A file holding a bare JSON `null` is a wrong-shaped library,
-                # not a missing one. None is load_data's "empty library" signal,
-                # so passing it through would turn this file into a silent empty
-                # store; it keeps failing the way every other non-object top
-                # level ([], 5, "x") does, exactly as it did before load_data
-                # existed — down to what it leaves behind in a store that was
-                # already populated: the fits were reset before `data.get`
-                # raised, the doctrines and tags had not been reached.
-                self._fits = {}
-                raise AttributeError("'NoneType' object has no attribute 'get'")
-            self.load_data(data)
+            self.load_data(res.data)
 
     def load_data(self, data: dict | None) -> None:
         """Load the library from an already-parsed payload — everything
@@ -1196,6 +1196,13 @@ class FittingsStore:
         against).
         """
         with self._lock:
+            if getattr(self, "save_blocked", False):
+                log.warning(
+                    "Fittings library save skipped for %s (load status: %s)",
+                    self.path,
+                    getattr(self, "load_status", "blocked"),
+                )
+                return
             # Bump BEFORE the write (not after success): the in-memory library has
             # already been mutated by the caller, so the revision must advance even
             # if persistence later fails — consumers memoise off in-memory state.
@@ -1977,9 +1984,20 @@ class FittingsStore:
     def import_share(self, payload: dict) -> ImportSummary:
         """Import a `.fctdoc` payload, de-duping fits by content hash.
 
-        Validates the payload through :func:`validate_share` first and rolls back
-        the in-memory library completely if anything fails (FIT-7)."""
-        clean, problems = validate_share(payload)
+        For each incoming fit: if a local fit has the same `fit_content_hash`,
+        reuse the local id (counts as reused); otherwise add it with a fresh id
+        (counts as added). An old-id → new/local-id map is built so each
+        imported doctrine's member `fit_id`s are remapped to the right local
+        fit. Doctrines are added with fresh ids; a name collision gets a numeric
+        suffix (the GUI offers a rename). Tags are preserved.
+
+        Validates the payload through :func:`validate_share` first (allowing
+        duplicate doctrine names so normal `.fctdoc` imports number the second
+        copy instead of dropping it) and rolls back the in-memory library
+        completely if anything fails (FIT-7)."""
+        clean, problems = validate_share(
+            payload, allow_duplicate_doctrine_names=True
+        )
         if clean is None:
             raise ValueError(problems[0] if problems else "not a fittings payload")
         payload = clean
@@ -2023,6 +2041,9 @@ class FittingsStore:
                     fits_added += 1
 
                 existing_names = {d.name for d in self._doctrines.values()}
+                # A share exported by a pre-v2 build may carry a frozen copy of the
+                # pre-5120 standard exemption list: upgrade it exactly as load()
+                # does. A v2+ share's list is the exporter's deliberate choice.
                 migrate_cc = (_stored_schema_version(payload)
                               < _CC_EXEMPTIONS_MIGRATED_VERSION)
                 for raw_doctrine in payload.get("doctrines") or []:
@@ -2037,13 +2058,33 @@ class FittingsStore:
                     incoming.id = new_id
                     incoming.name = self._unique_name(incoming.name, existing_names)
                     existing_names.add(incoming.name)
+                    # Remap member fit ids; drop members whose fit didn't travel.
+                    #
+                    # This is the ONE place the store could mint a doctrine that
+                    # breaks its own uniqueness rule, because the content-hash
+                    # de-dupe above is name-blind: two DIFFERENT incoming fits with
+                    # identical modules ("AC" and "AC2", or one member's fit and
+                    # another's) map onto the SAME local id. Left alone that yields a
+                    # refit list carrying an id twice, or two slots flying one fit —
+                    # and `find_member`, which matches a single slot, would then edit
+                    # whichever row came first. So each remapped id is claimed at
+                    # most once per doctrine, first slot wins.
                     remapped: list[DoctrineMember] = []
                     claimed: set[str] = set()
                     for member in incoming.members:
                         local_fit_id = id_map.get(member.fit_id)
+                        # Refits are remapped the same way and the ones whose fit did
+                        # not travel are dropped. If the ACTIVE fit is among those,
+                        # the slot survives on its first surviving refit — the ship
+                        # is still in the doctrine, just on a different variant. Only
+                        # when NOTHING survived is the member dropped (today's rule).
+                        # A single survivor collapses back to a plain member.
+                        # `dict.fromkeys` de-dupes while keeping first-seen order.
                         local_refits = list(dict.fromkeys(
                             id_map[f] for f in member.refits if f in id_map
                         ))
+                        # Anything an earlier slot of this doctrine already flies is
+                        # not this slot's to carry.
                         local_refits = [f for f in local_refits if f not in claimed]
                         if local_fit_id in claimed:
                             local_fit_id = None
@@ -2052,7 +2093,7 @@ class FittingsStore:
                                 continue
                             local_fit_id = local_refits[0]
                         if local_refits and local_fit_id not in local_refits:
-                            local_refits.insert(0, local_fit_id)
+                            local_refits.insert(0, local_fit_id)   # normalise (§ _normalise_slot)
                         if len(local_refits) <= 1:
                             local_refits = []
                         claimed.add(local_fit_id)
@@ -2060,12 +2101,21 @@ class FittingsStore:
                         remapped.append(
                             DoctrineMember(
                                 fit_id=local_fit_id,
+                                # Rename legacy tags on import too, so a .fctdoc exported
+                                # by an older build lands with the current tag vocabulary.
                                 tags=_migrate_tag_list(member.tags),
                                 order=len(remapped),
                                 ideal_mode=member.ideal_mode,
                                 ideal_min=member.ideal_min,
                                 ideal_max=member.ideal_max,
+                                # Carry the per-fit seed target across the import remap so
+                                # a shared doctrine keeps its "50 stabbers / 20 scythes"
+                                # seeding intent (field-drop guard).
                                 seed_target=member.seed_target,
+                                # Same field-drop guard: this explicit field-by-field
+                                # reconstruction silently loses any DoctrineMember
+                                # field not named here, so every new one must be
+                                # added. Already remapped/pruned above.
                                 refits=local_refits,
                             )
                         )
@@ -2073,7 +2123,9 @@ class FittingsStore:
                     self._doctrines[new_id] = incoming
                     doctrines_added += 1
 
-                return ImportSummary(fits_added, fits_reused, doctrines_added)
+                return ImportSummary(
+                    fits_added, fits_reused, doctrines_added, tuple(problems)
+                )
             except Exception:
                 self._fits, self._doctrines, self._tags = snapshot
                 raise

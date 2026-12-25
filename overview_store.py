@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from app_io import atomic_write_json
+from app_io import atomic_write_json, load_json_safe
 from app_log import get_logger
 from app_path import app_dir
 import overview_schema as osch
@@ -36,45 +36,51 @@ class OverviewStore:
     def __init__(self, path=None):
         self.path = path or os.path.join(app_dir(), DEFAULT_FILENAME)
         self._packs = {}          # pack_id -> raw dict
+        self.save_blocked: bool = False
+        self.load_status: str = "missing"
+        self.backup_path: str | None = None
         self._load()
 
     # -- persistence --------------------------------------------------------
     def _load(self):
-        if not os.path.exists(self.path):
-            return
-        try:
-            import json
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            try:
-                shutil.copyfile(self.path, self.path + ".corrupt")
-            except OSError:
-                pass
-            return
-        schema = data.get("schema", 0)
-        if schema > SCHEMA_VERSION:
-            # A newer FCTool (or an OneDrive-synced file from one) wrote a
-            # schema we don't understand. Never raise out of the constructor
-            # (that would take down the whole _build_ui path, see fc_gui.py)
-            # -- back the file up aside and open empty, same shape as the
-            # corrupt-JSON handling just above.
-            backup = self.path + ".newer-schema"
-            try:
-                shutil.copyfile(self.path, backup)
+        self._packs = {}
+        res = load_json_safe(
+            self.path,
+            max_version=SCHEMA_VERSION,
+            version_key="schema",
+            require_dict=True,
+        )
+        self.save_blocked = bool(res.save_blocked)
+        self.load_status = res.status
+        self.backup_path = res.backup_path
+        if res.status != "ok" or not isinstance(res.data, dict):
+            if res.status == "corrupt":
                 log.warning(
-                    "overview pack store schema %s is newer than this "
-                    "FCTool supports (%s); backed up to %s and starting "
-                    "empty.", schema, SCHEMA_VERSION, backup)
-            except OSError:
-                log.exception(
-                    "overview pack store schema %s is newer than this "
-                    "FCTool supports (%s) and could not be backed up to "
-                    "%s; starting empty.", schema, SCHEMA_VERSION, backup)
+                    "overview pack store %s is corrupt (%s); backed up to %s and starting empty",
+                    self.path, res.error, res.backup_path,
+                )
+            elif res.status == "unreadable":
+                log.warning(
+                    "overview pack store %s could not be read (%s); starting empty and blocking saves",
+                    self.path, res.error,
+                )
+            elif res.status == "newer_version":
+                log.warning(
+                    "overview pack store %s (%s) is newer than this FCTool supports (%s); "
+                    "leaving file untouched and blocking saves",
+                    self.path, res.error, SCHEMA_VERSION,
+                )
             return
-        self._packs = dict(data.get("packs", {}))
+        self._packs = dict(res.data.get("packs", {}))
 
     def _save(self):
+        if getattr(self, "save_blocked", False):
+            log.warning(
+                "overview pack store save skipped for %s (load status: %s)",
+                self.path,
+                getattr(self, "load_status", "blocked"),
+            )
+            return
         atomic_write_json(self.path, {
             "schema": SCHEMA_VERSION,
             "packs": self._packs,
