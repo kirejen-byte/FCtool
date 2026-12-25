@@ -21268,12 +21268,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         save_bar = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
                             highlightbackground=BORDER_COLOR, highlightthickness=1)
         save_bar.pack(fill=tk.X, padx=10, pady=(5, 0))
-        ttk.Button(save_bar, text="Save Settings",
-                   style="Green.TButton",
-                   command=self._save_settings).pack(side=tk.LEFT, padx=10, pady=5)
+        self._save_settings_btn = ttk.Button(
+            save_bar, text="Save Settings",
+            style="Green.TButton",
+            command=self._save_settings,
+        )
+        self._save_settings_btn.pack(side=tk.LEFT, padx=10, pady=5)
         self._save_status = tk.Label(save_bar, text="",
                                       font=("Consolas", 10), fg=FG_GREEN, bg=BG_PANEL)
         self._save_status.pack(side=tk.LEFT, padx=15)
+        self._save_status_clear_id = None
+        self._settings_dirty = False
 
         canvas = tk.Canvas(tab, bg=BG_DARK, highlightthickness=0)
         scrollbar = ttk.Scrollbar(tab, orient=tk.VERTICAL, command=canvas.yview)
@@ -26027,10 +26032,86 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except tk.TclError:
             pass
 
+    def _mark_settings_dirty(self, *_args):
+        """UX-10: mark Save Settings button when a Save-only field changes."""
+        self._settings_dirty = True
+        btn = getattr(self, "_save_settings_btn", None)
+        if btn is not None:
+            try:
+                btn.config(text="Save Settings *")
+            except Exception:
+                pass
+        lbl = getattr(self, "_save_status", None)
+        if lbl is not None:
+            try:
+                if str(lbl.cget("text") or "") == "Saved!":
+                    lbl.config(text="")
+            except Exception:
+                pass
+
+    def _schedule_save_status_clear(self, delay_ms: int = 5000):
+        """UX-10: clear the 'Saved!' label after 5 seconds."""
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        prev = getattr(self, "_save_status_clear_id", None)
+        if prev is not None:
+            try:
+                root.after_cancel(prev)
+            except Exception:
+                pass
+            self._save_status_clear_id = None
+
+        def _clear():
+            self._save_status_clear_id = None
+            lbl = getattr(self, "_save_status", None)
+            if lbl is not None:
+                try:
+                    if str(lbl.cget("text") or "") == "Saved!":
+                        lbl.config(text="")
+                except Exception:
+                    pass
+
+        try:
+            self._save_status_clear_id = root.after(delay_ms, _clear)
+        except Exception:
+            pass
+
     def _browse_logs(self):
         path = filedialog.askdirectory(title="Select EVE Chat Logs Folder", parent=getattr(self, "root", None))
         if path:
             self._logs_path_var.set(path)
+            resolved = resolve_eve_logs_path(path)
+            self.config["eve_logs_path"] = resolved
+            self._save_config()
+            if resolved and os.path.isdir(resolved):
+                self._apply_logs_path_now(resolved)
+                self._save_status.config(text="Saved!", fg=FG_GREEN)
+                self._schedule_save_status_clear()
+            else:
+                self._chat_status.config(text="CHAT: folder not found", fg=FG_ORANGE)
+
+    def _apply_logs_path_now(self, logs_path: str):
+        channel = self.config.get("xup", {}).get("channel_name", "Fleet")
+        tracked_char = self.config.get("tracked_character", "").strip() or None
+        chat_flush = getattr(getattr(self, "chat_monitor", None), "flush_state", None)
+        if callable(chat_flush):
+            chat_flush()
+        self.chat_monitor = ChatMonitor(
+            logs_path=logs_path,
+            poll_interval=self.config.get("poll_interval_seconds", 1.0),
+            channel_filter=channel,
+            listener_filter=tracked_char,
+        )
+        self.chat_monitor.on_message(self._on_chat_message)
+        self._build_range_monitor(logs_path, channel)
+        self._chat_tail_sig = FCToolGUI._chat_tail_signature(
+            self.config, logs_path, channel, tracked_char)
+        char_label = f" ({tracked_char})" if tracked_char else ""
+        self._chat_status.config(text=f"CHAT: ON{char_label}", fg=FG_GREEN)
+        self._ensure_intel_monitor()
+        self._auto_scan_characters_if_needed()
+        self._auto_scan_intel_channels_if_needed()
 
     def _on_tracked_character_change(self):
         """Apply tracked character change instantly — restart chat monitor
@@ -26792,6 +26873,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Idempotent: unchanged inputs cost one dict read.
         self._ensure_intel_monitor()
         self._save_status.config(text="Saved!", fg=FG_GREEN)
+        self._settings_dirty = False
+        _btn = getattr(self, "_save_settings_btn", None)
+        if _btn is not None:
+            try:
+                _btn.config(text="Save Settings")
+            except Exception:
+                pass
+        self._schedule_save_status_clear()
 
         # First-run auto-setup on a newly-set/browsed logs path: if the user just
         # pointed FCTool at a valid Chatlogs folder and the caches are still
