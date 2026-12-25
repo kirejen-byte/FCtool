@@ -1222,8 +1222,10 @@ def default_pilot_config() -> dict[str, Any]:
             "fit_height": True,
             "intel_flash": False,
             "show_role_chip": False,
-            "show_location": False,
-            "implant_icon": False,
+            "labels_on_video": True,
+            "show_location": True,
+            "implant_icon": True,
+            "tile_info_migrated": True,
             "damage_flash": True,
             "ewar_icons": True,
         },
@@ -1281,6 +1283,29 @@ def migrate_pilot_preview_config(cfg: dict[str, Any]) -> bool:
     return changed
 
 
+def migrate_pilot_tile_info_config(
+    cfg: dict[str, Any], raw_prev: dict[str, Any] | None
+) -> bool:
+    """One-time migration turning on tile ship/location/implant switches for
+    configs saved before FCPilot exposed those toggles.
+
+    Gated on ``raw_prev.get("tile_info_migrated")`` BEFORE defaults are merged
+    so a member's later "off" choice stays off across restarts.
+    """
+    if not isinstance(cfg, dict) or not isinstance(raw_prev, dict):
+        return False
+    prev = cfg.get("preview")
+    if not isinstance(prev, dict):
+        return False
+    if raw_prev.get("tile_info_migrated"):
+        return False
+    prev["labels_on_video"] = True
+    prev["show_location"] = True
+    prev["implant_icon"] = True
+    prev["tile_info_migrated"] = True
+    return True
+
+
 def _merge_defaults(base: dict[str, Any], loaded: dict[str, Any]) -> dict[str, Any]:
     out = deepcopy(base)
     loaded_dict = loaded or {}
@@ -1300,6 +1325,7 @@ def _merge_defaults(base: dict[str, Any], loaded: dict[str, Any]) -> dict[str, A
         if "opacity" in raw_prev and "opacity_inactive" not in raw_prev:
             out["preview"].pop("opacity_inactive", None)
     migrate_pilot_preview_config(out)
+    migrate_pilot_tile_info_config(out, raw_prev)
     raw_list = _normalize_pilot_list(loaded_dict.get("tracked_characters"))
     if not raw_list:
         legacy = str(loaded_dict.get("tracked_character") or "").strip()
@@ -1324,8 +1350,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._config_load_status: str = "ok"
         self._config_save_failed_warned: bool = False
         self._config_banner_lbl: tk.Label | None = None
+        self._config_needs_migration_save: bool = False
         self.config: dict[str, Any] = self._load_config()
         self._config_lock = threading.Lock()
+        if self._config_needs_migration_save and not self._config_save_blocked:
+            self._save_config()
         self._ui_q: queue.Queue = queue.Queue()
         self._running = True
 
@@ -1356,6 +1385,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             on_ozone_toast=self._show_ozone_toast,
             on_status_change=self._refresh_chars_tab_rows,
             on_fit_check=lambda pk, res: self._post_ui(self._on_pilot_fit_check, pk, res),
+            is_tiles_active=self._preview_is_tiles_active,
+            overlay_states=lambda: self._overlay_states,
+            overlay_state_ts=lambda: self._overlay_state_ts,
+            on_tile_implants=self._preview_implant_refresh,
+            on_tile_clear=self._preview_clear_char_tile_data,
         )
 
         # Role / links / xup trackers
@@ -1536,6 +1570,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._config_load_status = res.status
         self._config_save_failed_warned = False
         if res.status == "ok" and isinstance(res.data, dict):
+            raw_prev = res.data.get("preview")
+            if isinstance(raw_prev, dict) and not raw_prev.get("tile_info_migrated"):
+                self._config_needs_migration_save = True
             return _merge_defaults(base, res.data)
         if res.status == "corrupt":
             log.warning(
@@ -2325,6 +2362,38 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _preview_app_name(self) -> str:
         return "FCPilot"
 
+    def _preview_is_tiles_active(self) -> bool:
+        """True iff FCPilot itself is currently showing native tiles (not blocked by FCTool)."""
+        pcfg = self.config.get("preview") if isinstance(getattr(self, "config", None), dict) else None
+        mode = str((pcfg or {}).get("mode") or "off")
+        return mode == "native" and not bool(getattr(self, "_preview_blocked_by", ""))
+
+    def _preview_clear_char_tile_data(self, key: str) -> None:
+        """Drop all local tile state and cached implant verdict for *key* immediately."""
+        k = str(key or "").strip().casefold()
+        if not k:
+            return
+        for attr in (
+            "_overlay_states",
+            "_overlay_state_ts",
+            "_preview_implant_labels",
+            "_preview_implant_ts",
+        ):
+            d = getattr(self, attr, None)
+            if isinstance(d, dict):
+                d.pop(k, None)
+
+    def _preview_all_known_chars(self):
+        known = super()._preview_all_known_chars()
+        try:
+            for k in self._snapshot_eve_accounts():
+                kk = str(k or "").strip().lower()
+                if kk:
+                    known.add(kk)
+        except Exception:
+            pass
+        return known
+
     def _preview_init_pilot_state(self) -> None:
         self._config_rev = 0
         self._overlay = None
@@ -2698,24 +2767,65 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         dr1.pack(fill=tk.X, padx=8, pady=(6, 2))
         dr2 = tk.Frame(disp, bg=BG_PANEL)
         dr2.pack(fill=tk.X, padx=8, pady=(0, 6))
+        dr3 = tk.Frame(disp, bg=BG_PANEL)
+        dr3.pack(fill=tk.X, padx=8, pady=(0, 2))
         self._preview_captions_var = tk.BooleanVar(value=bool(cfg.get("captions", True)))
         self._preview_highlight_var = tk.BooleanVar(value=bool(cfg.get("highlight_active", True)))
         self._preview_hide_active_var = tk.BooleanVar(value=bool(cfg.get("hide_active", False)))
         self._preview_hide_login_var = tk.BooleanVar(value=bool(cfg.get("hide_login", False)))
         self._preview_hide_lost_focus_var = tk.BooleanVar(value=bool(cfg.get("hide_on_lost_focus", False)))
         self._preview_minimize_inactive_var = tk.BooleanVar(value=bool(cfg.get("minimize_inactive", False)))
-        for row_f, label, var in (
-            (dr1, "Show character names", self._preview_captions_var),
-            (dr1, "Highlight active border", self._preview_highlight_var),
-            (dr1, "Hide active tile", self._preview_hide_active_var),
-            (dr2, "Hide login windows", self._preview_hide_login_var),
-            (dr2, "Hide when EVE loses focus", self._preview_hide_lost_focus_var),
-            (dr2, "Minimize inactive clients", self._preview_minimize_inactive_var),
+        self._preview_labels_on_video_var = tk.BooleanVar(value=bool(cfg.get("labels_on_video", True)))
+        self._preview_show_location_var = tk.BooleanVar(value=bool(cfg.get("show_location", True)))
+        self._preview_implant_icon_var = tk.BooleanVar(value=bool(cfg.get("implant_icon", True)))
+        for row_f, label, var, tip in (
+            (dr1, "Show character names", self._preview_captions_var, ""),
+            (dr1, "Highlight active border", self._preview_highlight_var, ""),
+            (dr1, "Hide active tile", self._preview_hide_active_var, ""),
+            (dr2, "Hide login windows", self._preview_hide_login_var, ""),
+            (dr2, "Hide when EVE loses focus", self._preview_hide_lost_focus_var, ""),
+            (dr2, "Minimize inactive clients", self._preview_minimize_inactive_var, ""),
+            (
+                dr3,
+                "Ship name",
+                self._preview_labels_on_video_var,
+                "Show each pilot's ship type on the tile's single bottom line. "
+                "With Show location also on, the system comes first and the ship "
+                "second, on that same line. The font shrinks to fit a long name.",
+            ),
+            (
+                dr3,
+                "Show location",
+                self._preview_show_location_var,
+                "Puts each pilot's current system at the front of the same "
+                "bottom line as the ship type, separated by a dot. The font "
+                "shrinks to fit a long name.",
+            ),
+            (
+                dr3,
+                "Implant icon",
+                self._preview_implant_icon_var,
+                "Mark previews whose pilot is flying with implants worth losing "
+                "-- hover the icon to see which sets, mindlinks and hardwirings. "
+                "Uses the same designation as 'Save my implants', and needs that "
+                "character signed in with the implants scope.",
+            ),
         ):
-            tk.Checkbutton(row_f, text=label, variable=var,
-                           command=self._preview_apply_native_state, font=("Consolas", 9),
-                           fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
-                           activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 10))
+            cb = tk.Checkbutton(
+                row_f, text=label, variable=var,
+                command=self._preview_apply_native_state, font=("Consolas", 9),
+                fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                activebackground=BG_PANEL, activeforeground=FG_TEXT,
+            )
+            cb.pack(side=tk.LEFT, padx=(0, 10))
+            if tip:
+                attach_tooltip(cb, tip)
+        self._preview_login_hint_lbl = tk.Label(
+            disp,
+            text="Ship, system and implants need an EVE login (Characters tab).",
+            font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w", justify=tk.LEFT,
+        )
+        self._preview_login_hint_lbl.pack(fill=tk.X, padx=10, pady=(0, 6))
 
         # Alerts (damage flash & EWAR icons — Step 6b Part 2)
         alerts = tk.LabelFrame(body, text="Alerts (damage flash & EWAR icons)",
@@ -2865,6 +2975,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
 
         self._preview_snapshot_native_vars()
+        self._refresh_preview_login_hint()
+
+    def _refresh_preview_login_hint(self) -> None:
+        lbl = getattr(self, "_preview_login_hint_lbl", None)
+        if lbl is None:
+            return
+        try:
+            has_login = bool(self._signed_in_eve_names())
+            if has_login:
+                if lbl.winfo_manager():
+                    lbl.pack_forget()
+            else:
+                if not lbl.winfo_manager():
+                    lbl.pack(fill=tk.X, padx=10, pady=(0, 6))
+        except tk.TclError:
+            pass
 
     def _build_characters_tab(self, parent: tk.Frame) -> None:
         """Build the always-visible Characters tab (implants, ozone/fuel, signed-in chars)."""
@@ -4190,19 +4316,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _refresh_eve_login_button(self) -> None:
         btn = getattr(self, "_btn_eve_login", None)
-        if btn is None:
-            return
-        names = self._signed_in_eve_names()
-        if not names:
-            label = "Log in with EVE"
-        elif len(names) == 1:
-            label = names[0]
-        else:
-            label = f"{names[0]} +{len(names) - 1}"
-        try:
-            btn.configure(text=label)
-        except Exception:
-            pass
+        if btn is not None:
+            names = self._signed_in_eve_names()
+            if not names:
+                label = "Log in with EVE"
+            elif len(names) == 1:
+                label = names[0]
+            else:
+                label = f"{names[0]} +{len(names) - 1}"
+            try:
+                btn.configure(text=label)
+            except Exception:
+                pass
+        self._refresh_preview_login_hint()
 
     def _on_eve_login_button_clicked(self) -> None:
         names = self._signed_in_eve_names()
@@ -4305,18 +4431,31 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 rem_set = set()
                 self._eve_sso_removed_keys = rem_set
             if target_cf:
+                dropped_keys = [target_cf]
                 rem_set.add(target_cf)
                 target_auth = self._eve_identity_accounts.pop(target_cf, None)
                 if self._eve_identity_auth is target_auth:
                     self._eve_identity_auth = next(iter(self._eve_identity_accounts.values()), None)
                 to_logout = [target_auth] if target_auth is not None else []
             else:
+                dropped_keys = list(self._eve_identity_accounts.keys())
                 rem_set.update(self._eve_identity_accounts.keys())
                 to_logout = list(self._eve_identity_accounts.values())
                 if self._eve_identity_auth is not None and self._eve_identity_auth not in to_logout:
                     to_logout.append(self._eve_identity_auth)
                 self._eve_identity_accounts.clear()
                 self._eve_identity_auth = None
+        cc = getattr(self, "_char_checks", None)
+        if target_cf:
+            for k in dropped_keys:
+                self._preview_clear_char_tile_data(k)
+                if cc is not None and hasattr(cc, "forget_character"):
+                    cc.forget_character(k)
+        else:
+            for k in dropped_keys:
+                self._preview_clear_char_tile_data(k)
+            if cc is not None and hasattr(cc, "forget_all_characters"):
+                cc.forget_all_characters()
         self._refresh_eve_login_button()
         self._set_eve_login_status("", FG_DIM)
         for store_attr in ("_implant_toasts", "_ozone_toasts"):
