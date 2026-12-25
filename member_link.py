@@ -1,0 +1,1007 @@
+"""FCTool fleet-member mode (Job 5a, Part 1): shared MOTD helpers, FCPilot sender mark,
+and multi-character auto-linking manager.
+
+Zero Tk, zero ``fc_gui``/``pilot_gui``/``message_targets`` imports.
+Both FCPilot and FCTool import the shared MOTD helpers and sender-mark rules from here.
+
+Security invariants:
+- NEVER passes ``eve_jwt_provider`` to ``BeaconClient`` (FCTool's read/write EVE tokens
+  must never leave this PC toward the hub).
+- Only ``https://`` (or loopback ``http://``) URLs are accepted.
+- Tokens persist in ``member_beacon_tokens.json`` (separate from FCPilot's
+  ``pilot_beacon_tokens.json``).
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import sys
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+import app_version
+import beacon_client
+import chat_monitor
+import hub_protocol
+import motd_autolink
+import telemetry_collector
+
+log = logging.getLogger(__name__)
+
+MEMBER_BEACON_TOKENS_NAME = "member_beacon_tokens.json"
+MEMBER_CHAT_STATE_NAME = "member_chat_state.json"
+REFUSED_CODE_TTL_S = 600.0
+_MAX_CODE_TRACK = 32
+_MAX_OWN_SENT_IDS = 128
+_MAX_SEEN_EVERYONE_IDS = 256
+_SLOW_CONFLICT_RETRY_S = 60.0
+
+_MUTEX_PREFIX = "Local\\FCTool.PilotSender."
+_SCOPE_ENV = "FCTOOL_INSTANCE_SCOPE"
+_SCOPE_MAX = 64
+_SYNCHRONIZE = 0x00100000
+
+
+# ── Shared MOTD helpers (used by both FCPilot and FCTool) ───────────────────
+
+def is_real_fleet_motd(motd: Any) -> bool:
+    """Accept only authentic Fleet channel MOTDs with a ``fleet_`` channel ID (P8)."""
+    channel = str(getattr(motd, "channel", "") or "").strip()
+    if channel != "Fleet":
+        return False
+    channel_id = str(getattr(motd, "channel_id", "") or "").strip()
+    if not channel_id or not channel_id.startswith("fleet_"):
+        return False
+    return True
+
+
+def is_allowed_hub_url(url: str) -> bool:
+    """Allow ``https://`` always; allow ``http://`` ONLY for loopback."""
+    clean = str(url or "").strip()
+    if not clean:
+        return False
+    return bool(hub_protocol.is_valid_hub_url(clean)[0])
+
+
+class RefusedCodeTracker:
+    """Bounded TTL tracker for hub-refused MOTD member codes."""
+
+    def __init__(self, ttl_s: float = REFUSED_CODE_TTL_S, max_entries: int = _MAX_CODE_TRACK) -> None:
+        self._ttl_s = float(ttl_s)
+        self._max_entries = max(1, int(max_entries))
+        self._entries: OrderedDict[str, float] = OrderedDict()
+
+    def prune(self, now: float | None = None) -> bool:
+        if not self._entries:
+            return False
+        cur = time.monotonic() if now is None else float(now)
+        expired = [
+            k for k, ts in self._entries.items()
+            if not isinstance(ts, (int, float)) or (cur - float(ts)) >= self._ttl_s
+        ]
+        for k in expired:
+            self._entries.pop(k, None)
+        return bool(expired)
+
+    def record(self, code: str, now: float | None = None) -> None:
+        norm = hub_protocol.normalize_member_code(code)
+        if not norm:
+            return
+        cur = time.monotonic() if now is None else float(now)
+        self.prune(cur)
+        if norm in self._entries:
+            self._entries[norm] = cur
+            self._entries.move_to_end(norm)
+        else:
+            while len(self._entries) >= self._max_entries:
+                self._entries.popitem(last=False)
+            self._entries[norm] = cur
+
+    def is_refused(self, code: str, now: float | None = None) -> bool:
+        norm = hub_protocol.normalize_member_code(code)
+        if not norm:
+            return False
+        self.prune(now)
+        return norm in self._entries
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+class ClosedCodeTracker:
+    """Bounded tracker for room-closed (HTTP 410) MOTD member codes."""
+
+    def __init__(self, max_entries: int = _MAX_CODE_TRACK) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._codes: set[str] = set()
+
+    def record(self, code: str) -> None:
+        norm = hub_protocol.normalize_member_code(code)
+        if not norm:
+            return
+        if len(self._codes) >= self._max_entries:
+            self._codes.clear()
+        self._codes.add(norm)
+
+    def is_closed(self, code: str) -> bool:
+        norm = hub_protocol.normalize_member_code(code)
+        return bool(norm and norm in self._codes)
+
+    def clear(self) -> None:
+        self._codes.clear()
+
+
+# ── Cross-app sender mark (FCPilot holds, FCTool only checks existence) ──────
+
+def _scope_suffix() -> str:
+    raw = os.environ.get(_SCOPE_ENV, "")
+    if not raw:
+        return ""
+    safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in raw)
+    safe = safe[:_SCOPE_MAX].strip("._")
+    if not safe or safe.casefold() == "pilot":
+        return ""
+    return f".scope.{safe}"
+
+
+def pilot_sender_mutex_name(pilot_name: str) -> str:
+    """Session-scoped Win32 named mutex path for a hashed character name."""
+    norm = str(pilot_name or "").strip().casefold()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    return f"{_MUTEX_PREFIX}{digest}{_scope_suffix()}"
+
+
+def _win32_kernel32():
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenMutexW.restype = wintypes.HANDLE
+    k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    k32.ReleaseMutex.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+class PilotSenderMark:
+    """Held by FCPilot ONLY for characters it is actively sending telemetry for."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._handles: dict[str, Any] = {}  # casefold key -> HANDLE
+        self._k32 = None
+        try:
+            self._k32 = _win32_kernel32()
+        except Exception:
+            self._k32 = None
+
+    def active_keys(self) -> set[str]:
+        with self._lock:
+            return set(self._handles.keys())
+
+    def hold(self, pilot_name: str) -> bool:
+        key = str(pilot_name or "").strip().casefold()
+        if not key or self._k32 is None:
+            return False
+        with self._lock:
+            if key in self._handles:
+                return True
+            mname = pilot_sender_mutex_name(key)
+            try:
+                h = self._k32.CreateMutexW(None, True, mname)
+                if h:
+                    self._handles[key] = h
+                    return True
+            except Exception:
+                log.debug("[member-mark] CreateMutexW failed", exc_info=True)
+            return False
+
+    def release(self, pilot_name: str) -> None:
+        key = str(pilot_name or "").strip().casefold()
+        if not key:
+            return
+        with self._lock:
+            h = self._handles.pop(key, None)
+        self._close_handle(h)
+
+    def sync_active(self, pilot_names: Iterable[str]) -> None:
+        want = {str(n or "").strip().casefold() for n in pilot_names if str(n or "").strip()}
+        with self._lock:
+            to_drop = [k for k in self._handles if k not in want]
+            dropped_handles = [self._handles.pop(k) for k in to_drop]
+        for h in dropped_handles:
+            self._close_handle(h)
+        for key in want:
+            self.hold(key)
+
+    def close_all(self) -> None:
+        with self._lock:
+            handles = list(self._handles.values())
+            self._handles.clear()
+        for h in handles:
+            self._close_handle(h)
+
+    def _close_handle(self, h: Any) -> None:
+        if not h or self._k32 is None:
+            return
+        try:
+            self._k32.ReleaseMutex(h)
+        except Exception:
+            pass
+        try:
+            self._k32.CloseHandle(h)
+        except Exception:
+            pass
+
+
+def is_fcpilot_sending(pilot_name: str) -> bool:
+    """Non-owning check used by FCTool: True iff FCPilot holds the sender mark.
+
+    NEVER creates or acquires ownership of the mutex.
+    """
+    key = str(pilot_name or "").strip().casefold()
+    if not key:
+        return False
+    try:
+        k32 = _win32_kernel32()
+        if k32 is None:
+            return False
+        mname = pilot_sender_mutex_name(key)
+        h = k32.OpenMutexW(_SYNCHRONIZE, False, mname)
+        if not h:
+            return False
+        try:
+            k32.CloseHandle(h)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+# ── Character slot & manager for FCTool fleet-member mode ───────────────────
+
+def scan_newest_fleet_logs(
+    logs_path: str,
+    channel: str = "Fleet",
+    wanted: Iterable[str] | None = None,
+    *,
+    max_age_s: float = 14.0 * 86400.0,
+    max_opens: int = 400,
+) -> dict[str, tuple[str, str]]:
+    """Single shared ``os.scandir`` pass matching newest ``Fleet*.txt`` per pilot.
+
+    If *wanted* is ``None``, returns the newest authentic ``fleet_`` log for every
+    listener seen within *max_age_s*. Returns ``{listener_casefold: (filepath, channel_id)}``.
+    """
+    if not logs_path or not os.path.isdir(logs_path):
+        return {}
+    wanted_set: set[str] | None = None
+    if wanted is not None:
+        wanted_set = {
+            str(nm or "").strip().casefold()
+            for nm in wanted
+            if str(nm or "").strip()
+        }
+        if not wanted_set:
+            return {}
+    prefix = (channel or "Fleet").strip().lower()
+    cloud_mask = int(getattr(chat_monitor, "_CLOUD_PLACEHOLDER_ATTRS", 0) or 0)
+    cutoff = (time.time() - float(max_age_s)) if max_age_s and max_age_s > 0 else 0.0
+    candidates: list[tuple[tuple, str]] = []
+    try:
+        with os.scandir(logs_path) as it:
+            for entry in it:
+                nm_low = entry.name.lower()
+                if prefix and not nm_low.startswith(prefix):
+                    continue
+                if not nm_low.endswith(".txt"):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if cloud_mask and (getattr(st, "st_file_attributes", 0) & cloud_mask):
+                    continue
+                if cutoff and st.st_mtime < cutoff:
+                    continue
+                full = entry.path
+                m = chat_monitor._match_session_stamp(entry.name)
+                if m:
+                    try:
+                        sort_key: tuple = (1, chat_monitor._stamp_datetime(m), full)
+                    except ValueError:
+                        sort_key = (0, st.st_mtime, full)
+                else:
+                    sort_key = (0, st.st_mtime, full)
+                candidates.append((sort_key, full))
+    except OSError:
+        return {}
+
+    if not candidates:
+        return {}
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    found: dict[str, tuple[str, str]] = {}
+    remaining = set(wanted_set) if wanted_set is not None else None
+    opens = 0
+    open_cap = max(0, int(max_opens))
+    for _sort_key, full in candidates:
+        if remaining is not None and not remaining:
+            break
+        if opens >= open_cap:
+            break
+        opens += 1
+        meta = chat_monitor._header_meta(full)
+        if meta is None:
+            continue
+        found_listener, found_ch, found_cid = meta
+        if not found_listener:
+            continue
+        if found_ch and found_ch.strip().lower() != "fleet":
+            continue
+        cid = str(found_cid or "").strip()
+        if not cid.lower().startswith("fleet_"):
+            continue
+        ln_cf = found_listener.strip().casefold()
+        if remaining is not None:
+            if ln_cf in remaining:
+                found[ln_cf] = (full, cid)
+                remaining.discard(ln_cf)
+        elif ln_cf not in found:
+            found[ln_cf] = (full, cid)
+    return found
+
+
+@dataclass
+class MemberSlot:
+    name: str
+    key: str
+    collector: telemetry_collector.TelemetryCollector
+    motd_linker: motd_autolink.MotdAutoLinker
+    beacon: beacon_client.BeaconClient
+    current_fleet_channel_id: str = ""
+    linked_fleet_file: str = ""
+    motd_state: str = "none"          # "none" | "no_code" | "has_code"
+    fcpilot_active: bool = False
+    seen_via_live_client: bool = False
+    missing_live_ticks: int = 0
+    last_status_state: str = "idle"
+    last_status_detail: str = ""
+
+
+def _classify_beacon_state(snap: dict[str, Any]) -> tuple[str, str]:
+    """Map exact ``BeaconClient.status_snapshot()`` keys to plain user-facing state."""
+    st = str(snap.get("state") or "idle").strip().lower()
+    err = str(snap.get("last_error") or "").strip().lower()
+    http_status = int(snap.get("last_http_status") or 0)
+    packets_sent = int(snap.get("packets_sent") or 0)
+    if snap.get("in_fleet") is False:
+        return ("not_in_fleet", "not in this fleet")
+    if st == "conflict" or bool(snap.get("conflict")):
+        return ("conflict", "sent by another program")
+    if http_status == 429 or "too many" in err or "claim" in err or "rate limit" in err:
+        return ("too_many", "too many characters from this network")
+    if st in ("closed", "invalid_code", "insecure_url"):
+        return ("waiting", "waiting for a code in the MOTD")
+    if st == "disabled":
+        return ("off", "off")
+    if st == "linked":
+        if err and (http_status == 0 or http_status >= 500 or packets_sent == 0):
+            return ("unreachable", "hub not reachable")
+        return ("linked", "linked, sending")
+    if snap.get("room_code"):
+        return ("connecting", "waiting for hub reply")
+    return ("waiting", "waiting for a code in the MOTD")
+
+
+class MemberLinkManager:
+    """Owns FCTool's fleet-member telemetry links (one BeaconClient per character).
+
+    Thread-safe: ``ChatMonitor`` and ``GamelogMonitor`` threads may call
+    ``observe_motd`` / ``observe_gamelog_event`` concurrently with Tk ticks.
+    """
+
+    def __init__(
+        self,
+        *,
+        app_dir: str,
+        get_hub_url: Callable[[], str],
+        get_motd_prefix: Callable[[], str] = lambda: hub_protocol.DEFAULT_MOTD_PREFIX,
+        get_logs_path: Callable[[], str] = lambda: "",
+        is_enabled: Callable[[], bool] = lambda: True,
+        get_disabled_chars: Callable[[], Iterable[str]] = lambda: (),
+        discover_chars_fn: Callable[[], Iterable[str]] | None = None,
+        on_toast: Callable[[str, str, dict[str, Any]], None] | None = None,
+        on_status_changed: Callable[[], None] | None = None,
+        fcpilot_active_fn: Callable[[str], bool] = is_fcpilot_sending,
+        beacon_factory: Callable[..., beacon_client.BeaconClient] | None = None,
+        chat_monitor_factory: Callable[..., chat_monitor.ChatMonitor] | None = None,
+        client_ver: str | None = None,
+        heartbeat_interval_s: float = 15.0,
+    ) -> None:
+        self._app_dir = str(app_dir or "")
+        self._get_hub_url = get_hub_url
+        self._get_motd_prefix = get_motd_prefix
+        self._get_logs_path = get_logs_path
+        self._is_enabled = is_enabled
+        self._get_disabled_chars = get_disabled_chars
+        self._discover_chars_fn = discover_chars_fn
+        self._on_toast = on_toast
+        self._on_status_changed = on_status_changed
+        self._fcpilot_active_fn = fcpilot_active_fn
+        self._beacon_factory = beacon_factory or beacon_client.BeaconClient
+        self._chat_monitor_factory = chat_monitor_factory or chat_monitor.ChatMonitor
+        self._client_ver = str(client_ver or f"fctool-{app_version.APP_VERSION}")
+        self._heartbeat_interval_s = max(5.0, float(heartbeat_interval_s))
+
+        self._token_store_path = (
+            os.path.join(self._app_dir, MEMBER_BEACON_TOKENS_NAME) if self._app_dir else None
+        )
+        self._token_store_lock = beacon_client._token_store_lock_for(self._token_store_path)
+
+        self._lock = threading.Lock()
+        self._slots: dict[str, MemberSlot] = {}
+        self._seen_chars: dict[str, str] = {}   # casefold -> display name
+        self._last_motds: dict[str, Any] = {}   # casefold -> latest MotdEvent
+        self._refused = RefusedCodeTracker()
+        self._closed = ClosedCodeTracker()
+        self._own_sent_ids: OrderedDict[int, float] = OrderedDict()
+        self._seen_everyone: OrderedDict[tuple[str, str, int], float] = OrderedDict()
+
+        self._chat_mon: chat_monitor.ChatMonitor | None = None
+        self._chat_logs_path: str = ""
+        self._chat_stop = threading.Event()
+        self._chat_thread: threading.Thread | None = None
+        self._running = False
+        self._last_url = ""
+        self._last_prefix = ""
+
+    # ── Public queries ──────────────────────────────────────────────────────
+
+    def _active_url(self) -> str:
+        raw = str(self._get_hub_url() or "").strip().rstrip("/")
+        return raw if is_allowed_hub_url(raw) else ""
+
+    def _active_prefix(self) -> str:
+        raw = str(self._get_motd_prefix() or hub_protocol.DEFAULT_MOTD_PREFIX).strip().upper()
+        return raw if (raw and raw.isascii() and raw.isalnum()) else hub_protocol.DEFAULT_MOTD_PREFIX
+
+    def _disabled_keys(self) -> set[str]:
+        try:
+            raw = self._get_disabled_chars() or ()
+        except Exception:
+            raw = ()
+        return {str(n or "").strip().casefold() for n in raw if str(n or "").strip()}
+
+    def wants_gamelog(self) -> bool:
+        """True iff member mode is enabled AND a valid hub URL is configured."""
+        return bool(self._active_url() and self._is_enabled())
+
+    def seen_characters(self) -> list[str]:
+        """Sorted display names of characters seen on this PC."""
+        with self._lock:
+            names = list(self._seen_chars.values())
+        names.sort(key=str.casefold)
+        return names
+
+    def record_own_sent_message(self, msg_id: Any) -> None:
+        """Remember a message ID sent by THIS FCTool so we ack it without showing a toast."""
+        if not isinstance(msg_id, int) or isinstance(msg_id, bool) or msg_id < 1:
+            return
+        with self._lock:
+            self._own_sent_ids[msg_id] = time.monotonic()
+            self._own_sent_ids.move_to_end(msg_id)
+            while len(self._own_sent_ids) > _MAX_OWN_SENT_IDS:
+                self._own_sent_ids.popitem(last=False)
+
+    def _is_own_sent_message(self, msg_id: int) -> bool:
+        with self._lock:
+            return msg_id in self._own_sent_ids
+
+    # ── Lifecycle ───────────────────────────────────────────────────────────
+
+    def start_or_sync(self) -> None:
+        """Start, sync, or stop member mode based on current hub URL & enabled flag."""
+        url = self._active_url()
+        prefix = self._active_prefix()
+        enabled = bool(self._is_enabled())
+
+        if not url or not enabled:
+            if self._running or self._chat_mon is not None or self._slots:
+                self.stop()
+            self._last_url = url
+            self._last_prefix = prefix
+            return
+
+        self._running = True
+        url_changed = bool(self._last_url and self._last_url != url)
+        self._last_url = url
+        self._last_prefix = prefix
+
+        if url_changed:
+            self._refused.clear()
+            self._closed.clear()
+            self._stop_all_slots()
+
+        # Sync discovered live characters (never from FCTool's login list).
+        live_keys: set[str] | None = None
+        if callable(self._discover_chars_fn):
+            try:
+                live = list(self._discover_chars_fn() or ())
+            except Exception:
+                live = []
+            live_keys = set()
+            with self._lock:
+                for nm in live:
+                    clean = str(nm or "").strip()
+                    if clean:
+                        lk = clean.casefold()
+                        live_keys.add(lk)
+                        self._seen_chars.setdefault(lk, clean)
+                        slot_existing = self._slots.get(lk)
+                        if slot_existing is not None:
+                            slot_existing.seen_via_live_client = True
+                            slot_existing.missing_live_ticks = 0
+
+        # Ensure Fleet chat monitor watches ALL listeners when a logs folder exists.
+        logs_path = str(self._get_logs_path() or "").strip()
+        if logs_path and os.path.isdir(logs_path):
+            if self._chat_mon is None or self._chat_logs_path != logs_path:
+                self._stop_chat_monitor()
+                self._start_chat_monitor(logs_path)
+        else:
+            self._stop_chat_monitor()
+
+        # Sync per-character FCPilot sender marks, disabled filter, closed clients, and hub URL/prefix.
+        disabled = self._disabled_keys()
+        to_stop: list[MemberSlot] = []
+        with self._lock:
+            for key, slot in list(self._slots.items()):
+                if key in disabled:
+                    to_stop.append(self._slots.pop(key))
+                    continue
+                if live_keys is not None and slot.seen_via_live_client and key not in live_keys:
+                    slot.missing_live_ticks += 1
+                    if slot.missing_live_ticks >= 2:
+                        to_stop.append(self._slots.pop(key))
+                        self._seen_chars.pop(key, None)
+                        continue
+                slot.motd_linker.set_prefix(prefix)
+                snap = slot.beacon.status_snapshot()
+                fc_active = bool(self._fcpilot_active_fn(slot.name))
+                need_cfg = (
+                    snap.get("hub_url") != url
+                    or fc_active != slot.fcpilot_active
+                )
+                if need_cfg:
+                    slot.fcpilot_active = fc_active
+                    slot.beacon.configure(url, slot.name, enabled=not fc_active)
+                    if not fc_active:
+                        code = slot.motd_linker.effective_code
+                        if code:
+                            slot.beacon.link_code(
+                                code, from_motd=True, fleet_channel_id=slot.current_fleet_channel_id
+                            )
+            cached_motds = list(self._last_motds.items())
+
+        for slot in to_stop:
+            self._stop_slot(slot)
+
+        for key, ev in cached_motds:
+            if key in disabled:
+                continue
+            with self._lock:
+                exists = key in self._slots
+            if not exists:
+                self.observe_motd(ev)
+
+        # Re-check any live slot whose pilot was previously blocked by FCPilot.
+        self._notify_status()
+
+    def stop(self, timeout: float = 1.0) -> None:
+        """Stop chat monitor and all member beacons quickly and cleanly."""
+        self._running = False
+        self._stop_chat_monitor()
+        self._stop_all_slots(timeout=timeout)
+        self._notify_status()
+
+    def _start_chat_monitor(self, logs_path: str) -> None:
+        state_path = (
+            os.path.join(self._app_dir, MEMBER_CHAT_STATE_NAME) if self._app_dir else None
+        )
+        cm = self._chat_monitor_factory(
+            logs_path=logs_path,
+            poll_interval=1.0,
+            channel_filter="Fleet",
+            listener_filter=None,  # Watch ALL characters on this PC.
+            state_path=state_path,
+        )
+        cm.on_motd(self.observe_motd)
+        self._chat_mon = cm
+        self._chat_logs_path = logs_path
+        stop_ev = threading.Event()
+        self._chat_stop = stop_ev
+        t = threading.Thread(
+            target=self._chat_loop,
+            args=(cm, logs_path, stop_ev),
+            daemon=True,
+            name="member-chat-mon",
+        )
+        self._chat_thread = t
+        t.start()
+
+    def _chat_loop(
+        self,
+        cm: chat_monitor.ChatMonitor,
+        logs_path: str,
+        stop_ev: threading.Event,
+    ) -> None:
+        # Start-up backfill: find Fleet MOTD codes written before FCTool started.
+        try:
+            self._backfill_motds(logs_path)
+        except Exception:
+            log.debug("[member] startup MOTD backfill failed", exc_info=True)
+        while not stop_ev.is_set():
+            try:
+                cm.poll()
+            except Exception:
+                log.debug("[member] chat poll failed", exc_info=True)
+            stop_ev.wait(1.0)
+
+    def _backfill_motds(self, logs_path: str) -> None:
+        matched = scan_newest_fleet_logs(logs_path, channel="Fleet", wanted=None)
+        for _ln_cf, (fp, _cid) in matched.items():
+            if self._chat_stop.is_set():
+                return
+            try:
+                ev = chat_monitor.read_latest_motd(fp)
+                if ev is not None:
+                    self.observe_motd(ev)
+            except Exception:
+                continue
+
+    def _stop_chat_monitor(self) -> None:
+        self._chat_stop.set()
+        cm = self._chat_mon
+        self._chat_mon = None
+        self._chat_logs_path = ""
+        if cm is not None:
+            try:
+                cm.stop()
+            except Exception:
+                pass
+        t = self._chat_thread
+        self._chat_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=0.5)
+
+    def _stop_slot(self, slot: MemberSlot, timeout: float = 0.5) -> None:
+        try:
+            slot.beacon.stop(timeout=timeout)
+        except Exception:
+            pass
+
+    def _stop_all_slots(self, timeout: float = 1.0) -> None:
+        with self._lock:
+            slots = list(self._slots.values())
+            self._slots.clear()
+        if not slots:
+            return
+        per_slot = max(0.1, min(0.5, float(timeout)))
+        threads = [
+            threading.Thread(
+                target=self._stop_slot, args=(s, per_slot), daemon=True, name="member-stop"
+            )
+            for s in slots
+        ]
+        for t in threads:
+            t.start()
+        deadline = time.monotonic() + float(timeout)
+        for t in threads:
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+
+    # ── MOTD & slot management ──────────────────────────────────────────────
+
+    def _ensure_slot(self, pilot_name: str, hub_url: str, prefix: str) -> MemberSlot:
+        key = pilot_name.casefold()
+        with self._lock:
+            existing = self._slots.get(key)
+            if existing is not None:
+                return existing
+            idx = len(self._slots)
+            col = telemetry_collector.TelemetryCollector()
+            col.set_pilot_filter(pilot_name)
+            linker = motd_autolink.MotdAutoLinker(
+                prefix=prefix,
+                auto_enabled=True,
+                tracked_character=pilot_name,
+            )
+            # Spread sending over the interval so many clients never spike together.
+            spread = (idx * 2.5) % self._heartbeat_interval_s
+            beacon = self._beacon_factory(
+                col,
+                client_ver=self._client_ver,
+                token_store_path=self._token_store_path,
+                token_store_lock=self._token_store_lock,
+                eve_jwt_provider=None,  # SECURITY: NEVER send FCTool's EVE login to hub!
+                heartbeat_interval_s=self._heartbeat_interval_s,
+                jitter_range=(spread, min(spread + 2.0, self._heartbeat_interval_s)),
+                conflict_backoff_s=_SLOW_CONFLICT_RETRY_S,
+                on_status=lambda st, _k=key: self._on_beacon_status(_k, st),
+                on_room_closed=lambda code, _k=key: self._on_room_closed(_k, code),
+                on_invalid_code=lambda code, _k=key: self._on_invalid_code(_k, code),
+                on_fc_message=lambda msg, _k=key, _n=pilot_name: self._on_fc_message(_k, _n, msg),
+            )
+            fc_active = bool(self._fcpilot_active_fn(pilot_name))
+            beacon.configure(hub_url, pilot_name, enabled=not fc_active)
+            beacon.start()
+            slot = MemberSlot(
+                name=pilot_name,
+                key=key,
+                collector=col,
+                motd_linker=linker,
+                beacon=beacon,
+                fcpilot_active=fc_active,
+            )
+            self._slots[key] = slot
+            return slot
+
+    def observe_motd(self, motd: Any) -> None:
+        """Observe a ``chat_monitor.MotdEvent`` for any character on this PC."""
+        if not self._running:
+            return
+        if not is_real_fleet_motd(motd):
+            return
+        listener = str(getattr(motd, "listener", "") or "").strip()
+        if not listener:
+            return
+        key = listener.casefold()
+        with self._lock:
+            self._seen_chars.setdefault(key, listener)
+            self._last_motds[key] = motd
+
+        if not self._is_enabled():
+            return
+        if key in self._disabled_keys():
+            return
+        url = self._active_url()
+        if not url:
+            return
+        prefix = self._active_prefix()
+        text = str(getattr(motd, "text", "") or "")
+        extracted = hub_protocol.extract_member_code(text, prefix=prefix)
+        ch_id = str(getattr(motd, "channel_id", "") or "").strip()
+
+        if extracted and (self._closed.is_closed(extracted) or self._refused.is_refused(extracted)):
+            return
+
+        slot = self._ensure_slot(listener, url, prefix)
+        slot.motd_linker.set_prefix(prefix)
+        if extracted:
+            slot.motd_state = "has_code"
+        else:
+            slot.motd_state = "no_code"
+        action, code = slot.motd_linker.observe_motd(motd)
+        prev_ch = slot.current_fleet_channel_id
+        if ch_id and prev_ch and ch_id != prev_ch:
+            slot.collector.clear()
+        if ch_id:
+            slot.current_fleet_channel_id = ch_id
+
+        fc_active = bool(self._fcpilot_active_fn(listener))
+        slot.fcpilot_active = fc_active
+        slot.beacon.configure(url, listener, enabled=not fc_active)
+        if fc_active:
+            self._notify_status()
+            return
+        if code and action in ("linked", "changed"):
+            slot.beacon.link_code(code, from_motd=True, fleet_channel_id=ch_id)
+        elif action == "unlinked":
+            slot.beacon.unlink()
+        self._notify_status()
+
+    # ── Shared GamelogMonitor dispatch ──────────────────────────────────────
+
+    def observe_gamelog_event(self, ev: Any, method_name: str, system_name: str = "") -> bool:
+        """Feed one gamelog event to the character's collector iff eligible.
+
+        Returns True if the event was accepted by a collector.
+        Strict gates:
+        - Member mode enabled and valid hub URL
+        - Character not unticked (``member_disabled_chars``)
+        - FCPilot not actively sending for this character
+        - Slot linked with a code and hub has not reported ``in_fleet == False``
+        """
+        if not self._running or not self._is_enabled():
+            return False
+        ev_name = str(getattr(ev, "character_name", "") or "").strip()
+        if not ev_name:
+            return False
+        key = ev_name.casefold()
+        if key in self._disabled_keys():
+            return False
+        with self._lock:
+            slot = self._slots.get(key)
+        if slot is None:
+            return False
+        if slot.fcpilot_active:
+            return False
+        snap = slot.beacon.status_snapshot()
+        if not snap.get("room_code") or snap.get("in_fleet") is False:
+            return False
+        if snap.get("state") in ("conflict", "closed", "invalid_code"):
+            return False
+        if method_name == "observe_cyno_active":
+            slot.collector.observe_cyno_active(ev, system_name)
+        elif method_name == "observe_decloak":
+            slot.collector.observe_decloak(ev, system_name)
+        else:
+            fn = getattr(slot.collector, method_name, None)
+            if callable(fn):
+                fn(ev)
+            else:
+                return False
+        return True
+
+    # ── Beacon callbacks ────────────────────────────────────────────────────
+
+    def _on_beacon_status(self, key: str, st: dict[str, Any]) -> None:
+        with self._lock:
+            slot = self._slots.get(key)
+            if slot is None:
+                return
+            code_state, detail = _classify_beacon_state(st)
+            slot.last_status_state = code_state
+            slot.last_status_detail = detail
+        self._notify_status()
+
+    def _on_room_closed(self, key: str, closed_code: str) -> None:
+        self._closed.record(closed_code)
+        with self._lock:
+            slot = self._slots.get(key)
+        if slot is not None:
+            slot.motd_linker.clear_auto()
+            slot.motd_state = "none"
+        self._notify_status()
+
+    def _on_invalid_code(self, key: str, bad_code: str) -> None:
+        self._refused.record(bad_code)
+        with self._lock:
+            slot = self._slots.get(key)
+        if slot is not None:
+            slot.motd_linker.clear_auto()
+            slot.motd_state = "none"
+        self._notify_status()
+
+    def _on_fc_message(self, pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
+        if not isinstance(msg, dict):
+            return
+        msg_id = msg.get("id")
+        if not isinstance(msg_id, int) or isinstance(msg_id, bool) or msg_id < 1:
+            return
+        # Suppress toast for messages sent from THIS FCTool (BeaconClient still acks it!).
+        if self._is_own_sent_message(msg_id):
+            return
+        # Deduplicate "everyone" messages across multiple linked characters on this PC.
+        if bool(msg.get("everyone", False)):
+            with self._lock:
+                slot = self._slots.get(pilot_key)
+                snap = slot.beacon.status_snapshot() if slot is not None else {}
+                dedup_key = (
+                    str(snap.get("hub_url") or "").strip().rstrip("/"),
+                    str(snap.get("room_code") or "").strip().upper(),
+                    msg_id,
+                )
+                if dedup_key in self._seen_everyone:
+                    return
+                self._seen_everyone[dedup_key] = time.monotonic()
+                while len(self._seen_everyone) > _MAX_SEEN_EVERYONE_IDS:
+                    self._seen_everyone.popitem(last=False)
+        if callable(self._on_toast):
+            try:
+                self._on_toast(pilot_key, pilot_name, msg)
+            except Exception:
+                log.debug("[member] on_toast failed", exc_info=True)
+
+    # ── Summary & tooltip for "My ships:" line & HUB badge ──────────────────
+
+    def _notify_status(self) -> None:
+        cb = self._on_status_changed
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def status_summary(self) -> dict[str, Any]:
+        """Return summary dict for the Hub tab ``My ships:`` line and badge."""
+        url = self._active_url()
+        enabled = bool(self._is_enabled())
+        disabled = self._disabled_keys()
+        with self._lock:
+            seen_items = sorted(self._seen_chars.items(), key=lambda kv: kv[1].casefold())
+            slots = dict(self._slots)
+
+        rows: list[tuple[str, str, str]] = []  # (name, state_code, label)
+        linked_count = 0
+        eligible_count = 0
+        for key, display in seen_items:
+            if not url:
+                rows.append((display, "no_url", "no hub address"))
+                continue
+            if not enabled:
+                rows.append((display, "off", "off"))
+                continue
+            if key in disabled:
+                rows.append((display, "disabled", "unticked"))
+                continue
+            eligible_count += 1
+            slot = slots.get(key)
+            if slot is None:
+                rows.append((display, "waiting", "waiting for a code in the MOTD"))
+                continue
+            if slot.fcpilot_active:
+                rows.append((display, "fcpilot", "sent by FCPilot"))
+                continue
+            snap = slot.beacon.status_snapshot()
+            st_code, label = _classify_beacon_state(snap)
+            if st_code == "linked":
+                linked_count += 1
+            rows.append((display, st_code, label))
+
+        if not url:
+            line = ""
+            badge = ""
+        elif not enabled:
+            line = "off"
+            badge = "HUB: off"
+        elif linked_count > 0:
+            line = f"{linked_count} of {eligible_count} linked, sending"
+            badge = "HUB: linked" if linked_count == eligible_count else f"HUB: {linked_count}/{eligible_count}"
+        elif any(sc == "fcpilot" for _, sc, _ in rows):
+            line = "sent by FCPilot"
+            badge = "HUB: FCPilot"
+        elif any(sc == "conflict" for _, sc, _ in rows):
+            line = "sent by another program"
+            badge = "HUB: other"
+        elif any(sc == "too_many" for _, sc, _ in rows):
+            line = "too many characters from this network"
+            badge = "HUB: limit"
+        elif any(sc == "unreachable" for _, sc, _ in rows):
+            line = "hub not reachable"
+            badge = "HUB: offline"
+        elif eligible_count == 0:
+            line = "waiting for EVE clients"
+            badge = "HUB: waiting"
+        else:
+            line = "waiting for a code in the MOTD"
+            badge = "HUB: waiting"
+
+        tooltip = "\n".join(f"{name}: {label}" for name, _sc, label in rows) if rows else (
+            "No characters seen yet." if url else ""
+        )
+        return {
+            "has_url": bool(url),
+            "enabled": enabled,
+            "linked": linked_count,
+            "total": eligible_count,
+            "line": line,
+            "badge": badge,
+            "tooltip": tooltip,
+            "rows": rows,
+        }

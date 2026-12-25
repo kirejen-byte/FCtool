@@ -70,6 +70,7 @@ import hub_protocol
 import implant_reminder
 import intel_episodes as ie
 import intel_report_builder
+import member_link
 import motd_autolink
 import overview_scan_wiring
 import ozone_watch
@@ -762,13 +763,7 @@ def _make_pilot_eve_identity_auth(esi_cfg: dict[str, Any], token_path: str):
 
 def _is_real_fleet_motd(motd: Any) -> bool:
     """Accept only authentic Fleet channel MOTDs with a fleet_ channel ID (P8)."""
-    channel = str(getattr(motd, "channel", "") or "").strip()
-    if channel != "Fleet":
-        return False
-    channel_id = str(getattr(motd, "channel_id", "") or "").strip()
-    if not channel_id or not channel_id.startswith("fleet_"):
-        return False
-    return True
+    return member_link.is_real_fleet_motd(motd)
 
 
 def pilot_optional_modules_default() -> dict[str, bool]:
@@ -1419,6 +1414,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         hub_cfg = self.config.get("hub", {})
         self._token_store_path = os.path.join(app_path.app_dir(), PILOT_BEACON_TOKENS_NAME)
         self._token_store_lock = beacon_client._token_store_lock_for(self._token_store_path)
+        self._sender_marks = member_link.PilotSenderMark()
         self._pilot_slots: OrderedDict[str, _PilotSlot] = OrderedDict()
         self._manual_code_active: str = ""
         self._active_chat_channel_id: str = ""
@@ -5766,7 +5762,30 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w",
         ).pack(side=tk.LEFT)
 
+    def _sync_sender_marks(self) -> None:
+        """Hold a session-scoped Win32 mutex ONLY for pilots FCPilot is really sending for."""
+        marks = getattr(self, "_sender_marks", None)
+        if marks is None:
+            return
+        active_names: list[str] = []
+        slots = getattr(self, "_pilot_slots", None)
+        if slots is not None:
+            for slot in list(slots.values()):
+                try:
+                    st = slot.beacon.status_snapshot()
+                except Exception:
+                    continue
+                if (
+                    bool(st.get("hub_url"))
+                    and bool(st.get("room_code"))
+                    and str(st.get("state") or "")
+                    not in ("disabled", "closed", "invalid_code", "insecure_url", "no_url", "no_pilot", "waiting")
+                ):
+                    active_names.append(slot.name)
+        marks.sync_active(active_names)
+
     def _refresh_hub_status_ui(self) -> None:
+        self._sync_sender_marks()
         slots = getattr(self, "_pilot_slots", None)
         if slots is None:
             snap_fn = getattr(getattr(self, "beacon", None), "status_snapshot", None)
@@ -9454,6 +9473,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             try:
                 if callable(getattr(b, "finish_stop", None)):
                     b.finish_stop(deadline)
+            except Exception:
+                pass
+        marks = getattr(self, "_sender_marks", None)
+        if marks is not None:
+            try:
+                marks.close_all()
             except Exception:
                 pass
         if self._map_tab_obj is not None:
