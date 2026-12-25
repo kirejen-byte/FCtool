@@ -1942,7 +1942,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         style.configure("TNotebook.Tab", background=BG_PANEL, foreground=FG_TEXT, padding=(10, 4))
         style.map("TNotebook.Tab", background=[("selected", BG_ENTRY)],
                   foreground=[("selected", FG_ACCENT)])
-        style.configure("Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT, padding=(8, 3))
+        style.configure(
+            "Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT,
+            font=("Consolas", 9), padding=(8, 3),
+        )
+        style.configure("TButton", font=("Consolas", 9))
+        for _sb in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            style.configure(
+                _sb,
+                troughcolor=BG_DARK, background=BG_ENTRY, arrowcolor=FG_TEXT,
+                bordercolor=BORDER_COLOR, darkcolor=BG_ENTRY, lightcolor=BG_ENTRY,
+                troughrelief="flat", relief="flat", borderwidth=0,
+            )
+            style.map(
+                _sb,
+                background=[("active", BG_PANEL), ("disabled", BG_DARK)],
+                arrowcolor=[("active", FG_WHITE), ("disabled", FG_DIM)],
+            )
         style.configure(
             "RoleSignup.TButton",
             background=BG_ENTRY,

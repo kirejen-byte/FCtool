@@ -31384,11 +31384,11 @@ $bmp.Dispose()
         webbrowser.open(url)
 
     def _theme_scrolledtext_bar(self, st):
-        """Dark-theme the classic tk.Scrollbar inside a scrolledtext.ScrolledText.
+        """Dark-theme the scrollbar inside a scrolledtext.ScrolledText.
 
-        ScrolledText builds a CLASSIC tk.Scrollbar (reachable as st.vbar) that
-        ttk styles do NOT reach, so it must be coloured directly to match the
-        ttk scrollbars themed in the style block above.
+        UX-26: on Windows classic ``tk.Scrollbar`` ignores colour options and
+        renders white/light grey, so swap the visible scrollbar to a themed
+        ``ttk.Scrollbar`` inside ``st.frame`` while keeping ``st.vbar`` valid.
         """
         st.vbar.configure(
             bg=BG_ENTRY, troughcolor=BG_DARK, activebackground=BG_SELECT,
@@ -31396,6 +31396,17 @@ $bmp.Dispose()
             highlightthickness=0, borderwidth=0, relief="flat",
             elementborderwidth=0,
         )
+        if getattr(st, "_dark_vbar", None) is None:
+            try:
+                dark_sb = ttk.Scrollbar(
+                    st.frame, orient=tk.VERTICAL, command=st.yview,
+                )
+                st.vbar.pack_forget()
+                dark_sb.pack(side=tk.RIGHT, fill=tk.Y, before=st)
+                st.configure(yscrollcommand=dark_sb.set)
+                st._dark_vbar = dark_sb
+            except Exception:
+                pass
 
     def _tip_widget(self, widget, text):
         """Bind the app-wide hover tooltip (``_show_tooltip``/``_hide_tooltip``)
