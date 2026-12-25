@@ -7032,6 +7032,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         slot = slots.get(str(tracked or "").strip().casefold()) if (slots and tracked) else None
         fp_is_old = False
         fp: str | None = None
+        fp_ch_id = ""
         try:
             if use_prefetched:
                 fp = prefetched_fp
