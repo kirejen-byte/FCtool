@@ -986,6 +986,9 @@ class MemberLinkManager:
         elif any(sc == "unreachable" for _, sc, _ in rows):
             line = "hub not reachable"
             badge = "HUB: offline"
+        elif any(sc == "not_in_fleet" for _, sc, _ in rows):
+            line = "not in this fleet"
+            badge = "HUB: not in fleet"
         elif eligible_count == 0:
             line = "waiting for EVE clients"
             badge = "HUB: waiting"
