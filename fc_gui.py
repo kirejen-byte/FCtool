@@ -33374,13 +33374,21 @@ $bmp.Dispose()
         self._intel_sweep_dynamic_tags(log)
         old_anchors = getattr(self, "_intel_scan_anchors", None)
         if isinstance(old_anchors, dict):
-            for pairs in old_anchors.values():
-                for s_mark, e_mark in pairs:
+            for anchors in old_anchors.values():
+                for anchor in anchors:
                     try:
-                        log.mark_unset(s_mark, e_mark)
+                        log.mark_unset(anchor[0], anchor[1])
                     except tk.TclError:
                         pass
             old_anchors.clear()
+        old_order = getattr(self, "_intel_scan_anchor_order", None)
+        if isinstance(old_order, list):
+            for anchor in old_order:
+                try:
+                    log.mark_unset(anchor[0], anchor[1])
+                except tk.TclError:
+                    pass
+            old_order.clear()
         log.config(state=tk.DISABLED)
         resolver = getattr(self, "_intel_resolver", None)
         # (msg, start mark, end mark) of the newest rendered lines. The ranges
@@ -33778,8 +33786,10 @@ $bmp.Dispose()
             log.tag_add("intel_priority", start_index, end_index)
 
         # Inline dim summary anchor for any dscan.info URL in this chat line.
-        canon_urls = self._intel_canon_dscan_urls(spans)
+        canon_fn = getattr(self, "_intel_canon_dscan_urls", None)
+        canon_urls = canon_fn(spans) if callable(canon_fn) else []
         if canon_urls:
+            line_urls = tuple(canon_urls)
             summaries_map = getattr(self, "_intel_url_summaries", None)
             if not isinstance(summaries_map, dict):
                 summaries_map = {}
@@ -33788,27 +33798,42 @@ $bmp.Dispose()
             if not isinstance(anchors_map, dict):
                 anchors_map = {}
                 self._intel_scan_anchors = anchors_map
+            anchor_order = getattr(self, "_intel_scan_anchor_order", None)
+            if not isinstance(anchor_order, list):
+                anchor_order = []
+                self._intel_scan_anchor_order = anchor_order
             seq = int(getattr(self, "_intel_scan_mark_seq", 0) or 0) + 1
             self._intel_scan_mark_seq = seq
-            canon_url = canon_urls[0]
             s_mark = f"intel_scan_s_{seq}"
             e_mark = f"intel_scan_e_{seq}"
+            anchor = (s_mark, e_mark, line_urls)
             log.mark_set(s_mark, "end-1c")
             log.mark_gravity(s_mark, "left")
-            known_lines = summaries_map.get(canon_url)
-            if known_lines:
-                block = "".join(f"    {ln}\n" for ln in known_lines)
+            combined_lines = [
+                ln for u in line_urls for ln in (summaries_map.get(u) or ())
+            ]
+            if combined_lines:
+                block = "".join(f"    {ln}\n" for ln in combined_lines)
                 log.insert("end", block, ("intel_scan_summary",))
+            # Left gravity prevents subsequent chat lines from dragging e_mark to EOF.
             log.mark_set(e_mark, "end-1c")
-            log.mark_gravity(e_mark, "right")
-            anchors_map.setdefault(canon_url, []).append((s_mark, e_mark))
-            while len(anchors_map) > 200:
-                oldest_u = next(iter(anchors_map))
-                for om_s, om_e in anchors_map.pop(oldest_u, ()):
-                    try:
-                        log.mark_unset(om_s, om_e)
-                    except tk.TclError:
-                        pass
+            log.mark_gravity(e_mark, "left")
+            for u in line_urls:
+                anchors_map.setdefault(u, []).append(anchor)
+            anchor_order.append(anchor)
+            while len(anchor_order) > 200:
+                old_anchor = anchor_order.pop(0)
+                om_s, om_e, om_urls = old_anchor
+                try:
+                    log.mark_unset(om_s, om_e)
+                except tk.TclError:
+                    pass
+                for u in om_urls:
+                    lst = anchors_map.get(u)
+                    if lst:
+                        anchors_map[u] = [a for a in lst if a != old_anchor]
+                        if not anchors_map[u]:
+                            anchors_map.pop(u, None)
 
         # Bounded trim: keep at most maxlen lines in the widget.
         cap = self._intel_buffer.maxlen or 2000
@@ -34075,8 +34100,8 @@ $bmp.Dispose()
         anchors_map = getattr(self, "_intel_scan_anchors", None)
         if log is None or not isinstance(anchors_map, dict):
             return
-        pairs = list(anchors_map.get(canon_url) or ())
-        if not pairs:
+        anchors = list(anchors_map.get(canon_url) or ())
+        if not anchors:
             return
         fusion_ev = getattr(self, "_intel_fusion_enabled", None)
         if fusion_ev is not None and not fusion_ev.is_set():
@@ -34088,14 +34113,25 @@ $bmp.Dispose()
                 log.mark_set(pin_top, "@0,0")
                 log.mark_gravity(pin_top, "left")
             log.config(state=tk.NORMAL)
-            block = "".join(f"    {ln}\n" for ln in clean_lines)
-            for s_mark, e_mark in pairs:
+            seen_anchors: set[tuple[Any, ...]] = set()
+            for anchor in anchors:
+                if anchor in seen_anchors:
+                    continue
+                seen_anchors.add(anchor)
+                s_mark, e_mark, line_urls = anchor
                 try:
                     # A trimmed chat line collapses its marks to 1.0; live anchors sit >= 2.0.
                     if log.compare(s_mark, "<=", "1.0"):
                         continue
+                    combined_lines = [
+                        ln for u in line_urls for ln in (summaries_map.get(u) or ())
+                    ]
+                    block = "".join(f"    {ln}\n" for ln in combined_lines)
                     log.delete(s_mark, e_mark)
-                    log.insert(s_mark, block, ("intel_scan_summary",))
+                    pos = log.index(s_mark)
+                    log.insert(pos, block, ("intel_scan_summary",))
+                    log.mark_set(e_mark, f"{pos}+{len(block)}c")
+                    log.mark_gravity(e_mark, "left")
                 except tk.TclError:
                     continue
             cap = getattr(getattr(self, "_intel_buffer", None), "maxlen", None) or 2000
