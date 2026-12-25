@@ -185,6 +185,7 @@ class HubPanelCallbacks:
     get_saved_calls: Callable[[], list[dict[str, Any]]] | None = None
     save_calls_lists: Callable[[list[str], list[dict[str, Any]]], Any] | None = None
     open_calls_editor: Callable[[], None] | None = None
+    get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None
 
 
 _MAX_CONFLICT_ROWS = 1
@@ -620,7 +621,7 @@ class HubTelemetryPanel:
         self._btn_setup.pack(side=tk.RIGHT, padx=(4, 0))
 
         self._btn_calls = ttk.Button(
-            right, text="Calls", style="HubCompact.TButton",
+            right, text="Message", style="HubCompact.TButton",
             command=self._on_toggle_calls,
         )
 
@@ -877,6 +878,7 @@ class HubTelemetryPanel:
             on_send=self._on_calls_strip_send,
             on_open_editor=self._on_open_calls_editor,
             on_update_saved=self._on_calls_update_saved,
+            get_doctrine_context=self._cb.get_doctrine_context,
             quick_texts=initial_qt,
             saved_calls=initial_sc,
         )
@@ -1407,16 +1409,27 @@ class HubTelemetryPanel:
             self._cb.on_toggle_calls()
 
     def _on_calls_strip_send(
-        self, text: str, groups: list[str], hulls: list[str], desc: str = ""
+        self,
+        text: str,
+        groups: list[str],
+        hulls: list[str],
+        desc: str = "",
+        *,
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> bool | None:
         self._last_sent_msg_id = None
         self._last_sent_msg_total = 0
         self._msg_status_is_error = False
         if self._cb.send_fc_message is not None:
             try:
-                return self._cb.send_fc_message(text, groups, hulls, desc=desc)  # type: ignore[call-arg]
+                return self._cb.send_fc_message(
+                    text, groups, hulls, desc=desc, targets=targets  # type: ignore[call-arg]
+                )
             except TypeError:
-                return self._cb.send_fc_message(text, groups, hulls)
+                try:
+                    return self._cb.send_fc_message(text, groups, hulls, desc=desc)  # type: ignore[call-arg]
+                except TypeError:
+                    return self._cb.send_fc_message(text, groups, hulls)
         return None
 
     def _on_open_calls_editor(self) -> None:
@@ -1486,11 +1499,19 @@ class HubTelemetryPanel:
                 self._calls_strip.begin_send()
 
     def restore_failed_call(
-        self, text: str, groups: list[str], hulls: list[str]
+        self,
+        text: str,
+        groups: list[str],
+        hulls: list[str],
+        *,
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> bool:
         if not self.exists() or self._calls_strip is None:
             return False
-        return bool(self._calls_strip.restore_failed_call(text, groups, hulls))
+        try:
+            return bool(self._calls_strip.restore_failed_call(text, groups, hulls, targets=targets))
+        except TypeError:
+            return bool(self._calls_strip.restore_failed_call(text, groups, hulls))
 
     def set_calls_last_status(self, text: str, color: str = FG_DIM) -> None:
         if not self.exists() or self._calls_strip is None:

@@ -312,11 +312,18 @@ def _enrich_fleet_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]
         char_id = m.get("character_id", 0)
         stid = m.get("ship_type_id", 0)
         sys_id = m.get("solar_system_id", 0)
+        ship_name = resolve_name(stid, "type") if (stid and resolve_name) else ""
+        if stid and not ship_name:
+            try:
+                import message_targets
+                ship_name = message_targets.resolve_ship_name_offline(stid)
+            except Exception:
+                pass
         enriched.append({
             "character_id": char_id,
             "character_name": resolve_name(char_id, "character") if (char_id and resolve_name) else "",
             "ship_type_id": stid,
-            "ship_name": resolve_name(stid, "type") if (stid and resolve_name) else "",
+            "ship_name": ship_name,
             "solar_system_id": sys_id,
             "system_name": resolve_name(sys_id, "solar_system") if (sys_id and resolve_name) else "",
             "station_id": m.get("station_id"),
@@ -2023,6 +2030,7 @@ class HubWiringMixin:
             get_saved_calls=self._hub_get_saved_calls,
             save_calls_lists=self._hub_save_calls_lists,
             open_calls_editor=self._hub_open_calls_editor,
+            get_doctrine_context=self._hub_message_doctrine_context,
         )
 
     def _hub_hydrate_panel(self, panel) -> None:
@@ -3212,13 +3220,21 @@ class HubWiringMixin:
                     pass
 
     def _hub_restore_failed_call(
-        self, text: str, groups: list[str] | tuple[str, ...], hulls: list[str] | tuple[str, ...]
+        self,
+        text: str,
+        groups: list[str] | tuple[str, ...],
+        hulls: list[str] | tuple[str, ...],
+        *,
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> None:
         for ui in self._hub_msg_targets_ui():
             fn = getattr(ui, "restore_failed_call", None)
             if callable(fn):
                 try:
-                    fn(text, list(groups), list(hulls))
+                    try:
+                        fn(text, list(groups), list(hulls), targets=targets)
+                    except TypeError:
+                        fn(text, list(groups), list(hulls))
                 except Exception:
                     pass
         strip = self._hub_calls_tile_strip()
@@ -3226,7 +3242,10 @@ class HubWiringMixin:
             fn = getattr(strip, "restore_failed_call", None)
             if callable(fn):
                 try:
-                    fn(text, list(groups), list(hulls))
+                    try:
+                        fn(text, list(groups), list(hulls), targets=targets)
+                    except TypeError:
+                        fn(text, list(groups), list(hulls))
                 except Exception:
                     pass
 
@@ -3300,6 +3319,32 @@ class HubWiringMixin:
             isinstance(feats, (list, tuple, set, frozenset))
             and "fit_check" in feats
         )
+
+    def _hub_supports_message_targets(self) -> bool:
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if not isinstance(snap, dict):
+            return False
+        feats = snap.get("features")
+        return (
+            isinstance(feats, (list, tuple, set, frozenset))
+            and "message_targets" in feats
+        )
+
+    def _hub_message_doctrine_context(self) -> tuple[str, dict[int, set[str]]]:
+        """Return ``(doctrine_name, tag_index)`` for message target resolution."""
+        try:
+            doc_fn = getattr(self, "_active_fleet_doctrine", None)
+            doc = doc_fn() if callable(doc_fn) else None
+            if doc is None:
+                return ("", {})
+            dname = str(getattr(doc, "name", "") or "").strip()
+            fittings = getattr(self, "fittings", None)
+            if fittings is None:
+                return (dname, {})
+            import fleet_composer
+            return (dname, fleet_composer.build_tag_index(doc, fittings))
+        except Exception:
+            return ("", {})
 
     def _hub_role_state_path(self) -> str:
         return os.path.join(app_path.app_dir(), role_signup.ROLE_STATE_FILE)
@@ -3565,6 +3610,7 @@ class HubWiringMixin:
             "get_saved_calls": self._hub_get_saved_calls,
             "on_update_saved": self._hub_save_calls_lists,
             "on_open_type_popup": self._hub_open_call_popup_from_tile,
+            "get_doctrine_context": self._hub_message_doctrine_context,
         }
 
     def _hub_active_sender_character(self) -> str:
@@ -3635,7 +3681,35 @@ class HubWiringMixin:
             list(item.hulls),
             desc=item.desc,
             client_msg_id=item.client_msg_id,
+            targets=list(item.targets) if item.targets else None,
         )
+
+    def _hub_resolve_message_targets_now(
+        self,
+        targets: list[tuple[str, str]],
+    ) -> tuple[bool, list[str], list[str], str]:
+        """Resolve *targets* against current fleet snapshot & doctrine right before sending.
+
+        Returns ``(ok, groups, hulls, error_msg)``.
+        """
+        import message_targets as mt
+
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        reach = snap.get("message_reach") if isinstance(snap, dict) else {}
+        _dname, tag_idx = self._hub_message_doctrine_context()
+        mode, resolved_hulls = mt.resolve_targets_to_fleet_hulls(targets, reach, tag_idx)
+        if mode == "everyone":
+            return (True, ["everyone"], [], "")
+        if not resolved_hulls:
+            return (False, [], [], "Nobody in the fleet flies that")
+        max_hulls = (
+            hub_protocol.MAX_FC_MESSAGE_HULLS
+            if self._hub_supports_message_targets()
+            else hub_protocol.LEGACY_MAX_FC_MESSAGE_HULLS
+        )
+        if len(resolved_hulls) > max_hulls:
+            return (False, [], [], "Too many ship types for this hub version")
+        return (True, [], resolved_hulls, "")
 
     def _hub_dispatch_fc_message(
         self,
@@ -3646,12 +3720,47 @@ class HubWiringMixin:
         *,
         desc: str = "",
         client_msg_id: str = "",
-    ) -> None:
+        targets: list[Any] | tuple[Any, ...] | None = None,
+    ) -> bool:
+        import message_targets as mt
+
         q = self._hub_get_call_queue()
+        norm_targets = (
+            mt.normalize_targets(targets)
+            if targets is not None
+            else mt.normalize_targets(mt.migrate_legacy_targets(clean_groups, clean_hulls))
+        )
+        summary = (
+            mt.format_targets_summary(norm_targets)
+            if norm_targets
+            else fast_calls.format_target_summary(clean_groups, clean_hulls)
+        )
+        call_desc = str(desc or "").strip() or f'{summary} "{clean_text}"'
+        eff_msg_id = str(client_msg_id or "").strip() or secrets.token_hex(12)
+
+        # Resolve targets at the moment the message actually leaves (never freeze ships in queue).
+        if norm_targets:
+            ok_res, send_groups, send_hulls, err_msg = self._hub_resolve_message_targets_now(norm_targets)
+            if not ok_res:
+                self._hub_set_calls_error(err_msg, is_rate_limit=False)
+                self._hub_failed_call_retry = (
+                    rid, clean_text, mt.canonical_targets_tuple(norm_targets), eff_msg_id
+                )
+                self._hub_restore_failed_call(
+                    clean_text, [], [], targets=mt.targets_to_dicts(norm_targets)
+                )
+                if q.has_pending():
+                    self._hub_set_calls_waiting(True, queued=q.pending_count())
+                    self._hub_schedule_call_queue_drain(q.remaining_ms(time.monotonic()))
+                else:
+                    self._hub_set_calls_waiting(False, queued=0)
+                return False
+        else:
+            send_groups = list(clean_groups)
+            send_hulls = list(clean_hulls)
+
         now = time.monotonic()
         q.record_sent(now)
-        summary = fast_calls.format_target_summary(clean_groups, clean_hulls)
-        call_desc = str(desc or "").strip() or f'{summary} "{clean_text}"'
         # AD1: Do NOT set _hub_last_call_desc until the hub accepts with a valid msg_id.
         if q.has_pending():
             self._hub_set_calls_waiting(True, queued=q.pending_count())
@@ -3660,9 +3769,14 @@ class HubWiringMixin:
             self._hub_set_calls_waiting(False, queued=0)
         tok_override = getattr(self, "_hub_room_token_override", "")
         sender_char = self._hub_active_sender_character()
-        # AW1/FCHUB-12: unique random client_msg_id per press; reused ONLY when retrying this failed call.
-        eff_msg_id = str(client_msg_id or "").strip() or secrets.token_hex(12)
-        sent_call = (clean_text, list(clean_groups), list(clean_hulls), call_desc, eff_msg_id)
+        sent_call = (
+            clean_text,
+            list(send_groups),
+            list(send_hulls),
+            call_desc,
+            eff_msg_id,
+            tuple(norm_targets),
+        )
 
         def _work() -> None:
             kwargs: dict[str, Any] = {
@@ -3674,17 +3788,26 @@ class HubWiringMixin:
             ok, res = self._hub_client.send_fc_message(
                 rid,
                 clean_text,
-                clean_groups,
-                clean_hulls,
+                send_groups,
+                send_hulls,
                 **kwargs,
             )
             self._post_ui(self._hub_on_fc_message_sent, rid, ok, res, sent_call)
 
         threading.Thread(target=_work, daemon=True, name="hub-fc-msg").start()
+        return True
 
     def _hub_send_fc_message(
-        self, text: str, groups: list[str], hulls: list[str], desc: str = ""
+        self,
+        text: str,
+        groups: list[str] = (),  # type: ignore[assignment]
+        hulls: list[str] = (),   # type: ignore[assignment]
+        desc: str = "",
+        *,
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> bool:
+        import message_targets as mt
+
         self._hub_last_call_desc = ""
         self._hub_begin_calls_send()
         room = getattr(self, "_hub_room", None)
@@ -3697,18 +3820,31 @@ class HubWiringMixin:
             return False
         clean_groups = [str(g or "").strip().lower() for g in (groups or ()) if str(g or "").strip()]
         clean_hulls = [str(h or "").strip() for h in (hulls or ()) if str(h or "").strip()]
-        if not clean_groups and not clean_hulls:
-            self._hub_set_calls_error("Select at least one group or hull.")
+        norm_targets = (
+            mt.normalize_targets(targets)
+            if targets is not None
+            else mt.normalize_targets(mt.migrate_legacy_targets(clean_groups, clean_hulls))
+        )
+        if not norm_targets and not clean_groups and not clean_hulls:
+            self._hub_set_calls_error("Select at least one recipient.")
             return False
         rid = str(room["room_id"])
-        call_desc = (
-            str(desc or "").strip()
-            or f'{fast_calls.format_target_summary(clean_groups, clean_hulls)} "{clean_text}"'
+        summary = (
+            mt.format_targets_summary(norm_targets)
+            if norm_targets
+            else fast_calls.format_target_summary(clean_groups, clean_hulls)
         )
-        call_key = (rid, clean_text, tuple(sorted(clean_groups)), tuple(sorted(clean_hulls)))
+        call_desc = str(desc or "").strip() or f'{summary} "{clean_text}"'
+        # Retry dedupe key hangs on FC's CHOICE, never on the resolved hull list.
+        canon_choice = (
+            mt.canonical_targets_tuple(norm_targets)
+            if norm_targets
+            else (tuple(sorted(clean_groups)), tuple(sorted(clean_hulls)))
+        )
+        call_key = (rid, clean_text, canon_choice)
         retry_info = getattr(self, "_hub_failed_call_retry", None)
-        if retry_info is not None and len(retry_info) == 5 and retry_info[:4] == call_key:
-            eff_msg_id = str(retry_info[4])
+        if retry_info is not None and len(retry_info) == 4 and retry_info[:3] == call_key:
+            eff_msg_id = str(retry_info[3])
             self._hub_failed_call_retry = None
         else:
             self._hub_failed_call_retry = None
@@ -3722,16 +3858,18 @@ class HubWiringMixin:
             if not q.enqueue(
                 clean_text, clean_groups, clean_hulls, now,
                 room_id=rid, desc=call_desc, client_msg_id=eff_msg_id,
+                targets=norm_targets or None,
             ):
                 self._hub_set_calls_error("Wait a moment")
                 return False
             self._hub_set_calls_waiting(True, queued=q.pending_count())
             self._hub_schedule_call_queue_drain(q.remaining_ms(now))
             return True
-        self._hub_dispatch_fc_message(
-            rid, clean_text, clean_groups, clean_hulls, desc=call_desc, client_msg_id=eff_msg_id
+        return self._hub_dispatch_fc_message(
+            rid, clean_text, clean_groups, clean_hulls,
+            desc=call_desc, client_msg_id=eff_msg_id,
+            targets=norm_targets or None,
         )
-        return True
 
     def _hub_on_fc_message_sent(
         self,
@@ -3746,13 +3884,24 @@ class HubWiringMixin:
         sc_groups = list(sent_call[1]) if sent_call is not None else []
         sc_hulls = list(sent_call[2]) if sent_call is not None else []
         sc_msg_id = str(sent_call[4]) if (sent_call is not None and len(sent_call) >= 5) else ""
+        sc_targets = list(sent_call[5]) if (sent_call is not None and len(sent_call) >= 6) else None
+        import message_targets as _mt
+        sc_canon_choice = (
+            _mt.canonical_targets_tuple(sc_targets)
+            if sc_targets
+            else (tuple(sorted(sc_groups)), tuple(sorted(sc_hulls)))
+        )
         sc_desc = (
             str(sent_call[3])
             if (sent_call is not None and len(sent_call) >= 4 and sent_call[3])
             else (
-                f'{fast_calls.format_target_summary(sc_groups, sc_hulls)} "{sc_text}"'
-                if sent_call is not None
-                else ""
+                f'{_mt.format_targets_summary(sc_targets)} "{sc_text}"'
+                if sc_targets
+                else (
+                    f'{fast_calls.format_target_summary(sc_groups, sc_hulls)} "{sc_text}"'
+                    if sent_call is not None
+                    else ""
+                )
             )
         )
         data = result if isinstance(result, dict) else {}
@@ -3768,15 +3917,19 @@ class HubWiringMixin:
                     requeued = q.requeue_front(
                         sc_text, sc_groups, sc_hulls,
                         room_id=rid, desc=sc_desc, client_msg_id=sc_msg_id,
+                        targets=sc_targets,
                     )
                 if not requeued:
                     self._hub_set_calls_error("Wait a moment")
                     if sent_call is not None:
                         if sc_msg_id:
                             self._hub_failed_call_retry = (
-                                rid, sc_text, tuple(sorted(sc_groups)), tuple(sorted(sc_hulls)), sc_msg_id
+                                rid, sc_text, sc_canon_choice, sc_msg_id
                             )
-                        self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
+                        self._hub_restore_failed_call(
+                            sc_text, sc_groups, sc_hulls,
+                            targets=(_mt.targets_to_dicts(sc_targets) if sc_targets else None),
+                        )
                     return
                 hold_until = q.record_rate_limited(now, retry_after_s=retry_after)
                 if hold_until is None:
@@ -3784,7 +3937,7 @@ class HubWiringMixin:
                     dropped_total = q.last_dropped_count
                     extra = max(0, dropped_total - (1 if sent_call is not None else 0))
                     err_msg = (
-                        f"Hub busy (rate limited). {extra} queued call(s) not sent."
+                        f"Hub busy (rate limited). {extra} queued message(s) not sent."
                         if extra > 0
                         else "Hub busy (rate limited). Please try again."
                     )
@@ -3792,9 +3945,12 @@ class HubWiringMixin:
                     if sent_call is not None:
                         if sc_msg_id:
                             self._hub_failed_call_retry = (
-                                rid, sc_text, tuple(sorted(sc_groups)), tuple(sorted(sc_hulls)), sc_msg_id
+                                rid, sc_text, sc_canon_choice, sc_msg_id
                             )
-                        self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
+                        self._hub_restore_failed_call(
+                            sc_text, sc_groups, sc_hulls,
+                            targets=(_mt.targets_to_dicts(sc_targets) if sc_targets else None),
+                        )
                     return
                 self._hub_set_calls_waiting(True, queued=q.pending_count())
                 self._hub_schedule_call_queue_drain(q.remaining_ms(now))
@@ -3803,9 +3959,12 @@ class HubWiringMixin:
             if sent_call is not None:
                 if sc_msg_id:
                     self._hub_failed_call_retry = (
-                        rid, sc_text, tuple(sorted(sc_groups)), tuple(sorted(sc_hulls)), sc_msg_id
+                        rid, sc_text, sc_canon_choice, sc_msg_id
                     )
-                self._hub_restore_failed_call(sc_text, sc_groups, sc_hulls)
+                self._hub_restore_failed_call(
+                    sc_text, sc_groups, sc_hulls,
+                    targets=(_mt.targets_to_dicts(sc_targets) if sc_targets else None),
+                )
             return
         self._hub_failed_call_retry = None
         q = self._hub_get_call_queue()
@@ -3905,6 +4064,12 @@ class HubWiringMixin:
             on_save=self._hub_save_calls_config,
             on_close=lambda: setattr(self, "_hub_calls_editor_dlg", None),
             active_hulls=active_hulls,
+            get_doctrine_context=self._hub_message_doctrine_context,
+            get_reach=lambda: (
+                getattr(self, "_hub_latest_snapshot", None).get("message_reach", {})
+                if isinstance(getattr(self, "_hub_latest_snapshot", None), dict)
+                else {}
+            ),
         )
 
     def _hub_open_call_popup_from_tile(
@@ -3912,14 +4077,18 @@ class HubWiringMixin:
         groups: list[str] | tuple[str, ...] = (),
         hulls: list[str] | tuple[str, ...] = (),
         text: str = "",
+        *,
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> None:
         prefill = None
-        if groups or hulls or text:
+        if targets or groups or hulls or text:
             prefill = {
                 "groups": list(groups or ()),
                 "hulls": list(hulls or ()),
                 "text": str(text or ""),
             }
+            if targets is not None:
+                prefill["targets"] = list(targets)
         self._hub_open_call_popup(prefill_call=prefill)
 
     def _hub_open_call_popup(self, prefill_call: dict[str, Any] | None = None) -> None:
@@ -3954,6 +4123,7 @@ class HubWiringMixin:
             prefill_call=prefill_call,
             on_close=lambda: setattr(self, "_hub_call_popup_dlg", None),
             on_focus_failed=lambda msg: self._hub_set_calls_error(msg),
+            get_doctrine_context=self._hub_message_doctrine_context,
         )
 
     def _hub_close_calls_dialogs(self) -> None:
@@ -4030,7 +4200,7 @@ class HubWiringMixin:
                 return f"Invalid hotkey: {calls_hotkey}"
             if spec in external:
                 return f"Hotkey conflict: {calls_hotkey} is already used by {external[spec]}."
-            seen[spec] = "quick-call hotkey"
+            seen[spec] = "quick-message hotkey"
         for call in saved_calls:
             hk = str(call.get("hotkey") or "").strip()
             if not hk:
@@ -4043,7 +4213,7 @@ class HubWiringMixin:
                 return f"Hotkey conflict: {hk} is already used by {external[spec]}."
             if spec in seen:
                 return f"Hotkey conflict: {hk} is already used by {seen[spec]}."
-            seen[spec] = str(call.get("label") or call.get("text") or "saved call")
+            seen[spec] = str(call.get("label") or call.get("text") or "saved message")
         return ""
 
     def _hub_build_calls_hotkey_bindings(self) -> tuple[dict[int, tuple[int, int]], dict[int, dict[str, Any]]]:
@@ -4119,7 +4289,7 @@ class HubWiringMixin:
                 desc = hotkey_service.format_error(int(err_code))
                 log.warning("[hub] calls hotkey %s failed: %s", hk_label, desc)
                 failed_msgs.append(f"{hk_label} ({desc})")
-            warn_text = "Call hotkey failed: " + ", ".join(failed_msgs)
+            warn_text = "Message hotkey failed: " + ", ".join(failed_msgs)
             if report_to_ui:
                 for ui in self._hub_msg_targets_ui():
                     try:

@@ -3760,7 +3760,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                                     bg=BG_DARK, cursor="hand2")
         self._hub_status.bind("<Button-1>", lambda e: self._hub_open_panel())
         self._hub_status.bind("<Button-3>", lambda e: self._hub_toggle_calls_tile())
-        attach_tooltip(self._hub_status, "Click: Hub tab. Right-click: Calls tile.")
+        attach_tooltip(self._hub_status, "Click: Hub tab. Right-click: Message tile.")
 
         # The logo block: a frame so the group tag ("by <tag>", group_wiring)
         # can sit under the word. With no tag it requests exactly what the bare
