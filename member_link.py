@@ -862,9 +862,14 @@ class MemberLinkManager:
         slot.motd_state = "no_code"
         slot.current_fleet_channel_id = ch_id
         slot.linked_fleet_file = fp
+        with self._lock:
+            slot.role_state = {}
+            slot.prev_role_states = {}
+            slot.role_pending_clicks = {}
         slot.collector.clear()
         slot.beacon.unlink()
         self._sync_own_marks()
+        self._notify_role_state()
         self._notify_status()
 
     def _check_live_fleet_logs(self, logs_path: str, live_keys: set[str]) -> None:
@@ -1048,10 +1053,17 @@ class MemberLinkManager:
             slot.motd_state = "no_code"
         action, code = slot.motd_linker.observe_motd(motd)
         prev_ch = slot.current_fleet_channel_id
-        if ch_id and prev_ch and ch_id != prev_ch:
+        fleet_changed = bool(ch_id and prev_ch and ch_id != prev_ch)
+        if fleet_changed:
             slot.collector.clear()
         if ch_id:
             slot.current_fleet_channel_id = ch_id
+        role_changed = fleet_changed or action in ("linked", "changed", "unlinked")
+        if role_changed:
+            with self._lock:
+                slot.role_state = {}
+                slot.prev_role_states = {}
+                slot.role_pending_clicks = {}
 
         fc_active = bool(self._fcpilot_active_fn(listener))
         now_m = time.monotonic()
@@ -1063,6 +1075,8 @@ class MemberLinkManager:
         slot.beacon.configure(url, listener, enabled=want_enabled)
         if not want_enabled:
             self._sync_own_marks()
+            if role_changed:
+                self._notify_role_state()
             self._notify_status()
             return
         if code and action in ("linked", "changed"):
@@ -1070,6 +1084,8 @@ class MemberLinkManager:
         elif action == "unlinked":
             slot.beacon.unlink()
         self._sync_own_marks()
+        if role_changed:
+            self._notify_role_state()
         self._notify_status()
 
     # ── Shared GamelogMonitor dispatch ──────────────────────────────────────
@@ -1137,18 +1153,28 @@ class MemberLinkManager:
         self._closed.record(closed_code)
         with self._lock:
             slot = self._slots.get(key)
+            if slot is not None:
+                slot.role_state = {}
+                slot.prev_role_states = {}
+                slot.role_pending_clicks = {}
         if slot is not None:
             slot.motd_linker.clear_auto()
             slot.motd_state = "none"
+        self._notify_role_state()
         self._notify_status()
 
     def _on_invalid_code(self, key: str, bad_code: str) -> None:
         self._refused.record(bad_code)
         with self._lock:
             slot = self._slots.get(key)
+            if slot is not None:
+                slot.role_state = {}
+                slot.prev_role_states = {}
+                slot.role_pending_clicks = {}
         if slot is not None:
             slot.motd_linker.clear_auto()
             slot.motd_state = "none"
+        self._notify_role_state()
         self._notify_status()
 
     def _on_fc_message(self, pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
