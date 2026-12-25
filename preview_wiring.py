@@ -1921,6 +1921,9 @@ class PreviewWiringMixin:
             return
         live = list(self._preview_clients.values())
         by_key = {c.key: c for c in live if not c.is_login}
+        # PREV-3: focus hotkeys resolve against ALL EVE clients (including unticked).
+        all_live = list((getattr(self, "_preview_all_clients", None) or self._preview_clients).values())
+        all_by_key = {c.key: c for c in all_live if not c.is_login}
         while True:
             try:
                 hk_id = svc.events.get_nowait()
@@ -1931,7 +1934,7 @@ class PreviewWiringMixin:
                 continue
             kind = action[0]
             if kind == "focus":
-                c = by_key.get(action[1])
+                c = all_by_key.get(action[1])
                 if c is not None:
                     # Hotkey path → records the pending switch so an immediately
                     # following cycle press anchors on where we are GOING, not on
@@ -3108,8 +3111,10 @@ class PreviewWiringMixin:
         if not fg:
             return info
         info.fg_hwnd = fg
-        if fg in cur:
-            info.active_hwnd = fg
+        # PREV-3: unticked EVE clients still count as EVE-focused.
+        all_cur = getattr(self, "_preview_all_clients", None) or cur
+        if fg in all_cur:
+            info.active_hwnd = fg if fg in cur else None
             info.focused = True
             return info
         our = set()
@@ -3428,6 +3433,7 @@ class PreviewWiringMixin:
                 _heal = getattr(self, "_preview_maybe_heal_account_slots", None)
                 if _heal is not None:
                     _heal(cfg, account_map)
+            all_cur = {c.hwnd: c for c in clients}
             cur = {c.hwnd: c for c in clients if c.key not in disabled}
             added, retitled, removed = eve_client_tracker.diff_clients(
                 self._preview_clients, cur)
@@ -3657,6 +3663,7 @@ class PreviewWiringMixin:
             # Publish the current client set BEFORE draining hotkeys / composing
             # captions: both resolve char keys against the live set (activation
             # by key needs the just-diffed `cur`, not the previous tick's set).
+            self._preview_all_clients = all_cur
             self._preview_clients = cur
             self._preview_diff_stale = False       # the diff base is fresh again
             _summary_keys = frozenset(
@@ -4050,6 +4057,7 @@ class PreviewWiringMixin:
             self._preview_eveo_resume = False     # the EVE-O respawn edge is session state
             self._preview_diff_stale = False
             self._preview_retire_all_tiles()
+            self._preview_all_clients = {}
             self._preview_clients = {}
             self._preview_summary_keys_last = None
             # The active-highlight anchor is an HWND, i.e. session state: hwnds do

@@ -3379,7 +3379,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         ttl_s = 3.0
         log_every_s = 60.0
         try:
-            clients = getattr(self, "_preview_clients", None)
+            clients = getattr(self, "_preview_all_clients", None) or getattr(self, "_preview_clients", None)
             if clients:
                 # Fast path. It must write the cache too: a client that
                 # appears and then drops out of the dict within the TTL (mode
