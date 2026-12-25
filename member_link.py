@@ -178,7 +178,7 @@ class PilotSenderMark:
     """Held by FCPilot ONLY for characters it is actively sending telemetry for."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._handles: dict[str, Any] = {}  # casefold key -> HANDLE
         self._k32 = None
         try:
@@ -453,7 +453,7 @@ class MemberLinkManager:
         )
         self._token_store_lock = beacon_client._token_store_lock_for(self._token_store_path)
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._slots: dict[str, MemberSlot] = {}
         self._seen_chars: dict[str, str] = {}   # casefold -> display name
         self._last_motds: dict[str, Any] = {}   # casefold -> latest MotdEvent
@@ -748,8 +748,6 @@ class MemberLinkManager:
                 on_fc_message=lambda msg, _k=key, _n=pilot_name: self._on_fc_message(_k, _n, msg),
             )
             fc_active = bool(self._fcpilot_active_fn(pilot_name))
-            beacon.configure(hub_url, pilot_name, enabled=not fc_active)
-            beacon.start()
             slot = MemberSlot(
                 name=pilot_name,
                 key=key,
@@ -759,7 +757,10 @@ class MemberLinkManager:
                 fcpilot_active=fc_active,
             )
             self._slots[key] = slot
-            return slot
+        # Configure & start outside self._lock to avoid lock-order inversions with BeaconClient callbacks.
+        beacon.configure(hub_url, pilot_name, enabled=not fc_active)
+        beacon.start()
+        return slot
 
     def observe_motd(self, motd: Any) -> None:
         """Observe a ``chat_monitor.MotdEvent`` for any character on this PC."""
