@@ -959,6 +959,7 @@ class BeaconClient:
         salvage_scout: dict[str, Any] | None = None
         had_retry_scout = False
         switching = False
+        cleared_doc_sw = False
         with self._lock:
             old_code = self._room_code
             prev_closed = self._terminal_state == "closed"
