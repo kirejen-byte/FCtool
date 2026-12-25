@@ -52,6 +52,7 @@ PILOT_FILES: tuple[str, ...] = (
     "x11_thumbs_proto.py",
     "ui_theme.py",
     "ui_helpers.py",
+    "eve_account.py",
     "eve_paths.py",
     "log_dir_index.py",
     # Chat / Gamelog / Fleet tracking
