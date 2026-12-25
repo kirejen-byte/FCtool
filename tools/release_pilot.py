@@ -26,6 +26,7 @@ PILOT_FILES: tuple[str, ...] = (
     "weapon_class.py",
     "telemetry_collector.py",
     "motd_autolink.py",
+    "member_link.py",
     "beacon_client.py",
     # Core runtime / IO / UI helpers
     "app_io.py",

@@ -1084,6 +1084,11 @@ class HubTabHost:
         if p is not None:
             p.update_calls_config(quick_texts, saved_calls)
 
+    def update_member_status(self, summary: dict[str, Any] | None) -> None:
+        p = self.active_panel
+        if p is not None and hasattr(p, "update_member_status"):
+            p.update_member_status(summary)
+
     def clear_calls_after_send(self) -> None:
         p = self.active_panel
         if p is not None:

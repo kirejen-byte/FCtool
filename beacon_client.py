@@ -486,11 +486,13 @@ class BeaconClient:
         eve_jwt_provider: Callable[[], str] | None = None,
         heartbeat_interval_s: float = 15.0,
         jitter_range: tuple[float, float] = (0.0, 5.0),
+        conflict_backoff_s: float = _CONFLICT_BACKOFF_S,
         inspector_size: int = 30,
         session: requests.Session | None = None,
     ) -> None:
         self.collector = collector
         self.client_ver = str(client_ver or "pilot-0.1.0")
+        self._conflict_backoff_s = max(1.0, float(conflict_backoff_s))
         self._on_status = on_status
         self._on_room_closed = on_room_closed
         self._on_invalid_code = on_invalid_code
@@ -1730,7 +1732,7 @@ class BeaconClient:
                         if not was_conflict and not sent_nonce:
                             self._next_send_at = now
                         else:
-                            self._next_send_at = now + _CONFLICT_BACKOFF_S
+                            self._next_send_at = now + self._conflict_backoff_s
                     elif status == 429:
                         self.packets_failed += 1
                         self._retry_payload = base_payload

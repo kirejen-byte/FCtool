@@ -186,6 +186,10 @@ class HubPanelCallbacks:
     save_calls_lists: Callable[[list[str], list[dict[str, Any]]], Any] | None = None
     open_calls_editor: Callable[[], None] | None = None
     get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None
+    toggle_member_enabled: Callable[[bool], None] | None = None
+    open_member_choose: Callable[[], None] | None = None
+    open_member_roles: Callable[[], None] | None = None
+    get_member_status: Callable[[], dict[str, Any]] | None = None
 
 
 _MAX_CONFLICT_ROWS = 1
@@ -417,6 +421,7 @@ class HubTelemetryPanel:
 
         self._ensure_compact_styles()
         self._build_top_bar()
+        self._build_member_bar()
         self._build_message_status_row()
         self._build_own_fleet_bar()
         self._build_conflict_bar()
@@ -662,6 +667,98 @@ class HubTelemetryPanel:
             left, text="0 pilots", font=_FONT, fg=FG_DIM, bg=BG_PANEL,
         )
         self._lbl_beacons.pack(side=tk.LEFT, padx=(0, 4))
+
+    def _build_member_bar(self) -> None:
+        bar = tk.Frame(
+            self._root_frame, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        self._member_bar = bar
+        # Hidden until a hub URL is configured (packed right under _top_bar).
+        self._member_enabled_var = tk.BooleanVar(value=True)
+        tk.Label(
+            bar, text="My ships:", font=_FONT_BOLD, fg=FG_ACCENT, bg=BG_PANEL,
+        ).pack(side=tk.LEFT, padx=(8, 6), pady=2)
+        self._lbl_member_status = tk.Label(
+            bar, text="waiting for a code in the MOTD", font=_FONT, fg=FG_DIM,
+            bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_member_status.pack(side=tk.LEFT, fill=tk.X, expand=True, pady=2)
+        ui_helpers.attach_tooltip(self._lbl_member_status, "")
+        self._btn_member_choose = ttk.Button(
+            bar, text="choose...", style="HubCompact.TButton",
+            command=self._on_open_member_choose,
+        )
+        self._btn_member_choose.pack(side=tk.RIGHT, padx=(4, 6), pady=1)
+        self._btn_member_roles = ttk.Button(
+            bar, text="My roles", style="HubCompact.TButton",
+            command=self._on_open_member_roles,
+        )
+        self._btn_member_roles.pack(side=tk.RIGHT, padx=(4, 2), pady=1)
+        self._chk_member_send = tk.Checkbutton(
+            bar, text="send my ships", variable=self._member_enabled_var,
+            command=self._on_toggle_member_enabled,
+            font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
+            activebackground=BG_PANEL, activeforeground=FG_WHITE,
+            selectcolor=BG_ENTRY, bd=0, highlightthickness=0,
+        )
+        self._chk_member_send.pack(side=tk.RIGHT, padx=(4, 2), pady=1)
+        # Pack fit label LAST so a long fit line can never hide the checkbox (J9-2).
+        self._lbl_member_fit = tk.Label(
+            bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="e",
+        )
+        self._lbl_member_fit.pack(side=tk.RIGHT, padx=(4, 6), pady=2)
+        ui_helpers.attach_tooltip(self._lbl_member_fit, "")
+        if callable(self._cb.get_member_status):
+            try:
+                self.update_member_status(self._cb.get_member_status())
+            except Exception:
+                pass
+
+    def _on_toggle_member_enabled(self) -> None:
+        if callable(self._cb.toggle_member_enabled):
+            self._cb.toggle_member_enabled(bool(self._member_enabled_var.get()))
+
+    def _on_open_member_choose(self) -> None:
+        if callable(self._cb.open_member_choose):
+            self._cb.open_member_choose()
+
+    def _on_open_member_roles(self) -> None:
+        if callable(self._cb.open_member_roles):
+            self._cb.open_member_roles()
+
+    def update_member_status(self, summary: dict[str, Any] | None) -> None:
+        if not self.exists():
+            return
+        bar = getattr(self, "_member_bar", None)
+        if bar is None:
+            return
+        info = summary if isinstance(summary, dict) else {}
+        has_url = bool(info.get("has_url"))
+        try:
+            if not has_url:
+                if bar.winfo_manager():
+                    bar.pack_forget()
+                return
+            if not bar.winfo_manager():
+                bar.pack(fill=tk.X, padx=6, pady=(0, 1), after=self._top_bar)
+            en = bool(info.get("enabled", True))
+            if bool(self._member_enabled_var.get()) != en:
+                self._member_enabled_var.set(en)
+            line = str(info.get("line") or "")
+            linked = int(info.get("linked") or 0)
+            fg = FG_GREEN if (en and linked > 0) else (FG_DIM if not en else FG_TEXT)
+            self._lbl_member_status.configure(text=line, fg=fg)
+            ui_helpers.update_tooltip(self._lbl_member_status, str(info.get("tooltip") or ""))
+            fit_lbl = getattr(self, "_lbl_member_fit", None)
+            if fit_lbl is not None:
+                fit_txt = str(info.get("fit_line") or "") if en else ""
+                fit_st = str(info.get("fit_status") or "")
+                fit_fg = FG_GREEN if fit_st == "match" else (FG_ORANGE if fit_st == "no_match" else FG_DIM)
+                fit_lbl.configure(text=fit_txt, fg=fit_fg)
+                ui_helpers.update_tooltip(fit_lbl, str(info.get("fit_tooltip") or ""))
+        except tk.TclError:
+            pass
 
     def _build_message_status_row(self) -> None:
         row = tk.Frame(self._root_frame, bg=BG_DARK)

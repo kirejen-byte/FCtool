@@ -21277,6 +21277,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hub_panel = host
         host.initialize()
         self._hub_restore_normal_badge()
+        self._member_sync()
 
     def _on_hub_enabled_toggle(self):
         want = bool(self._hub_enabled_var.get())

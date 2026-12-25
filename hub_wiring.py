@@ -31,6 +31,7 @@ import hub_protocol
 import hub_toasts
 import intel_episodes as ie
 import intel_stream
+import member_link
 import role_presets
 import role_signup
 import ui_helpers
@@ -44,6 +45,7 @@ from ui_theme import (
     FG_ORANGE,
     FG_RED,
     FG_TEXT,
+    FG_WHITE,
     FG_YELLOW,
 )
 
@@ -222,6 +224,8 @@ DEFAULTS: dict[str, Any] = {
     "enabled": None,
     "popped_out": False,
     "popout_geometry": "",
+    "member_enabled": True,
+    "member_disabled_chars": [],
 }
 
 
@@ -657,6 +661,543 @@ class HubWiringMixin:
             log.debug("[hub] failed to load role_signup_state.json", exc_info=True)
         if isinstance(getattr(self, "config", None), dict):
             self._hub_ensure_key_encrypted()
+        self._member_init()
+
+    # -- Job 5a: FCTool fleet-member mode (no FC key required) --------------
+
+    def _member_init(self) -> None:
+        self._member_sync_after_id: Any = None
+        self._member_choose_dlg: Any = None
+        self._member_roles_dlg: Any = None
+        self._member_roles_body: Any = None
+        self._member_active_toasts: list[Any] = []
+
+        def _safe_hub_cfg() -> dict[str, Any]:
+            if not isinstance(getattr(self, "config", None), dict):
+                return {}
+            return self._hub_cfg(create=False, side_effects=False)
+
+        self._member_link = member_link.MemberLinkManager(
+            app_dir=app_path.app_dir(),
+            get_hub_url=lambda: str(_safe_hub_cfg().get("url") or "").strip(),
+            get_motd_prefix=lambda: str(_safe_hub_cfg().get("motd_prefix") or "MC"),
+            get_logs_path=self._member_resolve_chat_logs_path,
+            is_enabled=lambda: bool(_safe_hub_cfg().get("member_enabled", True)),
+            get_disabled_chars=lambda: list(_safe_hub_cfg().get("member_disabled_chars") or ()),
+            discover_chars_fn=self._member_discover_live_clients,
+            on_toast=lambda k, n, m: self._post_ui(self._member_show_fc_toast, k, n, m),
+            on_status_changed=lambda: self._post_ui(self._member_refresh_ui),
+            get_esi_accounts=lambda: list(getattr(self, "esi_accounts", None) or ()),
+            get_local_doctrine_payload=lambda: getattr(self, "_hub_doctrine_fits_payload", None),
+            get_type_catalog=lambda: getattr(self, "type_catalog", None),
+            on_role_state_changed=lambda: self._post_ui(self._member_refresh_roles_dialog),
+            on_role_placed=lambda n, it: self._post_ui(self._member_show_role_placed_toast, n, it),
+            on_fit_check_changed=lambda: self._post_ui(self._member_refresh_ui),
+        )
+
+    def _member_resolve_chat_logs_path(self) -> str:
+        raw = ""
+        cfg = getattr(self, "config", None)
+        if isinstance(cfg, dict):
+            raw = str(cfg.get("eve_logs_path") or "").strip()
+        try:
+            import eve_paths
+            return str(eve_paths.resolve_eve_logs_path(raw) or "").strip()
+        except Exception:
+            return raw
+
+    @staticmethod
+    def _member_discover_live_clients() -> list[str] | None:
+        try:
+            import eve_client_tracker
+            return [
+                str(getattr(c, "char_name", "") or getattr(c, "key", "")).strip()
+                for c in eve_client_tracker.find_clients()
+                if not getattr(c, "is_login", False)
+                and str(getattr(c, "char_name", "") or getattr(c, "key", "")).strip()
+            ]
+        except Exception:
+            return None
+
+    def _member_sync(self) -> None:
+        ml = getattr(self, "_member_link", None)
+        if ml is None:
+            return
+        try:
+            ml.start_or_sync()
+        except Exception:
+            log.debug("[member] start_or_sync failed", exc_info=True)
+        sync_gl = getattr(self, "_sync_shared_gamelog", None)
+        if callable(sync_gl):
+            try:
+                sync_gl()
+            except Exception:
+                log.debug("[member] _sync_shared_gamelog failed", exc_info=True)
+        try:
+            ml.schedule_fit_check_poll()
+        except Exception:
+            log.debug("[member] schedule_fit_check_poll failed", exc_info=True)
+        self._member_refresh_ui()
+        self._member_schedule_tick()
+
+    def _member_schedule_tick(self) -> None:
+        root = getattr(self, "root", None)
+        ml = getattr(self, "_member_link", None)
+        if root is None or ml is None:
+            return
+        old_id = getattr(self, "_member_sync_after_id", None)
+        if old_id is not None:
+            try:
+                root.after_cancel(old_id)
+            except Exception:
+                pass
+            self._member_sync_after_id = None
+        if not ml.status_summary().get("has_url"):
+            return
+        try:
+            self._member_sync_after_id = root.after(3000, self._member_tick)
+        except Exception:
+            self._member_sync_after_id = None
+
+    def _member_tick(self) -> None:
+        self._member_sync_after_id = None
+        self._member_sync()
+
+    def _member_cancel_tick(self) -> None:
+        aid = getattr(self, "_member_sync_after_id", None)
+        self._member_sync_after_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _member_get_status(self) -> dict[str, Any]:
+        ml = getattr(self, "_member_link", None)
+        if ml is None:
+            return {"has_url": False, "enabled": False, "linked": 0, "total": 0, "line": "", "badge": "", "tooltip": "", "rows": []}
+        return ml.status_summary()
+
+    def _member_refresh_ui(self) -> None:
+        summary = self._member_get_status()
+        for ui in self._hub_msg_targets_ui():
+            fn = getattr(ui, "update_member_status", None)
+            if callable(fn):
+                try:
+                    fn(summary)
+                except Exception:
+                    pass
+        # J5a-4: NEVER overwrite the FC/co-FC badge while a room or FC key exists.
+        cfg = (
+            self._hub_cfg(create=False, side_effects=False)
+            if isinstance(getattr(self, "config", None), dict)
+            else {}
+        )
+        if not getattr(self, "_hub_room", None) and not str(cfg.get("fc_api_key") or "").strip():
+            self._hub_restore_normal_badge()
+
+    def _member_toggle_enabled(self, enabled: bool) -> None:
+        cfg = self._hub_cfg(create=True)
+        cfg["member_enabled"] = bool(enabled)
+        try:
+            self._save_config()
+        except Exception:
+            log.warning("[member] failed to save member_enabled", exc_info=True)
+        self._member_sync()
+
+    def _member_open_choose_dialog(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        dlg = getattr(self, "_member_choose_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.deiconify()
+                    dlg.lift()
+                    dlg.focus_set()
+                    return
+            except Exception:
+                pass
+        root = getattr(self, "root", None)
+        ml = getattr(self, "_member_link", None)
+        if root is None or ml is None:
+            return
+        win = tk.Toplevel(root)
+        self._member_choose_dlg = win
+        win.title("My ships")
+        win.geometry("320x300")
+        win.minsize(260, 200)
+        win.configure(bg=BG_DARK)
+        try:
+            win.transient(root)
+        except tk.TclError:
+            pass
+
+        def _close() -> None:
+            self._member_choose_dlg = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+        # Pack buttons at BOTTOM FIRST so Save/Cancel are never pushed off by many pilots (J5a-7).
+        vars_map: list[tuple[str, tk.BooleanVar]] = []
+
+        def _save() -> None:
+            # Save ONLY the unticked names so new characters default ON.
+            new_disabled = [nm for nm, v in vars_map if not v.get()]
+            # Preserve previously unticked characters not currently seen.
+            seen_cf = {nm.casefold() for nm, _v in vars_map}
+            kept = [
+                str(n).strip()
+                for n in (self._hub_cfg(create=False, side_effects=False).get("member_disabled_chars") or ())
+                if str(n).strip() and str(n).strip().casefold() not in seen_cf
+            ]
+            c = self._hub_cfg(create=True)
+            c["member_disabled_chars"] = sorted(set(kept + new_disabled), key=str.casefold)
+            try:
+                self._save_config()
+            except Exception:
+                log.warning("[member] failed to save member_disabled_chars", exc_info=True)
+            self._member_sync()
+            _close()
+
+        btns = tk.Frame(win, bg=BG_DARK)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(4, 8))
+        ttk.Button(btns, text="Cancel", style="Dark.TButton", command=_close).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(btns, text="Save", style="Dark.TButton", command=_save).pack(side=tk.RIGHT)
+
+        tk.Label(
+            win,
+            text="Untick any character you do not want to send:",
+            font=("Consolas", 8), fg=FG_TEXT, bg=BG_DARK, wraplength=290, justify="left",
+        ).pack(side=tk.TOP, anchor="w", padx=10, pady=(8, 4))
+
+        wrap = tk.Frame(win, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=4)
+        canvas = tk.Canvas(wrap, bg=BG_PANEL, bd=0, highlightthickness=0)
+        sb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        body = tk.Frame(canvas, bg=BG_PANEL)
+        body_win = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(body_win, width=max(1, e.width)))
+
+        def _on_wheel(e: Any) -> None:
+            d = getattr(e, "delta", 0)
+            if d:
+                canvas.yview_scroll(-1 if d > 0 else 1, "units")
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        body.bind("<MouseWheel>", _on_wheel)
+
+        cfg = self._hub_cfg(create=True)
+        disabled_cf = {str(n or "").strip().casefold() for n in (cfg.get("member_disabled_chars") or ()) if str(n or "").strip()}
+        chars = ml.seen_characters()
+        if not chars:
+            tk.Label(
+                body, text="No characters seen yet.", font=("Consolas", 8),
+                fg=FG_DIM, bg=BG_PANEL,
+            ).pack(anchor="w", padx=8, pady=8)
+        else:
+            for nm in chars:
+                v = tk.BooleanVar(value=(nm.casefold() not in disabled_cf))
+                vars_map.append((nm, v))
+                chk = tk.Checkbutton(
+                    body, text=nm, variable=v, font=("Consolas", 8),
+                    fg=FG_TEXT, bg=BG_PANEL, activebackground=BG_PANEL,
+                    activeforeground=FG_WHITE, selectcolor=BG_ENTRY, bd=0,
+                    highlightthickness=0, anchor="w",
+                )
+                chk.pack(fill=tk.X, padx=8, pady=2)
+                chk.bind("<MouseWheel>", _on_wheel)
+
+    def _member_open_roles_dialog(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        existing = getattr(self, "_member_roles_dlg", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    self._member_refresh_roles_dialog()
+                    return
+            except Exception:
+                pass
+
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title("My roles")
+        dlg.configure(bg=BG_PANEL)
+        dlg.resizable(True, True)
+        dlg.minsize(380, 260)
+        try:
+            dlg.transient(root)
+        except Exception:
+            pass
+        self._member_roles_dlg = dlg
+
+        btns = tk.Frame(dlg, bg=BG_PANEL)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(4, 10))
+        ttk.Button(
+            btns, text="Close", style="Dark.TButton",
+            command=lambda: (dlg.destroy(), setattr(self, "_member_roles_dlg", None)),
+        ).pack(side=tk.RIGHT)
+
+        body_wrap = tk.Frame(dlg, bg=BG_PANEL)
+        body_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
+        canvas = tk.Canvas(body_wrap, bg=BG_PANEL, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(body_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        body = tk.Frame(canvas, bg=BG_PANEL)
+        win_id = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        def _on_wheel(e: Any) -> None:
+            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        body.bind("<MouseWheel>", _on_wheel)
+        self._member_roles_canvas = canvas
+        self._member_roles_on_wheel = _on_wheel
+        self._member_roles_body = body
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (dlg.destroy(), setattr(self, "_member_roles_dlg", None)))
+        self._member_refresh_roles_dialog()
+
+    def _member_refresh_roles_dialog(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        dlg = getattr(self, "_member_roles_dlg", None)
+        body = getattr(self, "_member_roles_body", None)
+        ml = getattr(self, "_member_link", None)
+        if dlg is None or body is None or ml is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:
+            return
+        for child in list(body.winfo_children()):
+            child.destroy()
+
+        view = ml.get_role_view()
+        slots = view.get("eligible_slots") or []
+        if not slots:
+            msg = (
+                "Sent by FCPilot — manage roles in FCPilot."
+                if view.get("blocked_by_fcpilot")
+                else "Join a fleet with a hub code first."
+            )
+            tk.Label(body, text=msg, font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w").pack(
+                fill=tk.X, pady=8
+            )
+            return
+
+        for slot_info in slots:
+            pk = slot_info["key"]
+            hdr = f"{slot_info['name']} ({slot_info['room_code']})"
+            tk.Label(
+                body, text=hdr, font=("Consolas", 9, "bold"), fg=FG_ACCENT, bg=BG_PANEL, anchor="w"
+            ).pack(fill=tk.X, pady=(6, 2))
+            status_by_role: dict[str, dict[str, Any]] = {}
+            for st in slot_info.get("my_roles") or ():
+                if isinstance(st, dict):
+                    rk_s = str(st.get("role_key") or st.get("role") or "").strip().casefold()
+                    sv = str(st.get("state") or st.get("status") or "").strip().lower()
+                    if rk_s and sv:
+                        status_by_role[rk_s] = st
+            pending = slot_info.get("pending_ops") or {}
+            for p in slot_info.get("presets") or ():
+                if not isinstance(p, dict):
+                    continue
+                rk = str(p.get("key") or "").strip().casefold()
+                title = str(p.get("title") or p.get("label") or rk).strip()
+                if not rk:
+                    continue
+                st_obj = status_by_role.get(rk)
+                st_key = str((st_obj or {}).get("state") or (st_obj or {}).get("status") or "").strip().lower()
+                is_pending = rk in pending
+                if is_pending:
+                    pinfo = pending.get(rk) if isinstance(pending.get(rk), dict) else {}
+                    disp_state = (
+                        "Sent, waiting for the FC"
+                        if pinfo.get("hub_accepted")
+                        else "Sending..."
+                    )
+                    st_fg = FG_ACCENT if pinfo.get("hub_accepted") else FG_YELLOW
+                elif st_obj is not None:
+                    formatted = role_signup.format_pilot_role_status(st_obj, title)
+                    prefix = f"{title}: "
+                    disp_state = formatted[len(prefix):] if formatted.startswith(prefix) else formatted
+                    st_fg = FG_GREEN if st_key == "placed" else (
+                        FG_ORANGE if st_key == "removed" else (
+                            FG_YELLOW if st_key == "waiting" else FG_DIM
+                        )
+                    )
+                else:
+                    disp_state = "—"
+                    st_fg = FG_DIM
+                row = tk.Frame(body, bg=BG_PANEL)
+                row.pack(fill=tk.X, pady=1)
+                lbl_t = tk.Label(
+                    row, text=title, font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, width=18, anchor="w"
+                )
+                lbl_t.pack(side=tk.LEFT)
+                lbl_s = tk.Label(
+                    row, text=disp_state, font=("Consolas", 8), fg=st_fg, bg=BG_PANEL, width=26, anchor="w"
+                )
+                lbl_s.pack(side=tk.LEFT)
+                on_wheel = getattr(self, "_member_roles_on_wheel", None)
+                if callable(on_wheel):
+                    for w in (row, lbl_t, lbl_s):
+                        w.bind("<MouseWheel>", on_wheel)
+                if is_pending:
+                    btn = ttk.Button(row, text="Waiting...", style="HubCompact.TButton", state="disabled")
+                    btn.pack(side=tk.RIGHT, padx=(2, 0))
+                elif st_key in ("waiting", "placed"):
+                    btn = ttk.Button(
+                        row, text="Cancel", style="HubCompact.TButton",
+                        command=lambda _pk=pk, _rk=rk: (
+                            ml.queue_role_signup(_pk, _rk, "leave"),
+                            self._member_refresh_roles_dialog(),
+                        ),
+                    )
+                    btn.pack(side=tk.RIGHT, padx=(2, 0))
+                else:
+                    btn = ttk.Button(
+                        row, text="Sign up", style="HubCompact.TButton",
+                        command=lambda _pk=pk, _rk=rk: (
+                            ml.queue_role_signup(_pk, _rk, "join"),
+                            self._member_refresh_roles_dialog(),
+                        ),
+                    )
+                    btn.pack(side=tk.RIGHT, padx=(2, 0))
+                if callable(on_wheel):
+                    btn.bind("<MouseWheel>", on_wheel)
+
+    def _member_show_role_placed_toast(self, pilot_name: str, status_item: dict[str, Any]) -> None:
+        root = getattr(self, "root", None)
+        if root is None or not isinstance(status_item, dict):
+            return
+        import client_toast
+
+        slot_name = str(status_item.get("slot") or status_item.get("role_key") or "Role").strip()
+        try:
+            num = int(status_item.get("number") or 0)
+        except (TypeError, ValueError):
+            num = 0
+        body = (
+            f"You are up: {slot_name}, number {num}"
+            if num > 0
+            else f"You are up: {slot_name}"
+        )
+        title = f"Role tracker ({pilot_name})" if pilot_name else "Role tracker"
+        toasts = getattr(self, "_member_active_toasts", None)
+        if toasts is None:
+            toasts = []
+            self._member_active_toasts = toasts
+        ref: list[Any] = []
+
+        def _dismiss() -> None:
+            if ref and ref[0] in toasts:
+                try:
+                    toasts.remove(ref[0])
+                except ValueError:
+                    pass
+
+        try:
+            toast = client_toast.ClientToast(
+                root, title, body, seconds=10.0,
+                accent=FG_GREEN, hint="click to dismiss", on_dismiss=_dismiss,
+            )
+            ref.append(toast)
+            toasts.append(toast)
+            sw = int(root.winfo_screenwidth() or 1280)
+            sh = int(root.winfo_screenheight() or 720)
+            offset_y = (len(toasts) - 1) * (client_toast.height_for(1) + 6)
+            fallback_xy = (
+                max(0, sw - client_toast.DEFAULT_W - 24),
+                max(0, sh // 6 + offset_y),
+            )
+            toast.show(None, fallback_xy=fallback_xy)
+        except Exception:
+            log.debug("[member] role placed toast failed", exc_info=True)
+
+    def _member_show_fc_toast(self, _pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
+        root = getattr(self, "root", None)
+        if root is None or not isinstance(msg, dict):
+            return
+        import textwrap
+        import client_toast
+
+        sender = hub_protocol.sanitize_text(msg.get("sender"), hub_protocol.MAX_NAME_LEN, allow_newline=False) or "FC"
+        text = hub_protocol.sanitize_fc_message_text(msg.get("text"))
+        if not text:
+            return
+        is_everyone = bool(msg.get("everyone", False))
+        title = sender if (is_everyone or not pilot_name) else f"{sender} ({pilot_name})"
+        wrapped = "\n".join(textwrap.wrap(text, width=56) or [text])
+        toast_h = client_toast.height_for(wrapped.count("\n") + 1)
+        toasts = getattr(self, "_member_active_toasts", None)
+        if toasts is None:
+            toasts = []
+            self._member_active_toasts = toasts
+        ref: list[Any] = []
+
+        def _dismiss() -> None:
+            if ref and ref[0] in toasts:
+                try:
+                    toasts.remove(ref[0])
+                except ValueError:
+                    pass
+
+        try:
+            toast = client_toast.ClientToast(
+                root, title, wrapped, seconds=10.0, height=toast_h,
+                accent=FG_ACCENT, hint="click to dismiss", on_dismiss=_dismiss,
+            )
+            ref.append(toast)
+            toasts.append(toast)
+            sw = int(root.winfo_screenwidth() or 1280)
+            sh = int(root.winfo_screenheight() or 720)
+            offset_y = (len(toasts) - 1) * (toast_h + 6)
+            fallback_xy = (
+                max(0, sw - client_toast.DEFAULT_W - 24),
+                max(0, sh // 6 + offset_y),
+            )
+            client_rect = None
+            if pilot_name:
+                try:
+                    import eve_client_tracker
+                    want_cf = pilot_name.strip().casefold()
+                    for c in eve_client_tracker.find_clients():
+                        if (
+                            not getattr(c, "is_login", False)
+                            and not getattr(c, "is_iconic", False)
+                            and str(getattr(c, "key", "") or "").strip().casefold() == want_cf
+                        ):
+                            r = tuple(int(v) for v in c.rect)
+                            if len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
+                                client_rect = r
+                            break
+                except Exception:
+                    client_rect = None
+            toast.show(client_rect, fallback_xy=fallback_xy)
+        except Exception:
+            log.debug("[member] failed to display FC message toast", exc_info=True)
 
     # -- Part 10a: Fleet log watcher, alt boss check, unreachable retry -----
 
@@ -1505,6 +2046,12 @@ class HubWiringMixin:
 
     def _hub_restore_normal_badge(self) -> None:
         if not self._hub_is_enabled():
+            ms = self._member_get_status() if not getattr(self, "_hub_room", None) else {}
+            if ms.get("has_url") and ms.get("enabled"):
+                badge = str(ms.get("badge") or "HUB: waiting")
+                color = FG_GREEN if ms.get("linked", 0) > 0 else FG_TEXT
+                self._hub_set_badge(badge, color)
+                return
             lbl = getattr(self, "_hub_status", None)
             if lbl is not None:
                 try:
@@ -1518,7 +2065,17 @@ class HubWiringMixin:
         elif getattr(self, "_hub_auth_failed", False):
             self._hub_set_badge("HUB: check key", FG_RED)
         elif not getattr(self, "_hub_room", None):
-            if getattr(self, "_hub_auto_retry_after_id", None) is not None:
+            # Tester mode (URL only, no FC key): show member-mode state instead of "set up".
+            cfg = self._hub_cfg(create=False, side_effects=False)
+            has_key = bool(str(cfg.get("fc_api_key") or "").strip())
+            if not has_key and str(cfg.get("url") or "").strip():
+                ms = self._member_get_status()
+                badge = str(ms.get("badge") or "HUB: waiting")
+                color = FG_GREEN if ms.get("linked", 0) > 0 else (
+                    FG_DIM if not ms.get("enabled", True) else FG_TEXT
+                )
+                self._hub_set_badge(badge, color)
+            elif getattr(self, "_hub_auto_retry_after_id", None) is not None:
                 self._hub_set_badge("HUB: RETRY", FG_ORANGE)
             else:
                 self._hub_set_badge("HUB: --", FG_DIM)
@@ -1621,6 +2178,7 @@ class HubWiringMixin:
                 self._hub_auto_retry_fleet_id = None
             self._hub_set_badge("HUB: --", FG_DIM)
         self._hub_refresh_motd_preview()
+        self._member_sync()
 
     def _hub_save_fc_code(self, room_id: str, code: str) -> None:
         rid = str(room_id or "").strip()
@@ -2031,6 +2589,10 @@ class HubWiringMixin:
             save_calls_lists=self._hub_save_calls_lists,
             open_calls_editor=self._hub_open_calls_editor,
             get_doctrine_context=self._hub_message_doctrine_context,
+            toggle_member_enabled=self._member_toggle_enabled,
+            open_member_choose=self._member_open_choose_dialog,
+            open_member_roles=self._member_open_roles_dialog,
+            get_member_status=self._member_get_status,
         )
 
     def _hub_hydrate_panel(self, panel) -> None:
@@ -3988,6 +4550,9 @@ class HubWiringMixin:
         desc = sc_desc if msg_id is not None else ""
         if msg_id is not None:
             self._hub_last_call_desc = desc
+            ml = getattr(self, "_member_link", None)
+            if ml is not None:
+                ml.record_own_sent_message(msg_id)
         else:
             self._hub_last_call_desc = ""
         waiting_count = q.pending_count()
@@ -6361,6 +6926,38 @@ class HubWiringMixin:
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()
+        self._member_cancel_tick()
+        dlg = getattr(self, "_member_choose_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            self._member_choose_dlg = None
+        rdlg = getattr(self, "_member_roles_dlg", None)
+        if rdlg is not None:
+            try:
+                rdlg.destroy()
+            except Exception:
+                pass
+            self._member_roles_dlg = None
+        for toast in list(getattr(self, "_member_active_toasts", ()) or ()):
+            try:
+                toast.dismiss()
+            except Exception:
+                pass
+        ml = getattr(self, "_member_link", None)
+        if ml is not None:
+            try:
+                ml.stop(timeout=1.0)
+            except Exception:
+                pass
+        stop_gl = getattr(self, "_preview_stop_gamelog", None)
+        if callable(stop_gl):
+            try:
+                stop_gl(force=True)
+            except Exception:
+                pass
         resolver = getattr(self, "_hub_intel_aff_resolver", None)
         if resolver is not None:
             try:

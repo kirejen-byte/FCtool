@@ -284,31 +284,62 @@ class _TargetSelector(tk.Frame):
                 fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
             ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
 
-        # Fixed per-button-width grid for the 10 target buttons (5, 4, or 3 cols by width only).
+        # Non-compact (Hub tab / Editor): two separate rows, each button locked to
+        # its own fixed pixel width so 150% Windows DPI (tk scaling 2.0) fits cleanly
+        # in two rows with zero X-shift across 250 / 99 / 9 / 0 pilots (J5-8).
         self._row_btns2 = tk.Frame(self, bg=bg)
         self._row_btns2.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
         self._btn_grid_cols: int = 0
-        self._btn_widths: list[int] = self._measure_fixed_button_widths()
+        self._btn_widths, self._btn_h = self._measure_fixed_button_sizes()
         self._btn_col_w: int = max(self._btn_widths)
 
-        for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
-            tk_key = mt.target_key(kind, name)
-            btn = tk.Button(
-                self._row_btns2,
-                text=f"{label} 0",
-                command=lambda _k=kind, _n=name: self.toggle_target(_k, _n),
-                **self._btn_opts(active=False, fg=palette["FG_DIM"]),
-            )
-            ui_helpers.attach_tooltip(
-                btn,
-                mt.tooltip_for_target((kind, name), {}, {}),
-                topmost=self._compact,
-            )
-            self._fixed_btns[tk_key] = btn
-            self._fixed_btn_order.append(btn)
-
-        self._apply_fixed_grid(5)
-        self._row_btns2.bind("<Configure>", self._on_btns_grid_configure)
+        if self._compact:
+            for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
+                tk_key = mt.target_key(kind, name)
+                btn = tk.Button(
+                    self._row_btns2,
+                    text=f"{label} 0",
+                    command=lambda _k=kind, _n=name: self.toggle_target(_k, _n),
+                    **self._btn_opts(active=False, fg=palette["FG_DIM"]),
+                )
+                ui_helpers.attach_tooltip(
+                    btn,
+                    mt.tooltip_for_target((kind, name), {}, {}),
+                    topmost=True,
+                )
+                self._fixed_btns[tk_key] = btn
+                self._fixed_btn_order.append(btn)
+            self._apply_fixed_grid(5)
+            self._row_btns2.bind("<Configure>", self._on_btns_grid_configure)
+        else:
+            row_top = tk.Frame(self._row_btns2, bg=bg)
+            row_top.pack(side=tk.TOP, fill=tk.X)
+            row_bot = tk.Frame(self._row_btns2, bg=bg)
+            row_bot.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
+            self._btn_grid_cols = 5
+            for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
+                host_row = row_top if idx < 5 else row_bot
+                slot = tk.Frame(
+                    host_row, bg=bg, bd=0, highlightthickness=0,
+                    width=self._btn_widths[idx], height=self._btn_h,
+                )
+                slot.pack_propagate(False)
+                slot.pack(side=tk.LEFT, padx=(0 if (idx % 5) == 0 else 1, 0))
+                tk_key = mt.target_key(kind, name)
+                btn = tk.Button(
+                    slot,
+                    text=f"{label} 0",
+                    command=lambda _k=kind, _n=name: self.toggle_target(_k, _n),
+                    **self._btn_opts(active=False, fg=palette["FG_DIM"]),
+                )
+                btn.pack(fill=tk.BOTH, expand=True)
+                ui_helpers.attach_tooltip(
+                    btn,
+                    mt.tooltip_for_target((kind, name), {}, {}),
+                    topmost=False,
+                )
+                self._fixed_btns[tk_key] = btn
+                self._fixed_btn_order.append(btn)
 
         # Row 3 (Hub tab / Editor only): Search autocomplete entry (+ [keep] [edit] on right)
         self._row_search: tk.Frame | None = None
@@ -366,13 +397,14 @@ class _TargetSelector(tk.Frame):
 
         self.refresh_visuals()
 
-    def _measure_fixed_button_widths(self) -> list[int]:
-        """Measure fixed pixel width for each button once (independent of live counts).
+    def _measure_fixed_button_sizes(self) -> tuple[list[int], int]:
+        """Measure fixed pixel width for each button & common height once (independent of live counts).
 
         On non-compact Hub tab / Editor, Everyone & DPS reserve ``250/250`` and the
-        other 8 reserve ``99/99`` so two rows of 5 fit comfortably at 150% scaling.
+        other 8 reserve ``99/99`` so two rows of 5 fit at real Windows 150% (tk scaling 2.0).
         """
         widths: list[int] = []
+        max_h = 16
         opts = self._btn_opts(active=True)
         for _k, _n, label in mt.FIXED_BUTTONS:
             if self._compact:
@@ -384,12 +416,13 @@ class _TargetSelector(tk.Frame):
             probe = tk.Button(self._row_btns2, text=sample, **opts)
             try:
                 widths.append(max(36, int(probe.winfo_reqwidth())))
+                max_h = max(max_h, int(probe.winfo_reqheight()))
             finally:
                 try:
                     probe.destroy()
                 except tk.TclError:
                     pass
-        return widths
+        return widths, max_h
 
     def _col_widths_for(self, cols: int) -> list[int]:
         out = [0] * cols
@@ -453,8 +486,8 @@ class _TargetSelector(tk.Frame):
             "activeforeground": pal["BG_DARK"] if active else pal["FG_WHITE"],
             "relief": tk.RIDGE,
             "bd": 1,
-            "padx": 2,
-            "pady": 0 if self._compact else 1,
+            "padx": 2 if self._compact else 1,
+            "pady": 0,
             "highlightthickness": 0,
             "takefocus": 0,
             "cursor": "hand2",
