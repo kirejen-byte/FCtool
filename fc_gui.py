@@ -33640,7 +33640,11 @@ $bmp.Dispose()
                 _has_scan_url = any(
                     getattr(_sp, "kind", None) == "dscan_url" for _sp in (spans or ())
                 )
-                _is_clear = bool(report is not None and getattr(report, "is_clear", False))
+                _is_clear = bool(
+                    len(_chat_systems) == 1
+                    and report is not None
+                    and getattr(report, "report_type", "") == "clear"
+                )
                 if _chat_systems and (_is_clear or not _has_scan_url):
                     _store = self._hub_get_intel_reports_store()
                     _changed = False
