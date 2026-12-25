@@ -902,6 +902,7 @@ _role_default_presets = role_presets.default_presets
 
 _ROLE_AREA_BASE_HEIGHT = 300    # px at tk scaling 96/72 (the tuned layout)
 _ROLE_AREA_MIN_HEIGHT = 184     # px floor: ~2 role-card rows at tk scaling 2.0
+_ROLE_AREA_EMPTY_HEIGHT = 60    # UX-5: compact empty state so ship list stays visible
 _TK_BASE_SCALING = 96.0 / 72.0
 
 
@@ -4812,9 +4813,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             _scaling = None
         self._ROLE_AREA_MAX_HEIGHT = _role_area_height(_scaling)  # pixels
 
-        role_outer = tk.Frame(tab, bg=BG_DARK, height=self._ROLE_AREA_MAX_HEIGHT)
+        role_outer = tk.Frame(tab, bg=BG_DARK, height=_ROLE_AREA_EMPTY_HEIGHT)
         role_outer.pack(fill=tk.X, padx=10, pady=2)
         role_outer.pack_propagate(False)  # Respect height even if empty
+        self._role_outer = role_outer
 
         self._role_canvas = tk.Canvas(role_outer, bg=BG_DARK, highlightthickness=0)
         role_scrollbar = ttk.Scrollbar(
@@ -4823,8 +4825,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._role_container = tk.Frame(self._role_canvas, bg=BG_DARK)
         self._role_container.bind(
             "<Configure>",
-            lambda e: self._role_canvas.configure(
-                scrollregion=self._role_canvas.bbox("all")
+            lambda e: (
+                self._role_canvas.configure(
+                    scrollregion=self._role_canvas.bbox("all")
+                ),
+                self._sync_role_area_height(),
             ),
         )
         self._role_canvas_window = self._role_canvas.create_window(
@@ -4859,6 +4864,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=(0, 2)
         )
         self._role_waiting_panel.grid_remove()
+
+        self._role_empty_label = tk.Label(
+            self._role_container,
+            text="No roles tracked. Choose a preset or add one.",
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
+        )
+        self._role_empty_label.grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=6, pady=12
+        )
 
         # Mouse-wheel scrolling handled by the global router (_on_global_mousewheel).
         self._register_scroll_canvas(self._role_canvas)
@@ -29552,6 +29566,47 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._role_slots.append(slot)
         self._relayout_role_slots()
 
+    def _sync_role_area_height(self):
+        """UX-5: keep Role Tracker compact (60px) when empty; grow up to max height."""
+        outer = getattr(self, "_role_outer", None)
+        if outer is None:
+            return
+        slots = getattr(self, "_role_slots", ()) or ()
+        waiting = getattr(self, "_role_waiting_panel", None)
+        has_waiting = False
+        if waiting is not None:
+            try:
+                has_waiting = bool(waiting.winfo_ismapped() or waiting.grid_info())
+            except Exception:
+                has_waiting = False
+        empty_lbl = getattr(self, "_role_empty_label", None)
+        if not slots and not has_waiting:
+            if empty_lbl is not None:
+                try:
+                    empty_lbl.grid(
+                        row=1, column=0, columnspan=2, sticky="ew", padx=6, pady=12
+                    )
+                except Exception:
+                    pass
+            target_h = _ROLE_AREA_EMPTY_HEIGHT
+        else:
+            if empty_lbl is not None:
+                try:
+                    empty_lbl.grid_remove()
+                except Exception:
+                    pass
+            max_h = getattr(self, "_ROLE_AREA_MAX_HEIGHT", _ROLE_AREA_BASE_HEIGHT)
+            try:
+                req_h = int(self._role_container.winfo_reqheight())
+            except Exception:
+                req_h = max_h
+            target_h = max(_ROLE_AREA_EMPTY_HEIGHT, min(max_h, req_h + 4))
+        try:
+            if int(outer.cget("height")) != target_h:
+                outer.configure(height=target_h)
+        except Exception:
+            pass
+
     def _relayout_role_slots(self):
         """Arrange role slots in the grid — 1 column when few slots, 2 when many.
 
@@ -29578,6 +29633,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             else:
                 frame.grid(row=i + 1, column=0, columnspan=2,
                            sticky="nsew", padx=2, pady=2)
+        self._sync_role_area_height()
 
     def _add_person_to_slot(
         self, slot, sender, timestamp, note=None, *, placed_by_chat: bool = False
