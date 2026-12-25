@@ -47,7 +47,9 @@ PILOT_PRIVACY_NOTE = (
     "EVE login can read: location, ship, online status, active implants, and "
     "assets (for local alerts and doctrine fit checks). Your fitted modules are "
     "compared locally on this PC — the Hub never receives your assets, implants, "
-    "or location token, only match/missing-doctrine-module status and a separate "
+    "raw skills, or location token. While linked, FCToolPilot sends telemetry, "
+    "pass/fail fit-check and skill-check results (missing doctrine module names "
+    "or counts), any scout intel reports you send, and a separate "
     "online-status-only proof of identity."
 )
 
