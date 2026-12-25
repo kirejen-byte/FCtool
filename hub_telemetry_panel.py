@@ -188,6 +188,7 @@ class HubPanelCallbacks:
     get_doctrine_context: Callable[[], tuple[str, dict[int, set[str]]]] | None = None
     toggle_member_enabled: Callable[[bool], None] | None = None
     open_member_choose: Callable[[], None] | None = None
+    open_member_roles: Callable[[], None] | None = None
     get_member_status: Callable[[], dict[str, Any]] | None = None
 
 
@@ -689,6 +690,15 @@ class HubTelemetryPanel:
             command=self._on_open_member_choose,
         )
         self._btn_member_choose.pack(side=tk.RIGHT, padx=(4, 6), pady=1)
+        self._btn_member_roles = ttk.Button(
+            bar, text="My roles", style="HubCompact.TButton",
+            command=self._on_open_member_roles,
+        )
+        self._btn_member_roles.pack(side=tk.RIGHT, padx=(4, 2), pady=1)
+        self._lbl_member_fit = tk.Label(
+            bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="e",
+        )
+        self._lbl_member_fit.pack(side=tk.RIGHT, padx=(4, 6), pady=2)
         self._chk_member_send = tk.Checkbutton(
             bar, text="send my ships", variable=self._member_enabled_var,
             command=self._on_toggle_member_enabled,
@@ -710,6 +720,10 @@ class HubTelemetryPanel:
     def _on_open_member_choose(self) -> None:
         if callable(self._cb.open_member_choose):
             self._cb.open_member_choose()
+
+    def _on_open_member_roles(self) -> None:
+        if callable(self._cb.open_member_roles):
+            self._cb.open_member_roles()
 
     def update_member_status(self, summary: dict[str, Any] | None) -> None:
         if not self.exists():
@@ -734,6 +748,12 @@ class HubTelemetryPanel:
             fg = FG_GREEN if (en and linked > 0) else (FG_DIM if not en else FG_TEXT)
             self._lbl_member_status.configure(text=line, fg=fg)
             ui_helpers.update_tooltip(self._lbl_member_status, str(info.get("tooltip") or ""))
+            fit_lbl = getattr(self, "_lbl_member_fit", None)
+            if fit_lbl is not None:
+                fit_txt = str(info.get("fit_line") or "") if en else ""
+                fit_st = str(info.get("fit_status") or "")
+                fit_fg = FG_GREEN if fit_st == "match" else (FG_ORANGE if fit_st == "no_match" else FG_DIM)
+                fit_lbl.configure(text=fit_txt, fg=fit_fg)
         except tk.TclError:
             pass
 

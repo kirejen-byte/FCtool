@@ -668,6 +668,8 @@ class HubWiringMixin:
     def _member_init(self) -> None:
         self._member_sync_after_id: Any = None
         self._member_choose_dlg: Any = None
+        self._member_roles_dlg: Any = None
+        self._member_roles_body: Any = None
         self._member_active_toasts: list[Any] = []
 
         def _safe_hub_cfg() -> dict[str, Any]:
@@ -685,6 +687,11 @@ class HubWiringMixin:
             discover_chars_fn=self._member_discover_live_clients,
             on_toast=lambda k, n, m: self._post_ui(self._member_show_fc_toast, k, n, m),
             on_status_changed=lambda: self._post_ui(self._member_refresh_ui),
+            get_esi_accounts=lambda: list(getattr(self, "esi_accounts", None) or ()),
+            get_local_doctrine_payload=lambda: getattr(self, "_hub_doctrine_fits_payload", None),
+            get_type_catalog=lambda: getattr(self, "type_catalog", None),
+            on_role_state_changed=lambda: self._post_ui(self._member_refresh_roles_dialog),
+            on_fit_check_changed=lambda: self._post_ui(self._member_refresh_ui),
         )
 
     def _member_resolve_chat_logs_path(self) -> str:
@@ -725,6 +732,10 @@ class HubWiringMixin:
                 sync_gl()
             except Exception:
                 log.debug("[member] _sync_shared_gamelog failed", exc_info=True)
+        try:
+            ml.schedule_fit_check_poll()
+        except Exception:
+            log.debug("[member] schedule_fit_check_poll failed", exc_info=True)
         self._member_refresh_ui()
         self._member_schedule_tick()
 
@@ -906,6 +917,142 @@ class HubWiringMixin:
                 )
                 chk.pack(fill=tk.X, padx=8, pady=2)
                 chk.bind("<MouseWheel>", _on_wheel)
+
+    def _member_open_roles_dialog(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        existing = getattr(self, "_member_roles_dlg", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    self._member_refresh_roles_dialog()
+                    return
+            except Exception:
+                pass
+
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title("My roles")
+        dlg.configure(bg=BG_PANEL)
+        dlg.resizable(True, True)
+        dlg.minsize(380, 260)
+        try:
+            dlg.transient(root)
+        except Exception:
+            pass
+        self._member_roles_dlg = dlg
+
+        btns = tk.Frame(dlg, bg=BG_PANEL)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(4, 10))
+        ttk.Button(
+            btns, text="Close", style="Dark.TButton",
+            command=lambda: (dlg.destroy(), setattr(self, "_member_roles_dlg", None)),
+        ).pack(side=tk.RIGHT)
+
+        body_wrap = tk.Frame(dlg, bg=BG_PANEL)
+        body_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
+        canvas = tk.Canvas(body_wrap, bg=BG_PANEL, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(body_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        body = tk.Frame(canvas, bg=BG_PANEL)
+        win_id = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.bind(
+            "<MouseWheel>",
+            lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
+        )
+        self._member_roles_body = body
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (dlg.destroy(), setattr(self, "_member_roles_dlg", None)))
+        self._member_refresh_roles_dialog()
+
+    def _member_refresh_roles_dialog(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        dlg = getattr(self, "_member_roles_dlg", None)
+        body = getattr(self, "_member_roles_body", None)
+        ml = getattr(self, "_member_link", None)
+        if dlg is None or body is None or ml is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:
+            return
+        for child in list(body.winfo_children()):
+            child.destroy()
+
+        view = ml.get_role_view()
+        slots = view.get("eligible_slots") or []
+        if not slots:
+            msg = (
+                "Sent by FCPilot — manage roles in FCPilot."
+                if view.get("blocked_by_fcpilot")
+                else "Join a fleet with a hub code first."
+            )
+            tk.Label(body, text=msg, font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w").pack(
+                fill=tk.X, pady=8
+            )
+            return
+
+        for slot_info in slots:
+            pk = slot_info["key"]
+            hdr = f"{slot_info['name']} ({slot_info['room_code']})"
+            tk.Label(
+                body, text=hdr, font=("Consolas", 9, "bold"), fg=FG_ACCENT, bg=BG_PANEL, anchor="w"
+            ).pack(fill=tk.X, pady=(6, 2))
+            status_by_role: dict[str, str] = {}
+            for st in slot_info.get("my_roles") or ():
+                if isinstance(st, dict):
+                    rk_s = str(st.get("role_key") or st.get("role") or "").strip().casefold()
+                    sv = str(st.get("status") or st.get("state") or "").strip()
+                    if rk_s and sv:
+                        status_by_role[rk_s] = sv
+            pending = slot_info.get("pending_ops") or {}
+            for p in slot_info.get("presets") or ():
+                if not isinstance(p, dict):
+                    continue
+                rk = str(p.get("key") or "").strip().casefold()
+                title = str(p.get("title") or p.get("label") or rk).strip()
+                if not rk:
+                    continue
+                cur_state = status_by_role.get(rk, "")
+                if rk in pending:
+                    cur_state = f"{cur_state or 'sending'} (pending)"
+                row = tk.Frame(body, bg=BG_PANEL)
+                row.pack(fill=tk.X, pady=1)
+                tk.Label(
+                    row, text=title, font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, width=18, anchor="w"
+                ).pack(side=tk.LEFT)
+                st_fg = FG_GREEN if cur_state.lower() in ("assigned", "picked", "confirmed") else (
+                    FG_YELLOW if cur_state else FG_DIM
+                )
+                tk.Label(
+                    row, text=cur_state or "—", font=("Consolas", 8), fg=st_fg, bg=BG_PANEL, width=14, anchor="w"
+                ).pack(side=tk.LEFT)
+                if status_by_role.get(rk):
+                    ttk.Button(
+                        row, text="Cancel", style="HubCompact.TButton",
+                        command=lambda _pk=pk, _rk=rk: (
+                            ml.queue_role_signup(_pk, _rk, "leave"),
+                            self._member_refresh_roles_dialog(),
+                        ),
+                    ).pack(side=tk.RIGHT, padx=(2, 0))
+                else:
+                    ttk.Button(
+                        row, text="Sign up", style="HubCompact.TButton",
+                        command=lambda _pk=pk, _rk=rk: (
+                            ml.queue_role_signup(_pk, _rk, "join"),
+                            self._member_refresh_roles_dialog(),
+                        ),
+                    ).pack(side=tk.RIGHT, padx=(2, 0))
 
     def _member_show_fc_toast(self, _pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
         root = getattr(self, "root", None)
@@ -2362,6 +2509,7 @@ class HubWiringMixin:
             get_doctrine_context=self._hub_message_doctrine_context,
             toggle_member_enabled=self._member_toggle_enabled,
             open_member_choose=self._member_open_choose_dialog,
+            open_member_roles=self._member_open_roles_dialog,
             get_member_status=self._member_get_status,
         )
 
@@ -6704,6 +6852,13 @@ class HubWiringMixin:
             except Exception:
                 pass
             self._member_choose_dlg = None
+        rdlg = getattr(self, "_member_roles_dlg", None)
+        if rdlg is not None:
+            try:
+                rdlg.destroy()
+            except Exception:
+                pass
+            self._member_roles_dlg = None
         for toast in list(getattr(self, "_member_active_toasts", ()) or ()):
             try:
                 toast.dismiss()

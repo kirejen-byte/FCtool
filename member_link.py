@@ -21,7 +21,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import app_version
@@ -412,6 +412,14 @@ class MemberSlot:
     missing_live_ticks: int = 0
     last_status_state: str = "idle"
     last_status_detail: str = ""
+    role_state: dict[str, Any] = field(default_factory=dict)
+    role_ops_accepted: dict[str, int] = field(default_factory=dict)
+    doctrine_version: int = 0
+    doctrine_fits_payload: dict[str, Any] | None = None
+    doctrine_gen: int = 0
+    fit_check_result: dict[str, Any] | None = None
+    fit_check_text: str = ""
+    fit_check_status: str = ""
 
 
 def _classify_beacon_state(snap: dict[str, Any]) -> tuple[str, str]:
@@ -465,6 +473,11 @@ class MemberLinkManager:
         chat_monitor_factory: Callable[..., chat_monitor.ChatMonitor] | None = None,
         client_ver: str | None = None,
         heartbeat_interval_s: float = 15.0,
+        get_esi_accounts: Callable[[], Iterable[Any]] | None = None,
+        get_local_doctrine_payload: Callable[[], dict[str, Any] | None] | None = None,
+        get_type_catalog: Callable[[], Any] | None = None,
+        on_role_state_changed: Callable[[], None] | None = None,
+        on_fit_check_changed: Callable[[], None] | None = None,
     ) -> None:
         self._app_dir = str(app_dir or "")
         self._get_hub_url = get_hub_url
@@ -478,6 +491,17 @@ class MemberLinkManager:
         self._fcpilot_active_fn = fcpilot_active_fn
         self._beacon_factory = beacon_factory or beacon_client.BeaconClient
         self._chat_monitor_factory = chat_monitor_factory or chat_monitor.ChatMonitor
+        self._get_esi_accounts = get_esi_accounts
+        self._get_local_doctrine_payload = get_local_doctrine_payload
+        self._get_type_catalog = get_type_catalog
+        self._on_role_state_changed = on_role_state_changed
+        self._on_fit_check_changed = on_fit_check_changed
+        self._fit_assets_cache: dict[str, tuple[list[Any], float | None, float, float]] = {}
+        self._fit_ship_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._fit_last_sig: dict[str, tuple[int, int, int]] = {}
+        self._fit_err_until: dict[str, float] = {}
+        self._fit_poll_inflight = False
+        self._fit_last_poll_mono = 0.0
         self._client_ver = str(client_ver or f"fctool-{app_version.APP_VERSION}")
         self._heartbeat_interval_s = max(5.0, float(heartbeat_interval_s))
 
@@ -961,6 +985,9 @@ class MemberLinkManager:
                 on_room_closed=lambda code, _k=key: self._on_room_closed(_k, code),
                 on_invalid_code=lambda code, _k=key: self._on_invalid_code(_k, code),
                 on_fc_message=lambda msg, _k=key, _n=pilot_name: self._on_fc_message(_k, _n, msg),
+                on_role_state=lambda rs, _k=key: self._on_role_state(_k, rs),
+                on_role_ops_accepted=lambda ops, _k=key: self._on_role_ops_accepted(_k, ops),
+                on_doctrine_version=lambda ver, _k=key: self._on_doctrine_version(_k, ver),
             )
             fc_active = bool(self._fcpilot_active_fn(pilot_name))
             slot = MemberSlot(
@@ -1144,6 +1171,382 @@ class MemberLinkManager:
             except Exception:
                 log.debug("[member] on_toast failed", exc_info=True)
 
+    def _on_role_state(self, key: str, role_state: dict[str, Any]) -> None:
+        if not isinstance(role_state, dict):
+            return
+        with self._lock:
+            slot = self._slots.get(key)
+            if slot is None:
+                return
+            slot.role_state = dict(role_state)
+        self._notify_role_state()
+        self._notify_status()
+
+    def _on_role_ops_accepted(self, key: str, ops: dict[str, int]) -> None:
+        if not isinstance(ops, dict):
+            return
+        with self._lock:
+            slot = self._slots.get(key)
+            if slot is None:
+                return
+            for rk, oid in ops.items():
+                try:
+                    slot.role_ops_accepted[str(rk)] = int(oid)
+                except (TypeError, ValueError):
+                    continue
+        self._notify_role_state()
+
+    def _notify_role_state(self) -> None:
+        cb = self._on_role_state_changed
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _notify_fit_check(self) -> None:
+        cb = self._on_fit_check_changed
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def queue_role_signup(self, pilot_key: str, role_key: str, action: str) -> int:
+        """Queue a ``join`` or ``leave`` role sign-up op for an eligible linked ship."""
+        act = str(action or "").strip().lower()
+        rk = str(role_key or "").strip().casefold()
+        if act not in ("join", "leave") or not rk:
+            return 0
+        if not self._running or not self._is_enabled():
+            return 0
+        key = str(pilot_key or "").strip().casefold()
+        if not key or key in self._disabled_keys():
+            return 0
+        with self._lock:
+            slot = self._slots.get(key)
+        if slot is None:
+            return 0
+        if slot.fcpilot_active or slot.takeover_until_mono > time.monotonic():
+            return 0
+        snap = slot.beacon.status_snapshot()
+        if not snap.get("room_code") or snap.get("in_fleet") is False:
+            return 0
+        if snap.get("state") in ("conflict", "closed", "invalid_code", "disabled"):
+            return 0
+        enq = getattr(slot.beacon, "enqueue_role_signup", None)
+        if not callable(enq):
+            return 0
+        op_id = int(enq(rk, act) or 0)
+        trig = getattr(slot.beacon, "trigger_flush", None)
+        if op_id > 0 and callable(trig):
+            try:
+                trig()
+            except Exception:
+                pass
+        self._notify_role_state()
+        return op_id
+
+    def get_role_view(self) -> dict[str, Any]:
+        """Return role sign-up state for eligible linked ships (excluding FCPilot-owned)."""
+        import role_presets
+        now_m = time.monotonic()
+        disabled = self._disabled_keys()
+        fallback_presets = [
+            {"key": k, "label": lbl, "letter": lt, "title": ttl, "cap": cap}
+            for k, (lbl, lt, ttl, cap) in zip(
+                role_presets.BUILTIN_ROLE_KEYS, role_presets.BUILTIN_PRESETS
+            )
+        ]
+        with self._lock:
+            slots = sorted(self._slots.values(), key=lambda s: s.name.casefold())
+        eligible: list[dict[str, Any]] = []
+        blocked_by_fcpilot = False
+        for slot in slots:
+            if slot.key in disabled:
+                continue
+            if slot.fcpilot_active or slot.takeover_until_mono > now_m:
+                blocked_by_fcpilot = True
+                continue
+            snap = slot.beacon.status_snapshot()
+            rc = str(snap.get("room_code") or "").strip().upper()
+            if not rc or snap.get("in_fleet") is False:
+                continue
+            if snap.get("state") in ("conflict", "closed", "invalid_code", "disabled"):
+                continue
+            rs = slot.role_state if isinstance(slot.role_state, dict) else {}
+            raw_presets = rs.get("presets")
+            presets = list(raw_presets) if isinstance(raw_presets, list) and raw_presets else list(fallback_presets)
+            my_roles = rs.get("my_roles")
+            if not isinstance(my_roles, list):
+                my_roles = rs.get("statuses") if isinstance(rs.get("statuses"), list) else (
+                    rs.get("my_statuses") if isinstance(rs.get("my_statuses"), list) else []
+                )
+            slot_summary = rs.get("slot_summary") if isinstance(rs.get("slot_summary"), list) else []
+            pending_fn = getattr(slot.beacon, "pending_role_ops", None)
+            pending_ops = dict(pending_fn()) if callable(pending_fn) else {}
+            eligible.append({
+                "key": slot.key,
+                "name": slot.name,
+                "room_code": rc,
+                "presets": presets,
+                "my_roles": list(my_roles),
+                "slot_summary": list(slot_summary),
+                "pending_ops": pending_ops,
+            })
+        return {"eligible_slots": eligible, "blocked_by_fcpilot": blocked_by_fcpilot}
+
+    # ── Own fit check (Job 5b: ship + assets only, NO implants/ozone) ────────
+
+    def _on_doctrine_version(self, key: str, ver: int) -> None:
+        with self._lock:
+            slot = self._slots.get(key)
+            if slot is None:
+                return
+            if int(ver or 0) <= 0:
+                slot.doctrine_version = 0
+                slot.doctrine_fits_payload = None
+                slot.doctrine_gen += 1
+                slot.fit_check_result = None
+                slot.fit_check_text = ""
+                slot.fit_check_status = ""
+                self._fit_last_sig.pop(key, None)
+                cleared = True
+            else:
+                slot.doctrine_version = int(ver)
+                slot.doctrine_gen += 1
+                cleared = False
+        if cleared:
+            self._notify_fit_check()
+            self._notify_status()
+            return
+        local_fn = self._get_local_doctrine_payload
+        local_doc = local_fn() if callable(local_fn) else None
+        if isinstance(local_doc, dict) and local_doc.get("hulls"):
+            self.schedule_fit_check_poll(force=True)
+            return
+        fetch_fn = getattr(slot.beacon, "fetch_doctrine_fits", None)
+        if not callable(fetch_fn):
+            return
+
+        def _fetch() -> None:
+            try:
+                data = fetch_fn()
+            except Exception:
+                data = None
+            if not isinstance(data, dict):
+                return
+            with self._lock:
+                cur = self._slots.get(key)
+                if cur is None:
+                    return
+                # Keep downloaded doctrine strictly in memory on the slot (never in FC library).
+                cur.doctrine_fits_payload = dict(data)
+                cur.doctrine_gen += 1
+            self.schedule_fit_check_poll(force=True)
+
+        threading.Thread(target=_fetch, daemon=True, name="member-doc-fits").start()
+
+    @staticmethod
+    def _parse_http_date(raw: Any) -> float | None:
+        if not raw or not isinstance(raw, str):
+            return None
+        try:
+            import email.utils
+            dt = email.utils.parsedate_to_datetime(raw.strip())
+            return float(dt.timestamp()) if dt is not None else None
+        except Exception:
+            return None
+
+    def _resolve_doctrine_for_slot(self, slot: MemberSlot) -> dict[str, Any] | None:
+        """Prefer FC's own local doctrine in memory; otherwise hub-downloaded payload."""
+        local_fn = self._get_local_doctrine_payload
+        if callable(local_fn):
+            try:
+                local_doc = local_fn()
+            except Exception:
+                local_doc = None
+            if isinstance(local_doc, dict) and local_doc.get("hulls"):
+                # Copy shallowly so we never mutate the FC's object.
+                out = dict(local_doc)
+                if slot.doctrine_version > 0 and not int(out.get("version") or 0):
+                    out["version"] = int(slot.doctrine_version)
+                return out
+        if isinstance(slot.doctrine_fits_payload, dict):
+            return dict(slot.doctrine_fits_payload)
+        return None
+
+    def run_fit_check_once(
+        self,
+        now: float | None = None,
+        wall_now: float | None = None,
+    ) -> int:
+        """Check own fitted ship against active doctrine for eligible linked slots.
+
+        Reuses ``fit_compliance`` with the same ``Expires``/``Last-Modified`` asset
+        cache as ``pilot_char_checks`` so no more ESI calls are made than FCPilot.
+        Never calls implant or ozone endpoints and never sends EVE JWTs to the hub.
+        """
+        if not self._running or not self._is_enabled():
+            return 0
+        accts_fn = self._get_esi_accounts
+        if not callable(accts_fn):
+            return 0
+        try:
+            accounts = list(accts_fn() or ())
+        except Exception:
+            return 0
+        auth_by_key: dict[str, Any] = {}
+        for acct in accounts:
+            if not getattr(acct, "is_authenticated", True):
+                continue
+            nm = str(getattr(acct, "character_name", "") or "").strip()
+            if nm:
+                auth_by_key[nm.casefold()] = acct
+
+        now_m = time.monotonic() if now is None else float(now)
+        w_now = time.time() if wall_now is None else float(wall_now)
+        disabled = self._disabled_keys()
+        with self._lock:
+            slots = list(self._slots.values())
+
+        import fit_compliance
+        cat = None
+        if callable(self._get_type_catalog):
+            try:
+                cat = self._get_type_catalog()
+            except Exception:
+                cat = None
+
+        updated = 0
+        for slot in slots:
+            if slot.key in disabled or slot.fcpilot_active or slot.takeover_until_mono > now_m:
+                if slot.fit_check_text or slot.fit_check_status:
+                    with self._lock:
+                        slot.fit_check_text = ""
+                        slot.fit_check_status = ""
+                        slot.fit_check_result = None
+                    updated += 1
+                continue
+            snap = slot.beacon.status_snapshot()
+            if not snap.get("room_code") or snap.get("in_fleet") is False:
+                continue
+            if snap.get("state") in ("conflict", "closed", "invalid_code", "disabled"):
+                continue
+            auth = auth_by_key.get(slot.key)
+            if auth is None:
+                continue
+            doc_payload = self._resolve_doctrine_for_slot(slot)
+            if not isinstance(doc_payload, dict):
+                continue
+            err_until = self._fit_err_until.get(slot.key, 0.0)
+            if now_m < err_until:
+                continue
+
+            # Ship poll cached 30s (matches pilot_char_checks._TILE_SHIP_EVERY_S).
+            cached_ship = self._fit_ship_cache.get(slot.key)
+            if cached_ship is not None and (now_m - cached_ship[0]) < 30.0:
+                ship = cached_ship[1]
+            else:
+                try:
+                    ship = auth.get_ship_type()
+                except Exception:
+                    self._fit_err_until[slot.key] = now_m + 300.0
+                    continue
+                if not isinstance(ship, dict):
+                    continue
+                self._fit_ship_cache[slot.key] = (now_m, ship)
+
+            try:
+                hull_tid = int(ship.get("ship_type_id") or 0)
+                ship_item_id = int(ship.get("ship_item_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if hull_tid <= 0 or ship_item_id <= 0:
+                continue
+
+            doc_ver = int(doc_payload.get("version", 0) or 0)
+            cur_sig = (slot.doctrine_gen, doc_ver, ship_item_id)
+            cached_assets = self._fit_assets_cache.get(slot.key)
+            cache_valid = cached_assets is not None and w_now < float(cached_assets[2])
+            if self._fit_last_sig.get(slot.key) == cur_sig and cache_valid and slot.fit_check_result is not None:
+                continue
+
+            if cache_valid and cached_assets is not None:
+                assets, last_mod_ts, _expires_ts, fetched_wall_ts = cached_assets
+            else:
+                try:
+                    assets, complete = auth.get_assets(with_status=True)
+                except Exception:
+                    self._fit_err_until[slot.key] = now_m + 300.0
+                    continue
+                if not complete or not isinstance(assets, list):
+                    self._fit_err_until[slot.key] = now_m + 300.0
+                    continue
+                hdrs = getattr(auth, "last_assets_headers", None) or {}
+                last_mod_ts = self._parse_http_date(hdrs.get("last_modified"))
+                expires_ts = self._parse_http_date(hdrs.get("expires"))
+                if expires_ts is None or expires_ts <= w_now:
+                    expires_ts = w_now + 3600.0
+                fetched_wall_ts = w_now
+                self._fit_assets_cache[slot.key] = (assets, last_mod_ts, expires_ts, fetched_wall_ts)
+
+            ref_ts = last_mod_ts if last_mod_ts is not None else fetched_wall_ts
+            data_age_s = max(0.0, w_now - ref_ts)
+            fitted = fit_compliance.extract_fitted_modules_from_assets(assets, ship_item_id, catalog=cat)
+            hull_name = ""
+            if cat is not None:
+                try:
+                    hull_name = str(cat.resolve_name(hull_tid, offline=True) or "")
+                except Exception:
+                    hull_name = ""
+            res = fit_compliance.compare_ship_to_doctrine(
+                hull_tid, hull_name, fitted, doc_payload, catalog=cat, data_age_s=data_age_s,
+            )
+            txt = fit_compliance.format_pilot_self_status(res)
+            st_val = str(res.get("status") or "")
+            with self._lock:
+                slot.fit_check_result = dict(res)
+                slot.fit_check_text = txt
+                slot.fit_check_status = st_val
+                self._fit_last_sig[slot.key] = cur_sig
+            queued = slot.collector.set_fit_check(res)
+            trig = getattr(slot.beacon, "trigger_flush", None)
+            if queued and callable(trig):
+                try:
+                    trig()
+                except Exception:
+                    pass
+            updated += 1
+
+        if updated:
+            self._notify_fit_check()
+            self._notify_status()
+        return updated
+
+    def schedule_fit_check_poll(self, *, force: bool = False) -> None:
+        if not self._running or not self._is_enabled() or not callable(self._get_esi_accounts):
+            return
+        now_m = time.monotonic()
+        with self._lock:
+            if self._fit_poll_inflight:
+                return
+            if not force and (now_m - self._fit_last_poll_mono) < 15.0:
+                return
+            self._fit_poll_inflight = True
+            self._fit_last_poll_mono = now_m
+
+        def _work() -> None:
+            try:
+                self.run_fit_check_once()
+            except Exception:
+                log.debug("[member] fit check poll failed", exc_info=True)
+            finally:
+                with self._lock:
+                    self._fit_poll_inflight = False
+
+        threading.Thread(target=_work, daemon=True, name="member-fit-check").start()
+
     # ── Summary & tooltip for "My ships:" line & HUB badge ──────────────────
 
     def _notify_status(self) -> None:
@@ -1230,9 +1633,27 @@ class MemberLinkManager:
             line = "waiting for a code in the MOTD"
             badge = "HUB: waiting"
 
+        fit_lines: list[str] = []
+        fit_status = ""
+        now_m = time.monotonic()
+        for key, display in seen_items:
+            slot = slots.get(key)
+            if slot is None or slot.fcpilot_active or slot.takeover_until_mono > now_m:
+                continue
+            if slot.fit_check_text:
+                fit_lines.append(f"{display}: {slot.fit_check_text}")
+                if slot.fit_check_status == "no_match":
+                    fit_status = "no_match"
+                elif not fit_status and slot.fit_check_status:
+                    fit_status = slot.fit_check_status
+        fit_line = fit_lines[0] if len(fit_lines) == 1 else (
+            f"{len(fit_lines)} fits checked" if fit_lines else ""
+        )
         tooltip = "\n".join(f"{name}: {label}" for name, _sc, label in rows) if rows else (
             "No characters seen yet." if url else ""
         )
+        if fit_lines:
+            tooltip = (tooltip + "\n" if tooltip else "") + "\n".join(fit_lines)
         return {
             "has_url": bool(url),
             "enabled": enabled,
@@ -1242,4 +1663,6 @@ class MemberLinkManager:
             "badge": badge,
             "tooltip": tooltip,
             "rows": rows,
+            "fit_line": fit_line,
+            "fit_status": fit_status,
         }
