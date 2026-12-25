@@ -4770,12 +4770,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                              width=-10, command=self._add_role_slot)
         reset_btn = ttk.Button(role_header, text="Reset All", style="Red.TButton",
                                width=-9, command=self._reset_all_roles)
-        collapse_btn = ttk.Button(
+        self._roles_all_collapsed = False
+        self._roles_toggle_btn = ttk.Button(
             role_header, text="Collapse", style="Dark.TButton", width=-8,
-            command=lambda: self._set_all_roles_collapsed(True))
-        expand_btn = ttk.Button(
-            role_header, text="Expand", style="Dark.TButton", width=-6,
-            command=lambda: self._set_all_roles_collapsed(False))
+            command=self._toggle_all_roles_collapsed)
         shot_btn = ttk.Button(role_header, text="Screenshot", style="Dark.TButton",
                               width=-10, command=self._take_screenshot)
         templates_btn = ttk.Button(role_header, text="Fleet Templates",
@@ -4802,7 +4800,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 (role_title, tk.LEFT, 0), (add_btn, tk.LEFT, 8),
                 (reset_btn, tk.LEFT, 3),
                 (close_btn, tk.RIGHT, 3),
-                (collapse_btn, tk.LEFT, 3), (expand_btn, tk.LEFT, 3),
+                (self._roles_toggle_btn, tk.LEFT, 3),
                 (self._screenshot_link, tk.RIGHT, 5)):
             _w.pack(side=_side, padx=_padx)
 
@@ -4940,12 +4938,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             "characters lands in it too."
         )
         # The label's tail is clipped at the minsize, so the tip leads with the
-        # label's LIVE text: re-worded on <Enter>, bound BEFORE attach_tooltip
-        # so it runs before the tip's own <Enter> reads `_tooltip_text`.
+        # label's LIVE text: re-worded on every update AND on <Enter>, bound
+        # BEFORE attach_tooltip so it runs before the tip's own <Enter> reads
+        # `_tooltip_text`.
+        self._loss_tip_scope = _loss_tip_scope
         self._loss_status_label.bind(
             "<Enter>", lambda e, w=self._loss_status_label: update_tooltip(
-                w, f"{w.cget('text')}\n\n{_loss_tip_scope}"), add="+")
-        attach_tooltip(self._loss_status_label, _loss_tip_scope)
+                w, f"{w.cget('text')}\n\n{self._loss_tip_scope}"), add="+")
+        attach_tooltip(self._loss_status_label,
+                       f"Losses: —\n\n{self._loss_tip_scope}")
 
         self._loss_audio_var = tk.BooleanVar(value=self._loss_audio_enabled)
 
@@ -30579,15 +30580,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         gear_btn.bind("<Button-1>", show_menu)
 
+    def _set_loss_status(self, text: str, fg=None):
+        """Update the Losses status label and keep its tooltip synced."""
+        lbl = getattr(self, "_loss_status_label", None)
+        if lbl is None:
+            return
+        if fg is not None:
+            lbl.config(text=text, fg=fg)
+        else:
+            lbl.config(text=text)
+        scope = getattr(self, "_loss_tip_scope", "")
+        update_tooltip(lbl, f"{text}\n\n{scope}" if scope else text)
+
     def _reset_loss_tracker(self):
         """Manually reset the fleet loss tracker."""
         self._loss_tracker.reset()
         self._loss_reconciler.reset()
         self._loss_zkill_logged = 0
-        if hasattr(self, "_loss_status_label"):
-            self._loss_status_label.config(
-                text="Losses: (reset — waiting for next poll)", fg=FG_DIM
-            )
+        self._set_loss_status(
+            "Losses: (reset — waiting for next poll)", fg=FG_DIM
+        )
         self._append_xup_log("[Loss Tracker] Reset\n", "info")
 
     def _process_loss_tracking(self, fleet_id, members: list[dict]):
@@ -30621,8 +30633,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # very thing the user opted out of. Thresholds are untouched — they
             # stay the tracker's below and the reconciler never fires one.
             zk_lost = rec.death_count
-            self._loss_status_label.config(
-                text=f"Losses: {zk_lost} [zKill]{self._loss_recon_summary()}",
+            self._set_loss_status(
+                f"Losses: {zk_lost} [zKill]{self._loss_recon_summary()}",
                 fg=FG_RED if zk_lost else FG_DIM,
             )
         elif hasattr(self, "_loss_status_label"):
@@ -30648,11 +30660,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             f"[{mode_label}] (+{extra} tackle)")
                 else:
                     text = f"Losses: {relevant} / {baseline} ({pct:.1f}%) [{mode_label}]"
-                self._loss_status_label.config(
-                    text=text + self._loss_recon_summary(), fg=color)
+                self._set_loss_status(
+                    text + self._loss_recon_summary(), fg=color)
             else:
-                self._loss_status_label.config(
-                    text="Losses: (waiting for fleet)" + self._loss_recon_summary(),
+                self._set_loss_status(
+                    "Losses: (waiting for fleet)" + self._loss_recon_summary(),
                     fg=FG_DIM,
                 )
 
@@ -30942,11 +30954,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             rec.set_fleet_roster(
                 a.character_id for a in self.esi_accounts if a.character_id)
         lost = rec.death_count
-        if hasattr(self, "_loss_status_label"):
-            self._loss_status_label.config(
-                text=f"Losses: {lost} [{_LOSS_NONBOSS_SCOPE}]"
-                     f"{self._loss_recon_summary(zkill_headline=True)}",
-                fg=FG_RED if lost else FG_DIM)
+        self._set_loss_status(
+            f"Losses: {lost} [{_LOSS_NONBOSS_SCOPE}]"
+            f"{self._loss_recon_summary(zkill_headline=True)}",
+            fg=FG_RED if lost else FG_DIM)
         self._log_zkill_only_losses()
 
     def _apply_fleet_locations(self, locations: dict[str, tuple[str, str, str]]):
@@ -31251,8 +31262,27 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             status=lambda text: self._screenshot_link.config(text=text,
                                                              fg=FG_DIM))
 
+    def _toggle_all_roles_collapsed(self):
+        """Toggle between collapsing and expanding all role slots."""
+        any_expanded = None
+        for slot in self._role_slots:
+            expanded = slot.get("expanded_var")
+            if expanded is None:
+                continue
+            if expanded.get():
+                any_expanded = True
+                break
+            any_expanded = False
+        if any_expanded is None:
+            want_collapse = not bool(getattr(self, "_roles_all_collapsed", False))
+        else:
+            want_collapse = any_expanded
+        self._set_all_roles_collapsed(want_collapse)
+
     def _set_all_roles_collapsed(self, collapsed: bool):
         """Expand or collapse all role slots at once."""
+        collapsed = bool(collapsed)
+        self._roles_all_collapsed = collapsed
         for slot in self._role_slots:
             expanded = slot.get("expanded_var")
             people_frame = slot.get("people_frame")
@@ -31267,6 +31297,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 people_frame.pack(fill=tk.X, padx=8, pady=(0, 3))
                 arrow.config(text="\u25BC")
                 expanded.set(True)
+        btn = getattr(self, "_roles_toggle_btn", None)
+        if btn is not None:
+            try:
+                btn.config(text="Expand" if collapsed else "Collapse")
+            except Exception:
+                pass
 
     def _take_screenshot(self):
         """Capture window screenshot and save to clipboard."""
