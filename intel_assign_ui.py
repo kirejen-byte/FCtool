@@ -708,6 +708,8 @@ class AssignWindow:
                 self._unknown_mail_keys.pop(k, None)
             elif _is_ambiguous_outcome(outcome):
                 self._unknown_mail_keys[k] = str(m.subject)
+            else:
+                self._unknown_mail_keys.pop(k, None)
         if not self.exists():
             return
         if outcome is None:
@@ -726,6 +728,8 @@ class AssignWindow:
             failed_keys.add(k)
             if _is_ambiguous_outcome(o):
                 self._unknown_mail_keys[k] = str(getattr(m, "subject", "") or "")
+            else:
+                self._unknown_mail_keys.pop(k, None)
         if sent > 0 and not self._run_recorded_progress:
             marked = 0
             for m in self._in_flight_mails:
