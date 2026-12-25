@@ -4294,7 +4294,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         btn_bar = tk.Frame(parent, bg=BG_DARK)
         btn_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(4, 8))
         ttk.Button(btn_bar, text="Save & Apply Settings", style="Dark.TButton",
-                   command=self._save_and_apply_settings).pack(anchor="w", padx=2)
+                   command=self._save_and_apply_settings).pack(side=tk.LEFT, padx=(2, 8))
+        self._settings_save_status = tk.Label(
+            btn_bar, text="", font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, anchor="w",
+        )
+        self._settings_save_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Scrollable body so all settings remain reachable at small sizes / high DPI.
         scroll_wrap = tk.Frame(parent, bg=BG_DARK)
@@ -4588,18 +4592,88 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             )
         self._save_config()
 
+    def _set_settings_save_feedback(self, text: str, color: str = FG_GREEN) -> None:
+        lbl = getattr(self, "_settings_save_status", None)
+        if lbl is not None:
+            try:
+                lbl.configure(text=text, fg=color)
+            except Exception:
+                pass
+
+    def _refresh_settings_save_hub_state(self) -> None:
+        lbl = getattr(self, "_settings_save_status", None)
+        if lbl is None:
+            return
+        try:
+            if not str(lbl.cget("text") or "").startswith("Saved. Hub:"):
+                return
+        except Exception:
+            return
+        badge = getattr(self, "_lbl_hub_badge", None)
+        b_txt = ""
+        b_fg = FG_GREEN
+        if badge is not None:
+            try:
+                b_txt = str(badge.cget("text") or "").strip()
+                b_fg = str(badge.cget("fg") or FG_GREEN)
+            except Exception:
+                pass
+        if not b_txt:
+            return
+        state_lbl = getattr(self, "_lbl_beacon_status", None)
+        detail = ""
+        if state_lbl is not None:
+            try:
+                detail = str(state_lbl.cget("text") or "").strip()
+            except Exception:
+                pass
+        if detail and len(detail) <= 50:
+            self._set_settings_save_feedback(f"Saved. Hub: {detail}", b_fg)
+        else:
+            self._set_settings_save_feedback(f"Saved. {b_txt}", b_fg)
+
     def _save_and_apply_settings(self) -> None:
         self.config["eve_logs_path"] = self._set_chat_var.get().strip()
         self.config["gamelogs_path"] = self._set_game_var.get().strip()
         hcfg = self.config.setdefault("hub", {})
         old_url = str(hcfg.get("url") or "").strip().rstrip("/")
         new_url = self._hub_url_var.get().strip()
+        if new_url and not new_url.startswith(("https://", "http://")):
+            self._set_settings_save_feedback(
+                "Hub address must start with https:// (not saved).", FG_ORANGE
+            )
+            return
         hcfg["url"] = new_url
         if new_url.rstrip("/") != old_url:
             refused_set = getattr(self, "_refused_motd_codes", None)
             if refused_set is not None:
                 refused_set.clear()
         want_prefix = (self._hub_prefix_var.get().strip().upper() or "MC")
+        hub_on = bool(
+            self._hub_enabled_var.get()
+            if hasattr(self, "_hub_enabled_var")
+            else hcfg.get("enabled", True)
+        )
+        if not new_url:
+            self._set_settings_save_feedback("Saved. No hub address set.", FG_ORANGE)
+        elif not hub_on:
+            self._set_settings_save_feedback("Saved. Hub sending is off.", FG_DIM)
+        else:
+            self._set_settings_save_feedback("Saved. Hub: connecting...", FG_ACCENT)
+            root = getattr(self, "root", None)
+            if root is not None:
+                prev = getattr(self, "_save_status_after_id", None)
+                if prev is not None:
+                    try:
+                        root.after_cancel(prev)
+                    except Exception:
+                        pass
+                try:
+                    self._save_status_after_id = root.after(
+                        1500, self._refresh_settings_save_hub_state
+                    )
+                except Exception:
+                    pass
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
             self._idle_motd_linker.set_prefix(want_prefix)
