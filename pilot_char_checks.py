@@ -13,7 +13,9 @@ import time
 from typing import Any
 
 import implant_reminder
+import overlay_rules
 import ozone_watch
+import ship_classes
 import system_coords
 from app_log import get_logger
 
@@ -42,6 +44,12 @@ HUB_ALLOWED_SCOPES: frozenset[str] = frozenset({HUB_IDENTITY_SCOPE})
 # Offline characters with no open EVE client window are probed for /online/
 # at most once per minute (Y30).
 _OFFLINE_ONLINE_POLL_S = 60.0
+
+# Tile-data ESI cadences (match FCTool's _OVERLAY_* intervals).
+_TILE_LOC_EVERY_S = 10.0
+_TILE_SHIP_EVERY_S = 30.0
+_TILE_ONLINE_EVERY_S = 60.0
+_STATUS_STALE_S = 300.0
 
 PILOT_PRIVACY_NOTE = (
     "EVE login can read: location, ship, online status, active implants, and "
@@ -217,6 +225,11 @@ class PilotCharChecks:
         clock=time.monotonic,
         get_open_char_keys=None,
         on_fit_check=None,
+        is_tiles_active=None,
+        overlay_states=None,
+        overlay_state_ts=None,
+        on_tile_implants=None,
+        on_tile_clear=None,
     ) -> None:
         self._config_provider = config_provider
         self._get_accounts = get_accounts
@@ -225,9 +238,21 @@ class PilotCharChecks:
         self._on_ozone_toast = on_ozone_toast
         self._on_status_change = on_status_change
         self._on_fit_check = on_fit_check
+        self._is_tiles_active = is_tiles_active
+        self._overlay_states_ref = overlay_states
+        self._overlay_state_ts_ref = overlay_state_ts
+        self._on_tile_implants = on_tile_implants
+        self._on_tile_clear = on_tile_clear
         self._poll_interval_s = max(0.5, float(poll_interval_s))
         self._clock = clock
         self._get_open_char_keys = get_open_char_keys
+
+        # Tile-info polling state (strictly local, never leaves this PC).
+        self._tile_lock = threading.Lock()
+        self._tile_gen: dict[str, int] = {}
+        self._tile_last_loc_ts: dict[str, float] = {}
+        self._tile_last_ship_ts: dict[str, float] = {}
+        self._tile_last_online_ts: dict[str, float] = {}
 
         # Step 5: fit compliance state (1h ESI assets cache + Last-Modified/Expires; zero ESI when disabled)
         self._fit_check_lock = threading.Lock()
@@ -267,6 +292,7 @@ class PilotCharChecks:
         # Per-character UI status snapshot keyed by casefold()
         self._status_lock = threading.Lock()
         self._status: dict[str, dict[str, Any]] = {}
+        self._status_field_ts: dict[str, dict[str, float]] = {}
 
         # Per-character /online/ throttle cache for offline windows (Y30)
         self._online_cache_lock = threading.Lock()
@@ -417,6 +443,81 @@ class PilotCharChecks:
             self._ozone_state = None
             self._ozone_started_at = None
 
+    def _resolve_overlay_dicts(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        st_ref = self._overlay_states_ref
+        ts_ref = self._overlay_state_ts_ref
+        ov_states = st_ref() if callable(st_ref) else st_ref
+        ov_ts = ts_ref() if callable(ts_ref) else ts_ref
+        return (
+            ov_states if isinstance(ov_states, dict) else None,
+            ov_ts if isinstance(ov_ts, dict) else None,
+        )
+
+    def _safe_tile_clear(self, key: str) -> None:
+        cb = self._on_tile_clear
+        if callable(cb):
+            try:
+                cb(key)
+            except Exception:
+                log.debug("[pilot-checks] on_tile_clear failed for %s", key, exc_info=True)
+
+    def forget_character(self, key: str) -> None:
+        """Immediately drop tile/status/online state for *key* and invalidate in-flight replies."""
+        k = str(key or "").strip().casefold()
+        if not k:
+            return
+        ov_states, ov_ts = self._resolve_overlay_dicts()
+        with self._tile_lock:
+            self._tile_gen[k] = self._tile_gen.get(k, 0) + 1
+            self._tile_last_loc_ts.pop(k, None)
+            self._tile_last_ship_ts.pop(k, None)
+            self._tile_last_online_ts.pop(k, None)
+            if ov_states is not None:
+                ov_states.pop(k, None)
+            if ov_ts is not None:
+                ov_ts.pop(k, None)
+        self._safe_tile_clear(k)
+        self.clear_status(k)
+        with self._online_cache_lock:
+            self._last_online_check.pop(k, None)
+            self._last_online_value.pop(k, None)
+
+    def forget_all_characters(self) -> None:
+        ov_states, ov_ts = self._resolve_overlay_dicts()
+        keys: set[str] = set()
+        with self._tile_lock:
+            keys.update(self._tile_last_loc_ts.keys())
+            keys.update(self._tile_last_ship_ts.keys())
+            keys.update(self._tile_last_online_ts.keys())
+            keys.update(self._tile_gen.keys())
+            if ov_states is not None:
+                keys.update(ov_states.keys())
+            if ov_ts is not None:
+                keys.update(ov_ts.keys())
+        for k in list(keys):
+            self.forget_character(k)
+
+    def _tile_prune(self, live_keys: set[str]) -> None:
+        ov_states, ov_ts = self._resolve_overlay_dicts()
+        dropped: set[str] = set()
+        with self._tile_lock:
+            for d in (self._tile_last_loc_ts, self._tile_last_ship_ts, self._tile_last_online_ts):
+                for k in [k for k in d if k not in live_keys]:
+                    d.pop(k, None)
+                    dropped.add(k)
+            if ov_states is not None:
+                for k in [k for k in list(ov_states.keys()) if k not in live_keys]:
+                    ov_states.pop(k, None)
+                    dropped.add(k)
+            if ov_ts is not None:
+                for k in [k for k in list(ov_ts.keys()) if k not in live_keys]:
+                    ov_ts.pop(k, None)
+                    dropped.add(k)
+            for k in dropped:
+                self._tile_gen[k] = self._tile_gen.get(k, 0) + 1
+        for k in dropped:
+            self._safe_tile_clear(k)
+
     def clear_status(self, key: str) -> None:
         """Drop cached status for *key* so re-authorize updates UI immediately."""
         k = str(key or "").strip().casefold()
@@ -424,6 +525,7 @@ class PilotCharChecks:
             return
         with self._status_lock:
             self._status.pop(k, None)
+            self._status_field_ts.pop(k, None)
 
     def snooze_implant(self, key: str) -> None:
         with self._implant_lock:
@@ -840,6 +942,20 @@ class PilotCharChecks:
             )
         fit_on = self._fit_check_is_enabled() and has_doc_fits
 
+        pcfg = cfg.get("preview") if isinstance(cfg.get("preview"), dict) else {}
+        tiles_active = False
+        if callable(self._is_tiles_active):
+            try:
+                tiles_active = bool(self._is_tiles_active())
+            except Exception:
+                tiles_active = False
+        tile_want_ship = bool(pcfg.get("labels_on_video", True))
+        tile_want_loc = bool(pcfg.get("show_location", True))
+        tile_want_implants = bool(pcfg.get("implant_icon", True))
+        tile_want_state = tile_want_ship or tile_want_loc
+        tiles_on = bool(tiles_active and (tile_want_state or tile_want_implants))
+        ov_states, ov_ts = self._resolve_overlay_dicts()
+
         accounts = self._snapshot_accounts()
         live_keys = {key for key, _name, _auth in accounts}
 
@@ -849,17 +965,28 @@ class PilotCharChecks:
             rem.prune(live_keys)
         self._ozone_prune(live_keys)
         self._prune_online_cache(live_keys)
+        self._tile_prune(live_keys)
 
         open_keys = (
             self._read_open_char_keys()
-            if (accounts and (implant_on or ozone_on or fit_on))
+            if (accounts and (implant_on or ozone_on or fit_on or tiles_on))
             else set()
         )
 
+        with self._status_lock:
+            for k in [k for k in self._status if k not in live_keys]:
+                self._status.pop(k, None)
+            for k in [k for k in self._status_field_ts if k not in live_keys]:
+                self._status_field_ts.pop(k, None)
+            prev_status_snap = {k: dict(v) for k, v in self._status.items()}
+            prev_field_ts_snap = {k: dict(v) for k, v in self._status_field_ts.items()}
+
         new_status: dict[str, dict[str, Any]] = {}
+        new_field_ts: dict[str, dict[str, float]] = {}
         for key, name, auth in accounts:
+            is_open = key in open_keys
             granted = read_pilot_scopes(auth)
-            if granted is None and (implant_on or ozone_on or fit_on):
+            if granted is None and (implant_on or ozone_on or fit_on or (tiles_on and is_open)):
                 try:
                     _ = auth.access_token
                 except Exception:
@@ -883,25 +1010,42 @@ class PilotCharChecks:
             need_implant = implant_on and has_implants
             need_ozone = ozone_on and has_assets
             need_fit = fit_on and has_assets and has_ship
-            if need_implant or need_ozone or need_fit:
-                is_open = key in open_keys
+            other_need = need_implant or need_ozone or need_fit
+            tile_char_on = bool(tiles_on and is_open)
+            with self._tile_lock:
+                tile_gen_start = self._tile_gen.get(key, 0)
+
+            if other_need or tile_char_on:
                 last_check, cached_online = self._get_online_cache(key)
                 fresh_online = False
-                if is_open or cached_online is True:
-                    if has_online:
+                if other_need:
+                    if is_open or cached_online is True:
+                        if has_online:
+                            online = self._read_online(auth)
+                            fresh_online = True
+                        else:
+                            online = None
+                        self._set_online_cache(key, ts, online)
+                    elif has_online and (
+                        last_check is None or (ts - last_check) >= _OFFLINE_ONLINE_POLL_S
+                    ):
                         online = self._read_online(auth)
                         fresh_online = True
+                        self._set_online_cache(key, ts, online)
                     else:
-                        online = None
-                    self._set_online_cache(key, ts, online)
-                elif has_online and (
-                    last_check is None or (ts - last_check) >= _OFFLINE_ONLINE_POLL_S
-                ):
-                    online = self._read_online(auth)
-                    fresh_online = True
-                    self._set_online_cache(key, ts, online)
-                else:
-                    online = cached_online
+                        online = cached_online
+                    if fresh_online and tile_char_on:
+                        with self._tile_lock:
+                            self._tile_last_online_ts[key] = ts
+                elif tile_char_on and tile_want_state and has_online:
+                    with self._tile_lock:
+                        last_on = self._tile_last_online_ts.get(key)
+                    if last_on is None or (ts - last_on) >= _TILE_ONLINE_EVERY_S:
+                        online = self._read_online(auth)
+                        fresh_online = True
+                        self._set_online_cache(key, ts, online)
+                        with self._tile_lock:
+                            self._tile_last_online_ts[key] = ts
 
                 if not is_open and online is not True:
                     # Offline character with no open EVE window: skip /location/,
@@ -918,11 +1062,59 @@ class PilotCharChecks:
                                 key, name, None, False, None, auth, ts, raw_ozone
                             )
                 else:
-                    loc = self._read_location(auth) if has_loc else None
+                    prior = ov_states.get(key) if (ov_states is not None) else None
+                    loc: dict | None = None
+                    with self._tile_lock:
+                        last_loc_ts = self._tile_last_loc_ts.get(key)
+                    tile_loc_due = bool(
+                        tile_char_on
+                        and tile_want_state
+                        and has_loc
+                        and (last_loc_ts is None or (ts - last_loc_ts) >= _TILE_LOC_EVERY_S)
+                    )
+                    need_loc_now = bool(has_loc and (other_need or tile_loc_due))
+                    if need_loc_now:
+                        loc = self._read_location(auth)
+                        if tile_char_on and tile_want_state:
+                            with self._tile_lock:
+                                self._tile_last_loc_ts[key] = ts
+
+                    new_sys_id = loc.get("solar_system_id") if isinstance(loc, dict) else None
+                    prior_sys_id = prior.solar_system_id if prior is not None else None
+                    sys_changed = False
+                    if new_sys_id is not None and prior_sys_id is not None:
+                        try:
+                            sys_changed = int(new_sys_id) != int(prior_sys_id)
+                        except (TypeError, ValueError):
+                            sys_changed = False
+
                     with self._fit_check_lock:
                         doc_for_key, _ = self._doctrine_for_pilot_locked(key)
-                    need_fit = self._fit_check_is_enabled() and doc_for_key is not None and has_assets
-                    ship = self._read_ship(auth) if (has_ship and (need_ozone or need_fit)) else None
+                    need_fit_for_key = (
+                        self._fit_check_is_enabled()
+                        and doc_for_key is not None
+                        and has_assets
+                    )
+                    with self._tile_lock:
+                        last_ship_ts = self._tile_last_ship_ts.get(key)
+                    tile_ship_due = bool(
+                        tile_char_on
+                        and tile_want_ship
+                        and has_ship
+                        and (
+                            prior is None
+                            or last_ship_ts is None
+                            or sys_changed
+                            or (ts - last_ship_ts) >= _TILE_SHIP_EVERY_S
+                        )
+                    )
+                    need_ship_now = bool(has_ship and (need_ozone or need_fit_for_key or tile_ship_due))
+                    ship: dict | None = None
+                    if need_ship_now:
+                        ship = self._read_ship(auth)
+                        if tile_char_on and tile_want_ship:
+                            with self._tile_lock:
+                                self._tile_last_ship_ts[key] = ts
 
                     if loc:
                         docked = bool(loc.get("station_id") or loc.get("structure_id"))
@@ -933,13 +1125,128 @@ class PilotCharChecks:
                             except (TypeError, ValueError):
                                 system_name = ""
 
+                    ship_type_id_fresh: int | None = None
+                    ship_group_fresh = ""
+                    is_cap_fresh: bool | None = None
                     if ship and ship.get("ship_type_id"):
-                        catalog = self._ensure_catalog()
-                        if catalog is not None:
+                        try:
+                            ship_type_id_fresh = int(ship["ship_type_id"])
+                        except (TypeError, ValueError):
+                            ship_type_id_fresh = None
+                        if ship_type_id_fresh:
+                            catalog = self._ensure_catalog()
+                            if catalog is not None:
+                                try:
+                                    ship_name = catalog.resolve_name(ship_type_id_fresh, offline=True) or ""
+                                except Exception:
+                                    ship_name = ""
                             try:
-                                ship_name = catalog.resolve_name(int(ship["ship_type_id"])) or ""
-                            except (TypeError, ValueError):
-                                ship_name = ""
+                                ship_group_fresh = ship_classes.get_group_name(ship_type_id_fresh) or ""
+                            except Exception:
+                                ship_group_fresh = ""
+                            try:
+                                is_cap_fresh = bool(ship_classes.is_capital(ship_type_id_fresh))
+                            except Exception:
+                                is_cap_fresh = None
+
+                    # Publish tile CharState (and implants) with removal/sign-out race guard.
+                    still_signed_in = True
+                    if tile_char_on:
+                        still_signed_in = any(k == key for k, _n, _a in self._snapshot_accounts())
+                    if tile_char_on and tile_want_state and ov_states is not None and ov_ts is not None:
+                        st_cid = int(
+                            getattr(auth, "character_id", 0)
+                            or (prior.character_id if prior is not None else 0)
+                            or 0
+                        )
+                        st_sys_id = prior.solar_system_id if prior is not None else None
+                        st_sys_name = prior.system_name if prior is not None else ""
+                        st_docked = prior.docked if prior is not None else False
+                        st_station_id = prior.station_id if prior is not None else 0
+                        st_structure_id = prior.structure_id if prior is not None else 0
+                        st_ship_tid = prior.ship_type_id if prior is not None else None
+                        st_ship_name = prior.ship_type_name if prior is not None else ""
+                        st_ship_group = prior.ship_group if prior is not None else ""
+                        st_is_cap = prior.is_capital if prior is not None else None
+                        st_online = prior.online if prior is not None else None
+
+                        loc_ok = bool(isinstance(loc, dict) and loc)
+                        ship_ok = bool(isinstance(ship, dict) and ship_type_id_fresh)
+                        online_ok = online is not None
+                        any_ok = loc_ok or ship_ok or online_ok
+                        stamp_fresh = (loc_ok or key not in ov_ts) if need_loc_now else any_ok
+
+                        if loc_ok and loc is not None:
+                            st_station_id = int(loc.get("station_id") or 0)
+                            st_structure_id = int(loc.get("structure_id") or 0)
+                            st_docked = bool(st_station_id or st_structure_id)
+                            raw_sid = loc.get("solar_system_id")
+                            if raw_sid:
+                                try:
+                                    st_sys_id = int(raw_sid)
+                                except (TypeError, ValueError):
+                                    pass
+                            if system_name:
+                                st_sys_name = system_name
+
+                        if ship_ok and ship_type_id_fresh:
+                            st_ship_tid = ship_type_id_fresh
+                            if ship_name:
+                                st_ship_name = ship_name
+                            st_ship_group = ship_group_fresh
+                            st_is_cap = is_cap_fresh
+
+                        if online_ok:
+                            st_online = bool(online)
+
+                        dropped = False
+                        with self._tile_lock:
+                            if self._tile_gen.get(key, 0) != tile_gen_start or not still_signed_in:
+                                ov_states.pop(key, None)
+                                ov_ts.pop(key, None)
+                                dropped = True
+                            elif prior is not None or any_ok:
+                                ov_states[key] = overlay_rules.CharState(
+                                    character_id=st_cid,
+                                    name=name,
+                                    online=st_online,
+                                    ship_type_id=st_ship_tid,
+                                    ship_type_name=st_ship_name,
+                                    ship_group=st_ship_group,
+                                    is_capital=st_is_cap,
+                                    solar_system_id=st_sys_id,
+                                    system_name=st_sys_name,
+                                    docked=st_docked,
+                                    station_id=st_station_id,
+                                    structure_id=st_structure_id,
+                                )
+                                if stamp_fresh:
+                                    ov_ts[key] = ts
+                        if dropped:
+                            self._safe_tile_clear(key)
+
+                    if tile_char_on and tile_want_implants and callable(self._on_tile_implants):
+                        with self._tile_lock:
+                            ok_to_fetch = (
+                                self._tile_gen.get(key, 0) == tile_gen_start
+                                and still_signed_in
+                            )
+                        if ok_to_fetch:
+                            try:
+                                self._on_tile_implants(auth, key)
+                            except Exception:
+                                log.debug("[pilot-checks] on_tile_implants failed for %s", key, exc_info=True)
+                            still_after = any(k == key for k, _n, _a in self._snapshot_accounts())
+                            clear_after = False
+                            with self._tile_lock:
+                                if self._tile_gen.get(key, 0) != tile_gen_start or not still_after:
+                                    if ov_states is not None:
+                                        ov_states.pop(key, None)
+                                    if ov_ts is not None:
+                                        ov_ts.pop(key, None)
+                                    clear_after = True
+                            if clear_after:
+                                self._safe_tile_clear(key)
 
                     if need_implant:
                         self._ensure_implant_reminder().observe(
@@ -961,24 +1268,64 @@ class PilotCharChecks:
                                     except (TypeError, ValueError):
                                         ship_name = ""
 
-                    if need_fit and ship is not None:
+                    if need_fit_for_key and ship is not None:
                         self._fit_check_observe(key, name, ship, auth, ts)
 
-            new_status[key] = {
-                "name": name,
-                "key": key,
-                "missing_scopes": missing,
-                "online": online,
-                "docked": docked,
-                "system_name": system_name,
-                "ship_name": ship_name,
-            }
+            prev_row = prev_status_snap.get(key) or {}
+            prev_fts = prev_field_ts_snap.get(key) or {}
+            cur_fts: dict[str, float] = {}
+
+            if online is not None:
+                cur_fts["online"] = ts
+            elif (ts - prev_fts.get("online", -1e9)) <= _STATUS_STALE_S:
+                online = prev_row.get("online")
+                if online is not None:
+                    cur_fts["online"] = prev_fts["online"]
+
+            if loc:
+                cur_fts["docked"] = ts
+                if system_name:
+                    cur_fts["system_name"] = ts
+            else:
+                if (ts - prev_fts.get("docked", -1e9)) <= _STATUS_STALE_S and prev_row.get("docked") is not None:
+                    docked = prev_row.get("docked")
+                    cur_fts["docked"] = prev_fts["docked"]
+                if (ts - prev_fts.get("system_name", -1e9)) <= _STATUS_STALE_S and prev_row.get("system_name"):
+                    system_name = str(prev_row.get("system_name") or "")
+                    cur_fts["system_name"] = prev_fts["system_name"]
+
+            if ship_name:
+                cur_fts["ship_name"] = ts
+            elif (ts - prev_fts.get("ship_name", -1e9)) <= _STATUS_STALE_S and prev_row.get("ship_name"):
+                ship_name = str(prev_row.get("ship_name") or "")
+                cur_fts["ship_name"] = prev_fts["ship_name"]
+
+            with self._tile_lock:
+                still_same_gen = (self._tile_gen.get(key, 0) == tile_gen_start)
+            if still_same_gen:
+                new_field_ts[key] = cur_fts
+                new_status[key] = {
+                    "name": name,
+                    "key": key,
+                    "missing_scopes": missing,
+                    "online": online,
+                    "docked": docked,
+                    "system_name": system_name,
+                    "ship_name": ship_name,
+                }
 
         changed = False
         with self._status_lock:
+            # Never resurrect a character cleared/signed out while poll_once ran.
+            live_now = {k for k in new_status if k in live_keys}
+            for k in list(new_status.keys()):
+                if k not in live_now:
+                    new_status.pop(k, None)
+                    new_field_ts.pop(k, None)
             if new_status != self._status:
                 self._status = new_status
                 changed = True
+            self._status_field_ts = new_field_ts
         if changed and callable(self._on_status_change):
             self._post_ui(self._on_status_change)
 

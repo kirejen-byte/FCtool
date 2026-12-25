@@ -8,6 +8,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ('fire_alert.mp3', '.'),
+        ('assets/tts/decloaked.mp3', 'assets/tts'),
         ('stargate_jumps.json', '.'),
         ('system_coords.json', '.'),
         ('map_layout.json', '.'),
