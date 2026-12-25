@@ -671,6 +671,7 @@ class HubTelemetryPanel:
             anchor="w", justify="left", wraplength=920,
         )
         self._msg_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._msg_lbl.bind("<Button-1>", self._on_msg_lbl_click)
 
     def _build_own_fleet_bar(self) -> None:
         self._own_fleet_bar = tk.Frame(
@@ -758,7 +759,7 @@ class HubTelemetryPanel:
         self._lbl_in_dps.pack(side=tk.LEFT)
 
         self._lbl_combat_head = tk.Label(
-            box, text="Waiting for room snapshot...", font=("Consolas", 8),
+            box, text="Waiting for the first data from your pilots...", font=("Consolas", 8),
             fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=340,
         )
         self._lbl_combat_head.pack(fill=tk.X, padx=6, pady=(0, 1))
@@ -2252,10 +2253,22 @@ class HubTelemetryPanel:
         except tk.TclError:
             pass
 
+    def _on_msg_lbl_click(self, _event: Any = None) -> None:
+        try:
+            txt = str(self._msg_lbl.cget("text") or "")
+        except Exception:
+            return
+        if "Hub > Setup" in txt or "Set Hub URL" in txt:
+            self._on_open_setup()
+
     def set_message(self, text: str, color: str = FG_DIM) -> None:
         if not self.exists():
             return
-        self._msg_lbl.configure(text=str(text or ""), fg=color)
+        s = str(text or "")
+        clickable = ("Hub > Setup" in s or "Set Hub URL" in s)
+        self._msg_lbl.configure(
+            text=s, fg=color, cursor=("hand2" if clickable else "")
+        )
 
     def update_room_meta(self, meta: dict[str, Any] | None, state: str = "") -> None:
         if not self.exists():

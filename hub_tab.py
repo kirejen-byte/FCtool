@@ -248,7 +248,7 @@ class HubSetupDialog:
         row4.pack(fill=tk.X, padx=10, pady=(4, 4))
         ttk.Button(row4, text="Save", style="Dark.TButton",
                    command=self._save_settings).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(row4, text="Start / Join Room", style="Dark.TButton",
+        ttk.Button(row4, text="Start / Join", style="Dark.TButton",
                    command=self._on_start_join).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(row4, text="Copy co-FC invite", style="Dark.TButton",
                    command=self._on_copy_fc_code).pack(side=tk.LEFT, padx=(0, 6))
