@@ -74,6 +74,7 @@ import motd_autolink
 import overview_scan_wiring
 import ozone_watch
 import pilot_char_checks
+import preview_band
 import preview_layout
 import preview_tile
 import preview_wiring
@@ -99,6 +100,7 @@ from ui_theme import (
     BG_DARK,
     BG_ENTRY,
     BG_PANEL,
+    BG_SELECT,
     BORDER_COLOR,
     FG_ACCENT,
     FG_DIM,
@@ -1226,7 +1228,11 @@ def default_pilot_config() -> dict[str, Any]:
             "show_location": True,
             "implant_icon": True,
             "tile_info_migrated": True,
+            "text_placement": "caption",
+            "text_over_video_color": preview_band.TEXT_COLOR_DEFAULT,
+            "text_band_background": True,
             "damage_flash": True,
+            "decloak_audio": False,
             "ewar_icons": True,
         },
         "overview_scan": {
@@ -1343,6 +1349,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     """Lightweight standalone Tk client for fleet members and scouts."""
 
     _preview_supports_cycle_roles = False
+    _preview_decloak_audio_bundled_only = True
 
     def __init__(self, *, start_monitors: bool = True, config_path: str | None = None) -> None:
         self._config_path = config_path or os.path.join(app_path.app_dir(), PILOT_CONFIG_NAME)
@@ -2594,6 +2601,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 spin_h.configure(state="disabled" if fit_on else "normal")
             except tk.TclError:
                 pass
+        if not preview_wiring.PreviewWiringMixin._preview_text_band_supported():
+            for widget in getattr(self, "_preview_text_band_widgets", ()):
+                try:
+                    widget.configure(state="disabled")
+                except tk.TclError:
+                    pass
 
     def _preview_set_mode(self, new_mode: str):
         super()._preview_set_mode(new_mode)
@@ -2757,7 +2770,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ttk.Button(lr, text="Arrange grid", style="Dark.TButton",
                    command=self._preview_arrange_grid).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(lr, text="Reset layout", style="Dark.TButton",
-                   command=self._preview_reset_layout).pack(side=tk.LEFT)
+                   command=self._preview_reset_layout).pack(side=tk.LEFT, padx=(0, 6))
+        bmp = ttk.Button(lr, text="Monitor pinning…", style="Dark.TButton",
+                         command=self._open_preview_monitor_pin_dialog)
+        bmp.pack(side=tk.LEFT)
+        attach_tooltip(
+            bmp,
+            "Assign each character's EVE client to a monitor -- it moves there "
+            "on login (needs previews ON). Apply moves them anytime.",
+        )
 
         # Display & borders
         disp = tk.LabelFrame(body, text="Display & borders", font=("Consolas", 9, "bold"),
@@ -2766,7 +2787,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         dr1 = tk.Frame(disp, bg=BG_PANEL)
         dr1.pack(fill=tk.X, padx=8, pady=(6, 2))
         dr2 = tk.Frame(disp, bg=BG_PANEL)
-        dr2.pack(fill=tk.X, padx=8, pady=(0, 6))
+        dr2.pack(fill=tk.X, padx=8, pady=(0, 2))
+        dr2b = tk.Frame(disp, bg=BG_PANEL)
+        dr2b.pack(fill=tk.X, padx=8, pady=(0, 2))
         dr3 = tk.Frame(disp, bg=BG_PANEL)
         dr3.pack(fill=tk.X, padx=8, pady=(0, 2))
         self._preview_captions_var = tk.BooleanVar(value=bool(cfg.get("captions", True)))
@@ -2784,7 +2807,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             (dr1, "Hide active tile", self._preview_hide_active_var, ""),
             (dr2, "Hide login windows", self._preview_hide_login_var, ""),
             (dr2, "Hide when EVE loses focus", self._preview_hide_lost_focus_var, ""),
-            (dr2, "Minimize inactive clients", self._preview_minimize_inactive_var, ""),
+            (dr2b, "Minimize inactive clients", self._preview_minimize_inactive_var, ""),
             (
                 dr3,
                 "Ship name",
@@ -2820,6 +2843,94 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             cb.pack(side=tk.LEFT, padx=(0, 10))
             if tip:
                 attach_tooltip(cb, tip)
+        bnm = ttk.Button(dr2b, text="Never minimize…", style="Dark.TButton",
+                         command=self._open_preview_never_minimize_dialog)
+        bnm.pack(side=tk.LEFT, padx=(0, 6))
+        attach_tooltip(
+            bnm,
+            "Pick characters that should stay open and never be minimized "
+            "by 'Minimize inactive clients'.",
+        )
+        # Label placement row (Windows only for 'Text over video').
+        dr_text = tk.Frame(disp, bg=BG_PANEL)
+        dr_text.pack(fill=tk.X, padx=8, pady=(0, 4))
+        _band_ok = preview_wiring.PreviewWiringMixin._preview_text_band_supported()
+        self._preview_text_placement_var = tk.StringVar(
+            value=("over_video" if _band_ok
+                   and preview_wiring.PreviewWiringMixin._preview_text_band_wanted(cfg)
+                   else "caption"))
+        _band_wine_tip = ("" if _band_ok else
+                          " Text over video needs Windows -- it is not available "
+                          "under Wine / Proton, so previews keep the Caption layout here.")
+        _place_tip = (
+            "Where each preview draws its bottom line and the DECLOAKED banner. "
+            "Caption: in strips below the video, which take their height out of "
+            "the picture. Text over video: on a translucent band over the bottom "
+            "of the picture, so the text costs no picture height."
+            + _band_wine_tip
+        )
+        lbl_place = tk.Label(dr_text, text="Label text:", font=("Consolas", 9),
+                             fg=FG_TEXT, bg=BG_PANEL)
+        lbl_place.pack(side=tk.LEFT, padx=(0, 4))
+        attach_tooltip(lbl_place, _place_tip)
+        self._preview_text_placement_buttons = {}
+        for _value, _text in (("caption", "Caption"), ("over_video", "Text over video")):
+            seg = tk.Radiobutton(
+                dr_text, text=_text, value=_value, indicatoron=False,
+                variable=self._preview_text_placement_var,
+                command=self._preview_apply_native_state, font=("Consolas", 9),
+                fg=FG_TEXT, bg=BG_ENTRY, selectcolor=BG_SELECT,
+                activebackground=BG_ENTRY, activeforeground=FG_TEXT,
+                disabledforeground=FG_DIM,
+                offrelief=tk.RIDGE, bd=1, padx=8, pady=1, cursor="hand2",
+            )
+            seg.pack(side=tk.LEFT, padx=(0, 4 if _value == "caption" else 12))
+            attach_tooltip(seg, _place_tip)
+            self._preview_text_placement_buttons[_value] = seg
+        _band_default = preview_band.TEXT_COLOR_DEFAULT
+        _band_color_tip = (
+            "Click to choose the color of the text drawn over the video (the "
+            "'Text over video' layout; Caption keeps the default label color). "
+            f"Right-click to reset to {_band_default}." + _band_wine_tip
+        )
+        lbl_band_color = tk.Label(dr_text, text="Text color:", font=("Consolas", 9),
+                                  fg=FG_TEXT, bg=BG_PANEL)
+        lbl_band_color.pack(side=tk.LEFT, padx=(0, 4))
+        attach_tooltip(lbl_band_color, _band_color_tip)
+        self._preview_text_over_video_color_var = tk.StringVar(
+            value=normalize_hex_color(cfg.get("text_over_video_color"), _band_default)
+        )
+        sw_band = make_color_swatch(
+            dr_text, self._preview_text_over_video_color_var, _band_default,
+            title="Text over video color",
+            on_change=self._preview_apply_native_state,
+        )
+        sw_band.pack(side=tk.LEFT, padx=(0, 12))
+        attach_tooltip(sw_band, _band_color_tip)
+        self._preview_text_over_video_color_swatch = sw_band
+        self._preview_band_background_var = tk.BooleanVar(
+            value=preview_wiring.PreviewWiringMixin._preview_band_background_wanted(cfg)
+        )
+        cb_band_bg = tk.Checkbutton(
+            dr_text, text="Band background",
+            variable=self._preview_band_background_var,
+            command=self._preview_apply_native_state, font=("Consolas", 9),
+            fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_TEXT,
+            disabledforeground=FG_DIM,
+        )
+        cb_band_bg.pack(side=tk.LEFT)
+        attach_tooltip(
+            cb_band_bg,
+            "Ticked: the text sits on a translucent dark band. Unticked: no band "
+            "-- the text is drawn straight over the video with a thin black "
+            "outline so it stays readable. The DECLOAKED banner always keeps its "
+            "yellow background. Only used by 'Text over video'." + _band_wine_tip,
+        )
+        self._preview_band_background_check = cb_band_bg
+        self._preview_text_band_widgets = (
+            *self._preview_text_placement_buttons.values(), sw_band, cb_band_bg
+        )
         self._preview_login_hint_lbl = tk.Label(
             disp,
             text="Ship, system and implants need an EVE login (Characters tab).",
@@ -2845,16 +2956,28 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             value=preview_wiring.PreviewWiringMixin._preview_ewar_on(cfg))
         self._preview_decloak_flash_var = tk.BooleanVar(
             value=bool(cfg.get("decloak_flash", True)))
-        for label, var in (
-            ("Damage flash", self._preview_damage_flash_var),
-            ("NPC damage", self._preview_dmg_npc_var),
-            ("EWAR icons", self._preview_ewar_icons_var),
-            ("Decloak alert", self._preview_decloak_flash_var),
+        self._preview_decloak_audio_var = tk.BooleanVar(
+            value=bool(cfg.get("decloak_audio", False)))
+        for label, var, tip in (
+            ("Damage flash", self._preview_damage_flash_var, ""),
+            ("NPC damage", self._preview_dmg_npc_var, ""),
+            ("EWAR icons", self._preview_ewar_icons_var, ""),
+            ("Decloak alert", self._preview_decloak_flash_var, ""),
+            (
+                "Decloak audio cue",
+                self._preview_decloak_audio_var,
+                'Plays a spoken "Decloaked" alert when it happens. Off by default.',
+            ),
         ):
-            tk.Checkbutton(ar1, text=label, variable=var,
-                           command=self._preview_apply_native_state, font=("Consolas", 9),
-                           fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
-                           activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side=tk.LEFT, padx=(0, 10))
+            cb = tk.Checkbutton(
+                ar1, text=label, variable=var,
+                command=self._preview_apply_native_state, font=("Consolas", 9),
+                fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                activebackground=BG_PANEL, activeforeground=FG_TEXT,
+            )
+            cb.pack(side=tk.LEFT, padx=(0, 10))
+            if tip:
+                attach_tooltip(cb, tip)
 
         self._preview_dmg_color_var = tk.StringVar(
             value=normalize_hex_color(cfg.get("damage_flash_color"),
@@ -2960,11 +3083,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._preview_shown_summary_lbl.pack(side=tk.LEFT)
         self._preview_update_shown_summary()
 
-        # Note about Part 3 & privacy
+        # Note about privacy & EVE login
         preview_note_lbl = tk.Label(
             body,
-            text="Flash and icons stay on this PC. Only your tracked pilots' data goes "
-                 "to the fleet hub. Only one of FCTool / FCPilot shows previews at a time.",
+            text="Without an EVE login, tiles show character names, active border, "
+                 "damage flash, EWAR icons, and decloak alerts. With an EVE login "
+                 "(Characters tab), tiles also show ship type, system, docked anchor, "
+                 "online dot, and major-implant icon. All of this stays on this PC and "
+                 "never goes to the fleet hub. Only one of FCTool / FCPilot shows "
+                 "previews at a time.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor="w", justify=tk.LEFT,
             wraplength=680,
         )
@@ -2975,6 +3102,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
 
         self._preview_snapshot_native_vars()
+        self._preview_sync_native_widgets()
         self._refresh_preview_login_hint()
 
     def _refresh_preview_login_hint(self) -> None:

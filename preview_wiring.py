@@ -2962,7 +2962,10 @@ class PreviewWiringMixin:
                 if (now - last) >= PreviewWiringMixin._PREVIEW_DECLOAK_AUDIO_COOLDOWN_S:
                     self._preview_decloak_audio_at = now
                     try:
-                        tts_helper.speak("Decloaked")
+                        if getattr(self, "_preview_decloak_audio_bundled_only", False):
+                            tts_helper.speak_bundled_only("Decloaked")
+                        else:
+                            tts_helper.speak("Decloaked")
                     except Exception:
                         log.exception("[preview] decloak audio cue failed")
         except Exception:

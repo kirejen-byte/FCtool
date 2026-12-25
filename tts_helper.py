@@ -117,6 +117,19 @@ def _play_mp3(path: str):
         print(f"[TTS] Playback failed: {e}")
 
 
+def speak_bundled_only(text: str) -> bool:
+    """Play ONLY a bundled pre-rendered clip for *text* (never cache, edge-tts, or SAPI5).
+
+    Used by FCToolPilot so it never calls an online voice service when a clip is absent.
+    Returns True if a bundled clip was found and queued for playback, False otherwise.
+    """
+    bundled = _bundled_clip_path(text)
+    if not bundled:
+        return False
+    threading.Thread(target=_play_mp3, args=(bundled,), daemon=True).start()
+    return True
+
+
 def speak(text: str, voice: str = EDGE_VOICE):
     """Speak the given text (non-blocking).
 

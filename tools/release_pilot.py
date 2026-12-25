@@ -139,6 +139,7 @@ PILOT_FILES: tuple[str, ...] = (
     "inv_groups.json",
     "inv_categories.json",
     "fire_alert.mp3",
+    "assets/tts/decloaked.mp3",
     "assets/bursts/shield.png",
     "assets/bursts/armor.png",
     "assets/bursts/skirmish.png",
