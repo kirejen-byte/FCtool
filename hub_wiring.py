@@ -362,8 +362,9 @@ def _hub_episode_from_wire(ep_data: dict[str, Any]) -> ie.Episode:
                 ship_type_id=_safe_nonneg_int(p.get("ship_type_id")),
                 group=hub_protocol.sanitize_text(p.get("group"), 80),
                 char_id=_safe_nonneg_int(p.get("char_id")),
-                # R12: Never trust a scout-claimed standing from the wire.
-                standing="",
+                # R12/AT1: Never trust a scout-claimed friendly/hostile standing from
+                # the wire; preserve "unknown" so an FC without SSO still sees it as unknown.
+                standing=("unknown" if str(p.get("standing") or "").strip().lower() == "unknown" else ""),
                 distance=hub_protocol.sanitize_text(p.get("distance"), 32),
                 uncertain=bool(p.get("uncertain", False)),
             ))
