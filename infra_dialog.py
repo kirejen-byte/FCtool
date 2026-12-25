@@ -378,7 +378,7 @@ class InfraManagerDialog(tk.Toplevel):
         wrap.rowconfigure(0, weight=1)
 
         self._tree = ttk.Treeview(wrap, columns=COLUMNS, show="headings",
-                                  selectmode="extended")
+                                  selectmode="extended", style="Dark.Treeview")
         widths = dict(_COL_WIDTH, status=self._status_column_width())
         for col in COLUMNS:
             self._tree.heading(col, text=HEADINGS[col],

@@ -323,7 +323,7 @@ class FleetTemplateWindow:
         # Left: tree (filled in Task D2). Right: notebook (Tasks D3/D4).
         self._tree_frame = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         self._tree_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 4))
-        self._panel = ttk.Notebook(body)
+        self._panel = ttk.Notebook(body, style="Dark.TNotebook")
         self._panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
         self._members_tab = tk.Frame(self._panel, bg=BG_PANEL)
         self._rules_tab = tk.Frame(self._panel, bg=BG_PANEL)
@@ -533,7 +533,7 @@ class FleetTemplateWindow:
     def _build_tree(self):
         wrap = tk.Frame(self._tree_frame, bg=BG_PANEL)
         wrap.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
-        self._tree = ttk.Treeview(wrap, show="tree", selectmode="extended")
+        self._tree = ttk.Treeview(wrap, show="tree", selectmode="extended", style="Dark.Treeview")
         vsb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self._tree.yview)
         self._tree.configure(yscrollcommand=vsb.set)
         self._tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -1631,7 +1631,7 @@ class FleetTemplateWindow:
         wrap.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
         cols = ("pin", "name", "ship", "class", "squad")
         self._members_tree = ttk.Treeview(wrap, columns=cols, show="headings",
-                                          selectmode="browse")
+                                          selectmode="browse", style="Dark.Treeview")
         for col, head, w in (("pin", "📌", 28), ("name", "Name", 130),
                              ("ship", "Ship", 120), ("class", "Class", 110),
                              ("squad", "Squad", 90)):

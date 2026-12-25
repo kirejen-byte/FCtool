@@ -181,7 +181,7 @@ class PackEditorWindow(tk.Toplevel):
         self._ov_disp_to_raw: dict = {}
         self._init_state()
 
-        self.notebook = ttk.Notebook(self)
+        self.notebook = ttk.Notebook(self, style="Dark.TNotebook")
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 0))
 
         self._presets_frame = tk.Frame(self.notebook, bg=BG_PANEL)
@@ -462,7 +462,7 @@ class PackEditorWindow(tk.Toplevel):
         treewrap = tk.Frame(right, bg=BG_PANEL)
         treewrap.pack(fill=tk.BOTH, expand=True, pady=2)
         self._group_tree = ttk.Treeview(treewrap, show="tree", height=10,
-                                        selectmode="none")
+                                        selectmode="none", style="Dark.Treeview")
         gsb = ttk.Scrollbar(treewrap, orient=tk.VERTICAL,
                             command=self._group_tree.yview)
         self._group_tree.configure(yscrollcommand=gsb.set)
