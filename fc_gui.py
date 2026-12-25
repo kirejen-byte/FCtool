@@ -25273,7 +25273,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             frame = tk.Frame(parent, bg=BG_DARK)
             frame.pack(fill=tk.X, padx=20, pady=(4, 0))
             tk.Label(frame, text=label, font=("Consolas", 10), fg=FG_TEXT,
-                     bg=BG_DARK, width=17, anchor=tk.W).pack(side=tk.LEFT)
+                     bg=BG_DARK, width=19, anchor=tk.W).pack(side=tk.LEFT)
             return frame
 
         # ── Staging system autocomplete (local, instant) ──────────────────────
