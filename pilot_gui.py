@@ -121,17 +121,13 @@ PILOT_CMD_STATE_NAME = "pilot_chat_state_cmd.json"
 PILOT_BEACON_TOKENS_NAME = "pilot_beacon_tokens.json"
 PILOT_EVE_SSO_NAME = "pilot_eve_sso.json"
 _FLEET_LOG_MAX_IDLE_S = 2 * 3600
-_OLD_LOG_AGE_S = 12.0 * 3600.0
+_OLD_LOG_AGE_S = member_link.OLD_FLEET_LOG_AGE_S
 _QUIET_FLEET_LOG_S = 1800.0
+_UNSET = object()
 
 
 def _is_old_fleet_log(fp: str | None) -> bool:
-    if not fp:
-        return False
-    try:
-        return (time.time() - os.path.getmtime(fp)) > _OLD_LOG_AGE_S
-    except OSError:
-        return False
+    return member_link.is_old_fleet_log(fp, _OLD_LOG_AGE_S)
 _MOTD_MISSING_HELP_AFTER_S = 30.0
 _MOTD_MISSING_HELP_TEXT = (
     "EVE hasn't logged the MOTD yet. Type the code below, or ask your FC to set the MOTD again."
@@ -1422,6 +1418,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._active_chat_listener: str = ""
         self._active_chat_from_backfill: bool = False
         self._chat_data_channel_id: str = ""
+        self._links_from_backfill_only_ch: str = ""
+        self._links_from_backfill_only_code: str = ""
         self._pilot_suggestions: list[str] = []
         self._discovery_running: bool = False
         self._settings_picker: _PilotChipPicker | None = None
@@ -1480,6 +1478,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._stopping_threads: list[threading.Thread] = []
         self._closed_motd_codes: set[str] = set()
         self._refused_motd_codes: OrderedDict[str, float] = OrderedDict()
+        self._logged_closed_motd: set[tuple[str, str]] = set()
+        self._logged_refused_motd: set[tuple[str, str]] = set()
         self._last_linked_from_old_log: bool = False
         self._last_scout_delivered_seq: int = 0
         self._last_scout_dropped_seq: int = 0
@@ -1988,13 +1988,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         self.chat_monitor.set_listener_filter(set(new_names))
                     if added_slots and logs_path and os.path.isdir(logs_path):
                         gen = getattr(self, "_monitor_gen", 0)
-                        for slot in added_slots:
-                            threading.Thread(
-                                target=self._startup_chat_backfill,
-                                args=(logs_path, channel, slot.name, gen),
-                                daemon=True,
-                                name="pilot-chat-backfill-add",
-                            ).start()
+                        added_names = [slot.name for slot in added_slots]
+                        threading.Thread(
+                            target=self._startup_chat_backfill_all,
+                            args=(logs_path, channel, added_names, gen),
+                            daemon=True,
+                            name="pilot-chat-backfill-add",
+                        ).start()
 
         if save:
             self._save_config()
@@ -5309,6 +5309,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     refused_set.pop(norm, None)
                 else:
                     refused_set.discard(norm)
+            for attr in ("_logged_closed_motd", "_logged_refused_motd"):
+                logged = getattr(self, attr, None)
+                if isinstance(logged, set):
+                    for k in [k for k in logged if k[0] == norm]:
+                        logged.discard(k)
         self._manual_code_active = norm
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None:
@@ -5389,6 +5394,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ]
         for k in expired:
             refused.pop(k, None)
+        logged_ref = getattr(self, "_logged_refused_motd", None)
+        if expired and isinstance(logged_ref, set):
+            exp_set = set(expired)
+            for key in [key for key in logged_ref if key[0] in exp_set]:
+                logged_ref.discard(key)
         return bool(expired)
 
     def _is_refused_motd_code(self, code: str, now: float | None = None) -> bool:
@@ -5407,8 +5417,55 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             ]
             for k in expired:
                 refused.pop(k, None)
+            logged_ref = getattr(self, "_logged_refused_motd", None)
+            if expired and isinstance(logged_ref, set):
+                exp_set = set(expired)
+                for key in [key for key in logged_ref if key[0] in exp_set]:
+                    logged_ref.discard(key)
             return norm in refused
         return norm in refused
+
+    def _log_ignored_motd_once(self, kind: str, code: str, pilot_key: str, pilot_name: str) -> None:
+        attr = "_logged_closed_motd" if kind == "closed" else "_logged_refused_motd"
+        seen = getattr(self, attr, None)
+        if not isinstance(seen, set):
+            seen = set()
+            setattr(self, attr, seen)
+        key = (code, pilot_key)
+        if key in seen:
+            return
+        if len(seen) >= 128:
+            seen.clear()
+        seen.add(key)
+        if pilot_name:
+            log.info("[pilot] ignoring %s Fleet MOTD code %s for %s", kind, code, pilot_name)
+        else:
+            log.info("[pilot] ignoring %s Fleet MOTD code %s", kind, code)
+
+    def _clear_backfill_only_links_on_closed(self, closed_code: str, slot_ch: str) -> None:
+        bf_ch = str(getattr(self, "_links_from_backfill_only_ch", "") or "").strip()
+        bf_code = str(getattr(self, "_links_from_backfill_only_code", "") or "").strip()
+        if not bf_ch:
+            return
+        code_match = bool(closed_code and bf_code and closed_code == bf_code)
+        ch_match = bool(slot_ch and slot_ch == bf_ch)
+        if not (code_match or ch_match):
+            return
+        ct = getattr(self, "_charge_tracker", None)
+        if ct is not None:
+            ct.clear()
+        self._links_from_backfill_only_ch = ""
+        self._links_from_backfill_only_code = ""
+        if str(getattr(self, "_chat_data_channel_id", "") or "").strip() == bf_ch:
+            self._chat_data_channel_id = ""
+        if (
+            str(getattr(self, "_active_chat_channel_id", "") or "").strip() == bf_ch
+            and bool(getattr(self, "_active_chat_from_backfill", False))
+        ):
+            self._active_chat_channel_id = ""
+            self._active_chat_listener = ""
+            self._active_chat_from_backfill = False
+        self._post_ui(self._refresh_links_ui)
 
     def _on_beacon_room_closed(self, closed_code: str, pilot_key: str | None = None) -> None:
         """Clear manual/auto code for a room closed with HTTP 410 (P15, S17)."""
@@ -5426,6 +5483,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             slot = slots.get(pilot_key)
             if slot is None:
                 return
+            slot_ch = str(getattr(slot, "current_fleet_channel_id", "") or "").strip()
+            FCToolPilotGUI._clear_backfill_only_links_on_closed(self, closed, slot_ch)
             cleared_manual = False
             if slot.motd_linker.manual_code and (not closed or slot.motd_linker.manual_code == closed):
                 slot.motd_linker.set_manual_code("")
@@ -5445,6 +5504,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     slot.beacon.link_code(fallback, from_motd=False, fleet_channel_id="")
             FCToolPilotGUI._refresh_hub_status_ui(self)
             return
+        cur_ch = str(getattr(self, "_current_fleet_channel_id", "") or "").strip()
+        FCToolPilotGUI._clear_backfill_only_links_on_closed(self, closed, cur_ch)
         cleared_manual = False
         if self.motd_linker.manual_code and (not closed or self.motd_linker.manual_code == closed):
             self._manual_code_var.set("")
@@ -5663,10 +5724,32 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             ):
                 lbl.configure(text="", fg=FG_DIM)
 
+    def _confirm_open_room_for_backfill_links(self, st: dict[str, Any], slot: _PilotSlot | None = None) -> None:
+        bf_ch = str(getattr(self, "_links_from_backfill_only_ch", "") or "").strip()
+        if not bf_ch:
+            return
+        if not (
+            FCToolPilotGUI._slot_is_linked(st)
+            and st.get("last_http_status") in (200, 204)
+        ):
+            return
+        bf_code = str(getattr(self, "_links_from_backfill_only_code", "") or "").strip()
+        slot_ch = str(
+            (getattr(slot, "current_fleet_channel_id", "") if slot is not None else getattr(self, "_current_fleet_channel_id", ""))
+            or ""
+        ).strip()
+        room_code = hub_protocol.normalize_member_code(str(st.get("room_code") or ""))
+        if (bf_code and room_code and room_code == bf_code) or (slot_ch and slot_ch == bf_ch):
+            self._links_from_backfill_only_ch = ""
+            self._links_from_backfill_only_code = ""
+
     def _on_slot_beacon_status(self, pilot_key: str, _st: dict[str, Any]) -> None:
         slots = getattr(self, "_pilot_slots", None)
         if slots is not None and pilot_key not in slots:
             return
+        slot = slots.get(pilot_key) if isinstance(slots, dict) else None
+        if isinstance(_st, dict):
+            FCToolPilotGUI._confirm_open_room_for_backfill_links(self, _st, slot=slot)
         self._refresh_hub_status_ui()
         self._refresh_role_signup_ui()
         self._refresh_intel_send_box_visibility()
@@ -6002,6 +6085,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             FCToolPilotGUI._refresh_scout_send_status(self, scout_slot.beacon.status_snapshot(), slot=scout_slot)
 
     def _apply_beacon_status(self, st: dict[str, Any]) -> None:
+        if isinstance(st, dict):
+            FCToolPilotGUI._confirm_open_room_for_backfill_links(self, st, slot=None)
         state = str(st.get("state") or "idle")
         code = str(st.get("room_code") or "")
         last_err = str(st.get("last_error") or "")
@@ -6989,6 +7074,33 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         # 2. Shared Fleet ChatMonitor scoped to tracked_characters.
         self._start_chat_monitor(logs_path, channel)
 
+    def _detect_logged_in_pilots(self) -> set[str] | None:
+        """Return casefolded names of currently running EVE character windows.
+
+        Returns ``None`` when this cannot be determined (e.g. Linux or Win32
+        enumeration error), so callers skip the not-logged-in rule.
+        """
+        finder = getattr(self, "_logged_in_pilots_fn", None)
+        if callable(finder):
+            try:
+                raw = finder()
+            except Exception:
+                return None
+            if raw is None:
+                return None
+            return {str(n or "").strip().casefold() for n in raw if str(n or "").strip()}
+        if sys.platform != "win32":
+            return None
+        try:
+            clients = eve_client_tracker.find_clients()
+        except Exception:
+            return None
+        return {
+            c.char_name.strip().casefold()
+            for c in clients
+            if str(getattr(c, "char_name", "") or "").strip()
+        }
+
     @staticmethod
     def _scan_newest_fleet_logs_for_pilots(
         logs_path: str,
@@ -6997,84 +7109,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         *,
         max_age_s: float = 14.0 * 86400.0,
         max_opens: int = 400,
+        local_stamps_out: dict[str, Any] | None = None,
     ) -> dict[str, tuple[str, str]]:
-        """Single shared ``os.scandir`` pass matching newest ``Fleet*.txt`` per pilot (Y17).
-
-        Bounds startup I/O with an idle-age cutoff and header-open cap after
-        sorting newest-first. Returns ``{pilot_name_casefold: (filepath, channel_id)}``.
-        """
-        if not logs_path or not os.path.isdir(logs_path):
-            return {}
-        wanted = {
-            str(nm or "").strip().casefold()
-            for nm in tracked_names
-            if str(nm or "").strip()
-        }
-        if not wanted:
-            return {}
-        prefix = (channel or "Fleet").strip().lower()
-        cloud_mask = int(getattr(chat_monitor, "_CLOUD_PLACEHOLDER_ATTRS", 0) or 0)
-        cutoff = (time.time() - float(max_age_s)) if max_age_s and max_age_s > 0 else 0.0
-        candidates: list[tuple[tuple, float, str]] = []
-        try:
-            with os.scandir(logs_path) as it:
-                for entry in it:
-                    nm_low = entry.name.lower()
-                    if prefix and not nm_low.startswith(prefix):
-                        continue
-                    if not nm_low.endswith(".txt"):
-                        continue
-                    try:
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if cloud_mask and (getattr(st, "st_file_attributes", 0) & cloud_mask):
-                        continue
-                    if cutoff and st.st_mtime < cutoff:
-                        continue
-                    full = entry.path
-                    m = chat_monitor._match_session_stamp(entry.name)
-                    if m:
-                        try:
-                            sort_key: tuple = (1, chat_monitor._stamp_datetime(m), full)
-                        except ValueError:
-                            sort_key = (0, st.st_mtime, full)
-                    else:
-                        sort_key = (0, st.st_mtime, full)
-                    candidates.append((sort_key, st.st_mtime, full))
-        except OSError:
-            return {}
-
-        if not candidates:
-            return {}
-        candidates.sort(key=lambda item: item[0], reverse=True)
-
-        found: dict[str, tuple[str, str]] = {}
-        remaining = set(wanted)
-        opens = 0
-        open_cap = max(0, int(max_opens))
-        for _sort_key, _mtime, full in candidates:
-            if not remaining or opens >= open_cap:
-                break
-            opens += 1
-            meta = chat_monitor._header_meta(full)
-            if meta is None:
-                continue
-            found_listener, found_ch, found_cid = meta
-            if not found_listener:
-                continue
-            if found_ch and found_ch.strip().lower() != "fleet":
-                continue
-            cid = str(found_cid or "").strip()
-            if not cid.lower().startswith("fleet_"):
-                continue
-            ln_cf = found_listener.strip().casefold()
-            if ln_cf in remaining:
-                found[ln_cf] = (full, cid)
-                remaining.discard(ln_cf)
-        return found
+        """Single shared ``os.scandir`` pass matching newest ``Fleet*.txt`` per pilot (Y17)."""
+        return member_link.scan_newest_fleet_logs(
+            logs_path,
+            channel=channel,
+            wanted=tracked_names,
+            max_age_s=max_age_s,
+            max_opens=max_opens,
+            local_stamps_out=local_stamps_out,
+        )
 
     def _startup_chat_backfill_all(
         self,
@@ -7087,7 +7132,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             gen is not None and gen != getattr(self, "_monitor_gen", gen)
         ):
             return
-        matched = self._scan_newest_fleet_logs_for_pilots(logs_path, channel, tracked_names)
+        local_index: dict[str, Any] = {}
+        matched = self._scan_newest_fleet_logs_for_pilots(
+            logs_path, channel, tracked_names, local_stamps_out=local_index
+        )
+        logged_in_pilots = self._detect_logged_in_pilots()
         for nm in tracked_names:
             if not getattr(self, "_running", True) or (
                 gen is not None and gen != getattr(self, "_monitor_gen", gen)
@@ -7105,6 +7154,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 prefetched_ch_id=ch_id,
                 use_prefetched=True,
                 prefetched_peer_map=matched,
+                prefetched_local_index=local_index,
+                prefetched_logged_in=logged_in_pilots,
             )
 
     def _startup_chat_backfill(
@@ -7118,6 +7169,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         prefetched_ch_id: str | None = None,
         use_prefetched: bool = False,
         prefetched_peer_map: dict[str, tuple[str, str]] | None = None,
+        prefetched_local_index: dict[str, Any] | None = None,
+        prefetched_logged_in: Any = _UNSET,
     ) -> None:
         def _stale() -> bool:
             return (
@@ -7129,11 +7182,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         if not str(tracked or "").strip():
             return
+        tracked_cf = str(tracked or "").strip().casefold()
         slots = getattr(self, "_pilot_slots", None)
-        slot = slots.get(str(tracked or "").strip().casefold()) if (slots and tracked) else None
+        slot = slots.get(tracked_cf) if (slots and tracked) else None
         fp_is_old = False
+        fleet_log_is_over = True
         fp: str | None = None
         fp_ch_id = ""
+        motd_code = ""
         try:
             if use_prefetched:
                 fp = prefetched_fp
@@ -7150,10 +7206,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 return
             if fp:
                 fp_is_old = _is_old_fleet_log(fp)
+                local_index = prefetched_local_index
+                if local_index is None and not use_prefetched:
+                    local_index = member_link.scan_local_login_index(logs_path)
+                has_later_login = member_link.has_later_local_login(fp, tracked, local_index)
+                logged_in = (
+                    FCToolPilotGUI._detect_logged_in_pilots(self)
+                    if prefetched_logged_in is _UNSET
+                    else prefetched_logged_in
+                )
+                not_logged_in = logged_in is not None and tracked_cf not in logged_in
+                fleet_log_is_over = bool(fp_is_old or has_later_login or not_logged_in)
                 if slot is not None:
                     slot.linked_fleet_file = fp
-                    slot.fleet_log_is_old = bool(fp_is_old)
-                    if not fp_is_old and slot.fleet_seen_mono is None:
+                    slot.fleet_log_is_old = bool(fleet_log_is_over)
+                    if not fleet_log_is_over and slot.fleet_seen_mono is None:
                         slot.fleet_seen_mono = time.monotonic()
                 else:
                     self._linked_fleet_file = fp
@@ -7182,6 +7249,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 if _stale():
                     return
                 if motd is not None:
+                    prefix = (
+                        slot.motd_linker.prefix
+                        if slot is not None
+                        else getattr(getattr(self, "motd_linker", None), "prefix", hub_protocol.DEFAULT_MOTD_PREFIX)
+                    )
+                    motd_code = hub_protocol.extract_member_code(
+                        str(getattr(motd, "text", "") or ""),
+                        prefix=prefix,
+                    )
+                    closed_set = getattr(self, "_closed_motd_codes", None)
+                    if motd_code and closed_set and motd_code in closed_set:
+                        fleet_log_is_over = True
+                        if slot is not None:
+                            slot.fleet_log_is_old = True
                     ch_id = str(getattr(motd, "channel_id", "") or fp_ch_id or "").strip()
                     if slot is not None:
                         slot.current_fleet_channel_id = ch_id
@@ -7202,14 +7283,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 fp
                 and slot is not None
                 and str(slot.current_fleet_channel_id or "").lower().startswith("fleet_")
-                and not fp_is_old
+                and not fleet_log_is_over
             ):
                 self._sync_active_chat_channel(trigger_slot=slot, from_backfill=True)
             active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
             active_ln = str(getattr(self, "_active_chat_listener", "") or "").strip().casefold()
-            tracked_cf = str(tracked or "").strip().casefold()
-            should_backfill_links = True
-            if active_ch:
+            should_backfill_links = not fleet_log_is_over
+            if should_backfill_links and active_ch:
                 if motd_ch_id_seen := (
                     slot.current_fleet_channel_id if slot is not None else self._current_fleet_channel_id
                 ):
@@ -7217,7 +7297,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         should_backfill_links = False
                 elif active_ln and tracked_cf and tracked_cf != active_ln:
                     should_backfill_links = False
-            if should_backfill_links:
+            if should_backfill_links and fp:
                 backfill_ch_id = str(
                     (slot.current_fleet_channel_id if slot is not None else self._current_fleet_channel_id)
                     or fp_ch_id
@@ -7225,17 +7305,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 ).strip()
                 if backfill_ch_id.lower().startswith("fleet_") and not str(getattr(self, "_chat_data_channel_id", "") or "").strip():
                     self._chat_data_channel_id = backfill_ch_id
+                if backfill_ch_id:
+                    self._links_from_backfill_only_ch = backfill_ch_id
+                    if motd_code:
+                        self._links_from_backfill_only_code = motd_code
                 if use_prefetched:
-                    if fp:
-                        try:
-                            session_msgs = chat_monitor.read_full_session(fp)
-                        except OSError:
-                            log.warning("[pilot] links backfill skipped unreadable log %s", fp, exc_info=True)
+                    try:
+                        session_msgs = chat_monitor.read_full_session(fp)
+                    except OSError:
+                        log.warning("[pilot] links backfill skipped unreadable log %s", fp, exc_info=True)
+                        return
+                    for msg in session_msgs:
+                        if _stale():
                             return
-                        for msg in session_msgs:
-                            if _stale():
-                                return
-                            self._charge_tracker.record(msg.sender, msg.message)
+                        self._charge_tracker.record(msg.sender, msg.message)
                 else:
                     chat_monitor.backfill_current_session(
                         logs_path, channel, tracked,
@@ -7506,11 +7589,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                             clear_fn()
                 if extracted and closed_set and extracted in closed_set:
                     slot.motd_state = "none"
-                    log.info("[pilot] ignoring closed Fleet MOTD code %s for %s", extracted, slot.name)
+                    FCToolPilotGUI._log_ignored_motd_once(self, "closed", extracted, slot.key, slot.name)
                     continue
                 if extracted and FCToolPilotGUI._is_refused_motd_code(self, extracted):
                     slot.motd_state = "none"
-                    log.info("[pilot] ignoring refused Fleet MOTD code %s for %s", extracted, slot.name)
+                    FCToolPilotGUI._log_ignored_motd_once(self, "refused", extracted, slot.key, slot.name)
                     continue
                 action, code = slot.motd_linker.observe_motd(motd)
                 prev_slot_ch = slot.current_fleet_channel_id
@@ -7564,10 +7647,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 if callable(clear_fn):
                     clear_fn()
         if extracted and closed_set and extracted in closed_set:
-            log.info("[pilot] ignoring closed Fleet MOTD code %s", extracted)
+            FCToolPilotGUI._log_ignored_motd_once(self, "closed", extracted, "", "")
             return
         if extracted and FCToolPilotGUI._is_refused_motd_code(self, extracted):
-            log.info("[pilot] ignoring refused Fleet MOTD code %s", extracted)
+            FCToolPilotGUI._log_ignored_motd_once(self, "refused", extracted, "", "")
             return
         action, code = self.motd_linker.observe_motd(motd)
         prev_ch = str(getattr(self, "_current_fleet_channel_id", "") or "").strip()
@@ -7586,6 +7669,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _reset_fleet_chat_state(self) -> None:
         """AF7: Clear X-ups, boosters, and roles when a new fleet log starts."""
         self._chat_data_channel_id = ""
+        self._links_from_backfill_only_ch = ""
+        self._links_from_backfill_only_code = ""
         xup = getattr(self, "_xup_counter", None)
         if xup is not None:
             xup.reset()
@@ -7748,6 +7833,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             src_slot.fleet_log_is_old = False
             if ch_id and not str(getattr(src_slot, "current_fleet_channel_id", "") or "").strip():
                 src_slot.current_fleet_channel_id = ch_id
+        bf_ch = str(getattr(self, "_links_from_backfill_only_ch", "") or "").strip()
+        if bf_ch and (not ch_id or ch_id == bf_ch):
+            self._links_from_backfill_only_ch = ""
+            self._links_from_backfill_only_code = ""
 
     def _on_fleet_chat(self, msg: chat_monitor.ChatMessage) -> None:
         if msg.sender.strip().lower() == "eve system":
@@ -7804,6 +7893,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 return
         if ch_id and ch_id.lower().startswith("fleet_") and not str(getattr(self, "_chat_data_channel_id", "") or "").strip():
             self._chat_data_channel_id = ch_id
+        bf_ch = str(getattr(self, "_links_from_backfill_only_ch", "") or "").strip()
+        if bf_ch and (not ch_id or ch_id == bf_ch):
+            self._links_from_backfill_only_ch = ""
+            self._links_from_backfill_only_code = ""
         self._xup_counter.process_message(msg)
         if self._charge_tracker.record(msg.sender, msg.message):
             self._post_ui(self._refresh_links_ui)
@@ -8975,6 +9068,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._tooltip = None
 
     def _clear_links(self) -> None:
+        self._links_from_backfill_only_ch = ""
+        self._links_from_backfill_only_code = ""
         self._charge_tracker.clear()
         self._refresh_links_ui()
 
