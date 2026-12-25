@@ -75,7 +75,7 @@ BOTH_BRACKET_PILOTS = 2
 #: never picked: a ticker cannot tell his name from a longer name's first word.
 NPC_CORP_IDS = range(1_000_000, 2_000_000)
 
-_RESOLVED = ("hostile", "friendly")
+_RESOLVED = ("hostile", "friendly", "unknown")
 _ROUND = ("0", "O", "o")
 _CONFUSABLE = ("O0oD", "Il1", "S5", "B8")
 _MULTI = (("rn", "m"), ("cl", "d"), ("vv", "w"))
