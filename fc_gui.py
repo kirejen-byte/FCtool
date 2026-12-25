@@ -29569,7 +29569,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         # Battle-ledger presence (condition B), off this SAME
                         # poll — zero extra ESI. See _own_presence_system_ids.
                         prev_sid = getattr(self, "_own_location_sid", None)
-                        if prev_sid is not None and int(prev_sid) != int(sys_id):
+                        if prev_sid is None or int(prev_sid) != int(sys_id):
                             self._own_location_entered_ts = time.time()
                         self._own_location_sid = sys_id
                         self._own_location_mono = time.monotonic()
