@@ -1527,13 +1527,14 @@ class X11ThumbBackend(object):
         except Exception:
             return "unknown"
 
-    def _send(self, msg):
+    def _send(self, msg) -> bool:
         """Fire one message at the supervisor.  Total, like ``send`` itself."""
         try:
-            self.supervisor.send(msg)
+            return bool(self.supervisor.send(msg))
         except Exception as exc:          # a duck-typed supervisor may raise
             log.warning("[x11] send %s failed: %s",
                         _ascii(msg.get("type")), _ascii(exc))
+            return False
 
     def _request(self, msg, reply_type, timeout_s):
         """``supervisor.request``, degraded to None instead of an exception."""
