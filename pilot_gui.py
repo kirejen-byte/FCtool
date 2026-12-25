@@ -1860,6 +1860,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 )
             except Exception:
                 pass
+            self._fit_header_bar()
 
         slots = getattr(self, "_pilot_slots", None)
         if slots is None:
@@ -2205,20 +2206,51 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     # -- layout -------------------------------------------------------------
 
+    def _fit_header_bar(self, _event=None) -> None:
+        """BA4: omit the pilot name label first when the header bar narrows so
+        HUB badge, EVE clock, and Log in with EVE stay whole at 780x560 / 150% DPI."""
+        if getattr(self, "_header_fitting", False):
+            return
+        bar = getattr(self, "_header_bar", None)
+        title = getattr(self, "_lbl_title", None)
+        pilot_hdr = getattr(self, "_lbl_pilot_hdr", None)
+        clock = getattr(self, "_lbl_clock", None)
+        hub = getattr(self, "_lbl_hub_badge", None)
+        btn = getattr(self, "_btn_eve_login", None)
+        if None in (bar, title, pilot_hdr, clock, hub, btn):
+            return
+        self._header_fitting = True
+        try:
+            bar_w = bar.winfo_width()
+            if bar_w <= 100:
+                return
+            needed = (
+                title.winfo_reqwidth()
+                + pilot_hdr.winfo_reqwidth()
+                + clock.winfo_reqwidth()
+                + hub.winfo_reqwidth()
+                + btn.winfo_reqwidth()
+                + 64
+            )
+            if bar_w < needed:
+                if pilot_hdr.winfo_manager() == "pack":
+                    pilot_hdr.pack_forget()
+            else:
+                if not pilot_hdr.winfo_manager():
+                    pilot_hdr.pack(side=tk.LEFT, padx=(10, 8), after=title)
+        except tk.TclError:
+            pass
+        finally:
+            self._header_fitting = False
+
     def _build_header(self) -> None:
         bar = tk.Frame(self.root, bg=BG_DARK, pady=6)
         bar.pack(fill=tk.X, padx=12)
         self._header_bar = bar
-        tk.Label(bar, text="FCToolPilot", font=("Consolas", 14, "bold"),
-                 fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
-        _init_pilots = self._configured_pilots()
-        self._lbl_pilot_hdr = tk.Label(
-            bar, text=_format_pilot_header_text(_init_pilots),
-            font=("Consolas", 9), fg=(FG_ACCENT if not _init_pilots else FG_DIM),
-            bg=BG_DARK, cursor="hand2",
-        )
-        self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(10, 8))
-        self._lbl_pilot_hdr.bind("<Button-1>", lambda _e: self._open_pilot_picker())
+        self._header_fitting = False
+        self._lbl_title = tk.Label(bar, text="FCToolPilot", font=("Consolas", 14, "bold"),
+                                   fg=FG_ACCENT, bg=BG_DARK)
+        self._lbl_title.pack(side=tk.LEFT)
 
         # Right side packed first so clock, HUB badge, and EVE login stay readable at 780x560.
         self._lbl_clock = tk.Label(bar, text="EVE --:--:--", font=("Consolas", 10, "bold"),
@@ -2238,6 +2270,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK,
             wraplength=200, justify="right",
         )
+        _init_pilots = self._configured_pilots()
+        self._lbl_pilot_hdr = tk.Label(
+            bar, text=_format_pilot_header_text(_init_pilots),
+            font=("Consolas", 9), fg=(FG_ACCENT if not _init_pilots else FG_DIM),
+            bg=BG_DARK, cursor="hand2",
+        )
+        self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(10, 8), after=self._lbl_title)
+        self._lbl_pilot_hdr.bind("<Button-1>", lambda _e: self._open_pilot_picker())
+        bar.bind("<Configure>", self._fit_header_bar, add="+")
+        self._fit_header_bar()
         # Quiet update strip directly under header bar: hidden (0 px) when no update,
         # never clips clock/HUB badge/EVE login at 780x560 or 150% DPI scaling.
         self._update_strip = tk.Frame(self.root, bg=BG_DARK)
@@ -4565,17 +4607,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             "Nothing is downloaded or installed until you click Install.",
         )
         urow = tk.Frame(ubox, bg=BG_PANEL)
-        urow.pack(fill=tk.X, padx=8, pady=(4, 8))
+        urow.pack(fill=tk.X, padx=8, pady=(4, 4))
         ttk.Button(
             urow, text="Check for updates now",
             style="Dark.TButton",
             command=self._check_updates_now,
         ).pack(side=tk.LEFT)
         self._update_status_label = tk.Label(
-            urow, text="", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL,
-            anchor="w",
+            ubox, text="", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL,
+            anchor="w", justify="left", wraplength=360,
         )
-        self._update_status_label.pack(side=tk.LEFT, padx=(8, 0), fill=tk.X, expand=True)
+        self._update_status_label.pack(fill=tk.X, padx=8, pady=(0, 8))
+        ubox.bind(
+            "<Configure>",
+            lambda e, lbl=self._update_status_label: lbl.configure(
+                wraplength=max(180, e.width - 24)
+            ),
+            add="+",
+        )
 
     def _offer_enable_intel_tab(self) -> None:
         """UX-15: turn on the Intel optional tab when requested from Intel command."""
@@ -4860,6 +4909,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._lbl_pilot_hdr.configure(
                 text=_format_pilot_header_text(self._configured_pilots())
             )
+            self._fit_header_bar()
             gen = getattr(self, "_monitor_gen", 0) + 1
             self._monitor_gen = gen
             self._active_chat_channel_id = ""
@@ -4890,6 +4940,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             text=new_tracked or "Choose your pilot...",
             fg=(FG_ACCENT if not new_tracked else FG_DIM),
         )
+        self._fit_header_bar()
         # R15: changing tracked pilot clears the old fleet link so the new pilot
         # never appears in the previous pilot's room.
         gen = getattr(self, "_monitor_gen", 0) + 1
