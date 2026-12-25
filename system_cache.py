@@ -314,31 +314,23 @@ def get_sorted_names() -> list[str]:
 # ── Region Mapping ─────────────────────────────────────────────────────────
 # Maps system_id -> region_name, built top-down: regions -> constellations -> systems
 
-def _download_region_data() -> tuple[dict[str, str], dict[str, int]]:
-    """
-    Build region mappings via top-down ESI traversal.
+MIN_VALID_REGION_SYSTEMS = 5000
 
-    Returns a 2-tuple:
-      - system_to_region: {str(system_id): region_name}
-      - region_name_to_id: {region_name: region_id}
 
-    ~67 region calls + ~1100 constellation calls, run concurrently through a
-    BOUNDED, cancellable window (see _bounded_gather / request_shutdown).
-    On total failure (can't fetch region IDs) returns ({}, {}).
-    A run aborted by request_shutdown() also returns ({}, {}), so the caller
-    writes nothing to the cache and a later boot rebuilds from scratch.
-    """
+def _download_region_data_ex() -> tuple[dict[str, str], dict[str, int], bool]:
+    """NET-3: download region map and report whether ALL requests succeeded."""
     if _shutdown.is_set():
-        return {}, {}
+        return {}, {}, False
 
     print("[RegionCache] Building region map from ESI...")
+    had_error = False
 
     # Step 1: Get all region IDs
     rate_limit("esi")
     resp = requests.get(f"{ESI_BASE}/universe/regions/", headers=HEADERS, timeout=30)
     if not resp.ok:
         print(f"[RegionCache] Failed to fetch region IDs: {resp.status_code}")
-        return {}, {}
+        return {}, {}, False
     region_ids = resp.json()
 
     # Step 2: Fetch all regions (name + constellation list)
@@ -346,31 +338,34 @@ def _download_region_data() -> tuple[dict[str, str], dict[str, int]]:
     constellation_to_region: dict[int, int] = {}
 
     def fetch_region(rid):
-        # None = "we are shutting down, this slot did nothing" (the sentinel
-        # _bounded_gather drops). Checked again after rate_limit, which can
-        # park this worker for a while before it would open a socket.
         if _shutdown.is_set():
             return None
         rate_limit("esi")
         if _shutdown.is_set():
             return None
-        r = requests.get(f"{ESI_BASE}/universe/regions/{rid}/", headers=HEADERS, timeout=10)
-        if r.ok:
-            data = r.json()
-            return rid, data.get("name", ""), data.get("constellations", [])
-        return rid, "", []
+        try:
+            r = requests.get(f"{ESI_BASE}/universe/regions/{rid}/", headers=HEADERS, timeout=10)
+            if r.ok:
+                data = r.json()
+                return rid, data.get("name", ""), data.get("constellations", []), True
+        except Exception:
+            pass
+        return rid, "", [], False
 
     print(f"[RegionCache] Fetching {len(region_ids)} regions...")
     region_results, aborted = _bounded_gather(fetch_region, region_ids)
     if aborted or _shutdown.is_set():
-        return {}, {}
-    for rid, name, consts in region_results:
+        return {}, {}, False
+    for row in region_results:
+        rid, name, consts = row[0], row[1], row[2]
+        ok = row[3] if len(row) > 3 else bool(name)
+        if not ok:
+            had_error = True
         if name:
             region_names[rid] = name
             for cid in consts:
                 constellation_to_region[cid] = rid
 
-    # Build region NAME -> ID map (instant/local region resolution later).
     region_name_to_id: dict[str, int] = {
         name: rid for rid, name in region_names.items()
     }
@@ -385,27 +380,40 @@ def _download_region_data() -> tuple[dict[str, str], dict[str, int]]:
         rate_limit("esi")
         if _shutdown.is_set():
             return None
-        r = requests.get(f"{ESI_BASE}/universe/constellations/{cid}/", headers=HEADERS, timeout=10)
-        if r.ok:
-            return cid, r.json().get("systems", [])
-        return cid, []
+        try:
+            r = requests.get(f"{ESI_BASE}/universe/constellations/{cid}/", headers=HEADERS, timeout=10)
+            if r.ok:
+                return cid, r.json().get("systems", []), True
+        except Exception:
+            pass
+        return cid, [], False
 
     print(f"[RegionCache] Fetching {len(constellation_ids)} constellations...")
     const_results, aborted = _bounded_gather(fetch_constellation, constellation_ids)
     if aborted or _shutdown.is_set():
-        return {}, {}
-    for cid, system_ids in const_results:
+        return {}, {}, False
+    for row in const_results:
+        cid, system_ids = row[0], row[1]
+        ok = row[2] if len(row) > 2 else bool(system_ids)
+        if not ok:
+            had_error = True
         rid = constellation_to_region.get(cid)
         if rid and rid in region_names:
             rname = region_names[rid]
             for sid in system_ids:
                 system_to_region[str(sid)] = rname
 
+    complete = (not had_error) and bool(system_to_region)
     print(
         f"[RegionCache] Done. {len(system_to_region)} systems mapped to "
-        f"{len(region_name_to_id)} regions."
+        f"{len(region_name_to_id)} regions (complete={complete})."
     )
-    return system_to_region, region_name_to_id
+    return system_to_region, region_name_to_id, complete
+
+
+def _download_region_data() -> tuple[dict[str, str], dict[str, int]]:
+    sys_map, id_map, _complete = _download_region_data_ex()
+    return sys_map, id_map
 
 
 def save_region_cache(region_map: dict[str, str],
@@ -437,8 +445,11 @@ def load_region_cache() -> dict[str, str] | None:
             "Failed to load region cache %s; discarding", REGION_CACHE_FILE
         )
         return None
-    # Region assignments never change, so no expiry needed
-    return data.get("regions", {})
+    # NET-3: treat truncated/incomplete region caches as missing so they rebuild.
+    regions = data.get("regions", {})
+    if not isinstance(regions, dict) or len(regions) < MIN_VALID_REGION_SYSTEMS:
+        return None
+    return regions
 
 
 def load_region_ids_cache() -> dict[str, int] | None:
@@ -478,8 +489,8 @@ def get_region_map() -> dict[str, str]:
     if cached:
         return cached
 
-    system_to_region, region_name_to_id = _download_region_data()
-    if system_to_region:
+    system_to_region, region_name_to_id, complete = _download_region_data_ex()
+    if complete and len(system_to_region) >= MIN_VALID_REGION_SYSTEMS:
         save_region_cache(system_to_region, region_name_to_id)
     return system_to_region
 
@@ -498,8 +509,8 @@ def get_region_name_to_id() -> dict[str, int]:
 
     # Either no cache, or an old cache without region_ids — rebuild both maps
     # and persist them together so subsequent calls are local.
-    system_to_region, region_name_to_id = _download_region_data()
-    if region_name_to_id:
+    system_to_region, region_name_to_id, complete = _download_region_data_ex()
+    if complete and region_name_to_id and len(system_to_region) >= MIN_VALID_REGION_SYSTEMS:
         save_region_cache(system_to_region, region_name_to_id)
     return region_name_to_id
 

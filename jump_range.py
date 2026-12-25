@@ -312,6 +312,18 @@ def get_system_info(system_id: int) -> dict | None:
             f"{ESI_BASE}/universe/systems/{system_id}/",
             headers=HEADERS, timeout=10
         )
+        if resp.status_code in (420, 429):
+            try:
+                from rate_limiter import record_backoff
+                raw_wait = (
+                    resp.headers.get("X-ESI-Error-Limit-Reset")
+                    if resp.status_code == 420
+                    else resp.headers.get("Retry-After")
+                )
+                record_backoff("esi", status=resp.status_code, retry_after=raw_wait)
+            except Exception:
+                pass
+            return None
         if resp.ok:
             data = resp.json()
             with _cache_lock:

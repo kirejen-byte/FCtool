@@ -378,8 +378,46 @@ _CONSTELLATION_REGION_MEMO: dict[int, int] = {}
 _REGION_NAME_MEMO: dict[int, str] = {}
 
 
+_CALLBACK_SERVERS_LOCK = threading.Lock()
+_ACTIVE_CALLBACK_SERVERS: dict[int, HTTPServer] = {}
+
+
+def cancel_active_callback_server(port: int) -> None:
+    """NET-4: cancel and close any login callback server currently waiting on *port*."""
+    with _CALLBACK_SERVERS_LOCK:
+        old = _ACTIVE_CALLBACK_SERVERS.pop(int(port), None)
+    if old is None:
+        return
+    old._cancelled = True
+    try:
+        old.socket.close()
+    except Exception:
+        pass
+    try:
+        old.server_close()
+    except Exception:
+        pass
+
+
+def _record_esi_backoff(resp, route_group: str = "") -> None:
+    """NET-8: propagate HTTP 420 / 429 wait-until into shared rate_limiter."""
+    status = getattr(resp, "status_code", None)
+    if status not in (420, 429):
+        return
+    try:
+        from rate_limiter import record_backoff
+        hdrs = getattr(resp, "headers", None) or {}
+        if status == 420:
+            raw_wait = hdrs.get("X-ESI-Error-Limit-Reset") or hdrs.get("x-esi-error-limit-reset")
+        else:
+            raw_wait = hdrs.get("Retry-After") or hdrs.get("retry-after")
+        record_backoff("esi", status=status, retry_after=raw_wait, route_group=route_group)
+    except Exception:
+        pass
+
+
 class _CallbackHandler(BaseHTTPRequestHandler):
-    """HTTP handler that captures the OAuth callback."""
+    """HTTP handler that captures the OAuth callback onto its own server instance (NET-4)."""
 
     auth_code = None
     auth_state = None
@@ -388,10 +426,14 @@ class _CallbackHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
+        result = getattr(self.server, "_auth_result", None)
+        if not isinstance(result, dict):
+            result = {"code": None, "state": None, "error": None}
+            self.server._auth_result = result
 
         if "code" in params:
-            _CallbackHandler.auth_code = params["code"][0]
-            _CallbackHandler.auth_state = params.get("state", [None])[0]
+            result["code"] = params["code"][0]
+            result["state"] = params.get("state", [None])[0]
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -403,7 +445,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
                 b"</body></html>"
             )
         else:
-            _CallbackHandler.error = params.get("error", ["unknown"])[0]
+            result["error"] = params.get("error", ["unknown"])[0]
             self.send_response(400)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -424,7 +466,8 @@ class ESIAuth:
 
     def __init__(self, client_id: str, client_secret: str = "",
                  callback_url: str = "http://localhost:8834/callback",
-                 token_file: str = TOKEN_FILE):
+                 token_file: str = TOKEN_FILE,
+                 defer_refresh: bool = False):
         self.client_id = client_id
         # client_secret is optional. A non-empty secret selects the
         # confidential flow (HTTP Basic on token/refresh); a missing or
@@ -497,11 +540,12 @@ class ESIAuth:
         # TTL memos. Lock-free by design (GIL-atomic dict ops + idempotent
         # eviction), mirroring fleet_esi/market_esi's ETag caches.
         self._etag_cache: "dict[str, tuple]" = {}
+        self.last_esi_error: str = ""
 
         self._session = requests.Session()
         self._session.headers.update(HEADERS)
 
-        self._load_tokens()
+        self._load_tokens(defer_refresh=defer_refresh)
 
     # ── Properties ────────────────────────────────────────────────────────────
 
@@ -636,12 +680,8 @@ class ESIAuth:
             self._code_verifier = self._generate_code_verifier()
             code_challenge = self._code_challenge_for(self._code_verifier)
 
-        # Reset handler state
-        _CallbackHandler.auth_code = None
-        _CallbackHandler.auth_state = None
-        _CallbackHandler.error = None
-
-        # Start local HTTP server
+        # NET-4: cancel any waiting login callback on this port and keep result per server.
+        cancel_active_callback_server(self.callback_port)
         try:
             server = HTTPServer(("127.0.0.1", self.callback_port), _CallbackHandler)
         except OSError as e:
@@ -649,6 +689,10 @@ class ESIAuth:
             if on_complete:
                 on_complete(False, f"Port {self.callback_port} in use")
             return
+        server._auth_result = {"code": None, "state": None, "error": None}
+        server._cancelled = False
+        with _CALLBACK_SERVERS_LOCK:
+            _ACTIVE_CALLBACK_SERVERS[self.callback_port] = server
 
         # Build auth URL and open browser
         params = {
@@ -667,29 +711,43 @@ class ESIAuth:
 
         # Wait for callback (timeout after 120s)
         server.timeout = 120
-        server.handle_request()
-        server.server_close()
+        try:
+            server.handle_request()
+        except Exception:
+            pass
+        finally:
+            with _CALLBACK_SERVERS_LOCK:
+                if _ACTIVE_CALLBACK_SERVERS.get(self.callback_port) is server:
+                    _ACTIVE_CALLBACK_SERVERS.pop(self.callback_port, None)
+            try:
+                server.server_close()
+            except Exception:
+                pass
 
-        if _CallbackHandler.error:
-            print(f"[ESI Auth] Error: {_CallbackHandler.error}")
-            if on_complete:
-                on_complete(False, _CallbackHandler.error)
+        if getattr(server, "_cancelled", False):
             return
 
-        if not _CallbackHandler.auth_code:
+        result = getattr(server, "_auth_result", {}) or {}
+        if result.get("error"):
+            print(f"[ESI Auth] Error: {result['error']}")
+            if on_complete:
+                on_complete(False, result["error"])
+            return
+
+        if not result.get("code"):
             print("[ESI Auth] No auth code received (timeout?)")
             if on_complete:
                 on_complete(False, "Timed out waiting for login")
             return
 
-        if _CallbackHandler.auth_state != state:
+        if result.get("state") != state:
             print("[ESI Auth] State mismatch — possible CSRF attack")
             if on_complete:
                 on_complete(False, "State mismatch")
             return
 
         # Exchange code for tokens
-        success = self._exchange_code(_CallbackHandler.auth_code)
+        success = self._exchange_code(result["code"])
         if success:
             # character_id is known now; move token_file from the temp/legacy
             # path to the per-character canonical path once, then save.
@@ -1083,8 +1141,8 @@ class ESIAuth:
             os.makedirs(parent, exist_ok=True)
         atomic_write_json(final_path, data, indent=2)
 
-    def _load_tokens(self):
-        """Load tokens from disk and refresh if available."""
+    def _load_tokens(self, *, defer_refresh: bool = False):
+        """Load tokens from disk and refresh if available (unless deferred, NET-9)."""
         if not os.path.exists(self.token_file):
             return
         try:
@@ -1101,7 +1159,7 @@ class ESIAuth:
             self._character_id = data.get("character_id")
             self._character_name = data.get("character_name")
 
-            if self._refresh_token:
+            if self._refresh_token and not defer_refresh:
                 # Refresh to get a valid access token
                 if self._do_refresh():
                     self._decode_character_info()
@@ -1202,6 +1260,7 @@ class ESIAuth:
                     if etag:
                         self._etag_store(key, etag, body)
                 return body, resp.status_code, headers
+            _record_esi_backoff(resp, route_group=path.split("/", 2)[1] if path.startswith("/") else "")
             # Suppress noisy expected errors
             if resp.status_code == 404 and "/fleet/" in path:
                 pass  # Not in fleet
@@ -1211,6 +1270,8 @@ class ESIAuth:
                 print(f"[ESI] {path} returned {resp.status_code}")
             return None, resp.status_code, headers
         except Exception as e:
+            if type(e).__name__ == "RateLimitedError":
+                return None, 429, {}
             print(f"[ESI] Error: {e}")
         return None, 0, {}
 
@@ -1218,25 +1279,35 @@ class ESIAuth:
         """Make an authenticated GET request to ESI."""
         return self.esi_get_ex(path, params)[0]
 
-    def esi_post(self, path: str, json_data: dict = None) -> dict | list | None:
-        """Make an authenticated POST request to ESI."""
+    def esi_post_ex(self, path: str, json_data: dict = None) -> tuple[dict | list | bool | None, int | None]:
+        """Status-aware authenticated POST -> ``(body, status)`` (NET-2/NET-8)."""
         token = self.access_token
         if not token:
-            return None
+            return None, 401
+        status = None
         try:
-            rate_limit('esi')
+            rate_limit('esi', route_group=path.split("/", 2)[1] if path.startswith("/") else "")
             resp = self._session.post(
                 f"{ESI_BASE}{path}",
                 headers={"Authorization": f"Bearer {token}"},
                 json=json_data,
                 timeout=10,
             )
+            status = resp.status_code
             if resp.ok:
-                return resp.json() if resp.text else True
+                return (resp.json() if resp.text else True), status
+            _record_esi_backoff(resp, route_group=path.split("/", 2)[1] if path.startswith("/") else "")
             print(f"[ESI] POST {path} returned {resp.status_code}")
         except Exception as e:
+            if type(e).__name__ == "RateLimitedError":
+                return None, 429
             print(f"[ESI] Error: {e}")
-        return None
+        return None, status
+
+    def esi_post(self, path: str, json_data: dict = None) -> dict | list | None:
+        """Make an authenticated POST request to ESI."""
+        body, _status = self.esi_post_ex(path, json_data)
+        return body
 
     def esi_put(self, path: str, json_data: dict = None) -> bool:
         """Make an authenticated PUT request to ESI.
@@ -1312,16 +1383,8 @@ class ESIAuth:
     def esi_post_public(path: str, body) -> dict | list | None:
         """Public ESI POST — no auth, no token. For endpoints that don't require scopes
         (e.g. /universe/ids/, /characters/affiliation/). Returns None on failure."""
-        url = ESI_BASE + path
-        headers = {**HEADERS, "Content-Type": "application/json"}
-        try:
-            rate_limit('esi')
-            resp = requests.post(url, json=body, headers=headers, timeout=10)
-            if resp.ok:
-                return resp.json()
-        except Exception:
-            log.exception("[ESI] public POST %s failed", path)
-        return None
+        data, _status = ESIAuth.esi_post_public_ex(path, body)
+        return data
 
     @staticmethod
     def esi_get_public_ex(path: str, session=None
@@ -1368,12 +1431,15 @@ class ESIAuth:
         headers = {**HEADERS, "Content-Type": "application/json"}
         status = None
         try:
-            rate_limit('esi')
+            rate_limit('esi', route_group=path.split("/", 2)[1] if path.startswith("/") else "")
             resp = requests.post(url, json=body, headers=headers, timeout=10)
             status = resp.status_code
             if resp.ok:
                 return resp.json(), status
-        except Exception:
+            _record_esi_backoff(resp, route_group=path.split("/", 2)[1] if path.startswith("/") else "")
+        except Exception as e:
+            if type(e).__name__ == "RateLimitedError":
+                return None, 429
             log.exception("[ESI] public POST %s failed", path)
         return None, status
 
@@ -1831,6 +1897,7 @@ class ESIAuth:
         chunk is recursively split in half and retried — this handles ESI batch
         limits, duplicate-rejection, and isolated bad names automatically."""
         out: dict[str, int] = {}
+        self.last_esi_error = ""
         if not names:
             return out
 
@@ -1857,13 +1924,10 @@ class ESIAuth:
                 self._resolve_chunk_recursive(chunk[i:i + INITIAL_CHUNK], out)
             return
 
-        data = ESIAuth.esi_post_public("/universe/ids/", chunk)
-        if not isinstance(data, dict):
-            data = self.esi_post("/universe/ids/", chunk)
+        data, status = ESIAuth.esi_post_public_ex("/universe/ids/", chunk)
+        if not isinstance(data, dict) and data is not True and status in (401, 403):
+            data, status = self.esi_post_ex("/universe/ids/", chunk)
 
-        # A True sentinel is a successful 2xx with an empty body (esi_post's
-        # empty-body signal) — the batch resolved to nothing, so stop here
-        # instead of treating it as a failure and needlessly splitting.
         if data is True:
             return
 
@@ -1875,10 +1939,13 @@ class ESIAuth:
                     out[n] = cid
             return
 
+        # NET-2: split ONLY on 400/404; stop immediately on 420/429/5xx/offline.
+        if status not in (400, 404):
+            self.last_esi_error = "EVE is not answering"
+            return
+
         # Failure — split chunk in half and retry
         if len(chunk) <= 1:
-            # Single name failure: log and drop. Never the name itself: it is
-            # often a pilot's (an OCR read), and stderr reaches the logs.
             print("[esi_auth] /universe/ids/ rejected a single name (dropped)",
                   file=sys.stderr)
             return
@@ -1910,6 +1977,7 @@ class ESIAuth:
         Unknown names simply don't appear. Returns all-empty lists for empty
         input. Resilient to network failure (empty lists, never raises)."""
         out: dict[str, list[dict]] = {cat: [] for cat in self._ID_CATEGORIES}
+        self.last_esi_error = ""
         if not names:
             return out
 
@@ -1943,13 +2011,10 @@ class ESIAuth:
                 self._resolve_ids_chunk_recursive(chunk[i:i + INITIAL_CHUNK], out)
             return
 
-        data = ESIAuth.esi_post_public("/universe/ids/", chunk)
-        if not isinstance(data, dict):
-            data = self.esi_post("/universe/ids/", chunk)
+        data, status = ESIAuth.esi_post_public_ex("/universe/ids/", chunk)
+        if not isinstance(data, dict) and data is not True and status in (401, 403):
+            data, status = self.esi_post_ex("/universe/ids/", chunk)
 
-        # A True sentinel is a successful 2xx with an empty body (esi_post's
-        # empty-body signal) — the batch resolved to nothing, so stop here
-        # instead of treating it as a failure and needlessly splitting.
         if data is True:
             return
 
@@ -1962,9 +2027,13 @@ class ESIAuth:
                         out[cat].append({"id": cid, "name": name})
             return
 
+        # NET-2: split ONLY on 400/404; stop immediately on 420/429/5xx/offline.
+        if status not in (400, 404):
+            self.last_esi_error = "EVE is not answering"
+            return
+
         # Failure — split chunk in half and retry.
         if len(chunk) <= 1:
-            # Never the name itself (a pilot / org name reaches the logs).
             print("[esi_auth] /universe/ids/ rejected a single name (dropped)",
                   file=sys.stderr)
             return
@@ -2527,6 +2596,7 @@ class ESIAuth:
         """Resolve characters to corp/alliance affiliations. Public endpoint with
         auth fallback; chunks of 1000 with split-on-failure recovery."""
         out: list[dict] = []
+        self.last_esi_error = ""
         if not char_ids:
             return out
         # Dedupe (preserve order)
@@ -2547,18 +2617,20 @@ class ESIAuth:
                 self._affiliations_chunk_recursive(chunk[i:i + 1000], out)
             return
 
-        data = ESIAuth.esi_post_public("/characters/affiliation/", chunk)
-        if not isinstance(data, list):
-            data = self.esi_post("/characters/affiliation/", chunk)
+        data, status = ESIAuth.esi_post_public_ex("/characters/affiliation/", chunk)
+        if not isinstance(data, list) and data is not True and status in (401, 403):
+            data, status = self.esi_post_ex("/characters/affiliation/", chunk)
 
-        # A True sentinel is a successful 2xx with an empty body (esi_post's
-        # empty-body signal) — the batch resolved to nothing, so stop here
-        # instead of treating it as a failure and needlessly splitting.
         if data is True:
             return
 
         if isinstance(data, list):
             out.extend(data)
+            return
+
+        # NET-2: split ONLY on 400/404; stop immediately on 420/429/5xx/offline.
+        if status not in (400, 404):
+            self.last_esi_error = "EVE is not answering"
             return
 
         if len(chunk) <= 1:
@@ -2849,6 +2921,7 @@ def load_all_tokens(client_id: str, client_secret: str = "",
                 client_secret=client_secret,
                 callback_url=callback_url,
                 token_file=token_file,
+                defer_refresh=True,
             )
             if auth.is_authenticated:
                 accounts.append(auth)

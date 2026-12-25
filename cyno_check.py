@@ -209,7 +209,13 @@ class _HttpFetcher:
 
     # -- low-level --------------------------------------------------------
     def _get(self, url: str, bucket: str, extra_headers: dict | None = None):
-        rate_limit(bucket)
+        try:
+            rate_limit(bucket)
+        except Exception as exc:
+            if type(exc).__name__ == "RateLimitedError":
+                self.last_status = 429
+                return None
+            raise
         try:
             resp = self._session.get(
                 url, timeout=self.timeout, headers=extra_headers or None
@@ -219,7 +225,18 @@ class _HttpFetcher:
             self.last_status = None
             return None
         self.last_status = resp.status_code
-        if resp.status_code in (403, 429):
+        if resp.status_code in (420, 429) and bucket == "esi":
+            try:
+                from rate_limiter import record_backoff
+                raw_wait = (
+                    resp.headers.get("X-ESI-Error-Limit-Reset")
+                    if resp.status_code == 420
+                    else resp.headers.get("Retry-After")
+                )
+                record_backoff("esi", status=resp.status_code, retry_after=raw_wait)
+            except Exception:
+                pass
+        if resp.status_code in (403, 420, 429):
             if bucket == "zkill_api":
                 self.zkill_blocked = True
             print(f"[cyno_check] GET {url} -> {resp.status_code} (backing off)",
