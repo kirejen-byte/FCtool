@@ -1052,12 +1052,14 @@ class PreviewWiringMixin:
             fg_before = PreviewWiringMixin._preview_probe_foreground(self)
         cfg = self._preview_cfg()
         prev_key = self._preview_last_key
+        prev_other = None
         if (cfg.get("minimize_inactive", False)
                 and prev_key and prev_key != client.key
                 and prev_key not in set(cfg.get("never_minimize", []))):
-            for other in self._preview_clients.values():
+            pool = getattr(self, "_preview_all_clients", None) or self._preview_clients
+            for other in pool.values():
                 if other.key == prev_key:
-                    window_activator.minimize(other.hwnd)
+                    prev_other = other
                     break
         if not client.is_login:
             self._preview_last_key = client.key
@@ -1075,7 +1077,10 @@ class PreviewWiringMixin:
         # real foreground. An unknown reading (None / 0) arms nothing.
         self._preview_fresh_switch = (
             (client.hwnd, fg_before, time.monotonic()) if fg_before else None)
+        # PREV-4: bring new client to front FIRST, then async-minimize the old one.
         window_activator.activate(client.hwnd)
+        if prev_other is not None:
+            window_activator.minimize(prev_other.hwnd)
         # ...and move the highlight NOW rather than on the next tick. Guarded as
         # a whole: a paint failure must never cost the retop below.
         try:
