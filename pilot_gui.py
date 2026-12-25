@@ -3692,14 +3692,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._intel_rep_sys_entry = autocomplete.AutocompleteEntry(
             sir_sys,
             completions=sys_names,
-            on_select=lambda _s: self._on_intel_sys_edited(),
+            on_select=self._on_intel_sys_edited,
             textvariable=self._intel_rep_sys_var,
             font=("Consolas", 9),
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
             width=16, relief=tk.RIDGE, bd=1,
         )
         self._scout_sys_entry = self._intel_rep_sys_entry
-        self._intel_rep_sys_entry.bind("<KeyRelease>", lambda _e: self._on_intel_sys_edited())
+        self._intel_rep_sys_entry.bind("<KeyRelease>", lambda _e: self._on_intel_sys_edited(), add="+")
         self._intel_rep_sys_entry.pack(side=tk.LEFT, padx=(4, 8))
         self._lbl_intel_sys_src = tk.Label(
             sir_sys, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL
