@@ -454,14 +454,34 @@ def save_region_cache(region_map: dict[str, str],
     _invalidate_json_memo(REGION_CACHE_FILE)
 
 
-def resolve_system_offline(name: str) -> int | None:
-    """AX6/MAP-3: offline system lookup covering k-space AND wormholes (Thera, J-space).
+import re
 
-    Checks ``system_coords.resolve_name`` first, then locally cached
-    ``system_names.json``. NEVER makes any network/ESI request."""
+THERA_SYSTEM_ID = 31000005
+_WORMHOLE_J_RE = re.compile(r"^J\d{6}$", re.IGNORECASE)
+_offline_lower_cache: tuple[int, dict[str, int]] | None = None
+
+
+def is_wormhole_system_name(name: str) -> bool:
+    """True for Thera or J-space wormhole codes (J######)."""
+    clean = str(name or "").strip()
+    if not clean:
+        return False
+    return clean.casefold() == "thera" or bool(_WORMHOLE_J_RE.match(clean))
+
+
+def resolve_system_offline(name: str) -> int | None:
+    """AY3/AX6/MAP-3: O(1) offline system lookup covering k-space AND Thera.
+
+    Checks ``Thera`` (31000005) and ``system_coords.resolve_name`` first, then a
+    memoized lowercase map over locally cached ``system_names.json``.
+    J###### wormhole names have no offline numeric id (handled by callers via
+    :func:`is_wormhole_system_name`). NEVER makes any network/ESI request."""
+    global _offline_lower_cache
     clean = str(name or "").strip()
     if not clean:
         return None
+    if clean.casefold() == "thera":
+        return THERA_SYSTEM_ID
     try:
         import system_coords as _sc
         sid = _sc.resolve_name(clean)
@@ -472,18 +492,21 @@ def resolve_system_offline(name: str) -> int | None:
     try:
         cached = load_cache()
         if isinstance(cached, dict):
-            want = clean.casefold()
-            # Format is {name: id}; also tolerate {id: name}.
-            if clean in cached and isinstance(cached[clean], int):
-                return cached[clean]
-            for k, v in cached.items():
-                if isinstance(k, str) and k.casefold() == want and isinstance(v, int):
-                    return v
-                if isinstance(v, str) and v.casefold() == want:
-                    try:
-                        return int(k)
-                    except (TypeError, ValueError):
-                        pass
+            # Format is {name: id}; also tolerate {id: name}. Memoize lowercase map by dict id.
+            if _offline_lower_cache is None or _offline_lower_cache[0] != id(cached):
+                lmap: dict[str, int] = {}
+                for k, v in cached.items():
+                    if isinstance(k, str) and isinstance(v, int):
+                        lmap[k.casefold()] = v
+                    elif isinstance(v, str):
+                        try:
+                            lmap[v.casefold()] = int(k)
+                        except (TypeError, ValueError):
+                            pass
+                _offline_lower_cache = (id(cached), lmap)
+            hit = _offline_lower_cache[1].get(clean.casefold())
+            if hit is not None:
+                return hit
     except Exception:
         pass
     return None
