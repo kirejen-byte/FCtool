@@ -3794,7 +3794,7 @@ class PreviewWiringMixin:
             )
             mon.start()
             self._preview_gamelog = mon
-            self._preview_gamelog_scope_last = None
+            self._preview_gamelog_scope_last = "__unset__"
             self._preview_sync_gamelog_scope()
         except Exception:
             log.exception("[preview] gamelog monitor failed to start")
