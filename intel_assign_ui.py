@@ -42,6 +42,21 @@ SEND_BG_OFF = "#5a2a2e"
 
 CHECK = {True: "[x] ", False: "[ ] ", None: "[-] "}
 
+
+def _mail_key(mail) -> tuple[str, str, tuple[int, ...]]:
+    return (
+        str(getattr(mail, "subject", "") or ""),
+        str(getattr(mail, "body", "") or ""),
+        tuple(int(r) for r in (getattr(mail, "recipients", ()) or ())),
+    )
+
+
+def _is_ambiguous_outcome(outcome) -> bool:
+    if getattr(outcome, "ok", False):
+        return False
+    st = getattr(outcome, "status", None)
+    return st is None or (isinstance(st, int) and 500 <= st < 600 and st != 520)
+
 #: Roles ticked by default in a new list.
 DEFAULT_ROLES = {"ewar": ("Logistics", "EWAR / Recon"),
                  "tackle": ("Logistics", "Command / Links")}
@@ -306,6 +321,11 @@ class AssignWindow:
         self._queue = None
         self._recompute_after = None
         self._names_after = None
+        self._plan_sig: tuple[tuple[str, str, tuple[int, ...]], ...] = ()
+        self._sent_mail_keys: set[tuple[str, str, tuple[int, ...]]] = set()
+        self._unknown_mail_keys: dict[tuple[str, str, tuple[int, ...]], str] = {}
+        self._in_flight_mails: list[ia.Mail] = []
+        self._run_recorded_progress: bool = False
 
         win = self.win = tk.Toplevel(parent)
         win.title(title)
@@ -505,8 +525,20 @@ class AssignWindow:
             except tk.TclError:
                 pass
         self.results, self.mails, self.mail_results = results, mails, pairs
+        new_sig = tuple(_mail_key(m) for m in mails)
+        if new_sig != self._plan_sig:
+            self._plan_sig = new_sig
+            self._sent_mail_keys.clear()
+            self._unknown_mail_keys.clear()
         self._render_preview(sender)
         self._render_send()
+
+    def _remaining_mails(self) -> list[ia.Mail]:
+        return [
+            m for m in self.mails
+            if _mail_key(m) not in self._sent_mail_keys
+            and _mail_key(m) not in self._unknown_mail_keys
+        ]
 
     def _render_preview(self, sender):
         parts = []
@@ -527,9 +559,24 @@ class AssignWindow:
 
     def _render_send(self):
         summary = ia.summarize(self.results, self.mails)
-        self.send_btn.config(text=ia.send_button_text(summary))
+        rem = self._remaining_mails()
+        sent_n = sum(1 for m in self.mails if _mail_key(m) in self._sent_mail_keys)
+        unk_n = sum(1 for m in self.mails if _mail_key(m) in self._unknown_mail_keys)
         sending = self._queue is not None
-        enabled = bool(self.mails) and not sending
+        if sent_n == 0 and unk_n == 0:
+            btn_text = ia.send_button_text(summary)
+            enabled = bool(self.mails) and not sending
+        elif rem:
+            btn_text = f"SEND remaining {len(rem)}"
+            enabled = not sending
+        else:
+            btn_text = (
+                "All evemails sent"
+                if unk_n == 0
+                else f"0 remaining ({unk_n} unknown result)"
+            )
+            enabled = False
+        self.send_btn.config(text=btn_text)
         self.send_btn.config(state=tk.NORMAL if enabled else tk.DISABLED,
                              bg=SEND_BG if enabled else SEND_BG_OFF)
         ok, reason = self.actions.mail_ready()
@@ -572,7 +619,8 @@ class AssignWindow:
             self.set_status("Waiting for the EVE login in your browser…")
 
     def send(self):
-        if not self.mails or self._queue is not None:
+        to_send = self._remaining_mails()
+        if not to_send or self._queue is not None:
             return
         ok, reason = self.actions.mail_ready()
         if not ok:
@@ -581,15 +629,32 @@ class AssignWindow:
                 self.authorize()
             return
         summary = ia.summarize(self.results, self.mails)
-        missing = sorted({n for m in self.mails for n in m.missing_ids})
-        msg = (f"Send {summary.mails} evemail(s) from {self.actions.sender_name()} "
-               f"to {summary.pilots} pilot(s)? Projected cover {summary.cover_pct}%.")
+        sent_n = sum(1 for m in self.mails if _mail_key(m) in self._sent_mail_keys)
+        unk_subjects = [
+            str(m.subject) for m in self.mails if _mail_key(m) in self._unknown_mail_keys
+        ]
+        sender = self.actions.sender_name()
+        if sent_n == 0 and not unk_subjects:
+            msg = (f"Send {summary.mails} evemail(s) from {sender} "
+                   f"to {summary.pilots} pilot(s)? Projected cover {summary.cover_pct}%.")
+        else:
+            already = f" ({sent_n} already sent)" if sent_n else ""
+            msg = f"Send remaining {len(to_send)} evemail(s) from {sender}?{already}"
+        if unk_subjects:
+            msg += (
+                "\n\nUnknown result (network error, not sent again automatically): "
+                + ", ".join(unk_subjects)
+            )
+        missing = sorted({n for m in to_send for n in m.missing_ids})
         if missing:
             msg += f"\n\nNot reachable (no character id): {', '.join(missing)}"
         if not messagebox.askyesno("Send evemails", msg, parent=self.win):
             return
-        q = self.actions.send(list(self.mails), self._on_progress, self._on_done)
+        self._in_flight_mails = [m for m in to_send if m.recipients]
+        self._run_recorded_progress = False
+        q = self.actions.send(list(to_send), self._on_progress, self._on_done)
         if q is None:
+            self._in_flight_mails = []
             return
         self._queue = q
         self.cancel_btn.pack(side=tk.RIGHT, padx=6)
@@ -601,6 +666,15 @@ class AssignWindow:
             self.set_status("Stopping after the current mail…", FG_ORANGE)
 
     def _on_progress(self, index, total, outcome, message):
+        if outcome is not None and 1 <= index <= len(self._in_flight_mails):
+            self._run_recorded_progress = True
+            m = self._in_flight_mails[index - 1]
+            k = _mail_key(m)
+            if outcome.ok:
+                self._sent_mail_keys.add(k)
+                self._unknown_mail_keys.pop(k, None)
+            elif _is_ambiguous_outcome(outcome):
+                self._unknown_mail_keys[k] = str(m.subject)
         if not self.exists():
             return
         if outcome is None:
@@ -613,6 +687,22 @@ class AssignWindow:
 
     def _on_done(self, sent, failed, stopped):
         paid = getattr(self._queue, "cspa_paid_isk", 0)
+        failed_keys = set()
+        for m, o in (failed or ()):
+            k = _mail_key(m)
+            failed_keys.add(k)
+            if _is_ambiguous_outcome(o):
+                self._unknown_mail_keys[k] = str(getattr(m, "subject", "") or "")
+        if sent > 0 and not self._run_recorded_progress:
+            marked = 0
+            for m in self._in_flight_mails:
+                if marked >= sent:
+                    break
+                k = _mail_key(m)
+                if k not in failed_keys:
+                    self._sent_mail_keys.add(k)
+                    marked += 1
+        self._in_flight_mails = []
         self._queue = None
         if not self.exists():
             return
@@ -622,6 +712,9 @@ class AssignWindow:
         if failed:
             bits.append(f"{len(failed)} failed (" + "; ".join(
                 f"{m.subject}: {o.status} {o.detail}"[:120] for m, o in failed[:3]) + ")")
+        if self._unknown_mail_keys:
+            unk_names = ", ".join(self._unknown_mail_keys.values())
+            bits.append(f"unknown result (not retried automatically): {unk_names}")
         if stopped:
             bits.append("stopped before the rest")
         if isinstance(paid, int) and paid > 0:
