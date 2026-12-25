@@ -59,6 +59,7 @@ import chat_monitor
 import client_toast
 import command_bursts
 import damage_flash
+import eve_account
 import eve_client_tracker
 import eve_paths
 import ewar_state
@@ -2478,6 +2479,40 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._preview_summary_keys_last = None
         self._btn_preview_toggle = None
         self._preview_var_shadow = {}
+        # Job 7 (Part 3): same startup order as fc_gui.py — fit-height migration,
+        # AccountMap creation & load, default-slot migration (gated on
+        # account_slots_migrated), then fill-only slot heal.
+        self._preview_migrate_fit_height_default()
+        cfg_dir = os.path.dirname(os.path.abspath(self._config_path)) if getattr(self, "_config_path", "") else app_path.app_dir()
+        sidecar_path = os.path.join(cfg_dir, "account_char_map.json")
+        try:
+            self._account_map = eve_account.AccountMap(
+                win32=eve_account.real_win32(),
+                log_reader=eve_account.read_launcher_log_records,
+                store=eve_account.FileStore(sidecar_path),
+                clock=time.time,
+                aliases=lambda: self._preview_cfg().get("account_aliases", {}),
+                hint=lambda _acct_id: None,
+            )
+        except Exception:
+            log.warning("[account] AccountMap init failed; using per-character positions")
+            self._account_map = None
+        if self._account_map is not None and self._preview_cfg().get("account_identity", True):
+            try:
+                self._account_map.load()
+            except eve_account.CorruptSidecar as _cs:
+                try:
+                    if _cs.raw is not None:
+                        with open(sidecar_path + ".corrupt", "w", encoding="utf-8", newline="") as _cf:
+                            _cf.write(_cs.raw)
+                    log.warning("[account] sidecar corrupt; preserved copy, starting empty")
+                except Exception:
+                    log.warning("[account] could not preserve corrupt sidecar")
+            except Exception:
+                log.warning("[account] sidecar load failed; starting empty")
+        self._preview_migrate_default_slots()
+        self._preview_account_heal_rev = None
+        self._preview_maybe_heal_account_slots(self._preview_cfg(), self._account_map)
 
     def _virtual_screen_bounds(self) -> tuple[int, int, int, int]:
         """Return (x0, y0, x1, y1) of the virtual desktop across all monitors."""
@@ -2774,6 +2809,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             bmp,
             "Assign each character's EVE client to a monitor -- it moves there "
             "on login (needs previews ON). Apply moves them anytime.",
+        )
+        lr2 = tk.Frame(lay, bg=BG_PANEL)
+        lr2.pack(fill=tk.X, padx=8, pady=(0, 6))
+        self._preview_account_slots_var = tk.BooleanVar(
+            value=bool(cfg.get("account_slots", True))
+        )
+        cb_acct = tk.Checkbutton(
+            lr2, text="Keep preview position per account",
+            variable=self._preview_account_slots_var,
+            command=self._preview_toggle_account_slots, font=("Consolas", 9),
+            fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_TEXT,
+        )
+        cb_acct.pack(side=tk.LEFT)
+        attach_tooltip(
+            cb_acct,
+            "Keep one tile position per EVE account so an alt shares the same spot "
+            "as your main and the login screen keeps it. Stays strictly on this PC. "
+            "If an account cannot be read, positions work per character.",
         )
 
         # Display & borders
@@ -3085,9 +3139,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             text="Without an EVE login, tiles show character names, active border, "
                  "damage flash, EWAR icons, and decloak alerts. With an EVE login "
                  "(Characters tab), tiles also show ship type, system, docked anchor, "
-                 "online dot, and major-implant icon. All of this stays on this PC and "
-                 "never goes to the fleet hub. Only one of FCTool / FCPilot shows "
-                 "previews at a time.",
+                 "online dot, and major-implant icon. Per-account tile positions and "
+                 "all of this stay on this PC and never go to the fleet hub. Only one "
+                 "of FCTool / FCPilot shows previews at a time.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor="w", justify=tk.LEFT,
             wraplength=680,
         )
@@ -9439,6 +9493,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 setattr(self, attr, None)
         try:
             self._preview_flush_save_config()
+        except Exception:
+            pass
+        try:
+            amap = getattr(self, "_account_map", None)
+            if amap is not None:
+                amap.save()
         except Exception:
             pass
         self._cancel_intel_send_timeout()
