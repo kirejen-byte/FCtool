@@ -1725,7 +1725,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         beacon.configure(
             hub_url=str(hub_cfg.get("url") or ""),
             pilot_name=clean,
-            enabled=bool(hub_cfg.get("enabled", True)),
+            enabled=bool(hub_cfg.get("enabled", True)) and not member_link.is_fctool_sending(clean),
         )
         manual_code = str(getattr(self, "_manual_code_active", "") or "")
         if manual_code:
@@ -5784,11 +5784,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 hub_url = str(st.get("hub_url") or "")
                 code = slot.motd_linker.effective_code
                 if fc_running:
+                    active_names.append(slot.name)
                     slot.fctool_takeover_until = now_m + member_link.TAKEOVER_WAIT_S
                     if st.get("state") != "disabled" and hub_url:
                         slot.beacon.configure(hub_url, slot.name, enabled=False)
                     continue
                 if was_waiting > now_m:
+                    active_names.append(slot.name)
                     if st.get("state") != "disabled" and hub_url:
                         slot.beacon.configure(hub_url, slot.name, enabled=False)
                     continue
