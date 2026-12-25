@@ -129,7 +129,7 @@ _MOTD_MISSING_HELP_AFTER_S = 30.0
 _MOTD_MISSING_HELP_TEXT = (
     "EVE hasn't logged the MOTD yet. Type the code below, or ask your FC to set the MOTD again."
 )
-_MOTD_NO_CODE_TEXT = "No code in the Fleet MOTD."
+_MOTD_NO_CODE_TEXT = "This fleet has no hub code. Nothing to do, or ask your FC."
 _MAX_SEEN_EVERYONE_MSG_IDS = 256
 _MAX_FC_MESSAGE_HISTORY = 10
 _FC_MESSAGE_TOAST_SECONDS = 10.0
@@ -798,9 +798,9 @@ def _normalize_pilot_list(raw: Any) -> list[str]:
 
 
 def _format_pilot_header_text(names: list[str]) -> str:
-    """Header label text: '(no character set)', 'Name', or 'Name +N'."""
+    """Header label text: 'Choose your pilot...', 'Name', or 'Name +N'."""
     if not names:
-        return "(no character set)"
+        return "Choose your pilot..."
     if len(names) == 1:
         return names[0]
     return f"{names[0]} +{len(names) - 1}"
@@ -1741,6 +1741,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._discovery_running = False
         self._pilot_suggestions = _normalize_pilot_list(found)
         self._refresh_pilot_pickers()
+        if not self._configured_pilots():
+            self._pilot_status_rows = {}
+            self._refresh_hub_status_ui()
 
     def _open_pilot_picker(self) -> None:
         win = getattr(self, "_pilot_picker_win", None)
@@ -1783,7 +1786,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
         tk.Label(
             win,
-            text="EVE-authed characters appear first. Arbitrary names can be typed and added with Enter.",
+            text="Logged-in characters come first. You can also type a name and press Enter.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, wraplength=320, justify=tk.LEFT,
         ).pack(side=tk.BOTTOM, anchor="w", padx=10, pady=(0, 4))
         picker = _PilotChipPicker(
@@ -1814,7 +1817,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         hdr = getattr(self, "_lbl_pilot_hdr", None)
         if hdr is not None:
             try:
-                hdr.configure(text=_format_pilot_header_text(new_names))
+                hdr.configure(
+                    text=_format_pilot_header_text(new_names),
+                    fg=(FG_ACCENT if not new_names else FG_DIM),
+                )
             except Exception:
                 pass
 
@@ -2122,9 +2128,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         bar.pack(fill=tk.X, padx=12)
         tk.Label(bar, text="FCToolPilot", font=("Consolas", 14, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
+        _init_pilots = self._configured_pilots()
         self._lbl_pilot_hdr = tk.Label(
-            bar, text=_format_pilot_header_text(self._configured_pilots()),
-            font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK, cursor="hand2",
+            bar, text=_format_pilot_header_text(_init_pilots),
+            font=("Consolas", 9), fg=(FG_ACCENT if not _init_pilots else FG_DIM),
+            bg=BG_DARK, cursor="hand2",
         )
         self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(10, 8))
         self._lbl_pilot_hdr.bind("<Button-1>", lambda _e: self._open_pilot_picker())
@@ -4343,7 +4351,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         pbox.columnconfigure(1, weight=1)
         tk.Label(
             pbox,
-            text="Note: English EVE client required for gamelog telemetry. Pilot selection applies immediately.",
+            text="Damage and EWAR data need the EVE client in English. Pilot selection applies immediately.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
         ).grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 6))
 
@@ -4425,7 +4433,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             cbox, PILOT_CMD_CATEGORIES, padx=8
         )
         for key, desc in (
-            ("xup", "Type your trigger word (default 'x') in fleet chat to increment x-ups."),
+            ("xup", "Type x in fleet chat to be counted."),
             ("help", "Type 'help FCT' in fleet chat to list active pilot commands."),
             ("fcmap", "Type 'fcmap' in fleet chat (requires Navigation & Map tab enabled)."),
             ("intel", "Type 'intel' in any chat channel to open OCR capture popup (Intelligence tab ON)."),
@@ -4635,7 +4643,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if callable(_set_prefix_var):
             _set_prefix_var(self.motd_linker.prefix)
         self._lbl_pilot_hdr.configure(
-            text=new_tracked or "(no character set)"
+            text=new_tracked or "Choose your pilot...",
+            fg=(FG_ACCENT if not new_tracked else FG_DIM),
         )
         # R15: changing tracked pilot clears the old fleet link so the new pilot
         # never appears in the previous pilot's room.
@@ -5095,6 +5104,93 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return (_MOTD_MISSING_HELP_TEXT, FG_YELLOW)
         return ("waiting for Fleet MOTD", FG_YELLOW)
 
+    def _onboarding_connect_hub(self, url_var: tk.StringVar, err_lbl: tk.Label | None = None) -> None:
+        raw = str(url_var.get() or "").strip()
+        if not raw:
+            if err_lbl is not None:
+                err_lbl.configure(text="Paste the hub address from your FC.", fg=FG_ORANGE)
+            return
+        if not raw.startswith(("https://", "http://")):
+            if err_lbl is not None:
+                err_lbl.configure(text="Hub address must start with https://", fg=FG_ORANGE)
+            return
+        hcfg = self.config.setdefault("hub", {})
+        hcfg["url"] = raw
+        if hasattr(self, "_hub_url_var"):
+            self._hub_url_var.set(raw)
+        self._save_config()
+        if hasattr(self, "_pilot_status_rows"):
+            self._pilot_status_rows.clear()
+        gen = getattr(self, "_monitor_gen", 0) + 1
+        self._monitor_gen = gen
+
+        def _start_if_current() -> None:
+            if getattr(self, "_running", True) and getattr(self, "_monitor_gen", 0) == gen:
+                self._start_monitors()
+
+        self._detach_and_stop_monitors_async(on_done=_start_if_current)
+
+    def _build_onboarding_steps(self, frame: tk.Frame, *, need_pilot: bool, need_url: bool) -> None:
+        if need_pilot:
+            sugs = self._pilot_suggestions_cached()
+            found = sugs[0] if sugs else ""
+            r1 = tk.Frame(frame, bg=BG_PANEL)
+            r1.pack(fill=tk.X, pady=1)
+            if found:
+                tk.Label(
+                    r1, text=f"1. Your pilot: {found}",
+                    font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+                ).pack(side=tk.LEFT, padx=(0, 6))
+                ttk.Button(
+                    r1, text="Use this pilot", style="Dark.TButton",
+                    command=lambda _nm=found: self._apply_tracked_pilots([_nm]),
+                ).pack(side=tk.LEFT, padx=(0, 4))
+                ttk.Button(
+                    r1, text="Other...", style="Dark.TButton",
+                    command=self._open_pilot_picker,
+                ).pack(side=tk.LEFT)
+            else:
+                tk.Label(
+                    r1, text="1. Your pilot:",
+                    font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+                ).pack(side=tk.LEFT, padx=(0, 6))
+                ttk.Button(
+                    r1, text="Choose your pilot...", style="Dark.TButton",
+                    command=self._open_pilot_picker,
+                ).pack(side=tk.LEFT)
+                if not getattr(self, "_discovery_running", False):
+                    try:
+                        self._refresh_pilot_suggestions_async()
+                    except Exception:
+                        pass
+        if need_url:
+            r2 = tk.Frame(frame, bg=BG_PANEL)
+            r2.pack(fill=tk.X, pady=2)
+            tk.Label(
+                r2, text="2. Hub address: ask your FC, paste it here",
+                font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+            ).pack(side=tk.LEFT, padx=(0, 6))
+            url_var = tk.StringVar(value=str(self.config.get("hub", {}).get("url", "") or ""))
+            err_lbl = tk.Label(frame, text="", font=("Consolas", 9), fg=FG_ORANGE, bg=BG_PANEL, anchor="w")
+            entry = tk.Entry(
+                r2, textvariable=url_var, font=("Consolas", 9),
+                bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
+                width=26, relief=tk.RIDGE, bd=1,
+            )
+            entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+            entry.bind("<Return>", lambda _e: self._onboarding_connect_hub(url_var, err_lbl))
+            ttk.Button(
+                r2, text="Connect", style="Dark.TButton",
+                command=lambda: self._onboarding_connect_hub(url_var, err_lbl),
+            ).pack(side=tk.LEFT)
+            err_lbl.pack(fill=tk.X)
+        r3 = tk.Frame(frame, bg=BG_PANEL)
+        r3.pack(fill=tk.X, pady=1)
+        tk.Label(
+            r3, text="3. Join the fleet. The rest happens by itself.",
+            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        ).pack(side=tk.LEFT)
+
     def _refresh_hub_status_ui(self) -> None:
         slots = getattr(self, "_pilot_slots", None)
         if slots is None:
@@ -5110,18 +5206,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             row_cache = {}
             self._pilot_status_rows = row_cache
 
+        hub_url_empty = not str(self.config.get("hub", {}).get("url", "") or "").strip()
         if not slot_list:
             if frame is not None:
-                if list(row_cache.keys()) != ["__empty__"]:
+                found_name = (self._pilot_suggestions_cached() or [""])[0]
+                key = f"__onboard__{int(hub_url_empty)}__{found_name}"
+                if list(row_cache.keys()) != [key]:
                     for child in frame.winfo_children():
                         child.destroy()
                     row_cache.clear()
-                    empty_lbl = tk.Label(
-                        frame, text="No pilots selected - click the pilot name in the top bar or Settings to add one.",
-                        font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL, anchor="w",
-                    )
-                    empty_lbl.pack(fill=tk.X)
-                    row_cache["__empty__"] = (frame, empty_lbl, empty_lbl, empty_lbl)
+                    box = tk.Frame(frame, bg=BG_PANEL)
+                    box.pack(fill=tk.X, pady=2)
+                    self._build_onboarding_steps(box, need_pilot=True, need_url=hub_url_empty)
+                    dummy = tk.Label(box, bg=BG_PANEL)
+                    row_cache[key] = (box, dummy, dummy, dummy)
             self._apply_beacon_status(self._idle_beacon.status_snapshot())
             return
 
@@ -5267,13 +5365,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 )
         elif state == "disabled":
             self._lbl_hub_badge.configure(text="HUB: OFF", fg=FG_DIM)
-            self._lbl_beacon_status.configure(text="Beacon disabled", fg=FG_DIM)
+            self._lbl_beacon_status.configure(text="Sending is off (Settings > Send fleet data).", fg=FG_DIM)
         elif state == "no_url":
             self._lbl_hub_badge.configure(text="HUB: no address", fg=FG_ORANGE)
-            self._lbl_beacon_status.configure(text="Set Hub URL in Settings", fg=FG_ORANGE)
+            self._lbl_beacon_status.configure(text="No hub address yet. Ask your FC, then enter it in Settings.", fg=FG_ORANGE)
         elif state == "no_pilot":
             self._lbl_hub_badge.configure(text="HUB: NO PILOT", fg=FG_ORANGE)
-            self._lbl_beacon_status.configure(text="Set tracked pilot in Settings", fg=FG_ORANGE)
+            self._lbl_beacon_status.configure(text="Choose your pilot.", fg=FG_ORANGE)
         else:
             self._lbl_hub_badge.configure(text="HUB: WAIT", fg=FG_YELLOW)
             self._lbl_beacon_status.configure(text="Waiting for Fleet MOTD", fg=FG_YELLOW)
