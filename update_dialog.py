@@ -59,6 +59,7 @@ from enum import Enum
 from tkinter import ttk
 
 from app_version import APP_VERSION
+from update_check import FCPILOT_PRODUCT, FCTOOL_PRODUCT, display_tag
 # Containment-safe leaves only. ui_theme is the single source of the palette
 # (never re-declare a colour literal here); ui_helpers carries the house dialog
 # contract, whose ``grab=False`` branch is the whole reason this window can be
@@ -237,10 +238,21 @@ class UpdateDialog(tk.Toplevel):
     release with exactly one usable zip), because only the host knows.
     """
 
-    def __init__(self, host, info, *, block_reason=None):
+    def __init__(self, host, info, *, block_reason=None,
+                 product_name: str = "FCTool",
+                 current_version: str = APP_VERSION,
+                 product=None):
         super().__init__(getattr(host, "root", None))
         self._host = host
         self._info = info
+        self._product_name = str(product_name or "FCTool")
+        self._current_version = str(current_version or APP_VERSION)
+        if product is not None:
+            self._product = product
+        else:
+            self._product = (
+                FCPILOT_PRODUCT if self._product_name == "FCToolPilot" else FCTOOL_PRODUCT
+            )
         # The X and the Cancel button share this, so one attempt is stopped
         # once; a new attempt re-arms it.
         self._cancel_sent = False
@@ -248,7 +260,7 @@ class UpdateDialog(tk.Toplevel):
         self.buttons = {}
 
         try:
-            self.title("FCTool update")
+            self.title(f"{self._product_name} update")
         except tk.TclError:
             pass
         # NEVER a grab — see module doc. center=False because this window owns
@@ -274,14 +286,15 @@ class UpdateDialog(tk.Toplevel):
     # ── construction ────────────────────────────────────────────────────────
 
     def _build(self):
-        tag = str(getattr(self._info, "tag", "") or "")
+        raw_tag = str(getattr(self._info, "tag", "") or "")
+        tag = raw_tag if self._product is FCTOOL_PRODUCT else display_tag(raw_tag, self._product)
         pad = dict(padx=12)
 
         self.header = tk.Label(
             self, bg=BG_DARK, fg=FG_ACCENT, anchor="w", justify="left",
             font=("Segoe UI", 11, "bold"),
-            text=f"FCTool {tag} is available "
-                 f"(you are running {APP_VERSION})")
+            text=f"{self._product_name} {tag} is available "
+                 f"(you are running {self._current_version})")
         self.header.pack(fill=tk.X, pady=(12, 6), **pad)
 
         notes_frame = tk.Frame(self, bg=BG_DARK, highlightthickness=1,
@@ -393,8 +406,12 @@ class UpdateDialog(tk.Toplevel):
             log.debug("update dialog: ignoring unknown state %r", state)
             return
         self.dialog_state = state
-        text = (message if isinstance(message, str) and message.strip()
-                else _DEFAULT_STATUS.get(state, ""))
+        if isinstance(message, str) and message.strip():
+            text = message
+        elif state is DialogState.READY_TO_RESTART and self._product_name != "FCTool":
+            text = f"Installed — restart {self._product_name} to run it."
+        else:
+            text = _DEFAULT_STATUS.get(state, "")
         try:
             self.status.configure(
                 text=text,
@@ -505,6 +522,8 @@ class UpdateDialog(tk.Toplevel):
                 reason = None
         if isinstance(reason, str) and reason.strip():
             return reason
+        if self._product_name != "FCTool":
+            return f"{self._product_name} cannot start an update right now."
         return CANNOT_START_NOW
 
 

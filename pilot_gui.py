@@ -80,12 +80,15 @@ import preview_wiring
 import range_check
 import role_presets
 import role_signup
+import self_update
 import settings_fleet_cmdline
 import single_instance
+import update_check
 import x11_thumbs
 import system_coords
 import telemetry_collector
 import xup_counter
+from update_dialog import UpdateDialog
 from ui_helpers import (
     attach_tooltip,
     make_color_swatch,
@@ -1243,6 +1246,7 @@ def default_pilot_config() -> dict[str, Any]:
             "friendly_stagings": [],
             "hostile_stagings": [],
         },
+        "update_check_enabled": True,
     }
 
 
@@ -1443,6 +1447,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._last_scout_expired_count: int = 0
         self._cyno_is_up: bool = False
         self._cyno_reset_after: str | None = None
+        # Round H (SYS-5/NET-12): self-update state (reuses update_check/self_update/update_dialog).
+        self._update_install_state: str = "idle"
+        self._update_install_reason: str = ""
+        self._update_cancel: threading.Event | None = None
+        self._update_dialog: UpdateDialog | None = None
+        self._update_housekeeping_busy: bool = False
+        self._relaunch_after_close: bool = False
+        self._last_update_info = None
+        self._update_installed_info = None
+        self._update_link_text: str = ""
+        self._update_link_url: str = ""
+        self._update_check_after: str | None = None
+        self._update_boot_after: str | None = None
+        self._update_hk_after: str | None = None
 
         # Instantiate slots for initially configured pilots (beacons started below if start_monitors).
         initial_pilots = self._configured_pilots()
@@ -1504,6 +1522,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             # P16: start Intel command tail / hotkey ONLY when Intel tab is ON.
             if self.config.get("optional_modules", {}).get("intel", False):
                 self._ovscan_start()
+            self._update_boot_after = self.root.after(3000, self._mark_update_booted)
+            self._update_check_after = self.root.after(10000, self._start_update_check)
+            self._update_hk_after = self.root.after(20000, self._start_update_housekeeping)
 
     # -- config & UI dispatch -----------------------------------------------
 
@@ -1839,6 +1860,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 )
             except Exception:
                 pass
+            self._fit_header_bar()
 
         slots = getattr(self, "_pilot_slots", None)
         if slots is None:
@@ -1962,7 +1984,35 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             "Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT,
             font=("Consolas", 9), padding=(8, 3),
         )
+        style.map(
+            "Dark.TButton",
+            background=[("active", BG_PANEL), ("disabled", BG_DARK)],
+            foreground=[("active", FG_WHITE), ("disabled", FG_DIM)],
+        )
+        style.configure(
+            "Green.TButton", background="#006644", foreground=FG_WHITE,
+            font=("Consolas", 9, "bold"), padding=(8, 3),
+        )
+        style.map(
+            "Green.TButton",
+            background=[("active", "#008855"), ("disabled", BG_DARK)],
+            foreground=[("disabled", FG_DIM)],
+        )
+        style.configure(
+            "Red.TButton", background="#660022", foreground=FG_WHITE,
+            font=("Consolas", 9, "bold"), padding=(8, 3),
+        )
+        style.map(
+            "Red.TButton",
+            background=[("active", "#882233"), ("disabled", BG_DARK)],
+            foreground=[("disabled", FG_DIM)],
+        )
         style.configure("TButton", font=("Consolas", 9))
+        style.map(
+            "TButton",
+            background=[("disabled", BG_DARK)],
+            foreground=[("disabled", FG_DIM)],
+        )
         for _sb in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
             style.configure(
                 _sb,
@@ -2156,19 +2206,51 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     # -- layout -------------------------------------------------------------
 
+    def _fit_header_bar(self, _event=None) -> None:
+        """BA4: omit the pilot name label first when the header bar narrows so
+        HUB badge, EVE clock, and Log in with EVE stay whole at 780x560 / 150% DPI."""
+        if getattr(self, "_header_fitting", False):
+            return
+        bar = getattr(self, "_header_bar", None)
+        title = getattr(self, "_lbl_title", None)
+        pilot_hdr = getattr(self, "_lbl_pilot_hdr", None)
+        clock = getattr(self, "_lbl_clock", None)
+        hub = getattr(self, "_lbl_hub_badge", None)
+        btn = getattr(self, "_btn_eve_login", None)
+        if None in (bar, title, pilot_hdr, clock, hub, btn):
+            return
+        self._header_fitting = True
+        try:
+            bar_w = bar.winfo_width()
+            if bar_w <= 100:
+                return
+            needed = (
+                title.winfo_reqwidth()
+                + pilot_hdr.winfo_reqwidth()
+                + clock.winfo_reqwidth()
+                + hub.winfo_reqwidth()
+                + btn.winfo_reqwidth()
+                + 64
+            )
+            if bar_w < needed:
+                if pilot_hdr.winfo_manager() == "pack":
+                    pilot_hdr.pack_forget()
+            else:
+                if not pilot_hdr.winfo_manager():
+                    pilot_hdr.pack(side=tk.LEFT, padx=(10, 8), after=title)
+        except tk.TclError:
+            pass
+        finally:
+            self._header_fitting = False
+
     def _build_header(self) -> None:
         bar = tk.Frame(self.root, bg=BG_DARK, pady=6)
         bar.pack(fill=tk.X, padx=12)
-        tk.Label(bar, text="FCToolPilot", font=("Consolas", 14, "bold"),
-                 fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
-        _init_pilots = self._configured_pilots()
-        self._lbl_pilot_hdr = tk.Label(
-            bar, text=_format_pilot_header_text(_init_pilots),
-            font=("Consolas", 9), fg=(FG_ACCENT if not _init_pilots else FG_DIM),
-            bg=BG_DARK, cursor="hand2",
-        )
-        self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(10, 8))
-        self._lbl_pilot_hdr.bind("<Button-1>", lambda _e: self._open_pilot_picker())
+        self._header_bar = bar
+        self._header_fitting = False
+        self._lbl_title = tk.Label(bar, text="FCToolPilot", font=("Consolas", 14, "bold"),
+                                   fg=FG_ACCENT, bg=BG_DARK)
+        self._lbl_title.pack(side=tk.LEFT)
 
         # Right side packed first so clock, HUB badge, and EVE login stay readable at 780x560.
         self._lbl_clock = tk.Label(bar, text="EVE --:--:--", font=("Consolas", 10, "bold"),
@@ -2188,6 +2270,26 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             bar, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK,
             wraplength=200, justify="right",
         )
+        _init_pilots = self._configured_pilots()
+        self._lbl_pilot_hdr = tk.Label(
+            bar, text=_format_pilot_header_text(_init_pilots),
+            font=("Consolas", 9), fg=(FG_ACCENT if not _init_pilots else FG_DIM),
+            bg=BG_DARK, cursor="hand2",
+        )
+        self._lbl_pilot_hdr.pack(side=tk.LEFT, padx=(10, 8), after=self._lbl_title)
+        self._lbl_pilot_hdr.bind("<Button-1>", lambda _e: self._open_pilot_picker())
+        bar.bind("<Configure>", self._fit_header_bar, add="+")
+        self._fit_header_bar()
+        # Quiet update strip directly under header bar: hidden (0 px) when no update,
+        # never clips clock/HUB badge/EVE login at 780x560 or 150% DPI scaling.
+        self._update_strip = tk.Frame(self.root, bg=BG_DARK)
+        self._update_link = tk.Label(
+            self._update_strip, text="", font=("Consolas", 9, "bold"),
+            fg=FG_GREEN, bg=BG_DARK, cursor="hand2", anchor="e",
+        )
+        self._update_link.pack(side=tk.RIGHT, padx=12, pady=(0, 3))
+        self._update_link.bind("<Button-1>", self._on_update_link_click)
+        attach_tooltip(self._update_link, "")
         self._refresh_eve_login_button()
 
     def _build_notebook(self) -> None:
@@ -4481,6 +4583,49 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             ).pack(fill=tk.X, padx=8, pady=6)
         self._build_intel_enable_offer(self._pilot_cmd_pills.panels["intel"])
 
+        # 5. Updates (Round H: FCPilot self-updates)
+        ubox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        ubox.pack(fill=tk.X, padx=10, pady=6)
+        tk.Label(ubox, text="Updates", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
+        self._update_check_var = tk.BooleanVar(
+            value=bool(self.config.get("update_check_enabled", True))
+        )
+        update_cb = tk.Checkbutton(
+            ubox, text="Check GitHub for updates",
+            variable=self._update_check_var,
+            command=self._on_update_check_toggle,
+            font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL,
+            selectcolor=BG_ENTRY, activebackground=BG_PANEL,
+            activeforeground=FG_TEXT,
+        )
+        update_cb.pack(anchor="w", padx=8)
+        attach_tooltip(
+            update_cb,
+            "Twice a day, ask GitHub whether a newer FCToolPilot release "
+            "exists. When one does, a quiet link appears in the header. "
+            "Nothing is downloaded or installed until you click Install.",
+        )
+        urow = tk.Frame(ubox, bg=BG_PANEL)
+        urow.pack(fill=tk.X, padx=8, pady=(4, 4))
+        ttk.Button(
+            urow, text="Check for updates now",
+            style="Dark.TButton",
+            command=self._check_updates_now,
+        ).pack(side=tk.LEFT)
+        self._update_status_label = tk.Label(
+            ubox, text="", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL,
+            anchor="w", justify="left", wraplength=360,
+        )
+        self._update_status_label.pack(fill=tk.X, padx=8, pady=(0, 8))
+        ubox.bind(
+            "<Configure>",
+            lambda e, lbl=self._update_status_label: lbl.configure(
+                wraplength=max(180, e.width - 24)
+            ),
+            add="+",
+        )
+
     def _offer_enable_intel_tab(self) -> None:
         """UX-15: turn on the Intel optional tab when requested from Intel command."""
         if hasattr(self, "_opt_intel_var"):
@@ -4662,6 +4807,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 pilot_name=str(self.config.get("tracked_character") or ""),
                 enabled=hcfg["enabled"],
             )
+        if hasattr(self, "_update_check_var"):
+            self.config["update_check_enabled"] = bool(self._update_check_var.get())
         self._save_config()
 
     def _set_settings_save_feedback(self, text: str, color: str = FG_GREEN) -> None:
@@ -4762,6 +4909,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._lbl_pilot_hdr.configure(
                 text=_format_pilot_header_text(self._configured_pilots())
             )
+            self._fit_header_bar()
             gen = getattr(self, "_monitor_gen", 0) + 1
             self._monitor_gen = gen
             self._active_chat_channel_id = ""
@@ -4792,6 +4940,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             text=new_tracked or "Choose your pilot...",
             fg=(FG_ACCENT if not new_tracked else FG_DIM),
         )
+        self._fit_header_bar()
         # R15: changing tracked pilot clears the old fleet link so the new pilot
         # never appears in the previous pilot's room.
         gen = getattr(self, "_monitor_gen", 0) + 1
@@ -8512,10 +8661,392 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._gamelog_scope_last = _GAMELOG_SCOPE_UNSET
         self._stop_monitor_bundle(stop_ev, thread, chat_mon, game_mon)
 
+    # -- Self-update (Round H: SYS-5 / NET-12) -------------------------------
+
+    UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000
+
+    def _update_check_enabled(self) -> bool:
+        return bool(self.config.get("update_check_enabled", True))
+
+    def _on_update_check_toggle(self) -> None:
+        self.config["update_check_enabled"] = bool(self._update_check_var.get())
+        self._save_config()
+
+    def _start_update_check(self, user_initiated: bool = False) -> None:
+        if not user_initiated:
+            try:
+                self._update_check_after = self.root.after(
+                    self.UPDATE_CHECK_INTERVAL_MS, self._start_update_check
+                )
+            except (tk.TclError, RuntimeError):
+                return
+            if not self._update_check_enabled():
+                return
+        try:
+            threading.Thread(
+                target=self._update_check_worker,
+                args=(user_initiated,),
+                daemon=True,
+                name="pilot-update-check",
+            ).start()
+        except Exception:
+            if user_initiated:
+                self._set_update_status(
+                    "Could not start the check — try again in a moment."
+                )
+
+    def _update_check_worker(self, user_initiated: bool = False) -> None:
+        try:
+            info = update_check.check(
+                PILOT_VERSION, product=update_check.FCPILOT_PRODUCT
+            )
+        except Exception:
+            if user_initiated:
+                self._post_ui(
+                    self._set_update_status,
+                    "Could not reach GitHub — try again later.",
+                )
+            return
+        self._post_ui(self._apply_update_info, info)
+        if user_initiated:
+            self._post_ui(self._apply_update_status, info)
+
+    def _advertised_update_info(self, info):
+        if getattr(self, "_update_install_state", "idle") != "ready":
+            return info
+        return getattr(self, "_update_installed_info", None) or info
+
+    def _apply_update_info(self, info) -> None:
+        info = self._advertised_update_info(info)
+        link = getattr(self, "_update_link", None)
+        strip = getattr(self, "_update_strip", None)
+        self._last_update_info = info
+        if link is None:
+            return
+        if info is None:
+            self._update_link_url = ""
+            if not self._update_link_text:
+                return
+            if strip is not None:
+                try:
+                    strip.pack_forget()
+                except tk.TclError:
+                    return
+            self._update_link_text = ""
+            return
+        self._update_link_url = info.url
+        installed = getattr(self, "_update_install_state", "idle") == "ready"
+        dtag = update_check.display_tag(info.tag, update_check.FCPILOT_PRODUCT)
+        text = (
+            f"↑ {dtag} installed — restart"
+            if installed
+            else f"↑ {dtag} available"
+        )
+        if text == self._update_link_text:
+            return
+        try:
+            link.configure(text=text)
+            update_tooltip(
+                link,
+                f"FCToolPilot {dtag} is installed — click to restart into it."
+                if installed
+                else f"FCToolPilot {dtag} is available (you are running "
+                     f"{PILOT_VERSION}) — click for release notes and install.",
+            )
+            if strip is not None and not strip.winfo_manager():
+                nb = getattr(self, "_nb", None)
+                if nb is not None:
+                    strip.pack(fill=tk.X, before=nb)
+                else:
+                    strip.pack(fill=tk.X)
+        except tk.TclError:
+            return
+        self._update_link_text = text
+
+    def _on_update_link_click(self, _event=None) -> None:
+        info = self._advertised_update_info(
+            getattr(self, "_last_update_info", None)
+        )
+        try:
+            if info is not None:
+                self._open_update_dialog(info)
+            else:
+                self._open_release_page(getattr(self, "_update_link_url", ""))
+        except Exception:
+            pass
+
+    def _open_release_page(self, url: str) -> None:
+        if not url:
+            return
+        try:
+            import webbrowser
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    def _update_staging_dir(self) -> str:
+        if not getattr(sys, "frozen", False):
+            return ""
+        try:
+            return os.path.join(
+                os.path.dirname(sys.executable),
+                update_check.FCPILOT_PRODUCT.staging_dir_name,
+            )
+        except Exception:
+            return ""
+
+    def _update_install_plan(self, info):
+        if not getattr(sys, "frozen", False):
+            return None, "Running from source — pull the repo instead."
+        if getattr(info, "asset", None) is None:
+            return None, (
+                "This release has no installable zip attached — use the "
+                "release page."
+            )
+        plan = self_update.make_plan(
+            getattr(info, "tag", ""),
+            info.asset,
+            sys.executable,
+            product=update_check.FCPILOT_PRODUCT,
+        )
+        if plan is None:
+            return None, "FCToolPilot could not work out how to install this release."
+        reason = self_update.preflight(plan)
+        return (None, reason) if reason else (plan, "")
+
+    def _update_block_reason(self, info) -> str:
+        return self._update_install_plan(info)[1]
+
+    def _open_update_dialog(self, info) -> None:
+        dialog = getattr(self, "_update_dialog", None)
+        try:
+            if dialog is not None and dialog.winfo_exists():
+                dialog.lift()
+                dialog.focus_force()
+                return
+        except Exception:
+            pass
+        self._update_dialog = None
+        idle = getattr(self, "_update_install_state", "idle") == "idle"
+        info = self._advertised_update_info(info)
+        try:
+            self._update_dialog = UpdateDialog(
+                self,
+                info,
+                block_reason=self._update_block_reason(info) if idle else "",
+                product_name=update_check.FCPILOT_PRODUCT.name,
+                current_version=PILOT_VERSION,
+                product=update_check.FCPILOT_PRODUCT,
+            )
+        except Exception:
+            self._update_dialog = None
+
+    def _start_update_install(self, info, progress_cb, done_cb) -> bool:
+        state = getattr(self, "_update_install_state", "idle")
+        self._update_install_reason = ""
+        if state != "idle":
+            self._update_install_reason = (
+                "An update is already in progress."
+                if state == "installing"
+                else "An update is installed — restart FCToolPilot to run it."
+            )
+            return False
+        if getattr(self, "_update_housekeeping_busy", False):
+            self._update_install_reason = (
+                "Startup housekeeping is still running — try again in a moment."
+            )
+            return False
+        plan, self._update_install_reason = self._update_install_plan(info)
+        if plan is None:
+            return False
+        self._update_install_state = "installing"
+        self._update_cancel = threading.Event()
+        try:
+            threading.Thread(
+                target=self._update_install_worker,
+                daemon=True,
+                args=(plan, progress_cb, done_cb, info),
+                name="pilot-update-install",
+            ).start()
+        except Exception:
+            self._update_install_state = "idle"
+            self._update_cancel = None
+            self._update_install_reason = (
+                "FCToolPilot could not start the download — try again in a moment."
+            )
+            return False
+        return True
+
+    def _update_install_worker(self, plan, progress_cb, done_cb, info=None) -> None:
+        def relay(done, total):
+            try:
+                self._post_ui(progress_cb, done, total)
+            except Exception:
+                pass
+
+        try:
+            result = self_update.run_install(
+                plan,
+                relay,
+                getattr(self, "_update_cancel", None),
+                previous_version=PILOT_VERSION,
+            )
+        except Exception:
+            result = self_update.InstallResult(
+                False,
+                "error",
+                "The update stopped unexpectedly. Nothing was changed.",
+            )
+        self._post_ui(self._finish_update_install, result, done_cb, info)
+
+    def _finish_update_install(self, result, done_cb, info=None) -> None:
+        ok = bool(getattr(result, "ok", False))
+        self._update_install_state = "ready" if ok else "idle"
+        self._update_cancel = None
+        if ok:
+            self._update_installed_info = info or getattr(
+                self, "_last_update_info", None
+            )
+            if self._update_installed_info is not None:
+                try:
+                    self._apply_update_info(self._update_installed_info)
+                except Exception:
+                    pass
+        try:
+            if callable(done_cb):
+                done_cb(result)
+        except Exception:
+            pass
+
+    def _cancel_update_install(self) -> None:
+        event = getattr(self, "_update_cancel", None)
+        if event is None:
+            return
+        try:
+            event.set()
+        except Exception:
+            pass
+
+    def _request_restart(self) -> None:
+        self._relaunch_after_close = True
+        self._on_close()
+
+    def _set_update_status(self, text: str) -> None:
+        label = getattr(self, "_update_status_label", None)
+        if label is None:
+            return
+        try:
+            label.configure(text=text)
+        except tk.TclError:
+            pass
+
+    def _check_updates_now(self) -> None:
+        self._set_update_status("Checking…")
+        self._start_update_check(user_initiated=True)
+
+    def _apply_update_status(self, info) -> None:
+        if getattr(self, "_update_install_state", "idle") == "ready":
+            installed = self._advertised_update_info(info)
+            dtag = update_check.display_tag(
+                getattr(installed, "tag", ""), update_check.FCPILOT_PRODUCT
+            )
+            self._set_update_status(
+                f"{dtag} installed — restart FCToolPilot to finish."
+            )
+        elif info is None:
+            self._set_update_status(
+                f"Up to date ({PILOT_VERSION}), or GitHub unreachable."
+            )
+        else:
+            dtag = update_check.display_tag(
+                getattr(info, "tag", ""), update_check.FCPILOT_PRODUCT
+            )
+            self._set_update_status(
+                f"{dtag} available — click the link in the header."
+            )
+
+    def _mark_update_booted(self) -> None:
+        staging = self._update_staging_dir()
+        if not staging:
+            return
+        try:
+            self_update.mark_booted(
+                staging, PILOT_VERSION, product=update_check.FCPILOT_PRODUCT
+            )
+        except Exception:
+            pass
+
+    def _start_update_housekeeping(self) -> None:
+        if getattr(self, "_update_install_state", "idle") != "idle":
+            return
+        staging = self._update_staging_dir()
+        if not staging:
+            return
+        self._update_housekeeping_busy = True
+        try:
+            threading.Thread(
+                target=self._update_housekeeping_worker,
+                args=(staging,),
+                daemon=True,
+                name="pilot-update-hk",
+            ).start()
+        except Exception:
+            self._update_housekeeping_busy = False
+
+    def _update_housekeeping_worker(self, staging_dir: str) -> None:
+        notice = None
+        try:
+            notice = self_update.startup_housekeeping(
+                sys.executable,
+                staging_dir,
+                PILOT_VERSION,
+                product=update_check.FCPILOT_PRODUCT,
+            )
+        except Exception:
+            pass
+        self._post_ui(self._finish_update_housekeeping, notice)
+
+    def _finish_update_housekeeping(self, notice) -> None:
+        self._update_housekeeping_busy = False
+        if notice is not None:
+            self._apply_update_notice(notice)
+
+    def _apply_update_notice(self, notice) -> None:
+        text = getattr(notice, "text", "")
+        if not isinstance(text, str) or not text.strip():
+            return
+        self._set_update_status(text)
+        link = getattr(self, "_update_link", None)
+        strip = getattr(self, "_update_strip", None)
+        if link is None or getattr(self, "_update_link_text", ""):
+            return
+        short = text if len(text) <= 48 else text[:47] + "…"
+        try:
+            link.configure(text=short)
+            update_tooltip(link, text)
+            if strip is not None and not strip.winfo_manager():
+                nb = getattr(self, "_nb", None)
+                if nb is not None:
+                    strip.pack(fill=tk.X, before=nb)
+                else:
+                    strip.pack(fill=tk.X)
+        except tk.TclError:
+            return
+        self._update_link_url = update_check.RELEASES_LIST_PAGE
+        self._update_link_text = short
+
     # -- shutdown -----------------------------------------------------------
 
     def shutdown(self) -> None:
         self._running = False
+        for attr in ("_update_check_after", "_update_boot_after", "_update_hk_after"):
+            aid = getattr(self, attr, None)
+            if aid is not None and getattr(self, "root", None) is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         try:
             self._preview_flush_save_config()
         except Exception:
@@ -8611,11 +9142,18 @@ def main() -> int:
     # P14: isolate FCToolPilot single-instance lock from FCTool so both run side-by-side.
     os.environ.setdefault(single_instance.SCOPE_ENV, "pilot")
     os.environ.setdefault("FCTOOL_LOG_FILE", "pilot.log")
+    if getattr(sys, "frozen", False):
+        try:
+            if self_update.reexec_if_inherited(product=update_check.FCPILOT_PRODUCT):
+                return 0
+        except Exception:
+            pass
     global log
     log = app_log.get_logger("pilot", filename="pilot.log")
     app_log.install_exception_hooks()
     if not single_instance.claim():
         return 0
+    app = None
     try:
         app = FCToolPilotGUI()
         single_instance.publish_window(getattr(app, "root", None))
@@ -8623,6 +9161,22 @@ def main() -> int:
         return 0
     finally:
         single_instance.release()
+        if (
+            app is not None
+            and getattr(app, "_relaunch_after_close", False)
+            and getattr(sys, "frozen", False)
+        ):
+            try:
+                import logging
+                logging.shutdown()
+            except Exception:
+                pass
+            try:
+                self_update.relaunch_and_watch(
+                    sys.executable, app._update_staging_dir()
+                )
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
