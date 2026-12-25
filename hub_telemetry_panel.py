@@ -1698,22 +1698,13 @@ class HubTelemetryPanel:
         )
         self._lbl_ewar_note.grid(row=4, column=0, sticky="ew", padx=6, pady=(1, 2))
 
-        # 3. Pilots — weighted 1:2 grid so conformity and beacons both stay usable.
+        # 3. Pilots (SYS-15: dead "Wrong weapon or ammo" section removed).
         t_beacons = tk.Frame(nb, bg=BG_DARK)
         nb.add(t_beacons, text="Pilots")
         t_beacons.columnconfigure(0, weight=1)
-        t_beacons.rowconfigure(1, weight=1, uniform="pilots_tbl")
-        t_beacons.rowconfigure(3, weight=2, uniform="pilots_tbl")
-        tk.Label(t_beacons, text="Wrong weapon or ammo", font=("Consolas", 8, "bold"),
-                 fg=FG_YELLOW, bg=BG_DARK, anchor="w").grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
-        self._tree_conf = self._make_tree(
-            t_beacons,
-            (("pilot", "Pilot", 200), ("ship", "Ship", 140), ("issue", "Mismatch", 340)),
-            height=2,
-            grid_row=1,
-        )
+        t_beacons.rowconfigure(1, weight=1)
         b_head = tk.Frame(t_beacons, bg=BG_DARK)
-        b_head.grid(row=2, column=0, sticky="ew", padx=6, pady=(2, 0))
+        b_head.grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 0))
         tk.Label(b_head, text="Connected pilots", font=("Consolas", 8, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.LEFT)
         ttk.Button(b_head, text="Mute / unmute pilot", style="HubCompact.TButton",
@@ -1723,8 +1714,8 @@ class HubTelemetryPanel:
             (("pilot", "Pilot", 180), ("ship", "Ship", 120), ("role", "Role", 100),
              ("fleet", "In Fleet", 70), ("state", "State", 90),
              ("age", "Age s", 70), ("pkts", "Packets", 70)),
-            height=5,
-            grid_row=3,
+            height=8,
+            grid_row=1,
         )
 
         # 4. Events
@@ -2086,7 +2077,6 @@ class HubTelemetryPanel:
             self._tree_incoming,
             self._tree_ewar_out,
             self._tree_ewar_in,
-            self._tree_conf,
             self._tree_beacons,
         ):
             tree.delete(*tree.get_children())
@@ -2550,12 +2540,6 @@ class HubTelemetryPanel:
                 f"{r.get('neut_gjs', 0):.0f}",
             ))
         self._replace_rows(self._tree_ewar_in, ei_rows)
-
-        conf_rows = [
-            (c.get("pilot", ""), c.get("ship", ""), c.get("issue", ""))
-            for c in (combat.get("conformity_flags") or ())
-        ]
-        self._replace_rows(self._tree_conf, conf_rows)
 
         beacon_rows: list[tuple[str, tuple[Any, ...]]] = []
         for idx, b in enumerate(snap.get("beacons") or ()):
