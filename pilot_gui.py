@@ -1441,6 +1441,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._build_notebook()
         if self._config_save_blocked:
             self._show_config_banner(app_io.SETTINGS_UNREADABLE_MSG)
+        elif getattr(self, "_config_load_status", "") == "corrupt":
+            self._show_config_banner(
+                "Settings file was damaged. A copy was kept, defaults are used."
+            )
         self._sync_optional_tabs()
         self._refresh_hub_status_ui()
 

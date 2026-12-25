@@ -2590,6 +2590,50 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         cfg["eve_logs_path"] = resolve_eve_logs_path(cfg.get("eve_logs_path", ""))
         return cfg
 
+    def _startup_storage_banner_text(self) -> str:
+        """Build a concise main-window warning banner for blocked or damaged files."""
+        parts: list[str] = []
+        if getattr(self, "_config_save_blocked", False):
+            parts.append(SETTINGS_UNREADABLE_MSG)
+        elif getattr(self, "_config_load_status", "") == "corrupt":
+            parts.append(
+                "Settings file was damaged. A copy was kept, defaults are used."
+            )
+        ft = getattr(self, "fleet_templates", None)
+        if ft is not None:
+            if getattr(ft, "save_blocked", False):
+                parts.append(
+                    "Fleet templates could not be read, changes are not saved. "
+                    "Restart to try again."
+                )
+            elif getattr(ft, "load_status", "") == "corrupt":
+                parts.append(
+                    "Fleet templates file was damaged. A copy was kept, starting empty."
+                )
+        fit = getattr(self, "fittings", None)
+        if fit is not None:
+            if getattr(fit, "save_blocked", False):
+                parts.append(
+                    "Fittings library could not be read, changes are not saved. "
+                    "Restart to try again."
+                )
+            elif getattr(fit, "load_status", "") == "corrupt":
+                parts.append(
+                    "Fittings library was damaged. A copy was kept, starting empty."
+                )
+        ov = getattr(self, "_overview_store", None)
+        if ov is not None:
+            if getattr(ov, "save_blocked", False):
+                parts.append(
+                    "Overview packs could not be read, changes are not saved. "
+                    "Restart to try again."
+                )
+            elif getattr(ov, "load_status", "") == "corrupt":
+                parts.append(
+                    "Overview packs file was damaged. A copy was kept, starting empty."
+                )
+        return "  |  ".join(parts)
+
     def _show_config_banner(self, message: str) -> None:
         root = getattr(self, "root", None)
         if root is None:
@@ -2653,6 +2697,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         startup.
         """
         try:
+            if getattr(self, "_config_save_blocked", False):
+                return
+            if getattr(getattr(self, "fleet_templates", None), "save_blocked", False):
+                return
             if self.config.get("fleet_default_seeded", False):
                 return
             name = getattr(self.esi_auth, "character_name", None) if self.esi_auth else None
@@ -3557,8 +3605,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # ── Notebook (Tabs) ──────────────────────────────────────────────────
         self.notebook = ttk.Notebook(self.root, style="Dark.TNotebook")
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
-        if getattr(self, "_config_save_blocked", False):
-            self._show_config_banner(SETTINGS_UNREADABLE_MSG)
+        _banner_msg = self._startup_storage_banner_text()
+        if _banner_msg:
+            self._show_config_banner(_banner_msg)
 
         self._build_xup_tab()
         self._build_intel_tab()
@@ -14059,11 +14108,21 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._motd_refresh_doctrines()
         self._refresh_fit_list(self._fit_search_var.get())
         self._show_doctrine_detail(self._doctrine_selected_id)
-        messagebox.showinfo(
-            "Import doctrine",
+        msg = (
             f"Imported {summary.doctrines_added} doctrine(s).\n\n"
             f"Fits added: {summary.fits_added}\n"
-            f"Fits reused (already in library): {summary.fits_reused}", parent=getattr(self, "root", None))
+            f"Fits reused (already in library): {summary.fits_reused}"
+        )
+        probs = list(getattr(summary, "problems", ()) or ())
+        if probs:
+            shown = probs[:12]
+            extra = f"\n... and {len(probs) - 12} more" if len(probs) > 12 else ""
+            msg += "\n\nWarnings:\n" + "\n".join(shown) + extra
+        messagebox.showinfo(
+            "Import doctrine",
+            msg,
+            parent=getattr(self, "root", None),
+        )
 
     # ── Doctrine membership + tags (Task 6.2) ─────────────────────────────────
 
@@ -26055,7 +26114,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _save_settings(self):
         """Gather all settings and save to config.json."""
-        self.config["eve_logs_path"] = self._logs_path_var.get()
+        self.config["eve_logs_path"] = resolve_eve_logs_path(self._logs_path_var.get())
         self.config["tracked_character"] = self._char_var.get().strip()
 
         # Staging system
@@ -26147,15 +26206,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self.config.setdefault("infra", {})["auto_scan_on_start"] = bool(
                 infra_var.get())
 
-        if not self._save_config():
-            msg = (
-                SETTINGS_UNREADABLE_MSG
-                if getattr(self, "_config_save_blocked", False)
-                else "Could not save, try again"
+        if self._save_config():
+            self._save_status.config(text="Saved!", fg=FG_GREEN)
+        else:
+            self._save_status.config(
+                text="Used until you close FCTool, but not saved.", fg=FG_ORANGE
             )
-            self._save_status.config(text=msg, fg=FG_RED)
-            return
-        self._save_status.config(text="Saved!", fg=FG_GREEN)
 
         # Restart modules. A running zKill monitor whose inputs this Save did
         # not change stays up: a new one replays ~30 min and re-announces every
