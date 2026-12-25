@@ -208,6 +208,12 @@ MAX_SHARE_TEXT = 20_000
 # file could list the same 5,000 refits in every one of 400 doctrines.
 MAX_SHARE_SLOTS = 200
 MAX_SHARE_REFITS = 50
+# Per-fit row caps in validate_share (FIT-12) so a hostile file cannot force
+# large allocations when parsing/importing a single fit.
+MAX_SHARE_MODULES = 255
+MAX_SHARE_SUBSYSTEMS = 16
+MAX_SHARE_DRONES = 500
+MAX_SHARE_CARGO = 500
 # A drone / cargo stack of more units than this (or of fewer than none) is not
 # a fit: the fit is dropped.
 MAX_SHARE_QUANTITY = 1_000_000
@@ -843,6 +849,23 @@ def _validate_share(
     fits: list[dict] = []
     fit_ids: set[str] = set()
     for index, raw in enumerate(raw_fits, 1):
+        # FIT-12: enforce row caps before building the fit record.
+        if isinstance(raw, dict) and isinstance(raw.get("parsed"), dict):
+            raw_parsed = raw["parsed"]
+            cap_err = ""
+            for key, cap, desc in (
+                ("modules", MAX_SHARE_MODULES, "too many modules"),
+                ("subsystems", MAX_SHARE_SUBSYSTEMS, "too many subsystems"),
+                ("drones", MAX_SHARE_DRONES, "too many drones"),
+                ("cargo", MAX_SHARE_CARGO, "too many cargo items"),
+            ):
+                seq = raw_parsed.get(key)
+                if isinstance(seq, list) and len(seq) > cap:
+                    cap_err = desc
+                    break
+            if cap_err:
+                problems.append(f"{_share_raw_label('fit', index, raw)}: {cap_err}")
+                continue
         try:
             entry = _share_fit(raw)
             if entry["id"] in fit_ids:
@@ -1362,29 +1385,54 @@ class FittingsStore:
             return False
 
         prior_id = fit.esi_fitting_ids.get(character_id)
-        if prior_id is not None:
-            deleted = esi_auth.delete_fitting(character_id, prior_id)
-            if not deleted:
-                # ESI couldn't delete the old in-game fitting (already gone,
-                # transient error, etc.). We proceed to recreate anyway, which
-                # may leave a stale duplicate in-game; log so it's diagnosable.
-                log.warning(
-                    "delete_fitting failed for character %s, fitting %s "
-                    "(fit %s); recreating may leave a duplicate in-game.",
-                    character_id,
-                    prior_id,
-                    fit_id,
-                )
-
         body = {
             "name": (fit.name or "")[:_FITTING_NAME_MAX],
             "description": (fit.notes or "")[:_FITTING_DESC_MAX],
             "ship_type_id": fit.parsed.ship_type_id,
             "items": fit_dna.to_esi_items(fit.parsed),
         }
-        new_id = esi_auth.create_fitting(character_id, body)
+
+        def _create_once() -> tuple[int | None, int | None, str]:
+            ex = getattr(esi_auth, "create_fitting_ex", None)
+            if callable(ex):
+                return ex(character_id, body)
+            return esi_auth.create_fitting(character_id, body), None, ""
+
+        def _is_list_full(status: int | None, detail: str) -> bool:
+            if status not in (400, 422, 520):
+                return False
+            low = (detail or "").lower()
+            return any(tok in low for tok in ("limit", "maximum", "max", "full", "too many"))
+
+        # FIT-11 / GUI2-9: create the NEW in-game fitting FIRST, then delete
+        # the old one. Only fall back to delete-then-create if the character's
+        # in-game fitting list is full.
+        new_id, status, detail = _create_once()
+        deleted_prior = False
+        if new_id is None and prior_id is not None and _is_list_full(status, detail):
+            log.warning(
+                "create_fitting hit limit for character %s (fit %s); "
+                "deleting prior fitting %s and retrying.",
+                character_id,
+                fit_id,
+                prior_id,
+            )
+            deleted_prior = bool(esi_auth.delete_fitting(character_id, prior_id))
+            new_id, status, detail = _create_once()
+
         if new_id is None:
             return False
+
+        if prior_id is not None and prior_id != new_id and not deleted_prior:
+            deleted = esi_auth.delete_fitting(character_id, prior_id)
+            if not deleted:
+                log.warning(
+                    "delete_fitting failed for character %s, old fitting %s "
+                    "(fit %s); a stale duplicate may remain in-game.",
+                    character_id,
+                    prior_id,
+                    fit_id,
+                )
 
         with self._lock:
             fit.esi_fitting_ids[character_id] = new_id
@@ -1395,13 +1443,15 @@ class FittingsStore:
     # ── Doctrine CRUD ─────────────────────────────────────────────────────────
 
     def add_doctrine(self, name: str, description: str = "") -> str:
-        """Create a new, empty doctrine. Returns the assigned id."""
+        """Create a new, empty doctrine with a unique name. Returns the assigned id."""
         with self._lock:
             did = uuid4().hex
             stamp = _now()
+            existing_names = {d.name for d in self._doctrines.values()}
+            unique_name = self._unique_name((name or "").strip() or "Untitled", existing_names)
             self._doctrines[did] = Doctrine(
                 id=did,
-                name=name,
+                name=unique_name,
                 description=description,
                 members=[],
                 created=stamp,
@@ -1461,6 +1511,11 @@ class FittingsStore:
         with self._lock:
             if doctrine.id not in self._doctrines:
                 return False
+            other_names = {
+                d.name for did, d in self._doctrines.items() if did != doctrine.id
+            }
+            if doctrine.name in other_names:
+                doctrine.name = self._unique_name(doctrine.name, other_names)
             self._mark_group_modified(doctrine)
             doctrine.modified = _now()
             self._doctrines[doctrine.id] = doctrine
@@ -1972,7 +2027,10 @@ class FittingsStore:
             for fid in referenced_fit_ids:
                 fit = self._fits.get(fid)
                 if fit is not None:
-                    fits.append(fit_to_dict(fit))
+                    f_dict = fit_to_dict(fit)
+                    # FIT-6: never leak personal character fitting IDs in shares.
+                    f_dict["esi_fitting_ids"] = {}
+                    fits.append(f_dict)
 
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -2021,6 +2079,8 @@ class FittingsStore:
                 id_map: dict[str, str] = {}
                 for raw_fit in payload.get("fits") or []:
                     incoming = fit_from_dict(raw_fit)
+                    # FIT-6: ensure imported fits never carry foreign fitting IDs.
+                    incoming.esi_fitting_ids = {}
                     old_id = incoming.id
                     content = fit_content_hash(incoming.parsed)
                     existing_id = local_by_hash.get(content)

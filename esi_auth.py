@@ -1740,6 +1740,43 @@ class ESIAuth:
         data = self.esi_get(f"/characters/{character_id}/fittings/")
         return data if isinstance(data, list) else []
 
+    def create_fitting_ex(self, character_id: int, body: dict) -> tuple[int | None, int | None, str]:
+        """Status-aware sibling of :meth:`create_fitting`.
+
+        Returns ``(fitting_id, status_code, error_text)``. Never raises.
+        """
+        body = self._sanitize_fitting_body(body)
+        if body is None:
+            return None, None, "Invalid fitting body"
+        token = self.access_token
+        if not token:
+            return None, None, "No access token"
+        path = f"/characters/{character_id}/fittings/"
+        try:
+            rate_limit('esi')
+            resp = self._session.post(
+                f"{ESI_BASE}{path}",
+                headers={"Authorization": f"Bearer {token}"},
+                json=body,
+                timeout=10,
+            )
+            if resp.ok:
+                data = resp.json() if resp.text else {}
+                fid = data.get("fitting_id") if isinstance(data, dict) else None
+                return fid, resp.status_code, ""
+            err_txt = ""
+            try:
+                err_body = resp.json()
+                if isinstance(err_body, dict):
+                    err_txt = str(err_body.get("error") or err_body.get("detail") or "")
+            except Exception:
+                err_txt = str(getattr(resp, "text", "") or "")[:200]
+            print(f"[ESI] POST {path} returned {resp.status_code}")
+            return None, resp.status_code, err_txt
+        except Exception as e:
+            print(f"[ESI] Error: {e}")
+            return None, None, str(e)
+
     def create_fitting(self, character_id: int, body: dict) -> int | None:
         """Save a fitting to a character's in-game Fittings.
 
@@ -1748,13 +1785,7 @@ class ESIAuth:
         1..512 items, drop any Invalid-flagged items) so a borderline fit is
         trimmed rather than rejected. Returns the new fitting_id, or None on
         failure / a rejected body."""
-        body = self._sanitize_fitting_body(body)
-        if body is None:
-            return None
-        resp = self.esi_post(f"/characters/{character_id}/fittings/", body)
-        if isinstance(resp, dict):
-            return resp.get("fitting_id")
-        return None
+        return self.create_fitting_ex(character_id, body)[0]
 
     def delete_fitting(self, character_id: int, fitting_id: int) -> bool:
         """Delete one of a character's in-game saved fittings.
