@@ -762,6 +762,7 @@ class Item:
     never_saved = ()
     partial_ok = False
     resolves = False
+    default_export_checked = True
 
     def __init__(self, **attrs):
         for name, value in attrs.items():

@@ -32,7 +32,11 @@ Pure: stdlib, ``group_bundle``, ``group_items`` and ``channel_store`` only. No T
 ``ui_theme``, no ``fc_gui`` - this module runs in the boot hook.
 """
 
+import ipaddress
+from urllib.parse import urlsplit
+
 import channel_store
+import hub_protocol
 from group_bundle import MAX_NAME, clean_text
 from group_items import (ABSENT, MAX_LIST, Attention, ConfigFieldsItem, Field, Item, ItemResult,
                          Record, get_path, set_path, value_text)
@@ -727,6 +731,207 @@ class _InfraScanItem(Item):
         return result.settle()
 
 
+# -- settings.hub_address -------------------------------------------------------
+
+_HUB_KEY = "hub"
+_HUB_URL_KEY = "url"
+_HUB_PREFIX_KEY = "motd_prefix"
+_HUB_FC_KEY = "fc_api_key"
+_MAX_HUB_URL_LEN = 2048
+_MAX_HUB_PREFIX_LEN = 8
+_DEFAULT_HUB_PREFIX = "MC"
+_HUB_KEY_CLEARED_MSG = (
+    "Your FC key was for the other hub. Enter the key for this one if you have one."
+)
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = str(host or "").strip().lower()
+    if h in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::"):
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+        return bool(addr.is_loopback or addr.is_unspecified)
+    except ValueError:
+        return False
+
+
+def _shareable_hub_url(raw) -> tuple[str, str]:
+    """Return ``(clean_https_url, "")`` if shareable with others, else ``("", reason)``."""
+    if not isinstance(raw, str):
+        return "", "not a valid address"
+    clean = raw.strip()
+    if not clean:
+        return "", "empty"
+    if len(clean) > _MAX_HUB_URL_LEN:
+        return "", "address is too long"
+    ok, reason = hub_protocol.is_valid_hub_url(clean)
+    try:
+        parts = urlsplit(clean)
+    except ValueError:
+        return "", "malformed address"
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if _is_loopback_host(host):
+        return "", "Works only on this PC"
+    if not ok:
+        return "", reason or "invalid hub address"
+    if scheme != "https":
+        return "", "only https:// addresses can be shared"
+    return clean.rstrip("/"), ""
+
+
+def _hub_url_cmp_key(url: str) -> tuple[str, str, str]:
+    try:
+        p = urlsplit(str(url or "").strip().rstrip("/"))
+        return ((p.scheme or "").lower(), (p.netloc or "").lower(), p.path or "")
+    except ValueError:
+        return ("", str(url or "").strip().rstrip("/").lower(), "")
+
+
+def _clean_hub_prefix(raw) -> str:
+    if not isinstance(raw, str):
+        return _DEFAULT_HUB_PREFIX
+    cleaned = "".join(ch for ch in raw.strip().upper() if ch.isascii() and ch.isalnum())[:_MAX_HUB_PREFIX_LEN]
+    return cleaned or _DEFAULT_HUB_PREFIX
+
+
+class _HubAddressItem(Item):
+    """Optional Hub address + fleet-code prefix (never keys, invites, tokens, or codes)."""
+
+    kind = "value"
+    files = ("config",)
+    paths = (
+        ("config", (_HUB_KEY, _HUB_URL_KEY)),
+        ("config", (_HUB_KEY, _HUB_PREFIX_KEY)),
+        ("config", (_HUB_KEY, _HUB_FC_KEY)),
+    )
+    sections = ("Hub",)
+    conflicts = True
+    conflict_choices = ("mine", "theirs")  # default: keep importer's own address
+    default_export_checked = False
+    never_saved = ("Your FC key, co-FC invite, tokens, room and fleet codes",)
+
+    def export(self, state, ctx):
+        # SECURITY: read ONLY hub.url and hub.motd_prefix, never any other key in hub.
+        cfg = _view(state)
+        raw_url = get_path(cfg, (_HUB_KEY, _HUB_URL_KEY), ABSENT)
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return ABSENT
+        clean_url, _reason = _shareable_hub_url(raw_url)
+        if not clean_url:
+            return ABSENT
+        raw_prefix = get_path(cfg, (_HUB_KEY, _HUB_PREFIX_KEY), _DEFAULT_HUB_PREFIX)
+        return {
+            _HUB_URL_KEY: clean_url,
+            _HUB_PREFIX_KEY: _clean_hub_prefix(raw_prefix),
+        }
+
+    def export_notes(self, state, ctx=None) -> list:
+        cfg = _view(state)
+        raw_url = get_path(cfg, (_HUB_KEY, _HUB_URL_KEY), ABSENT)
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return []
+        clean_url, reason = _shareable_hub_url(raw_url)
+        if clean_url:
+            return []
+        if reason == "Works only on this PC":
+            return ["Hub address not shared: Works only on this PC"]
+        return [f"Hub address not shared: {reason}"]
+
+    def validate(self, payload, ctx):
+        if not isinstance(payload, dict):
+            return ABSENT, [f"{self.label}: invalid hub address entry"]
+        clean_url, reason = _shareable_hub_url(payload.get(_HUB_URL_KEY))
+        if not clean_url:
+            return ABSENT, [f"{self.label}: skipped ({reason})"]
+        problems = []
+        raw_prefix = payload.get(_HUB_PREFIX_KEY, _DEFAULT_HUB_PREFIX)
+        if _HUB_PREFIX_KEY in payload and (not isinstance(raw_prefix, str) or len(raw_prefix.strip()) > 16):
+            problems.append(f"{self.label}: invalid fleet code prefix, using {_DEFAULT_HUB_PREFIX}")
+            prefix = _DEFAULT_HUB_PREFIX
+        else:
+            prefix = _clean_hub_prefix(raw_prefix)
+        return {_HUB_URL_KEY: clean_url, _HUB_PREFIX_KEY: prefix}, problems
+
+    def records(self, payload) -> list:
+        if not isinstance(payload, dict):
+            return []
+        url = str(payload.get(_HUB_URL_KEY) or "")
+        prefix = _clean_hub_prefix(payload.get(_HUB_PREFIX_KEY))
+        rows = []
+        if url:
+            rows.append(Record(_HUB_URL_KEY, "Hub address", url))
+            rows.append(Record(_HUB_PREFIX_KEY, "Fleet code prefix", prefix))
+        return rows
+
+    def summary(self, payload) -> str:
+        if not isinstance(payload, dict):
+            return ""
+        url = str(payload.get(_HUB_URL_KEY) or "")
+        prefix = _clean_hub_prefix(payload.get(_HUB_PREFIX_KEY))
+        return f"{url} (prefix {prefix})" if url else ""
+
+    def lines(self, payload) -> list:
+        return [(row.label, row.detail) for row in self.records(payload)]
+
+    def apply(self, state, payload, mode, conflict, ctx) -> ItemResult:
+        result = ItemResult(self.id)
+        clean, problems = self.validate(payload, ctx)
+        if clean is ABSENT:
+            result.warnings.extend(problems)
+            result.status = "skipped"
+            return result.settle()
+        new_url = clean[_HUB_URL_KEY]
+        new_prefix = clean[_HUB_PREFIX_KEY]
+        cfg_view = _view(state)
+        raw_cur_url = get_path(cfg_view, (_HUB_KEY, _HUB_URL_KEY), "")
+        cur_url = str(raw_cur_url or "").strip().rstrip("/") if isinstance(raw_cur_url, str) else ""
+        raw_cur_prefix = get_path(cfg_view, (_HUB_KEY, _HUB_PREFIX_KEY), "")
+        cur_prefix = str(raw_cur_prefix or "").strip() if isinstance(raw_cur_prefix, str) else ""
+        raw_cur_key = get_path(cfg_view, (_HUB_KEY, _HUB_FC_KEY), "")
+        cur_key = str(raw_cur_key or "").strip() if isinstance(raw_cur_key, str) else ""
+
+        if cur_url and _hub_url_cmp_key(cur_url) != _hub_url_cmp_key(new_url):
+            if conflict != "theirs":
+                result.skipped.append(_HUB_URL_KEY)
+                result.notes.append(f"Kept your Hub address ({cur_url}); group has {new_url}")
+                result.status = "skipped"
+                return result.settle()
+            target = _writable(state)
+            set_path(target, (_HUB_KEY, _HUB_URL_KEY), new_url)
+            set_path(target, (_HUB_KEY, _HUB_PREFIX_KEY), new_prefix)
+            result.updated.extend([_HUB_URL_KEY, _HUB_PREFIX_KEY])
+            result.notes.append(f"Hub address: {cur_url} -> {new_url}")
+            if cur_key:
+                # SECURITY: never send old hub's FC key to the new hub address.
+                set_path(target, (_HUB_KEY, _HUB_FC_KEY), "")
+                result.updated.append(_HUB_FC_KEY)
+                result.notes.append(_HUB_KEY_CLEARED_MSG)
+                result.attention.append(Attention("Hub", self.id, _HUB_KEY_CLEARED_MSG))
+            return result.settle()
+
+        # Empty or same hub address: keep any existing FC key untouched.
+        changed = False
+        if not cur_url:
+            set_path(_writable(state), (_HUB_KEY, _HUB_URL_KEY), new_url)
+            result.updated.append(_HUB_URL_KEY)
+            result.notes.append(f"Hub address: {new_url}")
+            changed = True
+        else:
+            result.unchanged.append(_HUB_URL_KEY)
+        if cur_prefix != new_prefix:
+            set_path(_writable(state), (_HUB_KEY, _HUB_PREFIX_KEY), new_prefix)
+            result.updated.append(_HUB_PREFIX_KEY)
+            result.notes.append(f"Fleet code prefix: {cur_prefix or '(default)'} -> {new_prefix}")
+            changed = True
+        else:
+            result.unchanged.append(_HUB_PREFIX_KEY)
+        if not changed:
+            result.status = "unchanged"
+        return result.settle()
+
+
 # -- the items ------------------------------------------------------------------
 
 ITEMS = (
@@ -769,4 +974,6 @@ ITEMS = (
         )),
     _InfraScanItem(
         id="settings.infra_scan", label="Infrastructure scan", order=80),
+    _HubAddressItem(
+        id="settings.hub_address", label="Hub address", order=90),
 )

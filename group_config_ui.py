@@ -2589,7 +2589,13 @@ class _Controller:
             self._waiting.discard("draft")          # this IS the rebuild that waited
             nodes = build_nodes(self.payloads, depth="leaves" if self.mode == "granular"
                                 else "items")
-            tree = tree.carry_over(nodes) if tree is not None else SelectionTree(nodes)
+            if tree is not None:
+                tree = tree.carry_over(nodes)
+            else:
+                tree = SelectionTree(nodes)
+                for item in _registry():
+                    if not getattr(item, "default_export_checked", True):
+                        tree.set(item.id, False)
         self.unusable = unusable_selection(tree, self.payloads) \
             if self.mode == "granular" else {}
         options = options_from_tree(tree, self.payloads)
