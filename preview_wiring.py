@@ -4032,108 +4032,110 @@ class PreviewWiringMixin:
 
     def _preview_teardown(self):
         self._preview_blocked_by = ""
-        self._preview_release_owner_lock()
-        if self._preview_after_id is not None:
-            try:
-                self.root.after_cancel(self._preview_after_id)
-            except Exception:
-                pass
-            self._preview_after_id = None
-        self._preview_cancel_fast_drain()     # the second hotkey-queue consumer
-        # A pending hotkey switch is session state, not config: a mode bounce must
-        # not leave the next session's first cycle press anchored on a dead key.
-        self._preview_pending_switch = None
-        self._preview_fresh_switch = None     # hwnd-keyed: dies with the session
-        # Same for the stranded-tile book: hwnds do not survive a mode bounce,
-        # and the next enable spawns everything fresh anyway.
-        self._preview_spawn_retry = {}
-        self._preview_eveo_resume = False     # the EVE-O respawn edge is session state
-        self._preview_diff_stale = False
-        self._preview_retire_all_tiles()
-        self._preview_clients = {}
-        self._preview_summary_keys_last = None
-        # The active-highlight anchor is an HWND, i.e. session state: hwnds do
-        # not survive a mode bounce, and a stale one could only ever match a
-        # recycled window. _preview_last_key deliberately survives (it is the
-        # cycle anchor and a char key, not a window).
-        self._preview_active_hwnd = None
-        self._preview_stop_gamelog()          # B6: stop the damage-flash source
-        # Stop the ESI poller and clear its outputs (symmetry with
-        # _overlay_teardown; also covers _preview_disable_session). A mode
-        # switch then leaves exactly ONE poller: the follow-up enable creates a
-        # fresh stop Event + thread, and "off" leaves zero.
-        self._overlay_stop_poller()
-        self._overlay_states = {}
-        self._overlay_state_ts = {}
-        self._overlay_fleet_retry_at = {}     # 404 backoff is session state too
-        self._preview_layer_hp = {}
-        self._preview_intel_reach = {}        # poller-written balls die with it
-        # Which window belonged to which account is session state by design:
-        # hwnds do not survive a mode bounce, and the next enable re-learns
-        # every one of them from the first tick's spawn.
-        self._preview_hwnd_account = {}
-        # The login-account tracker rides the same session-only lifecycle: a
-        # re-enable re-seeds every login on its first spawn.
-        self._preview_login_acct = {}
-        # The implant verdicts go with them -- AND their fetch stamps, so a
-        # re-enable re-asks on first sight instead of sitting icon-less behind
-        # a stale 300 s gate. The SDE table survives: it is static bundle data,
-        # not session state.
-        self._preview_implant_labels = {}
-        self._preview_implant_ts = {}
-        self._preview_video_labels = {}
-        # Clear any native on-video labels off the shared overlay so a mode switch
-        # (native → off / eveo_labels) never leaves stale native labels lingering.
-        # eveo_labels repaints its own labels on its next tick.
-        if self._overlay is not None:
-            try:
-                self._overlay.set_labels([])
-            except Exception:
-                pass
-        svc = self._preview_hotkeys
-        if svc is not None:
-            try:
-                svc.stop()      # a suspended service has no thread → plain no-op
-            except Exception:
-                pass
-            self._preview_hotkeys = None
-        # The Linux/X11 helper dies with the mode, exactly like the hotkey
-        # service above: close() is idempotent and bounded (<= ~2 s), and the
-        # next enable builds a fresh backend + helper process. Cleared BEFORE
-        # the close so a raising backend can never be closed twice.
-        be = getattr(self, "_preview_thumb_backend", None)
-        self._preview_thumb_backend = None
-        # Un-register the X11 focus rung BEFORE the helper dies: window_activator
-        # would otherwise keep calling into a closed backend (total by contract,
-        # so it would only ever log a warning, but activation would silently stop
-        # working until the next enable). No-op on Windows, where nothing was
-        # ever registered.
         try:
-            window_activator.set_wine_activator(None)
-        except Exception:
-            log.exception("[x11] clearing the Wine activator failed")
-        # Same for the monitor enumerator: the Wine wrapper holds this
-        # backend, so it must not outlive it. None = the lazy real singleton,
-        # which is what Windows always had (nothing is cleared there because
-        # nothing was ever installed).
-        if isinstance(getattr(self, "_preview_monitor_win32", None),
-                      x11_thumbs.WineMonitorEnumerator):
-            self._preview_monitor_win32 = None
-        # ...and its ONE bounded retry set: hwnds/keys are session state, and
-        # a stale pending key surviving a mode bounce would silently block
-        # that key's retry on the next enable (see _preview_pin_retry_later).
-        self._preview_pin_retries = set()
-        if be is not None:
+            if self._preview_after_id is not None:
+                try:
+                    self.root.after_cancel(self._preview_after_id)
+                except Exception:
+                    pass
+                self._preview_after_id = None
+            self._preview_cancel_fast_drain()     # the second hotkey-queue consumer
+            # A pending hotkey switch is session state, not config: a mode bounce must
+            # not leave the next session's first cycle press anchored on a dead key.
+            self._preview_pending_switch = None
+            self._preview_fresh_switch = None     # hwnd-keyed: dies with the session
+            # Same for the stranded-tile book: hwnds do not survive a mode bounce,
+            # and the next enable spawns everything fresh anyway.
+            self._preview_spawn_retry = {}
+            self._preview_eveo_resume = False     # the EVE-O respawn edge is session state
+            self._preview_diff_stale = False
+            self._preview_retire_all_tiles()
+            self._preview_clients = {}
+            self._preview_summary_keys_last = None
+            # The active-highlight anchor is an HWND, i.e. session state: hwnds do
+            # not survive a mode bounce, and a stale one could only ever match a
+            # recycled window. _preview_last_key deliberately survives (it is the
+            # cycle anchor and a char key, not a window).
+            self._preview_active_hwnd = None
+            self._preview_stop_gamelog()          # B6: stop the damage-flash source
+            # Stop the ESI poller and clear its outputs (symmetry with
+            # _overlay_teardown; also covers _preview_disable_session). A mode
+            # switch then leaves exactly ONE poller: the follow-up enable creates a
+            # fresh stop Event + thread, and "off" leaves zero.
+            self._overlay_stop_poller()
+            self._overlay_states = {}
+            self._overlay_state_ts = {}
+            self._overlay_fleet_retry_at = {}     # 404 backoff is session state too
+            self._preview_layer_hp = {}
+            self._preview_intel_reach = {}        # poller-written balls die with it
+            # Which window belonged to which account is session state by design:
+            # hwnds do not survive a mode bounce, and the next enable re-learns
+            # every one of them from the first tick's spawn.
+            self._preview_hwnd_account = {}
+            # The login-account tracker rides the same session-only lifecycle: a
+            # re-enable re-seeds every login on its first spawn.
+            self._preview_login_acct = {}
+            # The implant verdicts go with them -- AND their fetch stamps, so a
+            # re-enable re-asks on first sight instead of sitting icon-less behind
+            # a stale 300 s gate. The SDE table survives: it is static bundle data,
+            # not session state.
+            self._preview_implant_labels = {}
+            self._preview_implant_ts = {}
+            self._preview_video_labels = {}
+            # Clear any native on-video labels off the shared overlay so a mode switch
+            # (native → off / eveo_labels) never leaves stale native labels lingering.
+            # eveo_labels repaints its own labels on its next tick.
+            if self._overlay is not None:
+                try:
+                    self._overlay.set_labels([])
+                except Exception:
+                    pass
+            svc = self._preview_hotkeys
+            if svc is not None:
+                try:
+                    svc.stop()      # a suspended service has no thread → plain no-op
+                except Exception:
+                    pass
+                self._preview_hotkeys = None
+            # The Linux/X11 helper dies with the mode, exactly like the hotkey
+            # service above: close() is idempotent and bounded (<= ~2 s), and the
+            # next enable builds a fresh backend + helper process. Cleared BEFORE
+            # the close so a raising backend can never be closed twice.
+            be = getattr(self, "_preview_thumb_backend", None)
+            self._preview_thumb_backend = None
+            # Un-register the X11 focus rung BEFORE the helper dies: window_activator
+            # would otherwise keep calling into a closed backend (total by contract,
+            # so it would only ever log a warning, but activation would silently stop
+            # working until the next enable). No-op on Windows, where nothing was
+            # ever registered.
             try:
-                be.close()
+                window_activator.set_wine_activator(None)
             except Exception:
-                log.exception("[x11] preview backend close failed")
-        # The focus gate is edge state on a service that no longer exists. Reset
-        # it so the next enable re-evaluates from scratch (and so a teardown that
-        # happened mid-suspend cannot leave the next session refusing to
-        # register against a service it never gated).
-        self._preview_hotkeys_gated = False
-        self._preview_gate_miss = 0     # ...and its Wine debounce counter
+                log.exception("[x11] clearing the Wine activator failed")
+            # Same for the monitor enumerator: the Wine wrapper holds this
+            # backend, so it must not outlive it. None = the lazy real singleton,
+            # which is what Windows always had (nothing is cleared there because
+            # nothing was ever installed).
+            if isinstance(getattr(self, "_preview_monitor_win32", None),
+                          x11_thumbs.WineMonitorEnumerator):
+                self._preview_monitor_win32 = None
+            # ...and its ONE bounded retry set: hwnds/keys are session state, and
+            # a stale pending key surviving a mode bounce would silently block
+            # that key's retry on the next enable (see _preview_pin_retry_later).
+            self._preview_pin_retries = set()
+            if be is not None:
+                try:
+                    be.close()
+                except Exception:
+                    log.exception("[x11] preview backend close failed")
+            # The focus gate is edge state on a service that no longer exists. Reset
+            # it so the next enable re-evaluates from scratch (and so a teardown that
+            # happened mid-suspend cannot leave the next session refusing to
+            # register against a service it never gated).
+            self._preview_hotkeys_gated = False
+            self._preview_gate_miss = 0     # ...and its Wine debounce counter
+        finally:
+            self._preview_release_owner_lock()
 
     def _preview_tick(self):
         """Reschedule the native controller while native mode is active (mirrors

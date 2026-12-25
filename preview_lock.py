@@ -42,7 +42,9 @@ def _scope_suffix() -> str:
         return ""
     safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in raw)
     safe = safe[:_SCOPE_MAX].strip("._")
-    return f".scope.{safe}" if safe else ""
+    if not safe or safe.casefold() == "pilot":
+        return ""
+    return f".scope.{safe}"
 
 
 def object_names() -> tuple[str, str]:
