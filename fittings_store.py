@@ -1977,130 +1977,106 @@ class FittingsStore:
     def import_share(self, payload: dict) -> ImportSummary:
         """Import a `.fctdoc` payload, de-duping fits by content hash.
 
-        For each incoming fit: if a local fit has the same `fit_content_hash`,
-        reuse the local id (counts as reused); otherwise add it with a fresh id
-        (counts as added). An old-id → new/local-id map is built so each
-        imported doctrine's member `fit_id`s are remapped to the right local
-        fit. Doctrines are added with fresh ids; a name collision gets a numeric
-        suffix (the GUI offers a rename). Tags are preserved.
-        """
+        Validates the payload through :func:`validate_share` first and rolls back
+        the in-memory library completely if anything fails (FIT-7)."""
+        clean, problems = validate_share(payload)
+        if clean is None:
+            raise ValueError(problems[0] if problems else "not a fittings payload")
+        payload = clean
         with self._lock:
-            fits_added = 0
-            fits_reused = 0
-            doctrines_added = 0
+            snapshot = (
+                copy.deepcopy(self._fits),
+                copy.deepcopy(self._doctrines),
+                list(self._tags),
+            )
+            try:
+                fits_added = 0
+                fits_reused = 0
+                doctrines_added = 0
 
-            # Index existing local fits by content hash for de-dupe.
-            local_by_hash: dict[str, str] = {}
-            for local_id, local_fit in self._fits.items():
-                local_by_hash.setdefault(fit_content_hash(local_fit.parsed), local_id)
+                # Index existing local fits by content hash for de-dupe.
+                local_by_hash: dict[str, str] = {}
+                for local_id, local_fit in self._fits.items():
+                    local_by_hash.setdefault(fit_content_hash(local_fit.parsed), local_id)
 
-            # old (export) fit id -> local fit id
-            id_map: dict[str, str] = {}
-            for raw_fit in payload.get("fits") or []:
-                incoming = fit_from_dict(raw_fit)
-                old_id = incoming.id
-                content = fit_content_hash(incoming.parsed)
-                existing_id = local_by_hash.get(content)
-                if existing_id is not None:
-                    id_map[old_id] = existing_id
-                    fits_reused += 1
-                    continue
-                # New fit: assign a fresh id and store.
-                new_id = uuid4().hex
-                incoming.id = new_id
-                stamp = _now()
-                if not incoming.created:
-                    incoming.created = stamp
-                incoming.modified = stamp
-                self._fits[new_id] = incoming
-                local_by_hash[content] = new_id
-                id_map[old_id] = new_id
-                fits_added += 1
+                # old (export) fit id -> local fit id
+                id_map: dict[str, str] = {}
+                for raw_fit in payload.get("fits") or []:
+                    incoming = fit_from_dict(raw_fit)
+                    old_id = incoming.id
+                    content = fit_content_hash(incoming.parsed)
+                    existing_id = local_by_hash.get(content)
+                    if existing_id is not None:
+                        id_map[old_id] = existing_id
+                        fits_reused += 1
+                        continue
+                    # New fit: assign a fresh id and store.
+                    new_id = uuid4().hex
+                    incoming.id = new_id
+                    stamp = _now()
+                    if not incoming.created:
+                        incoming.created = stamp
+                    incoming.modified = stamp
+                    self._fits[new_id] = incoming
+                    local_by_hash[content] = new_id
+                    id_map[old_id] = new_id
+                    fits_added += 1
 
-            existing_names = {d.name for d in self._doctrines.values()}
-            # A share exported by a pre-v2 build may carry a frozen copy of the
-            # pre-5120 standard exemption list: upgrade it exactly as load()
-            # does. A v2+ share's list is the exporter's deliberate choice.
-            migrate_cc = (_stored_schema_version(payload)
-                          < _CC_EXEMPTIONS_MIGRATED_VERSION)
-            for raw_doctrine in payload.get("doctrines") or []:
-                incoming = doctrine_from_dict(raw_doctrine)
-                incoming.group_source = None
-                if migrate_cc:
-                    upgraded = fleet_guidance.upgrade_pre_command_carrier_exemptions(
-                        incoming.exemptions)
-                    if upgraded is not None:
-                        incoming.exemptions = upgraded
-                new_id = uuid4().hex
-                incoming.id = new_id
-                incoming.name = self._unique_name(incoming.name, existing_names)
-                existing_names.add(incoming.name)
-                # Remap member fit ids; drop members whose fit didn't travel.
-                #
-                # This is the ONE place the store could mint a doctrine that
-                # breaks its own uniqueness rule, because the content-hash
-                # de-dupe above is name-blind: two DIFFERENT incoming fits with
-                # identical modules ("AC" and "AC2", or one member's fit and
-                # another's) map onto the SAME local id. Left alone that yields a
-                # refit list carrying an id twice, or two slots flying one fit —
-                # and `find_member`, which matches a single slot, would then edit
-                # whichever row came first. So each remapped id is claimed at
-                # most once per doctrine, first slot wins.
-                remapped: list[DoctrineMember] = []
-                claimed: set[str] = set()
-                for member in incoming.members:
-                    local_fit_id = id_map.get(member.fit_id)
-                    # Refits are remapped the same way and the ones whose fit did
-                    # not travel are dropped. If the ACTIVE fit is among those,
-                    # the slot survives on its first surviving refit — the ship
-                    # is still in the doctrine, just on a different variant. Only
-                    # when NOTHING survived is the member dropped (today's rule).
-                    # A single survivor collapses back to a plain member.
-                    # `dict.fromkeys` de-dupes while keeping first-seen order.
-                    local_refits = list(dict.fromkeys(
-                        id_map[f] for f in member.refits if f in id_map
-                    ))
-                    # Anything an earlier slot of this doctrine already flies is
-                    # not this slot's to carry.
-                    local_refits = [f for f in local_refits if f not in claimed]
-                    if local_fit_id in claimed:
-                        local_fit_id = None
-                    if local_fit_id is None:
-                        if not local_refits:
-                            continue
-                        local_fit_id = local_refits[0]
-                    if local_refits and local_fit_id not in local_refits:
-                        local_refits.insert(0, local_fit_id)   # normalise (§ _normalise_slot)
-                    if len(local_refits) <= 1:
-                        local_refits = []
-                    claimed.add(local_fit_id)
-                    claimed.update(local_refits)
-                    remapped.append(
-                        DoctrineMember(
-                            fit_id=local_fit_id,
-                            # Rename legacy tags on import too, so a .fctdoc exported
-                            # by an older build lands with the current tag vocabulary.
-                            tags=_migrate_tag_list(member.tags),
-                            order=len(remapped),
-                            ideal_mode=member.ideal_mode,
-                            ideal_min=member.ideal_min,
-                            ideal_max=member.ideal_max,
-                            # Carry the per-fit seed target across the import remap so
-                            # a shared doctrine keeps its "50 stabbers / 20 scythes"
-                            # seeding intent (field-drop guard).
-                            seed_target=member.seed_target,
-                            # Same field-drop guard: this explicit field-by-field
-                            # reconstruction silently loses any DoctrineMember
-                            # field not named here, so every new one must be
-                            # added. Already remapped/pruned above.
-                            refits=local_refits,
+                existing_names = {d.name for d in self._doctrines.values()}
+                migrate_cc = (_stored_schema_version(payload)
+                              < _CC_EXEMPTIONS_MIGRATED_VERSION)
+                for raw_doctrine in payload.get("doctrines") or []:
+                    incoming = doctrine_from_dict(raw_doctrine)
+                    incoming.group_source = None
+                    if migrate_cc:
+                        upgraded = fleet_guidance.upgrade_pre_command_carrier_exemptions(
+                            incoming.exemptions)
+                        if upgraded is not None:
+                            incoming.exemptions = upgraded
+                    new_id = uuid4().hex
+                    incoming.id = new_id
+                    incoming.name = self._unique_name(incoming.name, existing_names)
+                    existing_names.add(incoming.name)
+                    remapped: list[DoctrineMember] = []
+                    claimed: set[str] = set()
+                    for member in incoming.members:
+                        local_fit_id = id_map.get(member.fit_id)
+                        local_refits = list(dict.fromkeys(
+                            id_map[f] for f in member.refits if f in id_map
+                        ))
+                        local_refits = [f for f in local_refits if f not in claimed]
+                        if local_fit_id in claimed:
+                            local_fit_id = None
+                        if local_fit_id is None:
+                            if not local_refits:
+                                continue
+                            local_fit_id = local_refits[0]
+                        if local_refits and local_fit_id not in local_refits:
+                            local_refits.insert(0, local_fit_id)
+                        if len(local_refits) <= 1:
+                            local_refits = []
+                        claimed.add(local_fit_id)
+                        claimed.update(local_refits)
+                        remapped.append(
+                            DoctrineMember(
+                                fit_id=local_fit_id,
+                                tags=_migrate_tag_list(member.tags),
+                                order=len(remapped),
+                                ideal_mode=member.ideal_mode,
+                                ideal_min=member.ideal_min,
+                                ideal_max=member.ideal_max,
+                                seed_target=member.seed_target,
+                                refits=local_refits,
+                            )
                         )
-                    )
-                incoming.members = remapped
-                self._doctrines[new_id] = incoming
-                doctrines_added += 1
+                    incoming.members = remapped
+                    self._doctrines[new_id] = incoming
+                    doctrines_added += 1
 
-            return ImportSummary(fits_added, fits_reused, doctrines_added)
+                return ImportSummary(fits_added, fits_reused, doctrines_added)
+            except Exception:
+                self._fits, self._doctrines, self._tags = snapshot
+                raise
 
     # ── Group-configuration merge (beside import_share, never through it) ─────
 
