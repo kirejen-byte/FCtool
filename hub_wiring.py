@@ -1031,8 +1031,13 @@ class HubWiringMixin:
                 st_key = str((st_obj or {}).get("state") or (st_obj or {}).get("status") or "").strip().lower()
                 is_pending = rk in pending
                 if is_pending:
-                    disp_state = "Sent, waiting for the FC"
-                    st_fg = FG_YELLOW
+                    pinfo = pending.get(rk) if isinstance(pending.get(rk), dict) else {}
+                    disp_state = (
+                        "Sent, waiting for the FC"
+                        if pinfo.get("hub_accepted")
+                        else "Sending..."
+                    )
+                    st_fg = FG_ACCENT if pinfo.get("hub_accepted") else FG_YELLOW
                 elif st_obj is not None:
                     formatted = role_signup.format_pilot_role_status(st_obj, title)
                     prefix = f"{title}: "

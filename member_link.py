@@ -415,6 +415,7 @@ class MemberSlot:
     role_state: dict[str, Any] = field(default_factory=dict)
     prev_role_states: dict[str, str] = field(default_factory=dict)
     role_ops_accepted: dict[str, int] = field(default_factory=dict)
+    role_pending_clicks: dict[str, dict[str, Any]] = field(default_factory=dict)
     doctrine_version: int = 0
     doctrine_fits_payload: dict[str, Any] | None = None
     doctrine_gen: int = 0
@@ -1207,6 +1208,17 @@ class MemberLinkManager:
                     if not slot.fcpilot_active and slot.takeover_until_mono <= time.monotonic():
                         newly_placed.append((slot.name, dict(item)))
             slot.prev_role_states = cur_states
+            now_m = time.monotonic()
+            for prk, pinfo in list(slot.role_pending_clicks.items()):
+                act = str(pinfo.get("action") or "")
+                age = now_m - float(pinfo.get("ts") or 0.0)
+                st_now = cur_states.get(prk, "")
+                if age >= 30.0:
+                    slot.role_pending_clicks.pop(prk, None)
+                elif act == "join" and st_now in ("waiting", "placed"):
+                    slot.role_pending_clicks.pop(prk, None)
+                elif act == "leave" and st_now not in ("waiting", "placed"):
+                    slot.role_pending_clicks.pop(prk, None)
         cb_placed = self._on_role_placed
         if callable(cb_placed):
             for pilot_name, item in newly_placed:
@@ -1217,18 +1229,34 @@ class MemberLinkManager:
         self._notify_role_state()
         self._notify_status()
 
-    def _on_role_ops_accepted(self, key: str, ops: dict[str, int]) -> None:
-        if not isinstance(ops, dict):
+    def _on_role_ops_accepted(self, key: str, ops: Any) -> None:
+        if isinstance(ops, dict):
+            pairs = list(ops.items())
+        elif isinstance(ops, (list, tuple)):
+            pairs = list(ops)
+        else:
             return
         with self._lock:
             slot = self._slots.get(key)
             if slot is None:
                 return
-            for rk, oid in ops.items():
+            for item in pairs:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    continue
+                rk_raw, oid_raw = item
+                rk = str(rk_raw or "").strip().casefold()
+                if not rk:
+                    continue
                 try:
-                    slot.role_ops_accepted[str(rk)] = int(oid)
+                    oid = int(oid_raw)
                 except (TypeError, ValueError):
                     continue
+                slot.role_ops_accepted[rk] = oid
+                pinfo = slot.role_pending_clicks.get(rk)
+                if isinstance(pinfo, dict) and oid >= int(pinfo.get("op_id") or 0):
+                    pinfo["hub_accepted"] = True
+                    if pinfo.get("action") == "leave" and slot.prev_role_states.get(rk, "") not in ("waiting", "placed"):
+                        slot.role_pending_clicks.pop(rk, None)
         self._notify_role_state()
 
     def _notify_role_state(self) -> None:
@@ -1273,6 +1301,14 @@ class MemberLinkManager:
         if not callable(enq):
             return 0
         op_id = int(enq(rk, act) or 0)
+        if op_id > 0:
+            with self._lock:
+                slot.role_pending_clicks[rk] = {
+                    "action": act,
+                    "op_id": op_id,
+                    "hub_accepted": False,
+                    "ts": time.monotonic(),
+                }
         trig = getattr(slot.beacon, "trigger_flush", None)
         if op_id > 0 and callable(trig):
             try:
@@ -1320,6 +1356,12 @@ class MemberLinkManager:
             slot_summary = rs.get("slot_summary") if isinstance(rs.get("slot_summary"), list) else []
             pending_fn = getattr(slot.beacon, "pending_role_ops", None)
             pending_ops = dict(pending_fn()) if callable(pending_fn) else {}
+            with self._lock:
+                for prk, pinfo in list(slot.role_pending_clicks.items()):
+                    if (now_m - float(pinfo.get("ts") or 0.0)) >= 30.0:
+                        slot.role_pending_clicks.pop(prk, None)
+                    else:
+                        pending_ops[prk] = dict(pinfo)
             eligible.append({
                 "key": slot.key,
                 "name": slot.name,
