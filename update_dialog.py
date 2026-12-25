@@ -237,10 +237,14 @@ class UpdateDialog(tk.Toplevel):
     release with exactly one usable zip), because only the host knows.
     """
 
-    def __init__(self, host, info, *, block_reason=None):
+    def __init__(self, host, info, *, block_reason=None,
+                 product_name: str = "FCTool",
+                 current_version: str = APP_VERSION):
         super().__init__(getattr(host, "root", None))
         self._host = host
         self._info = info
+        self._product_name = str(product_name or "FCTool")
+        self._current_version = str(current_version or APP_VERSION)
         # The X and the Cancel button share this, so one attempt is stopped
         # once; a new attempt re-arms it.
         self._cancel_sent = False
@@ -248,7 +252,7 @@ class UpdateDialog(tk.Toplevel):
         self.buttons = {}
 
         try:
-            self.title("FCTool update")
+            self.title(f"{self._product_name} update")
         except tk.TclError:
             pass
         # NEVER a grab — see module doc. center=False because this window owns
@@ -280,8 +284,8 @@ class UpdateDialog(tk.Toplevel):
         self.header = tk.Label(
             self, bg=BG_DARK, fg=FG_ACCENT, anchor="w", justify="left",
             font=("Segoe UI", 11, "bold"),
-            text=f"FCTool {tag} is available "
-                 f"(you are running {APP_VERSION})")
+            text=f"{self._product_name} {tag} is available "
+                 f"(you are running {self._current_version})")
         self.header.pack(fill=tk.X, pady=(12, 6), **pad)
 
         notes_frame = tk.Frame(self, bg=BG_DARK, highlightthickness=1,
@@ -393,8 +397,12 @@ class UpdateDialog(tk.Toplevel):
             log.debug("update dialog: ignoring unknown state %r", state)
             return
         self.dialog_state = state
-        text = (message if isinstance(message, str) and message.strip()
-                else _DEFAULT_STATUS.get(state, ""))
+        if isinstance(message, str) and message.strip():
+            text = message
+        elif state is DialogState.READY_TO_RESTART and self._product_name != "FCTool":
+            text = f"Installed — restart {self._product_name} to run it."
+        else:
+            text = _DEFAULT_STATUS.get(state, "")
         try:
             self.status.configure(
                 text=text,
@@ -505,6 +513,8 @@ class UpdateDialog(tk.Toplevel):
                 reason = None
         if isinstance(reason, str) and reason.strip():
             return reason
+        if self._product_name != "FCTool":
+            return f"{self._product_name} cannot start an update right now."
         return CANNOT_START_NOW
 
 

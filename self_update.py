@@ -77,7 +77,33 @@ import requests
 from app_io import atomic_write_json
 from app_path import _is_dir_writable
 from app_version import APP_VERSION, parse_version
-from update_check import HEADERS, AssetInfo, _quiet_log
+from update_check import (
+    FCTOOL_PRODUCT,
+    HEADERS,
+    AssetInfo,
+    UpdateProduct,
+    _quiet_log,
+    parse_product_tag,
+)
+
+
+def _size_bounds(product: UpdateProduct = FCTOOL_PRODUCT) -> tuple[int, int]:
+    """Return ``(min_bytes, max_bytes)`` honoring FCTool module-global patches."""
+    if product is FCTOOL_PRODUCT:
+        return MIN_ASSET_BYTES, MAX_ASSET_BYTES
+    return product.min_asset_bytes, product.max_asset_bytes
+
+
+def _exe_member(product: UpdateProduct = FCTOOL_PRODUCT) -> str:
+    return EXE_MEMBER if product is FCTOOL_PRODUCT else product.exe_name
+
+
+def _fallback_zip(product: UpdateProduct = FCTOOL_PRODUCT) -> str:
+    return _FALLBACK_ZIP if product is FCTOOL_PRODUCT else product.fallback_zip
+
+
+def _reexec_env(product: UpdateProduct = FCTOOL_PRODUCT) -> str:
+    return REEXEC_ENV if product is FCTOOL_PRODUCT else product.reexec_env
 
 # The asset must be a plausible FCTool build: today's zip is ~53 MB, and both
 # ends of this band are far enough away that a legitimate release will not
@@ -199,6 +225,7 @@ class InstallPlan:
     asset: AssetInfo
     exe_path: str
     staging_dir: str
+    product: UpdateProduct = FCTOOL_PRODUCT
 
     @property
     def zip_name(self) -> str:
@@ -209,16 +236,17 @@ class InstallPlan:
         never be able to point a write anywhere but at the staging dir, nor at
         a Windows device (``NUL.zip``, ``COM1.zip``) that is not a file.
         """
+        fallback = _fallback_zip(self.product)
         try:
             raw = getattr(self.asset, "name", "") or ""
             name = os.path.basename(str(raw).strip())
             if not _SAFE_ZIP_RE.match(name):
-                return _FALLBACK_ZIP
+                return fallback
             if name.split(".", 1)[0].strip().lower() in _RESERVED_STEMS:
-                return _FALLBACK_ZIP
+                return fallback
             return name
         except Exception:
-            return _FALLBACK_ZIP
+            return fallback
 
     @property
     def zip_path(self) -> str:
@@ -232,7 +260,7 @@ class InstallPlan:
     @property
     def new_path(self) -> str:
         """The extracted exe, before the swap gives it the real name."""
-        return os.path.join(self.staging_dir, EXE_MEMBER + ".new")
+        return os.path.join(self.staging_dir, _exe_member(self.product) + ".new")
 
     @property
     def old_path(self) -> str:
@@ -245,13 +273,14 @@ class InstallPlan:
         return self.exe_path + ".failed"
 
 
-def make_plan(tag, asset, exe_path) -> InstallPlan | None:
+def make_plan(tag, asset, exe_path, *, product: UpdateProduct = FCTOOL_PRODUCT) -> InstallPlan | None:
     """Build the :class:`InstallPlan` for ``asset``, or ``None`` if it can't.
 
     ``None`` covers every unusable input — no tag, an asset missing a name, a
     size or a URL, no exe path — because the caller's answer to all of them is
     the same: offer the release page instead. Staging is
-    ``<exe folder>/updates`` so both renames of the swap stay on one volume.
+    ``<exe folder>/<product.staging_dir_name>`` so both renames of the swap
+    stay on one volume and FCTool/FCToolPilot can share one folder.
     """
     try:
         if not isinstance(tag, str) or not tag.strip():
@@ -269,7 +298,8 @@ def make_plan(tag, asset, exe_path) -> InstallPlan | None:
             return None
         exe = os.path.abspath(exe_path.strip())
         return InstallPlan(tag.strip(), asset, exe,
-                           os.path.join(os.path.dirname(exe), "updates"))
+                           os.path.join(os.path.dirname(exe), product.staging_dir_name),
+                           product=product)
     except Exception as exc:
         _quiet_log(f"make_plan {type(exc).__name__}: {exc}")
         return None
@@ -325,16 +355,19 @@ def preflight(plan, *, frozen=None, platform=None, disk_usage=shutil.disk_usage)
         if platform != "win32":
             return "In-app updates are Windows-only — download the zip from the release page."
 
+        product = plan.product
+        min_bytes, max_bytes = _size_bounds(product)
+
         exe_dir = os.path.dirname(plan.exe_path)
         if not _is_dir_writable(exe_dir):
-            return ("FCTool cannot write to its own folder; "
+            return (f"{product.name} cannot write to its own folder; "
                     "download the zip from the release page.")
 
         if os.path.exists(plan.old_path):
             try:
                 os.remove(plan.old_path)
             except Exception:
-                return "Restart FCTool to finish the previous update first."
+                return f"Restart {product.name} to finish the previous update first."
 
         zip_size = _sane_size(getattr(plan.asset, "size", None))
         try:
@@ -354,7 +387,7 @@ def preflight(plan, *, frozen=None, platform=None, disk_usage=shutil.disk_usage)
             return (f"Not enough disk space — {_mb(need)} MB needed, "
                     f"{_mb(free)} MB free.")
 
-        if not MIN_ASSET_BYTES <= zip_size <= MAX_ASSET_BYTES:
+        if not min_bytes <= zip_size <= max_bytes:
             return (f"The release zip is an unexpected size ({_mb(zip_size)} MB) "
                     f"— download it from the release page.")
 
@@ -369,7 +402,8 @@ def preflight(plan, *, frozen=None, platform=None, disk_usage=shutil.disk_usage)
 
 def download(url, part_path, expected_size, progress_cb, cancel_event, *,
              get=requests.get, now=time.monotonic,
-             thread_factory=threading.Thread) -> str | None:
+             thread_factory=threading.Thread,
+             product: UpdateProduct = FCTOOL_PRODUCT) -> str | None:
     """Stream ``url`` into ``part_path``. Reason string, or ``None`` on success.
 
     Success means the file is complete and exactly ``expected_size`` bytes;
@@ -407,7 +441,8 @@ def download(url, part_path, expected_size, progress_cb, cancel_event, *,
     if (not isinstance(expected_size, int) or isinstance(expected_size, bool)
             or expected_size <= 0):
         return "GitHub did not publish a usable size for this release."
-    if expected_size > MAX_ASSET_BYTES:
+    _min_bytes, max_bytes = _size_bounds(product)
+    if expected_size > max_bytes:
         return "The release zip is an unexpected size — download it from the release page."
 
     resp = None
@@ -513,7 +548,8 @@ def download(url, part_path, expected_size, progress_cb, cancel_event, *,
     return None if ok else reason
 
 
-def verify_zip(zip_path, expected_size, digest) -> str | None:
+def verify_zip(zip_path, expected_size, digest, *,
+               product: UpdateProduct = FCTOOL_PRODUCT) -> str | None:
     """Judge the downloaded archive. Reason string, or ``None`` when it is ours.
 
     Five checks, in the one order that never inflates a byte on the strength
@@ -538,7 +574,8 @@ def verify_zip(zip_path, expected_size, digest) -> str | None:
         if (not isinstance(expected_size, int) or isinstance(expected_size, bool)
                 or expected_size <= 0):
             return "GitHub did not publish a usable size for this release."
-        if not MIN_ASSET_BYTES <= expected_size <= MAX_ASSET_BYTES:
+        min_bytes, max_bytes = _size_bounds(product)
+        if not min_bytes <= expected_size <= max_bytes:
             return (f"The release zip is an unexpected size "
                     f"({_mb(expected_size)} MB) — it was not installed.")
         if not os.path.isfile(zip_path):
@@ -553,7 +590,7 @@ def verify_zip(zip_path, expected_size, digest) -> str | None:
             return "The download did not match GitHub's checksum — it was not installed."
 
         with zipfile.ZipFile(zip_path) as archive:
-            reason, _info = _single_member(archive)
+            reason, _info = _single_member(archive, product=product)
             if reason:
                 return reason
             broken = archive.testzip()
@@ -567,7 +604,8 @@ def verify_zip(zip_path, expected_size, digest) -> str | None:
         return "The download could not be verified."
 
 
-def extract_exe(zip_path, new_path) -> str | None:
+def extract_exe(zip_path, new_path, *,
+                product: UpdateProduct = FCTOOL_PRODUCT) -> str | None:
     """Stream the single ``FCTool.exe`` member out to ``new_path``.
 
     Never ``extractall`` and never a path built from an archive name: the one
@@ -593,8 +631,9 @@ def extract_exe(zip_path, new_path) -> str | None:
             os.makedirs(parent, exist_ok=True)
         _remove_quiet(new_path)
 
+        _min_bytes, max_bytes = _size_bounds(product)
         with zipfile.ZipFile(zip_path) as archive:
-            reason, info = _single_member(archive)
+            reason, info = _single_member(archive, product=product)
             if reason:
                 return reason
             declared = _sane_size(getattr(info, "file_size", None))
@@ -606,7 +645,7 @@ def extract_exe(zip_path, new_path) -> str | None:
                     if not buf:
                         break
                     written += len(buf)
-                    if written > MAX_ASSET_BYTES:
+                    if written > max_bytes:
                         return "The file inside the zip is far larger than it declared."
                     dst.write(buf)
             if written != declared:
@@ -665,12 +704,15 @@ def swap_in(plan, *, replace=os.replace, remove=os.remove, retries=5,
         if not isinstance(plan, InstallPlan):
             return "There is nothing staged to install."
 
+        product = plan.product
+        exe_name = _exe_member(product)
         exe, old, new = plan.exe_path, plan.old_path, plan.new_path
 
         if not os.path.isfile(new):
             return "The new file vanished before install (antivirus?)."
 
-        reason = _clear_stale_old(old, remove=remove, retries=retries, sleep=sleep)
+        reason = _clear_stale_old(old, remove=remove, retries=retries, sleep=sleep,
+                                  product=product)
         if reason:
             return reason
 
@@ -678,7 +720,7 @@ def swap_in(plan, *, replace=os.replace, remove=os.remove, retries=5,
             replace(exe, old)
         except Exception as exc:
             _quiet_log(f"swap stage {type(exc).__name__}: {exc}")
-            return "Could not stage the current FCTool.exe — nothing was changed."
+            return f"Could not stage the current {exe_name} — nothing was changed."
 
         try:
             replace(new, exe)
@@ -820,7 +862,8 @@ def clear_marker(path) -> None:
     _remove_quiet(path)
 
 
-def mark_booted(staging_dir, current_version) -> bool:
+def mark_booted(staging_dir, current_version, *,
+                product: UpdateProduct = FCTOOL_PRODUCT) -> bool:
     """Record "the new build is up" — the signal the watchdog waits for.
 
     Called by the NEW process a few seconds into its own boot. It writes only
@@ -833,7 +876,8 @@ def mark_booted(staging_dir, current_version) -> bool:
     try:
         path = marker_path(staging_dir)
         marker = read_marker(path)
-        if marker is None or not _same_version(marker.expected_tag, current_version):
+        if marker is None or not _same_version(marker.expected_tag, current_version,
+                                               product=product):
             return False
         return _advance_marker(path, "booted")
     except Exception as exc:
@@ -843,7 +887,8 @@ def mark_booted(staging_dir, current_version) -> bool:
 
 def terminate_stale_predecessor(marker, *, my_pid=None, parent_pid=None,
                                 is_fctool=None, kill=None,
-                                ancestors=None, now=None) -> bool:
+                                ancestors=None, now=None,
+                                product: UpdateProduct = FCTOOL_PRODUCT) -> bool:
     """End the process this build replaced, if it is somehow still running.
 
     ``True`` when a kill was issued. Never raises.
@@ -908,7 +953,9 @@ def terminate_stale_predecessor(marker, *, my_pid=None, parent_pid=None,
             return False
         if pid in _ancestor_set(ancestors, mine):
             return False
-        identify = is_fctool if callable(is_fctool) else _is_fctool_pid
+        exe_name = _exe_member(product)
+        identify = is_fctool if callable(is_fctool) else (
+            lambda p: _is_fctool_pid(p, exe_name=exe_name))
         if not identify(pid):
             return False
         killer = kill if callable(kill) else _kill_pid
@@ -920,7 +967,8 @@ def terminate_stale_predecessor(marker, *, my_pid=None, parent_pid=None,
 
 
 def startup_housekeeping(exe_path, staging_dir, current_version, *,
-                         sleep=None, remove=None) -> Notice | None:
+                         sleep=None, remove=None,
+                         product: UpdateProduct = FCTOOL_PRODUCT) -> Notice | None:
     """Clean up after the previous update and say what happened, if anything.
 
     Runs on a worker a few seconds into every boot. Four cases, and the marker
@@ -976,19 +1024,19 @@ def startup_housekeeping(exe_path, staging_dir, current_version, *,
             _sweep_staging(staging_dir)
             clear_marker(path)
             return Notice("rolled_back",
-                          f"Update to {_vtag(marker.expected_tag)} failed to start "
+                          f"Update to {_vtag(marker.expected_tag, product=product)} failed to start "
                           f"and was rolled back — the release page has the manual "
                           f"download.")
 
-        if _same_version(marker.expected_tag, current_version):
+        if _same_version(marker.expected_tag, current_version, product=product):
             # Before taking the file, take the process holding it: a hung
             # predecessor is the one reason .old survives boot after boot.
-            killed = terminate_stale_predecessor(marker)
+            killed = terminate_stale_predecessor(marker, product=product)
             _remove_stubborn(siblings, remover, napper,
                              OLD_DELETE_TRIES if killed else 1)
             _sweep_staging(staging_dir)
             clear_marker(path)
-            return Notice("updated", f"Updated to {_vtag(marker.expected_tag)}.")
+            return Notice("updated", f"Updated to {_vtag(marker.expected_tag, product=product)}.")
 
         return None
     except Exception as exc:
@@ -1032,6 +1080,7 @@ def run_install(plan, progress_cb, cancel_event, *,
                                  "This release has nothing that can be "
                                  "installed automatically.")
 
+        product = plan.product
         reason = preflight(plan)
         if reason:
             return InstallResult(False, "preflight", reason)
@@ -1041,11 +1090,11 @@ def run_install(plan, progress_cb, cancel_event, *,
         except Exception as exc:
             _quiet_log(f"staging {type(exc).__name__}: {exc}")
             return InstallResult(False, "preflight",
-                                 "FCTool could not create its updates folder.")
+                                 f"{product.name} could not create its updates folder.")
 
         size = getattr(plan.asset, "size", None)
         reason = download(getattr(plan.asset, "url", None), plan.part_path, size,
-                          progress_cb, cancel_event)
+                          progress_cb, cancel_event, product=product)
         if reason:
             _remove_quiet(plan.part_path)
             return InstallResult(False, "download", reason)
@@ -1058,12 +1107,13 @@ def run_install(plan, progress_cb, cancel_event, *,
             return InstallResult(False, "download",
                                  "The download could not be finished.")
 
-        reason = verify_zip(plan.zip_path, size, getattr(plan.asset, "digest", ""))
+        reason = verify_zip(plan.zip_path, size, getattr(plan.asset, "digest", ""),
+                            product=product)
         if reason:
             _remove_quiet(plan.zip_path)
             return InstallResult(False, "verify", reason)
 
-        reason = extract_exe(plan.zip_path, plan.new_path)
+        reason = extract_exe(plan.zip_path, plan.new_path, product=product)
         if reason:
             _remove_quiet(plan.new_path)
             _remove_quiet(plan.zip_path)
@@ -1086,17 +1136,14 @@ def run_install(plan, progress_cb, cancel_event, *,
         if reason:
             clear_marker(path)
             _remove_quiet(plan.zip_path)
-            # ``.new`` is debris only while there is still an FCTool.exe to
-            # run. In swap_in's restore-failed branch there is not, and this
-            # file is the FIRST of the two rescues that message names —
-            # deleting it would take away the simpler of the two.
+            # ``.new`` is debris only while there is still an exe to run.
             if os.path.isfile(plan.exe_path):
                 _remove_quiet(plan.new_path)
             return InstallResult(False, "swap", reason)
 
         _remove_quiet(plan.zip_path)
         return InstallResult(True, "installed",
-                             f"Installed {_vtag(plan.tag)} — restart FCTool to "
+                             f"Installed {_vtag(plan.tag, product=product)} — restart {product.name} to "
                              f"run it.")
     except Exception as exc:
         _quiet_log(f"run_install {type(exc).__name__}: {exc}")
@@ -1287,7 +1334,8 @@ def reexec_if_inherited(*, popen=subprocess.Popen, environ=None, argv=None,
                         exe=None, exit=os._exit, staging_dir=None,
                         read_marker=read_marker, now=time.monotonic,
                         sleep=time.sleep, wait_s=REEXEC_BOOT_WAIT_S,
-                        poll_s=0.5) -> bool:
+                        poll_s=0.5,
+                        product: UpdateProduct = FCTOOL_PRODUCT) -> bool:
     """Restart ourselves properly if we were launched in inherited child mode.
 
     ``True`` when a replacement was started and ``exit`` was called (so in the
@@ -1344,8 +1392,9 @@ def reexec_if_inherited(*, popen=subprocess.Popen, environ=None, argv=None,
     """
     try:
         source = environ if environ is not None else os.environ
+        env_key = _reexec_env(product)
         try:
-            if source.get(REEXEC_ENV) == "1":
+            if source.get(env_key) == "1":
                 return False                   # this hop already happened
         except Exception:
             return False
@@ -1356,9 +1405,9 @@ def reexec_if_inherited(*, popen=subprocess.Popen, environ=None, argv=None,
             return False
         rest = [str(item) for item in (argv if argv is not None else sys.argv[1:])]
         child_env = clean_child_env(source)
-        child_env[REEXEC_ENV] = "1"
+        child_env[env_key] = "1"
         stage = (staging_dir if isinstance(staging_dir, str) and staging_dir.strip()
-                 else os.path.join(os.path.dirname(target), "updates"))
+                 else os.path.join(os.path.dirname(target), product.staging_dir_name))
         proc = popen([target, *rest], cwd=os.path.dirname(target) or None,
                      close_fds=True, creationflags=CREATION_FLAGS,
                      env=child_env)
@@ -1563,28 +1612,29 @@ def _sha256_file(path) -> str:
         return ""
 
 
-def _single_member(archive):
-    """``(None, info)`` for the archive's ``FCTool.exe``, else ``(reason, None)``.
+def _single_member(archive, *, product: UpdateProduct = FCTOOL_PRODUCT):
+    """``(None, info)`` for the archive's target exe, else ``(reason, None)``.
 
-    The published release zip is NOT a one-file archive — it is ``FCTool.exe``
-    beside a clean ``config.json`` and a ``SETUP.txt`` — so the rule is a
-    member-SET rule, not a member count:
+    The published release zip is NOT a one-file archive — it is ``<exe>``
+    beside a clean config and instructions — so the rule is a member-SET rule,
+    not a member count:
 
-    * exactly one entry named exactly ``FCTool.exe`` (``fctool.EXE`` is not it);
+    * exactly one entry named exactly ``_exe_member(product)``;
     * no other entry whose name ends in ``.exe`` — a second program in the
       archive is the whole game, since the one we install runs unattended;
     * no entry carrying a path of any kind (a separator either way, ``..``, a
       drive colon, or the trailing slash that marks a directory);
     * at most :data:`MAX_ZIP_MEMBERS` entries;
-    * ``FCTool.exe``'s declared size inside the asset band;
+    * target exe's declared size inside the product's asset band;
     * every declared size TOGETHER no more than one build plus
-      :data:`SIBLING_SLACK_BYTES`, so a well-behaved exe cannot escort a
-      sibling that inflates to a gigabyte.
+      :data:`SIBLING_SLACK_BYTES`.
 
     All of it reads the central directory only — no decompression — which is
     what lets :func:`verify_zip` run it before ``testzip()``. One owner for
     the rule both readers apply.
     """
+    exe_name = _exe_member(product)
+    min_bytes, max_bytes = _size_bounds(product)
     try:
         infos = list(archive.infolist())
     except Exception:
@@ -1592,7 +1642,7 @@ def _single_member(archive):
 
     if len(infos) > MAX_ZIP_MEMBERS:
         return (f"The zip holds more than {MAX_ZIP_MEMBERS} files — that is "
-                f"not an FCTool release."), None
+                f"not an {product.name} release."), None
 
     found = []
     total = 0
@@ -1604,22 +1654,22 @@ def _single_member(archive):
                 or ".." in name or ":" in name):
             return ("The zip contains a file path where a plain file name "
                     "should be."), None
-        if name == EXE_MEMBER:
+        if name == exe_name:
             found.append(info)
         elif name.lower().endswith(".exe"):
-            return f"The zip contains another program beside {EXE_MEMBER}.", None
+            return f"The zip contains another program beside {exe_name}.", None
         total += _sane_size(getattr(info, "file_size", None))
 
     if len(found) != 1:
-        return (f"The zip does not contain exactly one {EXE_MEMBER} at its root."), None
+        return (f"The zip does not contain exactly one {exe_name} at its root."), None
 
     declared = _sane_size(getattr(found[0], "file_size", None))
-    if not MIN_ASSET_BYTES <= declared <= MAX_ASSET_BYTES:
-        return (f"{EXE_MEMBER} inside the zip is an unexpected size "
+    if not min_bytes <= declared <= max_bytes:
+        return (f"{exe_name} inside the zip is an unexpected size "
                 f"({_mb(declared)} MB)."), None
-    if total > MAX_ASSET_BYTES + SIBLING_SLACK_BYTES:
+    if total > max_bytes + SIBLING_SLACK_BYTES:
         return (f"The files inside the zip add up to {_mb(total)} MB — far "
-                f"more than an FCTool release."), None
+                f"more than an {product.name} release."), None
     return None, found[0]
 
 
@@ -1649,8 +1699,9 @@ def _check_pe(path) -> str | None:
         return "The unpacked file could not be checked."
 
 
-def _clear_stale_old(old, *, remove, retries, sleep) -> str | None:
-    """Get rid of a leftover ``FCTool.exe.old``, or say why we must not swap.
+def _clear_stale_old(old, *, remove, retries, sleep,
+                     product: UpdateProduct = FCTOOL_PRODUCT) -> str | None:
+    """Get rid of a leftover ``.old``, or say why we must not swap.
 
     Two very different files wear this name: garbage from an update that
     already restarted (delete it) and the mapped image of a process that is
@@ -1659,6 +1710,7 @@ def _clear_stale_old(old, *, remove, retries, sleep) -> str | None:
     short backoff, because the third possibility is a transient OneDrive or
     antivirus lock that clears in milliseconds.
     """
+    msg = f"Restart {product.name} to finish the previous update first."
     try:
         if not isinstance(old, str) or not old or not os.path.exists(old):
             return None
@@ -1671,10 +1723,10 @@ def _clear_stale_old(old, *, remove, retries, sleep) -> str | None:
                 _quiet_log(f"stale .old {type(exc).__name__}: {exc}")
                 if attempt < attempts - 1:
                     _call_quiet(sleep, SWAP_BACKOFF_S * (attempt + 1))
-        return "Restart FCTool to finish the previous update first."
+        return msg
     except Exception as exc:
         _quiet_log(f"stale .old {type(exc).__name__}: {exc}")
-        return "Restart FCTool to finish the previous update first."
+        return msg
 
 
 def _advance_marker(path, state, *, old_pid=None) -> bool:
@@ -1695,15 +1747,12 @@ def _advance_marker(path, state, *, old_pid=None) -> bool:
     return write_marker(path, marker)
 
 
-def _same_version(left, right) -> bool:
-    """Are these two tags the same version? ``v5.7`` == ``5.7.0``.
-
-    Zero-padded like :func:`update_check.check`, because the tag on GitHub
-    carries a ``v`` and ``APP_VERSION`` does not, and a tag with a different
-    number of components is still the same release.
-    """
-    first = parse_version(left)
-    second = parse_version(right)
+def _same_version(left, right, *,
+                  product: UpdateProduct = FCTOOL_PRODUCT) -> bool:
+    """Are these two tags the same version? ``v5.7`` == ``5.7.0`` and
+    ``pilot-v0.2`` == ``0.2.0``."""
+    first = parse_product_tag(left, product) or parse_version(left)
+    second = parse_product_tag(right, product) or parse_version(right)
     if first is None or second is None:
         return False
     width = max(len(first), len(second))
@@ -1711,12 +1760,16 @@ def _same_version(left, right) -> bool:
             == second + (0,) * (width - len(second)))
 
 
-def _vtag(tag) -> str:
-    """A tag as the user should read it: ``v5.7.0``, whichever form we hold."""
+def _vtag(tag, *, product: UpdateProduct = FCTOOL_PRODUCT) -> str:
+    """A tag as the user should read it (``v5.7.0`` or ``pilot-v0.2.0``)."""
     try:
         text = str(tag).strip()
         if not text:
             return "the new version"
+        if (product is not FCTOOL_PRODUCT
+                and product.tag_prefix != "v"
+                and text.lower().startswith(product.tag_prefix.lower())):
+            return text
         return text if text[:1] in ("v", "V") else "v" + text
     except Exception:
         return "the new version"
@@ -1767,9 +1820,8 @@ def _spawn(popen, exe_path):
         return None
 
 
-def _is_fctool_pid(pid) -> bool:
-    """Is ``pid`` a live ``FCTool.exe``? The default identity check behind
-    :func:`terminate_stale_predecessor`.
+def _is_fctool_pid(pid, *, exe_name: str | None = None) -> bool:
+    """Is ``pid`` a live instance of ``exe_name`` (default ``EXE_MEMBER``)?
 
     ``tasklist /FI "PID eq <pid>" /FO CSV /NH`` prints one quoted CSV row per
     match and an unquoted ``INFO:`` line when there is none, so "starts with a
@@ -1777,6 +1829,7 @@ def _is_fctool_pid(pid) -> bool:
     wrong — no such tool, a timeout, a non-Windows box — is ``False``: this
     gates a kill, so silence must mean "do not".
     """
+    target = exe_name if isinstance(exe_name, str) and exe_name.strip() else EXE_MEMBER
     try:
         number = int(pid)
         if number <= 0:
@@ -1790,7 +1843,7 @@ def _is_fctool_pid(pid) -> bool:
             if not row.startswith('"'):
                 continue
             image = row.split('","')[0].strip('"')
-            if image.lower() == EXE_MEMBER.lower():
+            if image.lower() == target.lower():
                 return True
         return False
     except Exception as exc:
