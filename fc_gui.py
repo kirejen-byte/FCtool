@@ -21333,6 +21333,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         path_frame.pack(fill=tk.X, padx=20, pady=2)
         self._logs_path_var = tk.StringVar(
             value=self.config.get("eve_logs_path", ""))
+        self._logs_path_var.trace_add("write", self._mark_settings_dirty)
         tk.Entry(path_frame, textvariable=self._logs_path_var,
                  font=("Consolas", 10), bg=BG_ENTRY, fg=FG_WHITE,
                  insertbackground=FG_WHITE, width=60,
@@ -21460,6 +21461,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Seeded from the ACTUAL Startup shortcut, not config["autostart"]'s
         # claim -- see _autostart_is_active.
         self._autostart_var = tk.BooleanVar(value=self._autostart_is_active())
+        self._autostart_var.trace_add("write", self._mark_settings_dirty)
         auto_frame = tk.Frame(scroll_frame, bg=BG_DARK)
         auto_frame.pack(fill=tk.X, padx=20, pady=2)
         # Autostart + Sound share one un-headered block; anchor "Autostart & Sound".
@@ -21488,6 +21490,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # persisted by _save_settings, so there is nothing to react to.
         self._update_check_var = tk.BooleanVar(
             value=self.config.get("update_check_enabled", True))
+        self._update_check_var.trace_add("write", self._mark_settings_dirty)
         update_frame = tk.Frame(scroll_frame, bg=BG_DARK)
         update_frame.pack(fill=tk.X, padx=20, pady=2)
         update_cb = tk.Checkbutton(update_frame, text="Check GitHub for updates",
@@ -21546,6 +21549,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         zk = self.config.get("zkillboard", {})
 
         self._zkill_enabled_var = tk.BooleanVar(value=zk.get("enabled", True))
+        self._zkill_enabled_var.trace_add("write", self._mark_settings_dirty)
         cb_frame2 = tk.Frame(scroll_frame, bg=BG_DARK)
         cb_frame2.pack(fill=tk.X, padx=20, pady=2)
         tk.Checkbutton(cb_frame2, text="Enable zKillboard Monitoring",
@@ -25226,6 +25230,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         infra_cfg = self.config.setdefault("infra", {})
         self._infra_auto_scan_var = tk.BooleanVar(
             value=bool(infra_cfg.get("auto_scan_on_start", False)))
+        self._infra_auto_scan_var.trace_add("write", self._mark_settings_dirty)
 
         row = tk.Frame(parent, bg=BG_DARK)
         row.pack(fill=tk.X, padx=20, pady=(4, 0))
@@ -25427,6 +25432,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # structure display) from the saved config name keys — network-free, so a
         # previously-chosen system/station/structure shows on rebuild.
         self._market_restore_saved_pickers()
+        # AZ2: wire dirty traces AFTER prime/restore so initial fill never trips "*".
+        for _mvar in self._market_setting_vars.values():
+            _mvar.trace_add("write", self._mark_settings_dirty)
+        self._market_scan_contracts_var.trace_add("write", self._mark_settings_dirty)
+        self._market_alliance_contracts_var.trace_add("write", self._mark_settings_dirty)
+        self._market_scan_on_startup_var.trace_add("write", self._mark_settings_dirty)
 
         cb_frame = tk.Frame(parent, bg=BG_DARK)
         cb_frame.pack(fill=tk.X, padx=20, pady=2)
@@ -26143,10 +26154,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _browse_logs(self):
         path = filedialog.askdirectory(title="Select EVE Chat Logs Folder", parent=getattr(self, "root", None))
         if path:
+            was_dirty = bool(getattr(self, "_settings_dirty", False))
             self._logs_path_var.set(path)
             resolved = resolve_eve_logs_path(path)
             self.config["eve_logs_path"] = resolved
-            self._save_config()
+            saved_ok = bool(self._save_config())
+            if saved_ok and not was_dirty:
+                self._settings_dirty = False
+                btn = getattr(self, "_save_settings_btn", None)
+                if btn is not None:
+                    try:
+                        btn.config(text="Save Settings")
+                    except Exception:
+                        pass
             if resolved and os.path.isdir(resolved):
                 self._apply_logs_path_now(resolved)
                 self._save_status.config(text="Saved!", fg=FG_GREEN)
