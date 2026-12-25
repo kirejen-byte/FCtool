@@ -2590,7 +2590,13 @@ class _Controller:
             nodes = build_nodes(self.payloads, depth="leaves" if self.mode == "granular"
                                 else "items")
             if tree is not None:
-                tree = tree.carry_over(nodes)
+                old_tree = tree
+                tree = old_tree.carry_over(nodes)
+                for item in _registry():
+                    if not getattr(item, "default_export_checked", True):
+                        old_node = old_tree._get(item.id)
+                        if old_node is None or not old_node.checkable:
+                            tree.set(item.id, False)
             else:
                 tree = SelectionTree(nodes)
                 for item in _registry():
