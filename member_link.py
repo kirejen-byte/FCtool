@@ -1117,13 +1117,19 @@ class MemberLinkManager:
     # ── Beacon callbacks ────────────────────────────────────────────────────
 
     def _on_beacon_status(self, key: str, st: dict[str, Any]) -> None:
+        reconnected = False
         with self._lock:
             slot = self._slots.get(key)
             if slot is None:
                 return
+            prev_state = slot.last_status_state
             code_state, detail = _classify_beacon_state(st)
             slot.last_status_state = code_state
             slot.last_status_detail = detail
+            if code_state == "linked" and prev_state in ("unreachable", "connecting", "waiting", "idle"):
+                reconnected = True
+        if reconnected:
+            self.resend_last_fit_check(key)
         self._notify_status()
 
     def _on_room_closed(self, key: str, closed_code: str) -> None:
@@ -1327,6 +1333,35 @@ class MemberLinkManager:
 
     # ── Own fit check (Job 5b: ship + assets only, NO implants/ozone) ────────
 
+    def resend_last_fit_check(self, pilot_key: str) -> bool:
+        """Re-send the cached fit_check result after a hub restart or reconnect (J9-4)."""
+        key = str(pilot_key or "").strip().casefold()
+        if not key or not self._running or not self._is_enabled() or key in self._disabled_keys():
+            return False
+        with self._lock:
+            slot = self._slots.get(key)
+            if slot is None or slot.fcpilot_active or slot.takeover_until_mono > time.monotonic():
+                return False
+            res = dict(slot.fit_check_result) if isinstance(slot.fit_check_result, dict) else None
+            doc_ver = int(slot.doctrine_version or 0)
+        if res is None:
+            return False
+        if doc_ver > 0 and int(res.get("doctrine_version", -1) or -1) != doc_ver:
+            return False
+        snap = slot.beacon.status_snapshot()
+        if not snap.get("room_code") or snap.get("in_fleet") is False:
+            return False
+        if snap.get("state") in ("conflict", "closed", "invalid_code", "disabled"):
+            return False
+        queued = slot.collector.set_fit_check(res)
+        trig = getattr(slot.beacon, "trigger_flush", None)
+        if queued and callable(trig):
+            try:
+                trig()
+            except Exception:
+                pass
+        return bool(queued)
+
     def _on_doctrine_version(self, key: str, ver: int) -> None:
         with self._lock:
             slot = self._slots.get(key)
@@ -1349,6 +1384,7 @@ class MemberLinkManager:
             self._notify_fit_check()
             self._notify_status()
             return
+        self.resend_last_fit_check(key)
         local_fn = self._get_local_doctrine_payload
         local_doc = local_fn() if callable(local_fn) else None
         if isinstance(local_doc, dict) and local_doc.get("hulls"):
