@@ -22,6 +22,7 @@ decodes a hand-edited file saved with a BOM or as UTF-16.
 """
 
 import codecs
+from dataclasses import dataclass
 import itertools
 import json
 import locale
@@ -57,6 +58,123 @@ def _replace_with_retry(tmp: str, path: str) -> None:
 # read keeps failing (some callers hold a lock, some run on the Tk thread).
 READ_ATTEMPTS = 3
 READ_DELAY_S = 0.15
+
+# Longer retry budget (~3 s) for settings / token files so transient AV / OneDrive
+# locks rarely fall back to defaults with saves blocked.
+SETTINGS_READ_ATTEMPTS = 20
+SETTINGS_READ_DELAY_S = 0.15
+SETTINGS_UNREADABLE_MSG = (
+    "Settings could not be read, changes are not saved. Restart to try again."
+)
+SETTINGS_SAVE_FAILED_MSG = (
+    "Settings could not be saved. Changes may be lost after restart."
+)
+_MAX_CORRUPT_BACKUPS = 100
+
+
+@dataclass
+class JsonLoadResult:
+    status: str  # "ok" | "missing" | "unreadable" | "corrupt" | "newer_version"
+    data: object = None
+    save_blocked: bool = False
+    backup_path: str | None = None
+    error: str = ""
+
+
+def backup_corrupt_bytes(path: str, raw: bytes) -> str | None:
+    """Save ``raw`` beside ``path`` as ``.corrupt`` (``.corrupt.1``, ...) without
+    ever overwriting an existing backup. Reuses an existing backup with identical
+    bytes. Returns the backup path, or ``None`` if writing failed."""
+    for i in range(_MAX_CORRUPT_BACKUPS):
+        cand = f"{path}.corrupt" if i == 0 else f"{path}.corrupt.{i}"
+        try:
+            with open(cand, "rb") as existing:
+                if existing.read() == raw:
+                    return cand
+            continue
+        except FileNotFoundError:
+            try:
+                fd = os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                continue
+            except OSError:
+                return None
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(raw)
+                    out.flush()
+            except OSError:
+                return None
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def load_json_safe(
+    path: str,
+    *,
+    max_version: int | None = None,
+    version_key: str = "version",
+    require_dict: bool = True,
+    attempts: int = SETTINGS_READ_ATTEMPTS,
+    delay: float = SETTINGS_READ_DELAY_S,
+) -> JsonLoadResult:
+    """Shared safe JSON loader for settings, templates, and stores.
+
+    - Missing file: ``status="missing"``, ``save_blocked=False`` (normal first run).
+    - Locked / unreadable after retries: ``status="unreadable"``, ``save_blocked=True``.
+    - Damaged / wrong shape: ``.corrupt`` backup (never overwrites older backups),
+      ``status="corrupt"``, ``save_blocked=False``.
+    - Newer schema version: untouched, ``status="newer_version"``, ``save_blocked=True``.
+    """
+    if not os.path.exists(path):
+        return JsonLoadResult(status="missing", data=None, save_blocked=False)
+    try:
+        raw = read_bytes_retrying(path, attempts=attempts, delay=delay)
+    except FileNotFoundError:
+        if not os.path.exists(path):
+            return JsonLoadResult(status="missing", data=None, save_blocked=False)
+        return JsonLoadResult(
+            status="unreadable", data=None, save_blocked=True, error="FileNotFoundError"
+        )
+    except OSError as exc:
+        return JsonLoadResult(
+            status="unreadable",
+            data=None,
+            save_blocked=True,
+            error=type(exc).__name__,
+        )
+    try:
+        data = json.loads(decode_bom_text(raw))
+    except (UnicodeDecodeError, ValueError) as exc:
+        bak = backup_corrupt_bytes(path, raw)
+        return JsonLoadResult(
+            status="corrupt",
+            data=None,
+            save_blocked=False,
+            backup_path=bak,
+            error=type(exc).__name__,
+        )
+    if require_dict and not isinstance(data, dict):
+        bak = backup_corrupt_bytes(path, raw)
+        return JsonLoadResult(
+            status="corrupt",
+            data=None,
+            save_blocked=False,
+            backup_path=bak,
+            error=f"Expected dict, got {type(data).__name__}",
+        )
+    if max_version is not None and isinstance(data, dict):
+        ver = data.get(version_key, 1)
+        if isinstance(ver, int) and not isinstance(ver, bool) and ver > max_version:
+            return JsonLoadResult(
+                status="newer_version",
+                data=None,
+                save_blocked=True,
+                error=f"version {ver} > {max_version}",
+            )
+    return JsonLoadResult(status="ok", data=data, save_blocked=False)
 
 
 def _sleep(seconds):
