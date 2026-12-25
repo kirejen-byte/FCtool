@@ -854,12 +854,24 @@ class FleetTemplateWindow:
             if not name:
                 return
             self._push_undo()
+            old_name = t.wings[path[0]].name
             t.wings[path[0]].name = name
+            for rule in getattr(t, "rules", ()) or ():
+                if rule.action.wing_name == old_name:
+                    rule.action.wing_name = name
         elif kind == "squad":
             if not name:
                 return
             self._push_undo()
+            wing_name = t.wings[path[0]].name
+            old_name = t.wings[path[0]].squads[path[1]].name
             t.wings[path[0]].squads[path[1]].name = name
+            for rule in getattr(t, "rules", ()) or ():
+                if (
+                    rule.action.wing_name == wing_name
+                    and rule.action.squad_name == old_name
+                ):
+                    rule.action.squad_name = name
         elif kind == "slot":
             self._push_undo()
             slot = t.wings[path[0]].squads[path[1]].slots[path[2]]

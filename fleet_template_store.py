@@ -364,11 +364,23 @@ class FleetTemplateStore:
         atomic_write_json(self.path, data)
 
     # ── template CRUD ────────────────────────────────────────────────────────
+    @staticmethod
+    def _unique_name(base: str, existing: set[str]) -> str:
+        name = (base or "").strip() or "Untitled"
+        if name not in existing:
+            return name
+        n = 2
+        while f"{name} ({n})" in existing:
+            n += 1
+        return f"{name} ({n})"
+
     def get_template(self, template_id: str) -> FleetTemplate | None:
         return next((t for t in self.templates if t.id == template_id), None)
 
     def add_template(self, name: str, doctrine_id: str | None = None) -> FleetTemplate:
-        t = FleetTemplate(id=uuid4().hex, name=name or "Untitled",
+        existing = {t.name for t in self.templates}
+        unique_name = self._unique_name(name or "Untitled", existing)
+        t = FleetTemplate(id=uuid4().hex, name=unique_name,
                           doctrine_id=doctrine_id,
                           wings=[Wing(name="Wing 1", max_size=None,
                                       squads=[Squad(name="Squad 1", max_size=None,
@@ -378,21 +390,23 @@ class FleetTemplateStore:
 
     def duplicate_template(self, template_id: str, *,
                            new_id: str | None = None) -> FleetTemplate | None:
-        """Deep-copy an existing template (new id, ' (copy)' name suffix) and
+        """Deep-copy an existing template (new id, unique ' (copy)' name suffix) and
         append it. Returns the copy, or None if the source id is unknown."""
         src = self.get_template(template_id)
         if src is None:
             return None
+        existing = {t.name for t in self.templates}
         copy = template_from_dict(template_to_dict(src))
         copy.id = new_id or uuid4().hex
-        copy.name = f"{src.name} (copy)"
+        copy.name = self._unique_name(f"{src.name} (copy)", existing)
         self.templates.append(copy)
         return copy
 
     def rename_template(self, template_id: str, new_name: str) -> None:
         t = self.get_template(template_id)
         if t is not None and new_name.strip():
-            t.name = new_name.strip()
+            existing = {x.name for x in self.templates if x.id != template_id}
+            t.name = self._unique_name(new_name.strip(), existing)
 
     def delete_template(self, template_id: str) -> None:
         self.templates = [t for t in self.templates if t.id != template_id]
