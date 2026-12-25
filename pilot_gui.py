@@ -4412,7 +4412,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ):
             tk.Checkbutton(
                 hr2, text=txt, variable=var, command=self._on_privacy_toggle,
-                font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
                 activebackground=BG_PANEL, activeforeground=FG_TEXT,
             ).pack(side=tk.LEFT, padx=(0, 10))
 

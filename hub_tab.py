@@ -207,7 +207,7 @@ class HubSetupDialog:
                  fg=FG_WHITE, insertbackground=FG_WHITE, width=16,
                  relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(0, 12))
 
-        tk.Label(row2b, text="Co-FC Secret:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        tk.Label(row2b, text="Co-FC invite:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._cofc_secret_var = tk.StringVar()
         self._cofc_secret_entry = tk.Entry(
             row2b, textvariable=self._cofc_secret_var, font=_FONT, bg=BG_ENTRY,
@@ -217,7 +217,7 @@ class HubSetupDialog:
         self._cofc_secret_entry.pack(side=tk.LEFT, padx=(4, 6))
         ttk.Button(row2b, text="Show", style="Dark.TButton",
                    command=self._toggle_cofc_vis).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Label(row2b, text="(unsaved, join only)", font=_FONT, fg=FG_DIM,
+        tk.Label(row2b, text="(from the other FC)", font=_FONT, fg=FG_DIM,
                  bg=BG_PANEL).pack(side=tk.LEFT)
 
         row_rid = tk.Frame(box, bg=BG_PANEL)
@@ -240,7 +240,7 @@ class HubSetupDialog:
         ):
             tk.Checkbutton(
                 row3, text=txt, variable=var, command=self._save_settings,
-                font=_FONT, fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
+                font=_FONT, fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
                 activebackground=BG_PANEL, activeforeground=FG_TEXT,
             ).pack(side=tk.LEFT, padx=(0, 12))
 
