@@ -1,0 +1,46 @@
+# NET-13: exact pinned dependency versions captured from the build/dev environment
+# (Python 3.13, Windows). Update only deliberately when refreshing a release build.
+# NOTE: onnxruntime is declared in requirements.txt for OCR overview scan, but is
+# not installed in this AI PC environment; pin its exact version on the release PC.
+
+# Direct runtime dependencies (from requirements.txt)
+edge-tts==7.2.8
+numpy==2.5.5
+pygame==2.6.1
+PyYAML==6.0.3
+requests==2.34.2
+# Pillow — check/pin exact version on release build PC (not installed in this env)
+# onnxruntime — check/pin exact version on release build PC (not installed in this env)
+
+# Transitive runtime dependencies installed in this environment
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.3
+aiosignal==1.4.0
+attrs==26.1.0
+certifi==2026.7.22
+charset-normalizer==3.5.1
+frozenlist==1.8.0
+idna==3.19
+multidict==6.7.1
+propcache==0.5.2
+tabulate==0.10.0
+typing_extensions==4.16.0
+urllib3==2.7.0
+yarl==1.24.5
+
+# Packaging / test tooling installed in this environment
+altgraph==0.17.5
+colorama==0.4.6
+execnet==2.1.2
+iniconfig==2.3.1
+packaging==26.4
+pefile==2024.8.26
+pluggy==1.7.0
+Pygments==2.21.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pytest==8.4.2
+pytest-mock==3.17.0
+pytest-xdist==3.8.0
+pywin32-ctypes==0.2.3
+setuptools==84.2.1
