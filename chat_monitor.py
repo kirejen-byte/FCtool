@@ -1292,6 +1292,16 @@ class ChatMonitor:
                     ln_cf = lf.listener.strip().casefold() if lf.listener else ""
                     if (ln_cf and ln_cf not in allowed) or (not ln_cf and len(allowed) == 0):
                         self._tracked_files.pop(fp, None)
+            # J1-1: Drop persisted positions for files not currently tracked so a
+            # pilot removed and re-added while running starts at EOF instead of
+            # replaying old chat (startup after restart has dirty=False and keeps
+            # normal resume behaviour).
+            live_keys = {self._state_key(fp) for fp in self._tracked_files}
+            stale_state_keys = [k for k in self._persisted_state if k not in live_keys]
+            if stale_state_keys:
+                for k in stale_state_keys:
+                    self._persisted_state.pop(k, None)
+                self._state_dirty = True
             self._ignored.clear()
             self._last_dir_mtime = None
             self._repin_groups()
@@ -1612,9 +1622,10 @@ class ChatMonitor:
                 continue
 
             # Seed position. For a previously-seen file, resume from persisted state;
-            # otherwise jump to EOF so we don't replay a day's history.
+            # otherwise (or when admitted by a runtime filter change) jump to EOF so
+            # we don't replay old history.
             key = self._state_key(filepath)
-            prior = self._persisted_state.get(key)
+            prior = None if dirty else self._persisted_state.get(key)
             resume_pos = st_size  # default: skip to EOF for unknown files
             if prior:
                 try:
@@ -1660,31 +1671,6 @@ class ChatMonitor:
         self._evict_dedupe()
 
         now_wall = time.time()
-        with self._filter_lock:
-            allowed = self._allowed_listeners
-            dirty = self._filter_dirty
-            self._filter_dirty = False
-            if not dirty:
-                current = _normalize_listener_filter(self.listener_filter)
-                if current != allowed:
-                    allowed = current
-                    self._allowed_listeners = current
-                    self._listener_is_multi = (
-                        self.listener_filter is not None
-                        and not isinstance(self.listener_filter, str)
-                    )
-                    dirty = True
-        if dirty:
-            if allowed is not None:
-                for fp in list(self._tracked_files.keys()):
-                    lf = self._tracked_files[fp]
-                    ln_cf = lf.listener.strip().casefold() if lf.listener else ""
-                    if (ln_cf and ln_cf not in allowed) or (not ln_cf and len(allowed) == 0):
-                        self._tracked_files.pop(fp, None)
-            self._ignored.clear()
-            self._last_dir_mtime = None
-            self._repin_groups()
-
         now_monotonic = time.monotonic()
 
         for log_file in self._tracked_files.values():
