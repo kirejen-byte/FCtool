@@ -5410,6 +5410,9 @@ class HubWiringMixin:
                 sys_name = str(self._system_name_from_id(int(own_sid)) or "")
             if sys_name:
                 ctx["fleet_system"] = sys_name
+        entered_ts = getattr(self, "_own_location_entered_ts", None)
+        if entered_ts is not None:
+            ctx["fleet_system_entered_ts"] = float(entered_ts)
         return ctx
 
     def _hub_schedule_intel_refresh(self, delay_ms: int = 1000) -> None:

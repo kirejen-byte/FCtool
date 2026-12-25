@@ -1615,6 +1615,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hud_detail_toast = None
         self._own_location_sid = None        # primary char (_refresh_current_system)
         self._own_location_mono = 0.0
+        self._own_location_entered_ts = None
         self._push_standings_to_battle_ledger()   # whatever the cache already holds
         self._loss_audio_enabled = self.config.get("loss_audio_enabled", True)
         self._ansiblex_connections: list[str] = []  # "id1|id2" strings for ESI route
@@ -8813,6 +8814,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # up to _OVERLAY_STALE_SECS, until the next poll re-stamps the pair.
         self._own_location_sid = None
         self._own_location_mono = 0.0
+        self._own_location_entered_ts = None
         # Persist so the choice survives app restarts
         if acct.character_id:
             self.config["primary_character_id"] = acct.character_id
@@ -8951,6 +8953,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # esi_auth is now (another account, or None).
             self._own_location_sid = None
             self._own_location_mono = 0.0
+            self._own_location_entered_ts = None
             # Fleet poll state belongs to the departing primary -- reset it as
             # _esi_set_primary does.
             self._no_fleet_misses = 0
@@ -29565,6 +29568,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         own_sid = sys_id             # ESI id == map system id
                         # Battle-ledger presence (condition B), off this SAME
                         # poll — zero extra ESI. See _own_presence_system_ids.
+                        prev_sid = getattr(self, "_own_location_sid", None)
+                        if prev_sid is not None and int(prev_sid) != int(sys_id):
+                            self._own_location_entered_ts = time.time()
                         self._own_location_sid = sys_id
                         self._own_location_mono = time.monotonic()
                         sys_info = get_system_info(sys_id)

@@ -525,6 +525,7 @@ class FleetIntelReportStore:
         own_alliance_id: int | None = None,
         fleet_pilot_names: set[str] | None = None,
         fleet_system: str = "",
+        fleet_system_entered_ts: float | None = None,
         fleet_ship_counts: dict[str, int] | None = None,
         catalog: Any = None,
         max_age_s: float | None = None,
@@ -535,17 +536,19 @@ class FleetIntelReportStore:
         - Distinct scouts reporting within 180 s count toward ``confirmed_scouts``.
         - Friendly pilots (own fleet / own alliance / blue standings) are separated
           from hostile top 3; unresolved names are counted as ``unknown``, never hostile.
-        - When FC's fleet is in the same system, subtracts ``fleet_ship_counts`` from D-scan.
+        - When FC's fleet is in the same system, subtracts ``fleet_ship_counts`` from D-scan
+          ONLY when ``fleet_system_entered_ts`` is known and the scan was made after entry.
         - ``max_age_s`` optionally restricts reports (e.g. 1800 s for the map layer).
         """
         now_ts = time.time() if now is None else float(now)
         f_ids = frozenset(int(x) for x in (friendly_ids or ()))
         fleet_cf = frozenset(str(n).strip().casefold() for n in (fleet_pilot_names or ()) if str(n).strip())
         fleet_sys_cf = str(fleet_system or "").strip().casefold()
+        entered_ts_val = float(fleet_system_entered_ts) if fleet_system_entered_ts is not None else None
         fleet_ships_cf = tuple(sorted(
             (str(k).strip().casefold(), max(0, int(v))) for k, v in (fleet_ship_counts or {}).items()
         ))
-        cache_key = (f_ids, own_alliance_id, fleet_cf, fleet_sys_cf, fleet_ships_cf, id(catalog))
+        cache_key = (f_ids, own_alliance_id, fleet_cf, fleet_sys_cf, entered_ts_val, fleet_ships_cf, id(catalog))
 
         with self._lock:
             self._prune_locked(now_ts)
@@ -618,7 +621,16 @@ class FleetIntelReportStore:
 
             dscan_breakdown: dict[str, Any] | None = None
             if newest_dscan is not None:
-                sub = dict(fleet_ships_cf) if (fleet_sys_cf and newest.system.casefold() == fleet_sys_cf) else {}
+                sub = (
+                    dict(fleet_ships_cf)
+                    if (
+                        fleet_sys_cf
+                        and newest.system.casefold() == fleet_sys_cf
+                        and entered_ts_val is not None
+                        and newest_dscan.ts >= entered_ts_val
+                    )
+                    else {}
+                )
                 dscan_breakdown = _summarize_dscan(
                     newest_dscan.extra["dscan"],
                     subtract_ships_cf=sub,
