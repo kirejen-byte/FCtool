@@ -21423,16 +21423,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hud_button = info_tiles.build_hud_button(
             self._hud_button_frame, self._open_hud_settings)
         self._hud_button.pack(side=tk.LEFT)
+
+        # ── Fleet hub (UX-22: own section so it's findable when disabled) ─
+        self._add_section(scroll_frame, "Fleet hub", toc_title="Fleet hub")
+        self._hub_settings_frame = tk.Frame(scroll_frame, bg=BG_DARK)
+        self._hub_settings_frame.pack(fill=tk.X, padx=20, pady=(2, 4))
         self._hub_enabled_var = tk.BooleanVar(value=self._hub_is_enabled())
         self._hub_enabled_check = tk.Checkbutton(
-            self._hud_button_frame, text="Use a fleet hub",
+            self._hub_settings_frame, text="Use a fleet hub",
             variable=self._hub_enabled_var,
             command=self._on_hub_enabled_toggle,
             font=("Consolas", 10), fg=FG_TEXT, bg=BG_DARK,
             selectcolor=BG_ENTRY, activebackground=BG_DARK,
             activeforeground=FG_TEXT,
         )
-        self._hub_enabled_check.pack(side=tk.LEFT, padx=(12, 0))
+        self._hub_enabled_check.pack(side=tk.LEFT)
+        ttk.Button(
+            self._hub_settings_frame, text="Open hub setup",
+            style="Dark.TButton",
+            command=lambda: self._open_hub_setup_from_settings(),
+        ).pack(side=tk.LEFT, padx=(12, 0))
 
         # ── Autostart ────────────────────────────────────────────────────
         # Seeded from the ACTUAL Startup shortcut, not config["autostart"]'s
@@ -26090,6 +26100,23 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._save_status_clear_id = root.after(delay_ms, _clear)
         except Exception:
             pass
+
+    def _open_hub_setup_from_settings(self):
+        """UX-22: open the Hub Setup dialog (turning on tab if available)."""
+        host = getattr(self, "_hub_tab", None)
+        if host is not None and callable(getattr(host, "open_setup", None)):
+            try:
+                host.open_setup()
+                return
+            except Exception:
+                pass
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and callable(getattr(panel, "_on_open_setup", None)):
+            try:
+                panel._on_open_setup()
+                return
+            except Exception:
+                pass
 
     def _open_settings_chat_logs(self):
         """UX-12: switch to Settings tab and scroll to Tracking / Chat Logs."""
