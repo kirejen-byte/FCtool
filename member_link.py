@@ -413,6 +413,7 @@ class MemberSlot:
     last_status_state: str = "idle"
     last_status_detail: str = ""
     role_state: dict[str, Any] = field(default_factory=dict)
+    prev_role_states: dict[str, str] = field(default_factory=dict)
     role_ops_accepted: dict[str, int] = field(default_factory=dict)
     doctrine_version: int = 0
     doctrine_fits_payload: dict[str, Any] | None = None
@@ -477,6 +478,7 @@ class MemberLinkManager:
         get_local_doctrine_payload: Callable[[], dict[str, Any] | None] | None = None,
         get_type_catalog: Callable[[], Any] | None = None,
         on_role_state_changed: Callable[[], None] | None = None,
+        on_role_placed: Callable[[str, dict[str, Any]], None] | None = None,
         on_fit_check_changed: Callable[[], None] | None = None,
     ) -> None:
         self._app_dir = str(app_dir or "")
@@ -495,6 +497,7 @@ class MemberLinkManager:
         self._get_local_doctrine_payload = get_local_doctrine_payload
         self._get_type_catalog = get_type_catalog
         self._on_role_state_changed = on_role_state_changed
+        self._on_role_placed = on_role_placed
         self._on_fit_check_changed = on_fit_check_changed
         self._fit_assets_cache: dict[str, tuple[list[Any], float | None, float, float]] = {}
         self._fit_ship_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -1174,11 +1177,37 @@ class MemberLinkManager:
     def _on_role_state(self, key: str, role_state: dict[str, Any]) -> None:
         if not isinstance(role_state, dict):
             return
+        newly_placed: list[tuple[str, dict[str, Any]]] = []
         with self._lock:
             slot = self._slots.get(key)
             if slot is None:
                 return
             slot.role_state = dict(role_state)
+            raw_list = role_state.get("my_roles")
+            if not isinstance(raw_list, list):
+                raw_list = role_state.get("statuses") if isinstance(role_state.get("statuses"), list) else (
+                    role_state.get("my_statuses") if isinstance(role_state.get("my_statuses"), list) else []
+                )
+            cur_states: dict[str, str] = {}
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                rk = str(item.get("role_key") or item.get("role") or "").strip().casefold()
+                st = str(item.get("state") or item.get("status") or "").strip().lower()
+                if not rk:
+                    continue
+                cur_states[rk] = st
+                if st == "placed" and slot.prev_role_states.get(rk) != "placed":
+                    if not slot.fcpilot_active and slot.takeover_until_mono <= time.monotonic():
+                        newly_placed.append((slot.name, dict(item)))
+            slot.prev_role_states = cur_states
+        cb_placed = self._on_role_placed
+        if callable(cb_placed):
+            for pilot_name, item in newly_placed:
+                try:
+                    cb_placed(pilot_name, item)
+                except Exception:
+                    log.debug("[member] on_role_placed failed", exc_info=True)
         self._notify_role_state()
         self._notify_status()
 

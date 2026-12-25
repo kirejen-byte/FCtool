@@ -691,6 +691,7 @@ class HubWiringMixin:
             get_local_doctrine_payload=lambda: getattr(self, "_hub_doctrine_fits_payload", None),
             get_type_catalog=lambda: getattr(self, "type_catalog", None),
             on_role_state_changed=lambda: self._post_ui(self._member_refresh_roles_dialog),
+            on_role_placed=lambda n, it: self._post_ui(self._member_show_role_placed_toast, n, it),
             on_fit_check_changed=lambda: self._post_ui(self._member_refresh_ui),
         )
 
@@ -1008,13 +1009,13 @@ class HubWiringMixin:
             tk.Label(
                 body, text=hdr, font=("Consolas", 9, "bold"), fg=FG_ACCENT, bg=BG_PANEL, anchor="w"
             ).pack(fill=tk.X, pady=(6, 2))
-            status_by_role: dict[str, str] = {}
+            status_by_role: dict[str, dict[str, Any]] = {}
             for st in slot_info.get("my_roles") or ():
                 if isinstance(st, dict):
                     rk_s = str(st.get("role_key") or st.get("role") or "").strip().casefold()
-                    sv = str(st.get("status") or st.get("state") or "").strip()
+                    sv = str(st.get("state") or st.get("status") or "").strip().lower()
                     if rk_s and sv:
-                        status_by_role[rk_s] = sv
+                        status_by_role[rk_s] = st
             pending = slot_info.get("pending_ops") or {}
             for p in slot_info.get("presets") or ():
                 if not isinstance(p, dict):
@@ -1023,21 +1024,36 @@ class HubWiringMixin:
                 title = str(p.get("title") or p.get("label") or rk).strip()
                 if not rk:
                     continue
-                cur_state = status_by_role.get(rk, "")
-                if rk in pending:
-                    cur_state = f"{cur_state or 'sending'} (pending)"
+                st_obj = status_by_role.get(rk)
+                st_key = str((st_obj or {}).get("state") or (st_obj or {}).get("status") or "").strip().lower()
+                is_pending = rk in pending
+                if is_pending:
+                    disp_state = "Sent, waiting for the FC"
+                    st_fg = FG_YELLOW
+                elif st_obj is not None:
+                    formatted = role_signup.format_pilot_role_status(st_obj, title)
+                    prefix = f"{title}: "
+                    disp_state = formatted[len(prefix):] if formatted.startswith(prefix) else formatted
+                    st_fg = FG_GREEN if st_key == "placed" else (
+                        FG_ORANGE if st_key == "removed" else (
+                            FG_YELLOW if st_key == "waiting" else FG_DIM
+                        )
+                    )
+                else:
+                    disp_state = "—"
+                    st_fg = FG_DIM
                 row = tk.Frame(body, bg=BG_PANEL)
                 row.pack(fill=tk.X, pady=1)
                 tk.Label(
                     row, text=title, font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, width=18, anchor="w"
                 ).pack(side=tk.LEFT)
-                st_fg = FG_GREEN if cur_state.lower() in ("assigned", "picked", "confirmed") else (
-                    FG_YELLOW if cur_state else FG_DIM
-                )
                 tk.Label(
-                    row, text=cur_state or "—", font=("Consolas", 8), fg=st_fg, bg=BG_PANEL, width=14, anchor="w"
+                    row, text=disp_state, font=("Consolas", 8), fg=st_fg, bg=BG_PANEL, width=26, anchor="w"
                 ).pack(side=tk.LEFT)
-                if status_by_role.get(rk):
+                if is_pending:
+                    btn = ttk.Button(row, text="Waiting...", style="HubCompact.TButton", state="disabled")
+                    btn.pack(side=tk.RIGHT, padx=(2, 0))
+                elif st_key in ("waiting", "placed"):
                     ttk.Button(
                         row, text="Cancel", style="HubCompact.TButton",
                         command=lambda _pk=pk, _rk=rk: (
@@ -1053,6 +1069,54 @@ class HubWiringMixin:
                             self._member_refresh_roles_dialog(),
                         ),
                     ).pack(side=tk.RIGHT, padx=(2, 0))
+
+    def _member_show_role_placed_toast(self, pilot_name: str, status_item: dict[str, Any]) -> None:
+        root = getattr(self, "root", None)
+        if root is None or not isinstance(status_item, dict):
+            return
+        import client_toast
+
+        slot_name = str(status_item.get("slot") or status_item.get("role_key") or "Role").strip()
+        try:
+            num = int(status_item.get("number") or 0)
+        except (TypeError, ValueError):
+            num = 0
+        body = (
+            f"You are up: {slot_name}, number {num}"
+            if num > 0
+            else f"You are up: {slot_name}"
+        )
+        title = f"Role tracker ({pilot_name})" if pilot_name else "Role tracker"
+        toasts = getattr(self, "_member_active_toasts", None)
+        if toasts is None:
+            toasts = []
+            self._member_active_toasts = toasts
+        ref: list[Any] = []
+
+        def _dismiss() -> None:
+            if ref and ref[0] in toasts:
+                try:
+                    toasts.remove(ref[0])
+                except ValueError:
+                    pass
+
+        try:
+            toast = client_toast.ClientToast(
+                root, title, body, seconds=10.0,
+                accent=FG_GREEN, hint="click to dismiss", on_dismiss=_dismiss,
+            )
+            ref.append(toast)
+            toasts.append(toast)
+            sw = int(root.winfo_screenwidth() or 1280)
+            sh = int(root.winfo_screenheight() or 720)
+            offset_y = (len(toasts) - 1) * (client_toast.height_for(1) + 6)
+            fallback_xy = (
+                max(0, sw - client_toast.DEFAULT_W - 24),
+                max(0, sh // 6 + offset_y),
+            )
+            toast.show(None, fallback_xy=fallback_xy)
+        except Exception:
+            log.debug("[member] role placed toast failed", exc_info=True)
 
     def _member_show_fc_toast(self, _pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
         root = getattr(self, "root", None)
