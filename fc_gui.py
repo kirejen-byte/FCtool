@@ -5371,6 +5371,30 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     # ── Config-driven intel filter panel ──────────────────────────────────────
 
+    def _intel_filter_summary(self) -> str:
+        """UX-7: one-line summary shown on the collapsed Filters header."""
+        flt = getattr(self, "_intel_filter", None)
+        if not isinstance(flt, dict):
+            flt = self.config.get("intel_filter", {}) if isinstance(self.config, dict) else {}
+        try:
+            min_p = int(flt.get("min_pilots", 25))
+        except (TypeError, ValueError):
+            min_p = 25
+        parts = [f"{min_p}+ pilots"]
+        loc_any = bool(flt.get("location_anywhere", True))
+        if loc_any:
+            parts.append("anywhere")
+        else:
+            n_loc = sum(
+                len(flt.get(k, []) or [])
+                for k in ("systems", "regions", "constellations", "location")
+            )
+            parts.append(f"{n_loc} location(s)" if n_loc else "filtered location")
+        par_any = bool(flt.get("parties_anyone", True))
+        if not par_any:
+            parts.append("selected parties")
+        return "Filters: " + ", ".join(parts)
+
     def _build_intel_filter_panel(self, parent):
         """Build the criteria-based fight-alert filter panel.
 
@@ -5392,12 +5416,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         filter_frame.pack(fill=tk.X, padx=10, pady=(2, 5))
 
         # ── Collapsible header (always visible) ────────────────────────────
-        # Mirrors the "Paste Intel" drawer on this tab: a clickable label with
-        # a ▼/▶ arrow that pack/forgets the body frame so the user can reclaim
-        # vertical space for the live feed. Default = expanded.
-        self._intel_filter_expanded = True
+        # UX-7: collapsed by default and persisted via config["intel_filter_open"]
+        # without changing any actual filter settings.
+        self._intel_filter_expanded = bool(self.config.get("intel_filter_open", False))
         self._intel_filter_header = tk.Label(
-            filter_frame, text="▼ Filters",
+            filter_frame,
+            text=("▼ " if self._intel_filter_expanded else "▶ ") + self._intel_filter_summary(),
             font=("Consolas", 10, "bold"), fg=FG_ACCENT, bg=BG_PANEL,
             cursor="hand2",
         )
@@ -5407,7 +5431,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         # Body holds all filter content; collapsing it pack_forgets this frame.
         self._intel_filter_body = tk.Frame(filter_frame, bg=BG_PANEL)
-        self._intel_filter_body.pack(fill=tk.X)
+        if self._intel_filter_expanded:
+            self._intel_filter_body.pack(fill=tk.X)
 
         # ── Top row: Min Pilots, Max Jumps, Combine ────────────────────────
         top = tk.Frame(self._intel_filter_body, bg=BG_PANEL)
@@ -6715,13 +6740,20 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         header = tk.Frame(body, bg=BG_DARK)
         header.pack(fill=tk.X, padx=10, pady=(10, 2))
-        tk.Label(header, text="Live Engagement Feed",
+        tk.Label(header, text="Intelligence",
                  font=("Consolas", 13, "bold"), fg=FG_ACCENT, bg=BG_DARK
                  ).pack(side=tk.LEFT)
 
-        tk.Label(header, text="  LIVE",
-                 font=("Consolas", 10, "bold"),
-                 fg=FG_GREEN, bg=BG_DARK).pack(side=tk.LEFT, padx=10)
+        _zk_on = bool(
+            getattr(self, "zkill_monitor", None)
+            and FCToolGUI._zkill_is_running(self.zkill_monitor)
+        )
+        self._zkill_live_label = tk.Label(
+            header, text=("  LIVE" if _zk_on else "  OFF"),
+            font=("Consolas", 10, "bold"),
+            fg=(FG_GREEN if _zk_on else FG_DIM), bg=BG_DARK,
+        )
+        self._zkill_live_label.pack(side=tk.LEFT, padx=10)
 
         # Mute all alert sounds on this tab (persists across restarts)
         self._intel_mute_var = tk.BooleanVar(
@@ -6740,6 +6772,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         build_fir = getattr(self, "_hub_build_intel_reports_panel", None)
         if callable(build_fir):
             build_fir(self._intel_reports_slot)
+
+        # UX-7: slot for the live kill feed directly beneath fleet reports.
+        self._intel_feed_slot = tk.Frame(body, bg=BG_DARK)
+        self._intel_feed_slot.pack(fill=tk.BOTH, expand=True)
 
         # ── Config-driven intel filter panel ───────────────────────────────
         self._build_intel_filter_panel(body)
@@ -7037,10 +7073,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # ── Split pane: zKill (left) | Intel (right) ─────────────────────
         # height= is a REQUEST, not a cap (measured): pack's expand still
         # stretches it to fill the tab. See _INTEL_FEED_MIN_H.
-        self._paned = tk.PanedWindow(body, orient=tk.HORIZONTAL, bg=BG_DARK,
+        self._paned = tk.PanedWindow(self._intel_feed_slot, orient=tk.HORIZONTAL, bg=BG_DARK,
                                       sashwidth=4, sashrelief=tk.RIDGE,
                                       height=self._INTEL_FEED_MIN_H)
-        self._paned.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self._paned.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 6))
 
         # Left pane — zKillboard
         left_frame = tk.Frame(self._paned, bg=BG_DARK)
@@ -7059,6 +7095,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         )
         self._zkill_log.pack(fill=tk.BOTH, expand=True)
         self._theme_scrolledtext_bar(self._zkill_log)
+        self._zkill_has_placeholder = False
+        self._render_zkill_empty_placeholder()
         self._paned.add(left_frame, stretch="always")
 
         # Right pane — Intel Channels (initially hidden)
@@ -27162,6 +27200,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._loss_reconciler.set_started_at()
             self._battle_ledger.set_started_at()
             self.zkill_monitor.start()
+        self._sync_zkill_live_label()
 
     def _stop_monitoring(self, keep_zkill=False):
         self._running = False
@@ -27206,6 +27245,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # unchanged (see _save_settings). Shutdown stops everything.
         if self.zkill_monitor and not keep_zkill:
             self.zkill_monitor.stop()
+        self._sync_zkill_live_label()
         if hasattr(self, '_intel_monitor') and self._intel_monitor:
             # Deliberately NOT _intel_stop: this also runs on Settings->Save,
             # which must not end intel ingest — _save_settings re-points it via
@@ -31875,19 +31915,70 @@ $bmp.Dispose()
             self._cyno_result.insert("1.0", text)
         self._cyno_result.config(state=tk.DISABLED)
 
+    def _sync_zkill_live_label(self):
+        """UX-7: keep the Intelligence LIVE/OFF badge synced with zKill state."""
+        zk_on = bool(
+            getattr(self, "zkill_monitor", None)
+            and FCToolGUI._zkill_is_running(self.zkill_monitor)
+        )
+        lbl = getattr(self, "_zkill_live_label", None)
+        if lbl is not None:
+            try:
+                lbl.config(
+                    text=("  LIVE" if zk_on else "  OFF"),
+                    fg=(FG_GREEN if zk_on else FG_DIM),
+                )
+            except Exception:
+                pass
+        if getattr(self, "_zkill_has_placeholder", False) or (
+            hasattr(self, "_zkill_log")
+            and not getattr(self, "_zkill_block_marks", None)
+        ):
+            self._render_zkill_empty_placeholder()
+
+    def _render_zkill_empty_placeholder(self):
+        w = getattr(self, "_zkill_log", None)
+        if w is None:
+            return
+        zk_on = bool(
+            getattr(self, "zkill_monitor", None)
+            and FCToolGUI._zkill_is_running(self.zkill_monitor)
+        )
+        msg = (
+            "Waiting for fights that match your filters."
+            if zk_on
+            else "zKillboard is off. Turn it on in Settings > zKillboard."
+        )
+        try:
+            w.config(state=tk.NORMAL)
+            w.delete("1.0", tk.END)
+            w.insert("1.0", msg + "\n", "dim")
+            w.config(state=tk.DISABLED)
+            self._zkill_has_placeholder = True
+        except Exception:
+            pass
+
     def _toggle_intel_filter_panel(self):
         """Collapse/expand the fight-alert filter body to free up feed space.
 
-        Session-only — the collapse state is intentionally not persisted, so the
-        panel starts expanded on every launch. The header stays visible when
-        collapsed so the user can re-expand.
+        UX-7: persists only the open/closed state (``intel_filter_open``); the
+        filter settings themselves are untouched.
         """
         self._intel_filter_expanded = not self._intel_filter_expanded
+        if isinstance(self.config, dict):
+            self.config["intel_filter_open"] = bool(self._intel_filter_expanded)
+            save = getattr(self, "_save_config", None)
+            if callable(save):
+                try:
+                    save()
+                except Exception:
+                    pass
+        summary = self._intel_filter_summary()
         if self._intel_filter_expanded:
-            self._intel_filter_header.config(text="▼ Filters")
+            self._intel_filter_header.config(text="▼ " + summary)
             self._intel_filter_body.pack(fill=tk.X)
         else:
-            self._intel_filter_header.config(text="▶ Filters")
+            self._intel_filter_header.config(text="▶ " + summary)
             self._intel_filter_body.pack_forget()
         self._resync_scroll(getattr(self, "_sync_intel_scroll", None))
 
@@ -33553,6 +33644,9 @@ $bmp.Dispose()
         """Begin a new alert block at the top of the log (newest-first)."""
         w = log_widget or self._zkill_log
         w.config(state=tk.NORMAL)
+        if w is getattr(self, "_zkill_log", None) and getattr(self, "_zkill_has_placeholder", False):
+            w.delete("1.0", tk.END)
+            self._zkill_has_placeholder = False
         w.mark_set("alert_ins", "1.0")
         w.mark_gravity("alert_ins", tk.RIGHT)
         self._current_log = w
@@ -33614,6 +33708,7 @@ $bmp.Dispose()
         # delete the NEXT alert instead of an old one.
         self._zkill_log.mark_unset(*self._zkill_block_marks)
         self._zkill_block_marks.clear()
+        self._render_zkill_empty_placeholder()
 
     def _clear_intel_log(self):
         """Clear the Intel Channels pane."""
