@@ -19,7 +19,7 @@ import os
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from app_io import atomic_write_json
+from app_io import atomic_write_json, load_json_safe
 from app_log import get_logger
 
 log = get_logger(__name__)
@@ -266,35 +266,50 @@ class FleetTemplateStore:
         self.cached_characters: list[dict] = []
         # v2-additive UI state (window geometry etc.); optional, defaults {}.
         self.ui: dict = {}
+        self.save_blocked: bool = False
+        self.load_status: str = "missing"
 
     # ── persistence ──────────────────────────────────────────────────────────
     def load(self) -> None:
-        """Load from disk. Missing/corrupt → empty store (never raises).
+        """Load from disk using the shared safe loader (FIT-1).
 
-        Reads `version`: v1 (or missing) is migrated in memory (written back on
-        the next natural save); a future version (>SCHEMA_VERSION) is refused —
-        the store opens empty and the file is left untouched so nothing is
-        corrupted."""
+        Missing -> empty store, saving allowed.
+        Unreadable after retries -> empty store, ``save_blocked=True``.
+        Corrupt / wrong shape -> ``.corrupt`` backup (non-overwriting), empty store.
+        Newer schema version -> empty store, file untouched, ``save_blocked=True``."""
         self.templates = []
         self.cached_characters = []
         self.ui = {}
-        if not os.path.exists(self.path):
+        res = load_json_safe(
+            self.path,
+            max_version=SCHEMA_VERSION,
+            version_key="version",
+            require_dict=True,
+        )
+        self.save_blocked = bool(res.save_blocked)
+        self.load_status = res.status
+        if res.status != "ok" or not isinstance(res.data, dict):
+            if res.status == "corrupt":
+                log.warning(
+                    "[fleet-templates] %s is corrupt (%s); backed up to %s and starting empty",
+                    self.path, res.error, res.backup_path,
+                )
+            elif res.status == "unreadable":
+                log.warning(
+                    "[fleet-templates] could not read %s (%s); starting empty and blocking saves",
+                    self.path, res.error,
+                )
+            elif res.status == "newer_version":
+                log.warning(
+                    "[fleet-templates] %s (%s) is newer than supported %s; "
+                    "opening empty and leaving the file untouched.",
+                    self.path, res.error, SCHEMA_VERSION,
+                )
             return
-        try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except Exception:
-            log.exception("[fleet-templates] could not read %s; starting empty",
-                          self.path)
-            return
+        data = res.data
         version = data.get("version", 1)
-        if not isinstance(version, int):
+        if not isinstance(version, int) or isinstance(version, bool):
             version = 1
-        if version > SCHEMA_VERSION:
-            log.warning("[fleet-templates] file version %s is newer than supported "
-                        "%s; opening empty and leaving the file untouched.",
-                        version, SCHEMA_VERSION)
-            return
         for raw in data.get("templates", []):
             try:
                 t = template_from_dict(raw)
@@ -330,7 +345,14 @@ class FleetTemplateStore:
         return out
 
     def save(self) -> None:
-        """Atomically persist the store. Raises on serialization/IO error."""
+        """Atomically persist the store. No-ops when ``save_blocked`` is True."""
+        if getattr(self, "save_blocked", False):
+            log.warning(
+                "[fleet-templates] save skipped for %s (load status: %s)",
+                self.path,
+                getattr(self, "load_status", "blocked"),
+            )
+            return
         data = {
             "version": SCHEMA_VERSION,
             "templates": [template_to_dict(t) for t in self.templates],
