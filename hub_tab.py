@@ -1060,11 +1060,16 @@ class HubTabHost:
             p.begin_calls_send()
 
     def restore_failed_call(
-        self, text: str, groups: list[str], hulls: list[str]
+        self,
+        text: str,
+        groups: list[str],
+        hulls: list[str],
+        *,
+        targets: list[Any] | tuple[Any, ...] | None = None,
     ) -> bool:
         p = self.active_panel
         if p is not None:
-            return bool(p.restore_failed_call(text, groups, hulls))
+            return bool(p.restore_failed_call(text, groups, hulls, targets=targets))
         return False
 
     def set_calls_last_status(self, text: str, color: str = FG_DIM) -> None:

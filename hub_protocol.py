@@ -42,7 +42,7 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets")
 WEAPON_CLASSES: tuple[str, ...] = ("gun", "drone", "area", "other")
 WeaponClass = Literal["gun", "drone", "area", "other"]
 ACCEPT_MESSAGES_HEADER = "X-FCT-Accept-Messages"
@@ -89,6 +89,8 @@ MAX_ROLE_SLOT_PILOTS = 200
 MAX_ROLE_REMOVED_OPS = 500
 MAX_FC_MESSAGE_LEN = 120
 MAX_FC_MESSAGE_BODY_BYTES = 8192
+MAX_FC_MESSAGE_HULLS = 256
+LEGACY_MAX_FC_MESSAGE_HULLS = 64
 MAX_FC_MESSAGE_ACK_IDS = 32
 FC_MESSAGE_TTL_S = 60.0
 FC_MESSAGE_RATE_LIMIT_S = 2.0

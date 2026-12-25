@@ -3433,7 +3433,7 @@ class EwarRenderer(_TileRenderer):
 
 
 class CallsRenderer:
-    """HUD ``Calls`` tile body embedding ``CallsStrip(compact=True)``."""
+    """HUD ``Message`` tile body embedding ``CallsStrip(compact=True)``."""
 
     def __init__(self, body, palette):
         from calls_panel import CallsStrip
@@ -3455,6 +3455,7 @@ class CallsRenderer:
             on_open_editor=callbacks.get("on_open_editor"),
             on_update_saved=callbacks.get("on_update_saved"),
             on_open_type_popup=callbacks.get("on_open_type_popup"),
+            get_doctrine_context=callbacks.get("get_doctrine_context"),
         )
         qt_fn = callbacks.get("get_quick_texts")
         sc_fn = callbacks.get("get_saved_calls")
@@ -3524,7 +3525,7 @@ TILE_SPECS = {
                "render": CombatRenderer},
     "ewar": {"title": "Live EWAR", "default_size": (260, 140),
              "render": EwarRenderer},
-    "calls": {"title": "Calls", "default_size": (400, 220),
+    "calls": {"title": "Message", "default_size": (400, 220),
               "min_size": (280, 150), "match_preview": False,
               "independent_of_master": True,
               "render": CallsRenderer},
