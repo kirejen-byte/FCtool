@@ -40,15 +40,28 @@ def analyze_local_scan(
     friendly_ids: set[int],
     own_character_ids: set[int],
 ) -> LocalScanResult:
-    name_to_id = auth.resolve_names_to_ids(scan.pilot_names)
-    unresolved = [n for n in scan.pilot_names if n not in name_to_id]
+    if hasattr(auth, "resolve_names_to_ids_ex"):
+        name_to_id, failed_names, _err = auth.resolve_names_to_ids_ex(scan.pilot_names)
+    else:
+        name_to_id = auth.resolve_names_to_ids(scan.pilot_names)
+        failed_names = []
+    failed_set = {n.casefold() for n in (failed_names or ())}
+    unresolved = [
+        n for n in scan.pilot_names
+        if n not in name_to_id and n.casefold() not in failed_set
+    ]
 
-    affiliations = auth.get_affiliations(list(name_to_id.values()))
+    if hasattr(auth, "get_affiliations_ex"):
+        affiliations, _failed_ids, _aff_err = auth.get_affiliations_ex(list(name_to_id.values()))
+    else:
+        affiliations = auth.get_affiliations(list(name_to_id.values()))
     aff_by_char = {a["character_id"]: a for a in affiliations if a.get("character_id")}
 
     friendly = 0
     hostile = 0
-    unknown_affiliations: list[str] = []
+    unknown_affiliations: list[str] = [
+        n for n in scan.pilot_names if n not in name_to_id and n.casefold() in failed_set
+    ]
     hostile_pilots: list[tuple[str, int | None, int | None]] = []
     hostile_corp_counter: Counter[int] = Counter()
     hostile_alliance_counter: Counter[int] = Counter()

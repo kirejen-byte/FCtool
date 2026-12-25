@@ -141,15 +141,23 @@ def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
     names = [n for n in dict.fromkeys(names) if 3 <= len(n) <= 37]
     if not names:
         return {}, {}, {}, set(), {}
-    found = auth.resolve_names_to_ids(names) or {}
-    by_fold = {k.casefold(): (k, v) for k, v in found.items()}
-    affs = auth.get_affiliations(list(found.values())) if found else []
+    if hasattr(auth, "resolve_names_to_ids_ex"):
+        found, failed_names, _err = auth.resolve_names_to_ids_ex(names)
+    else:
+        found = auth.resolve_names_to_ids(names) or {}
+        failed_names = []
+    failed_cf = {n.casefold() for n in (failed_names or ())}
+    by_fold = {k.casefold(): (k, v) for k, v in (found or {}).items()}
+    if hasattr(auth, "get_affiliations_ex"):
+        affs, _failed_ids, _aff_err = auth.get_affiliations_ex(list((found or {}).values())) if found else ([], [], "")
+    else:
+        affs = auth.get_affiliations(list((found or {}).values())) if found else []
     aff = {a.get("character_id"): a for a in affs or [] if isinstance(a, dict)}
     buckets, canonical, ids, suspect = {}, {}, {}, set()
     for n in names:
         hit = by_fold.get(n.casefold())
         if hit is None:
-            buckets[n] = "unresolved"
+            buckets[n] = "unknown" if n.casefold() in failed_cf else "unresolved"
             continue
         canon, cid = hit
         canonical[n] = canon

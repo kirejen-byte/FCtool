@@ -242,7 +242,12 @@ class IntelAssignMixin:
 
         def work():
             try:
-                found = auth.resolve_names_to_ids(list(names)) or {}
+                if hasattr(auth, "resolve_names_to_ids_ex"):
+                    found, _failed, err = auth.resolve_names_to_ids_ex(list(names))
+                    if err:
+                        log.warning("[intel_assign] resolve_names_to_ids failed: %s", err)
+                else:
+                    found = auth.resolve_names_to_ids(list(names)) or {}
             except Exception:
                 found = {}
             self._post_ui(done, found)

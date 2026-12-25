@@ -400,18 +400,10 @@ def cancel_active_callback_server(port: int) -> None:
 
 
 def _record_esi_backoff(resp, route_group: str = "") -> None:
-    """NET-8: propagate HTTP 420 / 429 wait-until into shared rate_limiter."""
-    status = getattr(resp, "status_code", None)
-    if status not in (420, 429):
-        return
+    """NET-8/AX3: propagate HTTP 420 / 429 wait-until into shared rate_limiter."""
     try:
-        from rate_limiter import record_backoff
-        hdrs = getattr(resp, "headers", None) or {}
-        if status == 420:
-            raw_wait = hdrs.get("X-ESI-Error-Limit-Reset") or hdrs.get("x-esi-error-limit-reset")
-        else:
-            raw_wait = hdrs.get("Retry-After") or hdrs.get("retry-after")
-        record_backoff("esi", status=status, retry_after=raw_wait, route_group=route_group)
+        from rate_limiter import note_esi_response
+        note_esi_response(resp, route_group=route_group)
     except Exception:
         pass
 
@@ -1236,7 +1228,8 @@ class ESIAuth:
         if cached is not None:
             req_headers["If-None-Match"] = cached[0]
         try:
-            rate_limit('esi')
+            rgroup = path.split("/", 2)[1] if path.startswith("/") else ""
+            rate_limit('esi', route_group=rgroup)
             resp = self._session.get(
                 f"{ESI_BASE}{path}",
                 headers=req_headers,
@@ -1330,7 +1323,8 @@ class ESIAuth:
             log.warning("ESI PUT %s skipped: no access token", path)
             return False, None, "no access token"
         try:
-            rate_limit('esi')
+            rgroup = path.split("/", 2)[1] if path.startswith("/") else ""
+            rate_limit('esi', route_group=rgroup)
             resp = self._session.put(
                 f"{ESI_BASE}{path}",
                 headers={"Authorization": f"Bearer {token}"},
@@ -1339,6 +1333,7 @@ class ESIAuth:
             )
             if resp.ok:
                 return True, resp.status_code, ""
+            _record_esi_backoff(resp, route_group=rgroup)
             detail = ""
             try:
                 body = resp.json()
@@ -1366,7 +1361,8 @@ class ESIAuth:
         if not token:
             return False
         try:
-            rate_limit('esi')
+            rgroup = path.split("/", 2)[1] if path.startswith("/") else ""
+            rate_limit('esi', route_group=rgroup)
             resp = self._session.delete(
                 f"{ESI_BASE}{path}",
                 headers={"Authorization": f"Bearer {token}"},
@@ -1374,6 +1370,7 @@ class ESIAuth:
             )
             if resp.ok:
                 return True
+            _record_esi_backoff(resp, route_group=rgroup)
             print(f"[ESI] DELETE {path} returned {resp.status_code}")
         except Exception as e:
             print(f"[ESI] Error: {e}")
@@ -1404,7 +1401,8 @@ class ESIAuth:
         status = None
         headers: dict = {}
         try:
-            rate_limit('esi')
+            rgroup = path.split("/", 2)[1] if path.startswith("/") else ""
+            rate_limit('esi', route_group=rgroup)
             getter = session.get if session is not None else requests.get
             resp = getter(ESI_BASE + path, headers=HEADERS, timeout=10)
             status = resp.status_code
@@ -1415,7 +1413,10 @@ class ESIAuth:
                 headers = {}
             if resp.ok:
                 return resp.json(), status, headers
+            _record_esi_backoff(resp, route_group=rgroup)
         except Exception as e:
+            if type(e).__name__ == "RateLimitedError":
+                return None, 429, {}
             log.warning("[ESI] public GET failed: %s", exc_where(e))
         return None, status, headers
 
@@ -1888,20 +1889,17 @@ class ESIAuth:
 
     # ── Names / Affiliations / Contacts ──────────────────────────────────────
 
-    def resolve_names_to_ids(self, names: list[str]) -> dict[str, int]:
-        """Resolve a list of EVE names to character IDs.
+    def resolve_names_to_ids_ex(self, names: list[str]) -> tuple[dict[str, int], list[str], str]:
+        """AX1/NET-2: status-aware name resolution -> ``(resolved, failed_names, error)``.
 
-        Tries the public ESI endpoint first (no auth required), falls back to the
-        authenticated POST. Names are deduplicated and length-filtered (3-37 chars
-        per EVE's character-name rules) before being sent. On 400/failure, the
-        chunk is recursively split in half and retried — this handles ESI batch
-        limits, duplicate-rejection, and isolated bad names automatically."""
+        Names whose batch failed with 420/429/5xx/offline appear in ``failed_names``
+        (distinct from genuinely unresolved names that EVE answered without a match).
+        Thread-safe: returns failure info with the result instead of shared state."""
         out: dict[str, int] = {}
-        self.last_esi_error = ""
+        failed: list[str] = []
+        errs: list[str] = []
         if not names:
-            return out
-
-        # Deduplicate (preserve insertion order) and length-filter
+            return out, failed, ""
         seen: set[str] = set()
         cleaned: list[str] = []
         for n in names:
@@ -1910,18 +1908,29 @@ class ESIAuth:
             seen.add(n)
             if 3 <= len(n) <= 37:
                 cleaned.append(n)
+        self._resolve_chunk_recursive(cleaned, out, failed, errs)
+        return out, failed, (errs[0] if errs else "")
 
-        self._resolve_chunk_recursive(cleaned, out)
+    def resolve_names_to_ids(self, names: list[str]) -> dict[str, int]:
+        """Resolve a list of EVE names to character IDs."""
+        out, _failed, err = self.resolve_names_to_ids_ex(names)
+        self.last_esi_error = err
         return out
 
-    def _resolve_chunk_recursive(self, chunk: list[str], out: dict[str, int]) -> None:
-        """Resolve a chunk, splitting in half on failure until each chunk is size 1."""
+    def _resolve_chunk_recursive(
+        self,
+        chunk: list[str],
+        out: dict[str, int],
+        failed: list[str] | None = None,
+        errs: list[str] | None = None,
+    ) -> None:
+        """Resolve a chunk, splitting in half ONLY on 400/404."""
         if not chunk:
             return
         INITIAL_CHUNK = 500
         if len(chunk) > INITIAL_CHUNK:
             for i in range(0, len(chunk), INITIAL_CHUNK):
-                self._resolve_chunk_recursive(chunk[i:i + INITIAL_CHUNK], out)
+                self._resolve_chunk_recursive(chunk[i:i + INITIAL_CHUNK], out, failed, errs)
             return
 
         data, status = ESIAuth.esi_post_public_ex("/universe/ids/", chunk)
@@ -1939,9 +1948,13 @@ class ESIAuth:
                     out[n] = cid
             return
 
-        # NET-2: split ONLY on 400/404; stop immediately on 420/429/5xx/offline.
+        # NET-2/AX1: split ONLY on 400/404; record failed chunk on 420/429/5xx/offline.
         if status not in (400, 404):
             self.last_esi_error = "EVE is not answering"
+            if failed is not None:
+                failed.extend(chunk)
+            if errs is not None and not errs:
+                errs.append("EVE is not answering")
             return
 
         # Failure — split chunk in half and retry
@@ -1950,8 +1963,8 @@ class ESIAuth:
                   file=sys.stderr)
             return
         mid = len(chunk) // 2
-        self._resolve_chunk_recursive(chunk[:mid], out)
-        self._resolve_chunk_recursive(chunk[mid:], out)
+        self._resolve_chunk_recursive(chunk[:mid], out, failed, errs)
+        self._resolve_chunk_recursive(chunk[mid:], out, failed, errs)
 
     # ── Categorized ID resolution (/universe/ids/) ───────────────────────────
 
@@ -2592,29 +2605,41 @@ class ESIAuth:
             })
         return out
 
-    def get_affiliations(self, char_ids: list[int]) -> list[dict]:
-        """Resolve characters to corp/alliance affiliations. Public endpoint with
-        auth fallback; chunks of 1000 with split-on-failure recovery."""
+    def get_affiliations_ex(self, char_ids: list[int]) -> tuple[list[dict], list[int], str]:
+        """AX1/NET-2: status-aware affiliations -> ``(rows, failed_ids, error)``."""
         out: list[dict] = []
-        self.last_esi_error = ""
+        failed: list[int] = []
+        errs: list[str] = []
         if not char_ids:
-            return out
-        # Dedupe (preserve order)
+            return out, failed, ""
         seen: set[int] = set()
         cleaned: list[int] = []
         for cid in char_ids:
             if cid not in seen:
                 seen.add(cid)
                 cleaned.append(cid)
-        self._affiliations_chunk_recursive(cleaned, out)
+        self._affiliations_chunk_recursive(cleaned, out, failed, errs)
+        return out, failed, (errs[0] if errs else "")
+
+    def get_affiliations(self, char_ids: list[int]) -> list[dict]:
+        """Resolve characters to corp/alliance affiliations. Public endpoint with
+        auth fallback; chunks of 1000 with split-on-400/404 recovery."""
+        out, _failed, err = self.get_affiliations_ex(char_ids)
+        self.last_esi_error = err
         return out
 
-    def _affiliations_chunk_recursive(self, chunk: list[int], out: list[dict]) -> None:
+    def _affiliations_chunk_recursive(
+        self,
+        chunk: list[int],
+        out: list[dict],
+        failed: list[int] | None = None,
+        errs: list[str] | None = None,
+    ) -> None:
         if not chunk:
             return
         if len(chunk) > 1000:
             for i in range(0, len(chunk), 1000):
-                self._affiliations_chunk_recursive(chunk[i:i + 1000], out)
+                self._affiliations_chunk_recursive(chunk[i:i + 1000], out, failed, errs)
             return
 
         data, status = ESIAuth.esi_post_public_ex("/characters/affiliation/", chunk)
@@ -2628,9 +2653,13 @@ class ESIAuth:
             out.extend(data)
             return
 
-        # NET-2: split ONLY on 400/404; stop immediately on 420/429/5xx/offline.
+        # NET-2/AX1: split ONLY on 400/404; record failed chunk on 420/429/5xx/offline.
         if status not in (400, 404):
             self.last_esi_error = "EVE is not answering"
+            if failed is not None:
+                failed.extend(chunk)
+            if errs is not None and not errs:
+                errs.append("EVE is not answering")
             return
 
         if len(chunk) <= 1:
@@ -2638,8 +2667,8 @@ class ESIAuth:
                   file=sys.stderr)
             return
         mid = len(chunk) // 2
-        self._affiliations_chunk_recursive(chunk[:mid], out)
-        self._affiliations_chunk_recursive(chunk[mid:], out)
+        self._affiliations_chunk_recursive(chunk[:mid], out, failed, errs)
+        self._affiliations_chunk_recursive(chunk[mid:], out, failed, errs)
 
     def get_personal_contacts(self) -> list[dict]:
         """Get the authenticated character's personal contacts."""
