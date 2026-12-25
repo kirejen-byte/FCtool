@@ -26171,6 +26171,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._build_range_monitor(logs_path, channel)
         self._chat_tail_sig = FCToolGUI._chat_tail_signature(
             self.config, logs_path, channel, tracked_char)
+        self._chat_initial_pass_done = False
+        # AY4: ensure the chat poll thread is actually running so x-ups work right after Browse.
+        prev_t = self._chat_thread
+        prev_stop = getattr(self, "_chat_stop", None)
+        if prev_t is None or not prev_t.is_alive() or (prev_stop is not None and prev_stop.is_set()):
+            self._running = True
+            stop = threading.Event()
+            self._chat_stop = stop
+            self._chat_thread = threading.Thread(
+                target=self._chat_poll_loop, args=(stop,),
+                name=CHAT_POLL_THREAD_NAME, daemon=True,
+            )
+            self._chat_thread.start()
         char_label = f" ({tracked_char})" if tracked_char else ""
         self._chat_status.config(text=f"CHAT: ON{char_label}", fg=FG_GREEN)
         self._ensure_intel_monitor()
