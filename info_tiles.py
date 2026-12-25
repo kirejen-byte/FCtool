@@ -5094,6 +5094,7 @@ _SETTINGS_WINDOW = None
 
 _TIP_MASTER = "Show the FC HUD info tiles over the EVE clients."
 _TIP_TILE = "Each tile is enabled on its own; the master switch alone shows nothing."
+_TIP_CALLS_TILE = "Works on its own even when 'Show info tiles' is off."
 _TIP_JUMPS = ("Intel from systems farther than this many gate jumps from the "
               "reference system is not shown. Lines whose distance is not "
               "known yet are shown with ?j.")
@@ -5324,16 +5325,33 @@ def open_hud_settings(root, controller, host):
 
     _check(body, variables["enabled"], "Show info tiles",
            _TIP_MASTER).pack(anchor="w")
+    _dependent_checks = []
     for key in TILE_SPECS:
-        _check(body, variables[f"tile_{key}"],
-               f"  {TILE_SPECS[key]['title']} tile",
-               _TIP_TILE).pack(anchor="w")
+        _tip = _TIP_CALLS_TILE if key == "calls" else _TIP_TILE
+        _cb = _check(body, variables[f"tile_{key}"],
+                     f"  {TILE_SPECS[key]['title']} tile", _tip)
+        _cb.pack(anchor="w")
+        if key != "calls":
+            _dependent_checks.append(_cb)
         if key == "fleet":
             # Indented one level under its own tile: it is a row ON the fleet
             # tile, not a tile of its own, and it costs a fit simulation per
             # hull -- so it gets its own opt-in beside the tile that carries it.
-            _check(body, variables["fleet_stats"], "    DPS / volley row",
-                   _TIP_FLEET_STATS).pack(anchor="w")
+            _fs_cb = _check(body, variables["fleet_stats"], "    DPS / volley row",
+                            _TIP_FLEET_STATS)
+            _fs_cb.pack(anchor="w")
+            _dependent_checks.append(_fs_cb)
+
+    def _sync_master_state(*_):
+        _st = tk.NORMAL if bool(variables["enabled"].get()) else tk.DISABLED
+        for _w in _dependent_checks:
+            try:
+                _w.configure(state=_st)
+            except tk.TclError:
+                pass
+
+    variables["enabled"].trace_add("write", _sync_master_state)
+    _sync_master_state()
 
     grid = tk.Frame(body, bg=ui_theme.BG_DARK)
     grid.pack(fill="x", pady=(8, 4))
