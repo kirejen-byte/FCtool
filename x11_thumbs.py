@@ -741,23 +741,25 @@ class HelperSupervisor(object):
         sock = self._sock
         if sock is None:
             self._count_drop()
-            return
+            return False
         try:
             line = proto.encode(msg)
         except proto.ProtoError as exc:
             self._note_error("cannot encode %s: %s"
                              % (_ascii(msg.get("type") if isinstance(msg, dict)
                                        else msg), _ascii(exc)))
-            return
+            return False
         try:
             if not self._write_line(sock, line):
                 self._count_drop()
                 self._note_error("send would block")
-                return
+                return False
         except Exception as exc:
             self._count_drop()
             self._note_error("send failed: %s" % (_ascii(exc),))
             self._abandon_channel(sock)
+            return False
+        return True
 
     def _write_line(self, sock, line):
         """Write one already-encoded line if ``sock`` is writable in time.
@@ -1434,16 +1436,20 @@ class X11ThumbBackend(object):
                 return
             rect_changed = self._rects.get(handle) != new_rect
             vis_changed = self._visible.get(handle) != visible
-            if rect_changed:
-                self._rects[handle] = new_rect
-            if vis_changed:
-                self._visible[handle] = visible
+        # PREV-6: cache the new rect/visibility ONLY after _send() returns True,
+        # so a transiently dropped message is retried on the next update().
         if rect_changed and new_rect[2] > new_rect[0] \
                 and new_rect[3] > new_rect[1]:
-            self._send({"type": proto.T_UPDATE, "id": handle,
-                        "rect": new_rect})
+            if self._send({"type": proto.T_UPDATE, "id": handle,
+                           "rect": new_rect}):
+                with self._lock:
+                    if handle in self._rects:
+                        self._rects[handle] = new_rect
         if vis_changed:
-            self._send({"type": proto.T_VISIBLE, "id": handle, "on": visible})
+            if self._send({"type": proto.T_VISIBLE, "id": handle, "on": visible}):
+                with self._lock:
+                    if handle in self._visible:
+                        self._visible[handle] = visible
 
     def query_source_size(self, handle):
         """The source's (w, h): cached, else asked for, else last known.
