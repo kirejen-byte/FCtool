@@ -23,6 +23,7 @@ Pure Tk over ``intel_assign``; every ESI touch is a callable in
 """
 from __future__ import annotations
 
+import re
 import time
 import tkinter as tk
 from dataclasses import dataclass
@@ -43,19 +44,25 @@ SEND_BG_OFF = "#5a2a2e"
 CHECK = {True: "[x] ", False: "[ ] ", None: "[-] "}
 
 
+_PART_SUFFIX_RE = re.compile(r"\s*\(\d+/\d+\)\s*$")
+
+
 def _mail_key(mail) -> tuple[str, str, tuple[int, ...]]:
-    return (
-        str(getattr(mail, "subject", "") or ""),
-        str(getattr(mail, "body", "") or ""),
-        tuple(int(r) for r in (getattr(mail, "recipients", ()) or ())),
-    )
+    subj = _PART_SUFFIX_RE.sub("", str(getattr(mail, "subject", "") or "")).strip()
+    recips = tuple(sorted({int(r) for r in (getattr(mail, "recipients", ()) or ())}))
+    return (subj, str(getattr(mail, "body", "") or ""), recips)
 
 
 def _is_ambiguous_outcome(outcome) -> bool:
     if getattr(outcome, "ok", False):
         return False
     st = getattr(outcome, "status", None)
-    return st is None or (isinstance(st, int) and 500 <= st < 600 and st != 520)
+    if st is None:
+        detail = str(getattr(outcome, "detail", "") or "").lower()
+        if "not logged in" in detail or "bad recipient" in detail:
+            return False
+        return True
+    return isinstance(st, int) and 500 <= st < 600 and st != 520
 
 #: Roles ticked by default in a new list.
 DEFAULT_ROLES = {"ewar": ("Logistics", "EWAR / Recon"),
@@ -534,19 +541,24 @@ class AssignWindow:
             except tk.TclError:
                 pass
         self.results, self.mails, self.mail_results = results, mails, pairs
-        new_sig = tuple(_mail_key(m) for m in mails)
-        if new_sig != self._plan_sig:
-            self._plan_sig = new_sig
-            self._sent_mail_keys.clear()
-            self._unknown_mail_keys.clear()
+        # AT2: Never clear _sent_mail_keys / _unknown_mail_keys while window is open.
         self._render_preview(sender)
         self._render_send()
 
     def _remaining_mails(self) -> list[ia.Mail]:
         return [
             m for m in self.mails
-            if _mail_key(m) not in self._sent_mail_keys
+            if getattr(m, "recipients", None)
+            and _mail_key(m) not in self._sent_mail_keys
             and _mail_key(m) not in self._unknown_mail_keys
+        ]
+
+    def _unknown_mails(self) -> list[ia.Mail]:
+        return [
+            m for m in self.mails
+            if getattr(m, "recipients", None)
+            and _mail_key(m) in self._unknown_mail_keys
+            and _mail_key(m) not in self._sent_mail_keys
         ]
 
     def _render_preview(self, sender):
@@ -568,22 +580,25 @@ class AssignWindow:
 
     def _render_send(self):
         summary = ia.summarize(self.results, self.mails)
+        sendable = [m for m in self.mails if getattr(m, "recipients", None)]
         rem = self._remaining_mails()
-        sent_n = sum(1 for m in self.mails if _mail_key(m) in self._sent_mail_keys)
-        unk_n = sum(1 for m in self.mails if _mail_key(m) in self._unknown_mail_keys)
+        unk = self._unknown_mails()
+        sent_n = sum(1 for m in sendable if _mail_key(m) in self._sent_mail_keys)
         sending = self._queue is not None
-        if sent_n == 0 and unk_n == 0:
+        if not sendable:
             btn_text = ia.send_button_text(summary)
-            enabled = bool(self.mails) and not sending
+            enabled = False
+        elif sent_n == 0 and not unk:
+            btn_text = ia.send_button_text(summary)
+            enabled = not sending
         elif rem:
             btn_text = f"SEND remaining {len(rem)}"
             enabled = not sending
+        elif unk:
+            btn_text = f"SEND {len(unk)} unknown"
+            enabled = not sending
         else:
-            btn_text = (
-                "All evemails sent"
-                if unk_n == 0
-                else f"0 remaining ({unk_n} unknown result)"
-            )
+            btn_text = "All evemails sent"
             enabled = False
         self.send_btn.config(text=btn_text)
         self.send_btn.config(state=tk.NORMAL if enabled else tk.DISABLED,
@@ -628,7 +643,10 @@ class AssignWindow:
             self.set_status("Waiting for the EVE login in your browser…")
 
     def send(self):
-        to_send = self._remaining_mails()
+        rem = self._remaining_mails()
+        unk = self._unknown_mails()
+        retrying_unknown = not rem and bool(unk)
+        to_send = rem if rem else unk
         if not to_send or self._queue is not None:
             return
         ok, reason = self.actions.mail_ready()
@@ -638,28 +656,34 @@ class AssignWindow:
                 self.authorize()
             return
         summary = ia.summarize(self.results, self.mails)
-        sent_n = sum(1 for m in self.mails if _mail_key(m) in self._sent_mail_keys)
-        unk_subjects = [
-            str(m.subject) for m in self.mails if _mail_key(m) in self._unknown_mail_keys
-        ]
+        sendable = [m for m in self.mails if getattr(m, "recipients", None)]
+        sent_n = sum(1 for m in sendable if _mail_key(m) in self._sent_mail_keys)
+        unk_subjects = [str(m.subject) for m in unk]
         sender = self.actions.sender_name()
-        if sent_n == 0 and not unk_subjects:
+        if retrying_unknown:
+            msg = f"Resend {len(to_send)} evemail(s) with an unknown result from {sender}?"
+            msg += (
+                "\n\n" + ", ".join(unk_subjects)
+                + "\nThese may already have arrived. Check your sent mail in EVE first."
+            )
+        elif sent_n == 0 and not unk_subjects:
             msg = (f"Send {summary.mails} evemail(s) from {sender} "
                    f"to {summary.pilots} pilot(s)? Projected cover {summary.cover_pct}%.")
         else:
             already = f" ({sent_n} already sent)" if sent_n else ""
             msg = f"Send remaining {len(to_send)} evemail(s) from {sender}?{already}"
-        if unk_subjects:
-            msg += (
-                "\n\nUnknown result (network error, not sent again automatically): "
-                + ", ".join(unk_subjects)
-            )
+            if unk_subjects:
+                msg += (
+                    "\n\nUnknown result (not sent again automatically): "
+                    + ", ".join(unk_subjects)
+                    + "\nThese may already have arrived. Check your sent mail in EVE first."
+                )
         missing = sorted({n for m in to_send for n in m.missing_ids})
         if missing:
             msg += f"\n\nNot reachable (no character id): {', '.join(missing)}"
         if not messagebox.askyesno("Send evemails", msg, parent=self.win):
             return
-        self._in_flight_mails = [m for m in to_send if m.recipients]
+        self._in_flight_mails = [m for m in to_send if getattr(m, "recipients", None)]
         self._run_recorded_progress = False
         q = self.actions.send(list(to_send), self._on_progress, self._on_done)
         if q is None:
