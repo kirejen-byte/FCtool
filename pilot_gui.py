@@ -3477,10 +3477,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         # Overview Scan (reuses v7.9.0 IntelFlowMixin panel!)
         self._intelflow_build_panel(parent)
 
-        send_bar = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        send_bar = tk.LabelFrame(parent, text="From a capture", font=("Consolas", 9, "bold"),
+                                 fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         send_bar.pack(fill=tk.X, padx=10, pady=(0, 6))
-        ttk.Button(send_bar, text="Send Selected Capture to FC", style="Dark.TButton",
-                   command=self._send_selected_episode).pack(side=tk.LEFT, padx=8, pady=6)
         self._auto_send_ep_var = tk.BooleanVar(
             value=bool(self.config.get("hub", {}).get("auto_send_episodes", False))
         )
@@ -3488,33 +3487,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             send_bar, text="Auto-send finished captures to FC",
             variable=self._auto_send_ep_var,
             command=self._on_privacy_toggle,
-            font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
             activebackground=BG_PANEL, activeforeground=FG_TEXT,
-        ).pack(side=tk.LEFT, padx=8)
+        ).pack(side=tk.LEFT, padx=8, pady=4)
         self._lbl_intel_send = tk.Label(send_bar, text="", font=("Consolas", 9),
                                         fg=FG_DIM, bg=BG_PANEL)
         self._lbl_intel_send.pack(side=tk.RIGHT, padx=8)
 
-        # Quick scout intel reporter
-        qbox = tk.Frame(parent, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
-        qbox.pack(fill=tk.X, padx=10, pady=(0, 6))
-        tk.Label(qbox, text="Quick Scout Report to FC", font=("Consolas", 10, "bold"),
-                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(6, 2))
-        qr = tk.Frame(qbox, bg=BG_PANEL)
-        qr.pack(fill=tk.X, padx=8, pady=(0, 6))
-        tk.Label(qr, text="System:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
+        # UX-14: unified System field and one "Send to FC" button.
         sys_names, _sys_canon = self._pilot_system_names()
-        self._scout_sys_var = tk.StringVar()
-        self._scout_sys_entry = autocomplete.AutocompleteEntry(
-            qr,
-            completions=sys_names,
-            on_select=self._on_scout_sys_selected,
-            textvariable=self._scout_sys_var,
-            font=("Consolas", 9),
-            bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
-            width=16, relief=tk.RIDGE, bd=1,
-        )
-        self._scout_sys_entry.pack(side=tk.LEFT, padx=(4, 10))
+        self._intel_rep_sys_var = tk.StringVar()
+        self._scout_sys_var = self._intel_rep_sys_var
+
+        qbox = tk.LabelFrame(parent, text="By hand", font=("Consolas", 9, "bold"),
+                             fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
+        qbox.pack(fill=tk.X, padx=10, pady=(0, 6))
+        qr = tk.Frame(qbox, bg=BG_PANEL)
+        qr.pack(fill=tk.X, padx=8, pady=(4, 6))
         tk.Label(qr, text="Intel:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._scout_msg_var = tk.StringVar()
         self._scout_msg_entry = tk.Entry(
@@ -3524,10 +3513,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
         self._scout_msg_entry.pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
         self._scout_msg_entry.bind("<Return>", self._on_scout_msg_return)
-        ttk.Button(qr, text="Send Intel to FC", style="Dark.TButton",
-                   command=self._send_quick_intel).pack(side=tk.RIGHT)
 
-        # Structured Send Intel panel (Step 4: Local / D-scan / Capture -> FC)
+        # Structured Send Intel panel (shared System + unified "Send to FC")
         sibox = tk.LabelFrame(parent, text="Send intel", font=("Consolas", 10, "bold"),
                               fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
         sibox.pack(fill=tk.X, padx=10, pady=(0, 6))
@@ -3559,7 +3546,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         sir_sys = tk.Frame(sibox, bg=BG_PANEL)
         sir_sys.pack(fill=tk.X, padx=8, pady=(0, 4))
         tk.Label(sir_sys, text="System:", font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
-        self._intel_rep_sys_var = tk.StringVar()
         self._intel_rep_sys_entry = autocomplete.AutocompleteEntry(
             sir_sys,
             completions=sys_names,
@@ -3569,6 +3555,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE,
             width=16, relief=tk.RIDGE, bd=1,
         )
+        self._scout_sys_entry = self._intel_rep_sys_entry
         self._intel_rep_sys_entry.bind("<KeyRelease>", lambda _e: self._on_intel_sys_edited())
         self._intel_rep_sys_entry.pack(side=tk.LEFT, padx=(4, 8))
         self._lbl_intel_sys_src = tk.Label(
@@ -3590,7 +3577,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             relief=tk.RIDGE, bd=1,
         ).pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
         ttk.Button(sir_note, text="Send to FC", style="Dark.TButton",
-                   command=self._send_intel_report).pack(side=tk.RIGHT)
+                   command=self._on_unified_intel_send).pack(side=tk.RIGHT)
 
         tk.Label(
             sibox,
@@ -5825,6 +5812,26 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             lbl.configure(text=f"Added {parsed.kind}", fg=FG_DIM)
         self._refresh_intel_draft_ui()
         return True
+
+    def _on_unified_intel_send(self) -> None:
+        """UX-14: one Send to FC button that sends whatever is filled in."""
+        draft = getattr(self, "_intel_draft", None)
+        has_draft = bool(
+            draft is not None
+            and (
+                getattr(draft, "local", None)
+                or getattr(draft, "dscan", None)
+                or getattr(draft, "capture", None)
+                or (hasattr(self, "_intel_rep_note_var") and self._intel_rep_note_var.get().strip())
+            )
+        )
+        if has_draft:
+            self._send_intel_report()
+            return
+        if hasattr(self, "_scout_msg_var") and self._scout_msg_var.get().strip():
+            self._send_quick_intel()
+            return
+        self._send_selected_episode()
 
     def _send_intel_report(self) -> None:
         import json as _json
