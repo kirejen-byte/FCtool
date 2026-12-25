@@ -45,6 +45,7 @@ from ui_theme import (
     FG_ORANGE,
     FG_RED,
     FG_TEXT,
+    FG_WHITE,
     FG_YELLOW,
 )
 
