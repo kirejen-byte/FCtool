@@ -8571,7 +8571,7 @@ class PreviewWiringMixin:
         for name, slot, source in written:
             # %a: a source label may be a user alias with any glyph, and the
             # console handler is cp1252 (map/facts.md).
-            log.info("[preview] %s slot %s seeded from %a", name, slot, source)
+            log.info("[preview] %s account slot seeded from %a", name, source)
         return bool(written)
 
     def _preview_maybe_heal_account_slots(self, cfg, account_map):
