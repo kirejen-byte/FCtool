@@ -21,6 +21,7 @@ from __future__ import annotations
 import html.parser
 import queue
 import re
+import socket
 import threading
 import time
 from collections import Counter
@@ -35,7 +36,7 @@ MAX_REDIRECTS = 2
 LINK_MAX_AGE_S = 1800.0
 MAX_LOCAL_NAMES = 3000
 MAX_DSCAN_TYPES = 60
-_CHUNK_BYTES = 16_384
+_CHUNK_BYTES = 1024
 
 _DSCAN_PATH_RE = re.compile(r"^/v/([A-Za-z0-9_-]{1,64})/?$")
 _COUNT_RE = re.compile(r"^\d{1,9}$")
@@ -389,6 +390,49 @@ def fetch_dscan_info_html(
                 allow_redirects=False,
                 headers={"User-Agent": "FCTool/dscan-summary"},
             )
+            timed_out = threading.Event()
+            timer_remaining = max(0.05, deadline - time.monotonic())
+
+            def _abort(_r=resp) -> None:
+                timed_out.set()
+                raw = getattr(_r, "raw", None)
+                try:
+                    fp = getattr(raw, "_fp", None)
+                    sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+                    if sock is not None:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except Exception:
+                            pass
+                        sock.close()
+                except Exception:
+                    pass
+                try:
+                    csock = getattr(getattr(raw, "_connection", None), "sock", None)
+                    if csock is not None:
+                        try:
+                            csock.shutdown(socket.SHUT_RDWR)
+                        except Exception:
+                            pass
+                        csock.close()
+                except Exception:
+                    pass
+                rel = getattr(raw, "release_conn", None)
+                if callable(rel):
+                    try:
+                        rel()
+                    except Exception:
+                        pass
+                close_fn = getattr(_r, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+            timer = threading.Timer(timer_remaining, _abort)
+            timer.daemon = True
+            timer.start()
             try:
                 status = int(getattr(resp, "status_code", 0) or 0)
                 if status in (301, 302, 303, 307, 308):
@@ -413,7 +457,7 @@ def fetch_dscan_info_html(
                 chunks: list[bytes] = []
                 total = 0
                 for chunk in resp.iter_content(chunk_size=_CHUNK_BYTES):
-                    if time.monotonic() > deadline:
+                    if timed_out.is_set() or time.monotonic() > deadline:
                         return None
                     if not chunk:
                         continue
@@ -421,7 +465,7 @@ def fetch_dscan_info_html(
                     if total > int(max_bytes):
                         return None
                     chunks.append(chunk)
-                if not chunks:
+                if timed_out.is_set() or time.monotonic() > deadline or not chunks:
                     return None
                 raw_bytes = b"".join(chunks)
                 enc = getattr(resp, "encoding", None) or "utf-8"
@@ -430,6 +474,7 @@ def fetch_dscan_info_html(
                 except LookupError:
                     return raw_bytes.decode("utf-8", errors="replace")
             finally:
+                timer.cancel()
                 close_fn = getattr(resp, "close", None)
                 if callable(close_fn):
                     try:
