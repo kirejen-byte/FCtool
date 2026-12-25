@@ -115,6 +115,7 @@ from ui_theme import (
 )
 
 PILOT_VERSION = "0.1.0"
+SHOW_CYNO_BUTTON = False
 PILOT_CONFIG_NAME = "pilot_config.json"
 PILOT_EPISODES_NAME = "pilot_intel_episodes.json"
 PILOT_CMD_STATE_NAME = "pilot_chat_state_cmd.json"
@@ -3731,14 +3732,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                  relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 6))
         ttk.Button(self._manual_code_wrap, text="Link", style="Dark.TButton",
                    command=self._on_manual_link).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(r2, text="Unlink", style="Dark.TButton",
-                   command=self._on_manual_unlink).pack(side=tk.LEFT, padx=(0, 10))
-        self._btn_cyno = ttk.Button(r2, text="Cyno up", style="Dark.TButton",
-                                    command=self._on_cyno_toggle)
-        self._btn_cyno.pack(side=tk.LEFT, padx=(0, 6))
-        self._lbl_cyno_hint = tk.Label(r2, text="", font=("Consolas", 8),
-                                       fg=FG_ORANGE, bg=BG_PANEL)
-        self._lbl_cyno_hint.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_unlink = ttk.Button(r2, text="Unlink", style="Dark.TButton",
+                                      command=self._on_manual_unlink)
+        self._btn_unlink.pack(side=tk.LEFT, padx=(0, 10))
+        if SHOW_CYNO_BUTTON:
+            self._btn_cyno = ttk.Button(r2, text="Cyno up", style="Dark.TButton",
+                                        command=self._on_cyno_toggle)
+            self._btn_cyno.pack(side=tk.LEFT, padx=(0, 6))
+            self._lbl_cyno_hint = tk.Label(r2, text="", font=("Consolas", 8),
+                                           fg=FG_ORANGE, bg=BG_PANEL)
+            self._lbl_cyno_hint.pack(side=tk.LEFT, padx=(0, 6))
+        else:
+            self._btn_cyno = None
+            self._lbl_cyno_hint = None
 
         self._pilot_status_frame = tk.Frame(hub_box, bg=BG_PANEL)
         self._pilot_status_frame.pack(fill=tk.X, padx=8, pady=(0, 6))
@@ -6044,7 +6050,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 if all_linked and mwrap.winfo_manager():
                     mwrap.pack_forget()
                 elif not all_linked and not mwrap.winfo_manager():
-                    mwrap.pack(side=tk.LEFT, before=self._btn_cyno)
+                    anchor = getattr(self, "_btn_unlink", None)
+                    if anchor is not None and anchor.winfo_manager():
+                        mwrap.pack(side=tk.LEFT, before=anchor)
+                    else:
+                        mwrap.pack(side=tk.LEFT)
 
         if len(snaps) == 1:
             slot0, st0 = snaps[0]
@@ -6173,7 +6183,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 if is_linked and mwrap.winfo_manager():
                     mwrap.pack_forget()
                 elif not is_linked and not mwrap.winfo_manager():
-                    mwrap.pack(side=tk.LEFT, before=self._btn_cyno)
+                    anchor = getattr(self, "_btn_unlink", None)
+                    if anchor is not None and anchor.winfo_manager():
+                        mwrap.pack(side=tk.LEFT, before=anchor)
+                    else:
+                        mwrap.pack(side=tk.LEFT)
         tip_txt = f"Sent: {st.get('packets_sent', 0)} | Fail: {st.get('packets_failed', 0)}"
         try:
             update_tooltip(self._lbl_beacon_status, tip_txt)
