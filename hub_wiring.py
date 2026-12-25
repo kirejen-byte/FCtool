@@ -5246,13 +5246,16 @@ class HubWiringMixin:
                     self._hub_seen_episode_ids.popitem(last=False)
 
         ep = _hub_episode_from_wire(ep_data)
-        # R12: Always clear scout-supplied standing before FC-side enrichment.
-        for p in ep.pilots:
-            p.standing = ""
-
         needs_resolve = any(p.name for p in ep.pilots)
         auth_fn = getattr(self, "_active_auth_for_intel", None)
         auth = auth_fn() if (needs_resolve and callable(auth_fn)) else None
+        # R12/AT1: Clear scout-supplied friendly/hostile standings before FC-side
+        # enrichment; preserve "unknown" when the FC has no SSO auth to re-check.
+        for p in ep.pilots:
+            if auth is None and p.standing == "unknown":
+                p.uncertain = True
+            else:
+                p.standing = ""
         if needs_resolve and auth is not None:
             self._hub_ensure_enrich_worker()
             try:

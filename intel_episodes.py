@@ -81,7 +81,12 @@ class Episode:
     note: str = ""               # status detail ("2 names unknown to ESI", ...)
 
     # -- views ----------------------------------------------------------
+    def non_friendly(self) -> list[EpisodePilot]:
+        """All pilots that are NOT friendly (hostile, unknown, unresolved, unchecked)."""
+        return [p for p in self.pilots if p.standing != "friendly"]
+
     def hostiles(self) -> list[EpisodePilot]:
+        """Confirmed/likely hostiles for Assign lists (excludes friendly & unknown)."""
         return [p for p in self.pilots if p.standing not in ("friendly", "unknown")]
 
     def stamp(self) -> str:
@@ -101,7 +106,9 @@ class Episode:
 
     def summary(self) -> str:
         hostile = self.hostiles()
-        unknown = sum(1 for p in self.pilots if p.standing in ("unresolved", "unknown"))
+        aff_unknown = sum(1 for p in self.pilots if p.standing == "unknown")
+        unresolved = sum(1 for p in hostile if p.standing == "unresolved")
+        friendly = sum(1 for p in self.pilots if p.standing == "friendly")
         bits = [self.stamp()]
         if self.source:
             bits.append(self.source)
@@ -111,9 +118,10 @@ class Episode:
             bits.append("failed" + (f": {self.note}" if self.note else ""))
         else:
             bits.append(f"{len(hostile)} hostile" + ("" if len(hostile) == 1 else "s"))
-            if unknown:
-                bits.append(f"{unknown} unknown")
-            friendly = len(self.pilots) - len(hostile)
+            if aff_unknown:
+                bits.append(f"{aff_unknown} unknown")
+            if unresolved:
+                bits.append(f"{unresolved} unresolved")
             if friendly:
                 bits.append(f"{friendly} blue")
             bits.append(f"{self.captures} shot" + ("" if self.captures == 1 else "s"))
@@ -134,7 +142,7 @@ COLUMNS = ("#", "Pilot", "Ship", "Group", "Distance", "Standing")
 
 def export_rows(ep: Episode, include_friendly: bool = False) -> list[list[str]]:
     rows = [list(COLUMNS)]
-    pilots = ep.pilots if include_friendly else ep.hostiles()
+    pilots = ep.pilots if include_friendly else ep.non_friendly()
     for i, p in enumerate(pilots, 1):
         rows.append([str(i), p.name + ("?" if p.uncertain else ""), p.ship,
                      p.group, p.distance, p.standing or "?"])
@@ -162,7 +170,11 @@ def to_markdown(ep: Episode, include_friendly: bool = False) -> str:
     """A Markdown document: a title line, then the table."""
     rows = export_rows(ep, include_friendly)
     hostile = len(ep.hostiles())
-    out = [f"# Hostiles: {hostile} ({ep.eve_stamp()})", ""]
+    aff_unknown = sum(1 for p in ep.pilots if p.standing == "unknown")
+    title = f"# Hostiles: {hostile}"
+    if aff_unknown:
+        title += f", Unknown: {aff_unknown}"
+    out = [f"{title} ({ep.eve_stamp()})", ""]
     if ep.source:
         out += [f"Source: {ep.source}", ""]
     out.append("| " + " | ".join(rows[0]) + " |")

@@ -302,8 +302,14 @@ class IntelAssignMixin:
             win.show()
             return
         hostiles = hostiles_of(ep)
+        unk_count = sum(1 for p in ep.pilots if p.standing == "unknown")
         if not hostiles:
-            self._intelflow_set_status("No hostiles in that capture.", "#ff8c00")
+            msg = (
+                f"No confirmed hostiles to assign ({unk_count} pilot{'s' if unk_count != 1 else ''} skipped: EVE did not say who they are)."
+                if unk_count
+                else "No hostiles in that capture."
+            )
+            self._intelflow_set_status(msg, "#ff8c00")
             return
         actions = AssignActions(
             refresh_fleet=self._intelflow_refresh_fleet,
@@ -318,7 +324,8 @@ class IntelAssignMixin:
         win = AssignWindow(self.root, title=f"Assign - {ep.summary()}",
                            hostiles=hostiles, roster=[],
                            fleet_note="Reading the latest fleet pull…",
-                           actions=actions, stamp=ep.eve_stamp())
+                           actions=actions, stamp=ep.eve_stamp(),
+                           unknown_count=unk_count)
         self._intelflow_assign[ep.id] = win
         if members:
             self._intelflow_roster(members, win.set_roster, pulled_at)

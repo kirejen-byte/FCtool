@@ -1700,7 +1700,7 @@ class ScanSession:
     def table(self, include_friendly: bool = False) -> list[Pilot]:
         """Pilots in target-priority order (tier, group, hull, number)."""
         rows = [p for p in self.pilots
-                if include_friendly or p.standing not in ("friendly", "unknown")]
+                if include_friendly or p.standing != "friendly"]
         return sorted(rows, key=self._sort_key)
 
     def ship_counts(self, include_friendly: bool = False) -> list[tuple[Ship, int]]:

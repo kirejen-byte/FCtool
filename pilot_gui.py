@@ -1960,7 +1960,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         created=ep.created,
                         source=ep.source,
                         captures=ep.captures,
-                        pilots=list(ep.hostiles()),
+                        pilots=list(ep.non_friendly()),
                         unnamed=list(ep.unnamed),
                         status=ep.status,
                         note=ep.note,
@@ -5166,14 +5166,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self.config.get("overview_scan", {}).get("episodes_include_friendly", False)
         )
         ep_to_send = ep
-        hostiles = ep.hostiles()
         if not include_friendly:
             ep_to_send = ie.Episode(
                 id=ep.id,
                 created=ep.created,
                 source=ep.source,
                 captures=ep.captures,
-                pilots=list(hostiles),
+                pilots=list(ep.non_friendly()),
                 unnamed=list(ep.unnamed),
                 status=ep.status,
                 note=ep.note,

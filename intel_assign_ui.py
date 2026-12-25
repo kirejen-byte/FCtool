@@ -303,10 +303,12 @@ class _PlanTab:
 class AssignWindow:
     def __init__(self, parent: tk.Misc, *, title: str,
                  hostiles: Sequence[ia.Hostile], roster: Sequence[ia.Friendly],
-                 fleet_note: str, actions: AssignActions, stamp: str = ""):
+                 fleet_note: str, actions: AssignActions, stamp: str = "",
+                 unknown_count: int = 0):
         self.actions = actions
         self.hostiles = list(hostiles)
         self.roster = list(roster)
+        self.unknown_count = max(0, int(unknown_count or 0))
         self.stamp = stamp or time.strftime("%H:%M EVE", time.gmtime())
         self.type_counts: dict[str, int] = {}
         self._type_group: dict[str, str] = {}
@@ -384,6 +386,13 @@ class AssignWindow:
         self.refresh_btn = ttk.Button(row, text="Refresh fleet", style="Dark.TButton",
                                       command=self.refresh_fleet)
         self.refresh_btn.pack(side=tk.RIGHT)
+        if self.unknown_count > 0:
+            verb = "is" if self.unknown_count == 1 else "s are"
+            tk.Label(
+                head,
+                text=f"{self.unknown_count} pilot{verb} not in this list: EVE did not say who they are.",
+                font=FONT, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
+            ).pack(fill=tk.X, padx=8, pady=(0, 4))
 
         lists = tk.Frame(win, bg=BG_DARK)
         lists.pack(fill=tk.X, padx=8)

@@ -600,9 +600,15 @@ class IntelFlowMixin:
                     + ". Is the area still over the overview? "
                     "Type Intel again and use 'Pick area'.", "#ff8c00")
             else:
+                n_host = len(ep.hostiles())
+                n_unk = sum(1 for p in ep.pilots if p.standing == "unknown")
+                cnt_txt = f"{n_host} hostile(s)"
+                if n_unk:
+                    cnt_txt += f", {n_unk} unknown"
                 self._intelflow_set_status(
-                    f"{len(ep.hostiles())} hostile(s) read in {seconds:.1f}s"
-                    + (f" ({note})" if note else "") + ".", "#00ff88")
+                    f"{cnt_txt} read in {seconds:.1f}s"
+                    + (f" ({note})" if note else "") + ".",
+                    "#ff8c00" if n_unk else "#00ff88")
         self._intelflow_save()
         self._intelflow_render(select=ep_id)
 
@@ -926,7 +932,7 @@ class IntelFlowMixin:
             return
         if self._ovscan_copy(ie.to_tsv(ep, self._intelflow_include_blues())):
             self._intelflow_set_status(
-                f"Copied {len(ep.hostiles())} pilot(s) (tab-separated: pastes into "
+                f"Copied {len(ep.non_friendly())} pilot(s) (tab-separated: pastes into "
                 "a spreadsheet, Discord, or another FCTool's Import).", "#00ff88")
 
     def _intelflow_export(self):

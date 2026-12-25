@@ -571,7 +571,9 @@ class OverviewScanWindow:
         if s is None:
             return [], []
         pilots = ovs.parse_ewar_pilots(self._ewar_text.get("1.0", "end-1c"))
-        return ovs.assign(pilots, s.table(self._include_friendly()),
+        targets = [p for p in s.table(self._include_friendly())
+                   if p.standing != "unknown"]
+        return ovs.assign(pilots, targets,
                           self._mode_var.get(), s.tiers)
 
     def _chat_parts(self, kind: str) -> list[str]:
@@ -656,7 +658,8 @@ class OverviewScanWindow:
         classes = "  ".join(f"{k} {v}" for k, v in session.group_counts(inc))
         unk = sum(1 for p in session.pilots if p.standing == "unknown")
         if not inc and unk:
-            self._summary.config(text=f"Hostiles {total} ({unk} unknown):  {classes}")
+            host_only = max(0, total - unk)
+            self._summary.config(text=f"Hostiles {host_only} · {unk} unknown:  {classes}")
         else:
             self._summary.config(text=f"Hostiles {total}:  {classes}")
         self._render_assignments()
@@ -672,6 +675,13 @@ class OverviewScanWindow:
             lines.append(f"Unassigned: {len(unassigned)} "
                          f"(#{', #'.join(str(p.number) for p in unassigned[:12])}"
                          f"{' …' if len(unassigned) > 12 else ''})")
+        s = self._session
+        if s is not None:
+            unk = sum(1 for p in s.pilots if p.standing == "unknown")
+            if unk:
+                verb = "is" if unk == 1 else "s are"
+                lines.append("")
+                lines.append(f"{unk} pilot{verb} not in this list: EVE did not say who they are.")
         t = self._assign_text
         t.config(state=tk.NORMAL)
         t.delete("1.0", tk.END)
