@@ -194,7 +194,7 @@ def format_dscan_preview(dscan: dict[str, Any] | None) -> str:
     ][:3]
     parts = [f"{total_ships} ships"]
     if total_caps:
-        parts.append(f"{total_caps} caps")
+        parts.append(f"{total_caps} pods")
     summary = ", ".join(parts)
     if top:
         summary += f"  ({', '.join(top)})"

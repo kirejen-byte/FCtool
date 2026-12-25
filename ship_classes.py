@@ -478,21 +478,58 @@ _SHIP_GROUP_IDS_KNOWN: set[int] = {
 # independently monkeypatchable in tests)
 _type_group_cache: dict[int, int | None] = {}
 _type_group_lock = threading.Lock()
+_offline_catalog = None
+_offline_catalog_failed = False
+
+
+def _get_offline_type_catalog():
+    """MAP-2: lazy offline bundled TypeCatalog so ship classification never hits ESI."""
+    global _offline_catalog, _offline_catalog_failed
+    with _type_group_lock:
+        if _offline_catalog is not None:
+            return _offline_catalog
+        if _offline_catalog_failed:
+            return None
+        try:
+            import type_catalog
+            _offline_catalog = type_catalog.TypeCatalog(esi=None)
+            return _offline_catalog
+        except Exception:
+            _offline_catalog_failed = True
+            return None
 
 
 def _fetch_group_id_for_type(type_id: int) -> int | None:
-    """Resolve a type_id to its group_id via ESI, with in-memory caching."""
+    """Resolve a type_id to its group_id via offline catalog first, then ESI."""
     with _type_group_lock:
         if type_id in _type_group_cache and not _neg_expired("type_group", _type_group_cache, type_id):
             return _type_group_cache[type_id]
+    cat = _get_offline_type_catalog()
+    if cat is not None:
+        try:
+            gid = cat.group_of(int(type_id))
+            if gid is not None:
+                with _type_group_lock:
+                    _type_group_cache[type_id] = gid
+                return gid
+        except Exception:
+            pass
     try:
-        from rate_limiter import rate_limit
+        from rate_limiter import rate_limit, record_backoff
         rate_limit("esi")
         resp = requests.get(
             f"{ESI_BASE}/universe/types/{type_id}/",
             timeout=5,
             headers=HEADERS,
         )
+        if resp.status_code in (420, 429):
+            raw_wait = (
+                resp.headers.get("X-ESI-Error-Limit-Reset")
+                if resp.status_code == 420
+                else resp.headers.get("Retry-After")
+            )
+            record_backoff("esi", status=resp.status_code, retry_after=raw_wait)
+            return None
         if resp.ok:
             gid = resp.json().get("group_id")
             with _type_group_lock:

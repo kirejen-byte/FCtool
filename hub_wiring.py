@@ -5843,10 +5843,11 @@ class HubWiringMixin:
                     json=missing_org_ids[:1000],
                     timeout=6.0,
                 )
-                if r_names.status_code == 200:
-                    for item in r_names.json() or []:
-                        if isinstance(item, dict) and item.get("id") and item.get("name"):
-                            org_cache[int(item["id"])] = str(item["name"])
+                if r_names.status_code != 200:
+                    raise RuntimeError(f"ESI universe/names HTTP {r_names.status_code}")
+                for item in r_names.json() or []:
+                    if isinstance(item, dict) and item.get("id") and item.get("name"):
+                        org_cache[int(item["id"])] = str(item["name"])
 
             out: dict[str, dict[str, Any]] = {}
             for nm, cid in name_to_id.items():
@@ -6020,7 +6021,8 @@ class HubWiringMixin:
             return
         try:
             from chat_monitor import ChatMessage
-            msg_ts = datetime.now() - timedelta(seconds=age_s)
+            # MAP-9: chat stream timestamps are naive UTC (EVE time), matching chat logs.
+            msg_ts = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=age_s)
             msg = ChatMessage(
                 timestamp=msg_ts,
                 sender=scout,

@@ -96,8 +96,12 @@ HOSTILE_CONTEXT_PATTERN = re.compile(
 # "gang of 8" and short adjacency phrases like "clr 5".
 BARE_COUNT_PROXIMITY = 10
 
-# Regex for clear reports
-CLEAR_PATTERN = re.compile(r"\bclr\b|\bclear\b|\bnv\b|\bnvi\b", re.IGNORECASE)
+# Regex for clear reports (MAP-4: "nv"/"nvi" mean no visual, NOT clear)
+CLEAR_PATTERN = re.compile(r"\bclr\b|\bclear\b", re.IGNORECASE)
+_NEGATED_CLEAR_RE = re.compile(
+    r"\b(?:not|no\s+longer|isn'?t|isnt|ain'?t)\s+(?:clr|clear)\b",
+    re.IGNORECASE,
+)
 
 # Regex for gate camp / bubble mentions
 CAMP_PATTERN = re.compile(r"\bcamp\b|\bbubble[ds]?\b|\bgate\s*camp", re.IGNORECASE)
@@ -288,6 +292,34 @@ def parse_intel_message(
     # EVE system names: letters, numbers, dashes (e.g., "C-N4OD", "1DQ1-A", "NOL-M9")
     # Also multi-word names like "Korasen" or "Old Man Star"
     system_name, remaining = _extract_system_name(text, resolve)
+    # MAP-6: if line start has no system, fall back to a unique system mentioned anywhere.
+    if not system_name:
+        unique_sys: dict[int, str] = {}
+        try:
+            import intel_stream as _is
+            spans = _is.annotate(text)
+        except Exception:
+            spans = []
+        for sp in spans:
+            if getattr(sp, "kind", None) == "system":
+                tok = str(getattr(sp, "value", "") or "").strip("*!?.,;:")
+                sid = (getattr(sp, "payload", None) or {}).get("system_id")
+                if not sid and tok:
+                    sid = resolve(tok)
+                if sid and tok:
+                    unique_sys[int(sid)] = tok
+        if not unique_sys:
+            for raw_tok in text.split():
+                tok = raw_tok.strip("*!?.,;:")
+                if not tok:
+                    continue
+                sid = resolve(tok)
+                if sid:
+                    unique_sys[int(sid)] = tok
+        if len(unique_sys) == 1:
+            only_sid, only_name = next(iter(unique_sys.items()))
+            system_name = only_name
+            remaining = re.sub(re.escape(only_name), " ", text, count=1, flags=re.IGNORECASE).strip()
 
     if system_name:
         report.system_name = system_name
@@ -296,7 +328,7 @@ def parse_intel_message(
         # Classify the remaining text
         remaining = remaining.strip()
 
-        if CLEAR_PATTERN.search(remaining):
+        if CLEAR_PATTERN.search(remaining) and not _NEGATED_CLEAR_RE.search(remaining):
             report.report_type = "clear"
         elif report.dscan_url:
             report.report_type = "dscan"

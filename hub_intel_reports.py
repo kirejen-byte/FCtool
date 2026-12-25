@@ -926,10 +926,19 @@ def _summarize_local(
             friendly_count += 1
             continue
         hostile_count += 1
-        ally_label = sanitize_single_line(
-            aff.get("alliance_ticker") or aff.get("alliance_name") or aff.get("corporation_name") or "No Alliance",
-            32,
-        ) or "No Alliance"
+        try:
+            ally_id_val = int(aff.get("alliance_id") or 0)
+        except (TypeError, ValueError):
+            ally_id_val = 0
+        raw_ally = aff.get("alliance_ticker") or aff.get("alliance_name") or ""
+        if not raw_ally and ally_id_val > 0:
+            # FCHUB-9: alliance exists but name lookup failed — show "unknown", not "No Alliance".
+            ally_label = "unknown"
+        else:
+            ally_label = sanitize_single_line(
+                raw_ally or aff.get("corporation_name") or "No Alliance",
+                32,
+            ) or "No Alliance"
         corp_label = sanitize_single_line(aff.get("corporation_name") or "", 40)
         alliances[ally_label] += 1
         if corp_label:

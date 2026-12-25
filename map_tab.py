@@ -2897,11 +2897,9 @@ class MapTab:
         _start_ambient_loop spawns a fresh thread. When a fetch OUTLASTS the 2 s
         join, the orphan keeps this (now-set) private Event and so exits without
         posting -- the fresh loop gets an Event of its own."""
+        # MAP-8: signal stop without blocking the Tk thread on in-flight ESI fetches.
         self._ambient_stop.set()
-        t = self._ambient_thread
-        if t is not None:
-            t.join(timeout=2.0)
-            self._ambient_thread = None
+        self._ambient_thread = None
 
     def _fetch_ambient_heat(self):
         """Fetch hourly ESI ambient kills (public endpoint, no auth) ->
@@ -3025,11 +3023,9 @@ class MapTab:
         later _start_chars_loop spawns a fresh thread. When a sweep OUTLASTS the
         2 s join, the orphan keeps this (now-set) private Event and so exits
         without posting -- the fresh loop gets an Event of its own."""
+        # MAP-8: signal stop without blocking the Tk thread on in-flight ESI fetches.
         self._chars_stop.set()
-        t = self._chars_thread
-        if t is not None:
-            t.join(timeout=2.0)
-            self._chars_thread = None
+        self._chars_thread = None
 
     def _apply_chars(self, pairs) -> None:
         """Apply a worker-fetched characters snapshot on the MAIN thread (drained
