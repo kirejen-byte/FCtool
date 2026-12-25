@@ -152,7 +152,7 @@ def load_json_safe(
         return JsonLoadResult(
             status="corrupt",
             data=None,
-            save_blocked=False,
+            save_blocked=(bak is None),
             backup_path=bak,
             error=type(exc).__name__,
         )
@@ -161,7 +161,7 @@ def load_json_safe(
         return JsonLoadResult(
             status="corrupt",
             data=None,
-            save_blocked=False,
+            save_blocked=(bak is None),
             backup_path=bak,
             error=f"Expected dict, got {type(data).__name__}",
         )
