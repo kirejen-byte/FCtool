@@ -492,6 +492,8 @@ class MemberLinkManager:
         self._last_motds: dict[str, Any] = {}   # casefold -> latest MotdEvent
         self._live_keys: set[str] | None = None
         self._prev_fleet_file: dict[str, tuple[str, int, float]] = {}
+        self._scanned_live_keys: set[str] = set()
+        self._pending_live_scan: set[str] = set()
         self._member_marks = MemberSenderMark()
         self._takeover_wait_s: float = TAKEOVER_WAIT_S
         self._refused = RefusedCodeTracker()
@@ -596,10 +598,17 @@ class MemberLinkManager:
                     self._live_keys = set(live_keys)
                     for lk, disp in live_set.items():
                         self._seen_chars[lk] = disp
+                        if lk not in self._scanned_live_keys:
+                            self._scanned_live_keys.add(lk)
+                            self._pending_live_scan.add(lk)
                         slot_existing = self._slots.get(lk)
                         if slot_existing is not None:
                             slot_existing.seen_via_live_client = True
                             slot_existing.missing_live_ticks = 0
+                    for old_k in list(self._scanned_live_keys):
+                        if old_k not in live_keys and old_k not in self._slots:
+                            self._scanned_live_keys.discard(old_k)
+                            self._pending_live_scan.discard(old_k)
 
         # Ensure Fleet chat monitor watches ALL listeners when a logs folder exists.
         logs_path = str(self._get_logs_path() or "").strip()
@@ -629,6 +638,8 @@ class MemberLinkManager:
                         self._seen_chars.pop(key, None)
                         self._last_motds.pop(key, None)
                         self._prev_fleet_file.pop(key, None)
+                        self._scanned_live_keys.discard(key)
+                        self._pending_live_scan.discard(key)
                         continue
                 slot.motd_linker.set_prefix(prefix)
                 snap = slot.beacon.status_snapshot()
@@ -674,10 +685,8 @@ class MemberLinkManager:
             if not exists:
                 self.observe_motd(ev)
 
-        # Also check newest Fleet log for any live character without a slot/file yet (J5a-2 / J5a-3).
-        if logs_path and os.path.isdir(logs_path) and live_keys:
-            self._check_live_fleet_logs(logs_path, live_keys)
-
+        # Initial fleet-log scans for newly appearing live pilots happen on the
+        # background chat thread (_chat_loop) to avoid stalling the UI (J5a-12).
         self._sync_own_marks()
         self._notify_status()
 
@@ -700,6 +709,9 @@ class MemberLinkManager:
     def stop(self, timeout: float = 1.0) -> None:
         """Stop chat monitor and all member beacons quickly and cleanly."""
         self._running = False
+        with self._lock:
+            self._scanned_live_keys.clear()
+            self._pending_live_scan.clear()
         self._stop_chat_monitor()
         self._stop_all_slots(timeout=timeout)
         self._member_marks.close_all()
@@ -745,6 +757,11 @@ class MemberLinkManager:
             try:
                 cm.poll()
                 self._poll_pinned_fleet_sessions(cm)
+                with self._lock:
+                    pending_scan = set(self._pending_live_scan)
+                    self._pending_live_scan.clear()
+                if pending_scan:
+                    self._check_live_fleet_logs(logs_path, pending_scan)
             except Exception:
                 log.debug("[member] chat poll failed", exc_info=True)
             stop_ev.wait(1.0)
@@ -849,6 +866,10 @@ class MemberLinkManager:
     def _backfill_motds(self, logs_path: str) -> None:
         with self._lock:
             wanted = list(self._live_keys) if self._live_keys is not None else None
+            if wanted:
+                for k in wanted:
+                    self._scanned_live_keys.add(k)
+                    self._pending_live_scan.discard(k)
         if wanted is not None and not wanted:
             return
         matched = scan_newest_fleet_logs(logs_path, channel="Fleet", wanted=wanted)
