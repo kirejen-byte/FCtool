@@ -3623,6 +3623,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._build_overview_tab()
         self._build_hub_tab()
         self._build_settings_tab()
+        # AV7: re-check storage banner after all tabs (incl. _overview_store) exist.
+        _late_banner = self._startup_storage_banner_text()
+        if _late_banner:
+            self._show_config_banner(_late_banner)
 
         # Track zkill alert notifications
         self._zkill_has_unread = False
@@ -15769,6 +15773,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _motd_on_canvas_change(self):
         """PillCanvas ``on_change`` — a USER edit (set_doc is silent). Marks the
         template dirty and schedules a debounced preview/pill refresh."""
+        self._motd_draft_pending_edit = False
         self._motd_mark_dirty()
         self._schedule_motd_preview()
 
@@ -16664,6 +16669,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         self._motd_doctrine_prev = new
         self._motd_doctrine_explicit = bool(new)
+        self._motd_draft_pending_edit = False
         self._motd_on_doctrine_change()
         self._motd_mark_dirty()
         # Auto-load the new doctrine's top template (if any) so the switch never
@@ -16694,6 +16700,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _on_motd_fc_change(self):
         """FC changed: re-resolve fleet/boss status (changes which fleet the Set
         button targets), re-resolve the FC pill, and mark the template dirty."""
+        self._motd_draft_pending_edit = False
         self._motd_mark_dirty()
         self._motd_refresh_fleet_status()
         self._motd_refresh_canvas_pills()
@@ -16893,6 +16900,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         doctrine = self._motd_doctrine_var.get()
         for m in self._saved_motds():
             if (m.get("doctrine") or "") == doctrine and m.get("name") == name:
+                self._motd_draft_pending_edit = False
                 self._motd_clear_draft()
                 self._apply_motd_fields(m)
                 if doctrine:
@@ -17027,6 +17035,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         try:
             draft = dict(self._capture_motd_fields())
             draft["doctrine"] = self._motd_doctrine_var.get() or ""
+            draft["doctrine_explicit"] = bool(getattr(self, "_motd_doctrine_explicit", False))
             fit_cfg["motd_draft"] = draft
             self._save_config()
         except Exception:
@@ -17052,6 +17061,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if doctrine and combo is not None and doctrine in (combo["values"] or ()):
                 self._motd_doctrine_var.set(doctrine)
                 self._motd_doctrine_prev = doctrine
+                self._motd_doctrine_explicit = bool(draft.get("doctrine_explicit", False))
+            else:
+                self._motd_doctrine_explicit = False
             self._motd_refresh_saved_dropdown()
             pal = getattr(self, "_motd_palette", None)
             if pal is not None:
@@ -17063,13 +17075,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._motd_loaded_fits = [tuple(x) for x in legacy] or None
             self._motd_canvas.set_doc(doc)
             self._motd_template_dirty = True
+            self._motd_draft_pending_edit = True
             self._motd_update_dirty_indicator()
             self._rebuild_motd_preview()
             self._refits_update_buttons()
-            # Never auto-push a restored draft on its own.
+            # Never auto-push a restored draft on its own (AV1).
             if getattr(self, "_motd_link_enabled", False):
                 self._motd_last_pushed_markup = self._motd_output_markup()[0]
                 self._motd_baseline_gen = getattr(self, "_motd_baseline_gen", 0) + 1
+            if callable(getattr(self, "_motd_update_link_indicator", None)):
+                self._motd_update_link_indicator()
             return True
         except Exception:
             log.debug("[motd] failed to restore draft", exc_info=True)
@@ -17099,6 +17114,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         else:
             saved.append(data)
         fit_cfg.pop("motd_draft", None)
+        self._motd_draft_pending_edit = False
         self._save_config()
 
         # Reflect the new save in the dropdown (and select it when the current
@@ -18247,6 +18263,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._motd_link_state = "ok"
         if getattr(self, "_motd_doctrine_var", None) is not None and (self._motd_doctrine_var.get() or ""):
             self._motd_doctrine_explicit = True
+        self._motd_draft_pending_edit = False
         self._motd_last_pushed_markup = markup
         # An autopush PUT still in flight must not overwrite this baseline.
         self._motd_baseline_gen = getattr(self, "_motd_baseline_gen", 0) + 1
@@ -18304,6 +18321,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         returns nothing proceeds exactly as if the guard were off, so a transient
         ESI hiccup never drops the link."""
         if not getattr(self, "_motd_link_enabled", False):
+            return
+        # AV1: a restored draft waits until the FC edits, loads a template, or hits Set.
+        if getattr(self, "_motd_draft_pending_edit", False):
             return
         # A fleet-chat "form" push owns the MOTD until it reports back: one
         # ESI write per form command (its success becomes this link's
@@ -18471,6 +18491,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     self._motd_is_boss = True
                 if getattr(self, "_motd_baseline_gen", 0) == gen:
                     self._motd_last_pushed_markup = pushed
+                # AV2: doctrine pushed by auto-update counts as chosen.
+                _mvar = getattr(self, "_motd_doctrine_var", None)
+                if _mvar is not None and (_mvar.get() or ""):
+                    self._motd_doctrine_explicit = True
+                    _sched_df = getattr(self, "_hub_schedule_doctrine_fits_push", None)
+                    if callable(_sched_df):
+                        _sched_df(500)
                 self._motd_link_state = "ok"
                 self._motd_autopush_failures = 0
             elif reason == "transient" and (
@@ -18536,6 +18563,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         if not getattr(self, "_motd_link_enabled", False):
             ind.config(text="○ not linked", fg=FG_DIM)
+            return
+        if getattr(self, "_motd_draft_pending_edit", False):
+            ind.config(text="Draft restored, not sent yet.", fg=FG_YELLOW)
             return
         if state == "overbudget":
             ind.config(text="🔗 over budget — not pushed", fg=FG_YELLOW)
@@ -18766,6 +18796,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         edit, or a pill whose resolved text changes). Only this button seeds
         it; ``_clear_motd_builder`` is shared with the import path."""
         self._clear_motd_builder()
+        self._motd_draft_pending_edit = False
         self._motd_clear_draft()
         if getattr(self, "_motd_link_enabled", False):
             try:
@@ -19658,7 +19689,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         raw = (fit.raw_text or "")
         if getattr(fit, "source", "") != "dna" and raw.lstrip("\ufeff").strip().startswith("["):
-            text = raw
+            text = fit_parser.rename_eft_header(raw, fit.name)
         else:
             text = self._render_eft(fit)
         self.root.clipboard_clear()
@@ -20017,11 +20048,23 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 try:
                     if allow_multiple and len(blocks) > 1:
                         parsed_items = []
+                        failed_items = []
                         for blk in blocks:
-                            res = fit_parser.detect_and_parse(blk, self.type_catalog)
-                            src = "dna" if self._looks_like_dna(blk) else "eft"
-                            parsed_items.append((res, src, blk))
-                        result, err = parsed_items, None
+                            try:
+                                res = fit_parser.detect_and_parse(blk, self.type_catalog)
+                                src = "dna" if self._looks_like_dna(blk) else "eft"
+                                parsed_items.append((res, src, blk))
+                            except Exception as e:
+                                first_ln = next((ln.strip() for ln in blk.splitlines() if ln.strip()), blk.strip())
+                                failed_items.append(f"{first_ln[:60]}: {getattr(e, 'message', e) or e}")
+                        if not parsed_items:
+                            result, err = None, "; ".join(failed_items[:5])
+                        else:
+                            if failed_items:
+                                parsed_items[0][0].warnings.extend(
+                                    [f"Skipped fit — {msg}" for msg in failed_items]
+                                )
+                            result, err = parsed_items, None
                     else:
                         result = fit_parser.detect_and_parse(
                             raw_text, self.type_catalog)
@@ -20050,10 +20093,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # Detect source from the text shape (matches detect_and_parse).
             source = "dna" if self._looks_like_dna(raw_text) else "eft"
             try:
-                if isinstance(result, list):
-                    on_success(result, source, raw_text)
-                else:
-                    on_success(result, source, raw_text)
+                on_success(result, source, raw_text)
             finally:
                 try:
                     win.destroy()
@@ -20074,7 +20114,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         ttk.Button(btns, text="Cancel", style="Dark.TButton",
                    command=_cancel).pack(side=tk.RIGHT)
         win.bind("<Escape>", lambda e: _cancel())
-        win.protocol("WM_DELETE_WINDOW", _cancel)
         win.protocol("WM_DELETE_WINDOW", _cancel)
         center_over(win, self.root)
 
@@ -20256,21 +20295,29 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 if not blocks:
                     raise fit_parser.FitParseError("Empty fit file")
                 items = []
+                failed = []
                 for blk in blocks:
-                    res = fit_parser.detect_and_parse(blk, self.type_catalog)
-                    src = "dna" if self._looks_like_dna(blk) else "eft"
-                    items.append((res, src, blk))
-                err = None
+                    try:
+                        res = fit_parser.detect_and_parse(blk, self.type_catalog)
+                        src = "dna" if self._looks_like_dna(blk) else "eft"
+                        items.append((res, src, blk))
+                    except Exception as e:
+                        first_ln = next((ln.strip() for ln in blk.splitlines() if ln.strip()), blk.strip())
+                        failed.append(f"{first_ln[:60]}: {getattr(e, 'message', e) or e}")
+                if not items:
+                    err = "; ".join(failed[:5])
+                else:
+                    err = None
             except Exception as e:
-                items, err = None, str(e)
-            self._post_ui(_apply, items, err)
+                items, failed, err = None, [], str(e)
+            self._post_ui(_apply, items, failed, err)
 
-        def _apply(items, err):
+        def _apply(items, failed, err):
             if err is not None or not items:
                 messagebox.showerror("Import failed",
                                      f"Could not parse the file:\n{err}", parent=getattr(self, "root", None))
                 return
-            warnings: list[str] = []
+            warnings: list[str] = [f"Skipped fit — {msg}" for msg in (failed or ())]
             for res, src, blk in items:
                 parsed = res.fit
                 name = parsed.name_hint or (parsed.ship_name or "Imported Fit")
@@ -20282,7 +20329,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if warnings:
                 messagebox.showwarning(
                     "Imported with warnings",
-                    "Fit(s) imported. Some items were not recognized:\n\n"
+                    "Fit(s) imported. Some items or fits had issues:\n\n"
                     + "\n".join(warnings[:12]), parent=getattr(self, "root", None))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -25376,6 +25423,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             "_market_staging_status", "Pick a station or structure", FG_ORANGE
         )
         self._refresh_market_status_labels()
+        # AV3: redraw open doctrine and fit detail pages so old stock marks clear.
+        try:
+            if getattr(self, "_doctrine_selected_id", None):
+                self._show_doctrine_detail(self._doctrine_selected_id)
+        except Exception:
+            log.exception("[market] doctrine reset refresh failed")
+        try:
+            if getattr(self, "_fit_selected_id", None):
+                self._show_fit_detail(self._fit_selected_id)
+        except Exception:
+            log.exception("[market] fit reset refresh failed")
         return True
 
     def _market_on_staging_select(self):
@@ -34563,6 +34621,8 @@ $bmp.Dispose()
                 pass
             self._market_tick_after_id = None
         if scan_gen is not None and scan_gen != int(getattr(self, "_market_scan_gen", 0) or 0):
+            # AV3: refresh status labels so the UI never stays stuck on "scanning…".
+            self._refresh_market_status_labels()
             return  # GUI2-3: discard results for previous staging system
         import market_scanner
         if snap is not None and market_scanner.keep_previous_snapshot(
