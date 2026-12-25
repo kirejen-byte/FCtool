@@ -133,8 +133,8 @@ SHORT_ALIASES: dict[str, tuple[tuple[str, str], ...]] = {
     "lancers": (("class", "Lancer Dreadnought"),),
     "cc": (("class", "Command Carrier"),),
     "ca": (("class", "Carrier"),),
-    "dread": (("dreads", "Dreads"), ("class", "Dreadnought"), ("class", "Lancer Dreadnought")),
-    "dreads": (("dreads", "Dreads"), ("class", "Dreadnought"), ("class", "Lancer Dreadnought")),
+    "dread": (("dreads", "Dreads"),),
+    "dreads": (("dreads", "Dreads"),),
     "titan": (("class", "Titan"),),
     "titans": (("class", "Titan"),),
     "sub": (("category", "Subcapitals"),),
@@ -755,10 +755,15 @@ def search_targets(
         pool.append(("ship", sname, "ship"))
 
     # Match via direct name or short-word alias.
+    # Exact alias match ranks first even if not currently in fleet (e.g. "ca" -> Carrier, "dread" -> Dreads).
+    alias_exact_order: dict[tuple[str, str], int] = {}
     alias_starts: set[tuple[str, str]] = set()
     alias_contains: set[tuple[str, str]] = set()
     for alias, targets_t in SHORT_ALIASES.items():
-        if alias.startswith(q):
+        if alias == q:
+            for pos, (ak, an) in enumerate(targets_t):
+                alias_exact_order.setdefault(target_key(ak, an), pos)
+        elif alias.startswith(q):
             for ak, an in targets_t:
                 alias_starts.add(target_key(ak, an))
         elif q in alias:
@@ -772,8 +777,9 @@ def search_targets(
         if tk in seen_keys:
             continue
         name_cf = name.casefold()
+        is_alias_exact = tk in alias_exact_order
         match_rank: int | None = None
-        if name_cf == q:
+        if is_alias_exact or name_cf == q:
             match_rank = 0
         elif name_cf.startswith(q) or tk in alias_starts:
             match_rank = 1
@@ -785,6 +791,8 @@ def search_targets(
         linked, total = compute_targets_reach([(kind, name)], message_reach, doctrine_tag_index)
         cnt_str = format_count_pair(linked, total)
         in_fleet_rank = 0 if total > 0 else 1
+        alias_exact_rank = 0 if is_alias_exact else 1
+        alias_pos = alias_exact_order.get(tk, 999)
         # Avoid redundant "Cyno" vs "Force Recon" clutter only when unrelated; keep both clear.
         display = f"{name:<22} {kind_label:<18} {cnt_str}"
         item = {
@@ -797,6 +805,8 @@ def search_targets(
             "total": total,
         }
         sort_key = (
+            alias_exact_rank,
+            alias_pos,
             in_fleet_rank,
             match_rank,
             _KIND_ORDER.get(kind, 9),
@@ -872,57 +882,45 @@ def parse_quick_message_input(
         }
 
     # Multi-recipient colon form: "logi, dps: align out"
+    # Treat ':' as separator ONLY when every comma-separated token on the left resolves to ok,
+    # so short-form messages containing a time (e.g. "logi align at 12:30") still parse cleanly.
     if ":" in raw:
         left, right = raw.split(":", 1)
         msg_text = " ".join(right.strip().split())
         tokens = [t.strip() for t in left.split(",") if t.strip()]
-        if not tokens:
-            return {
-                "status": "no_match",
-                "targets": [],
-                "groups": [],
-                "hulls": [],
-                "text": msg_text,
-                "matches": [],
-                "label": "",
-            }
-        all_targets: list[tuple[str, str]] = []
-        for tok in tokens:
-            st, tgts, labels = _resolve_single_quick_token(
-                tok, message_reach, doctrine_name, doctrine_tag_index
-            )
-            if st != "ok":
+        if tokens:
+            all_targets: list[tuple[str, str]] = []
+            all_ok = True
+            for tok in tokens:
+                st, tgts, _labels = _resolve_single_quick_token(
+                    tok, message_reach, doctrine_name, doctrine_tag_index
+                )
+                if st != "ok":
+                    all_ok = False
+                    break
+                all_targets.extend(tgts)
+            if all_ok:
+                norm = normalize_targets(all_targets)
+                summary = format_targets_summary(norm)
+                if not msg_text:
+                    return {
+                        "status": "no_text",
+                        "targets": targets_to_dicts(norm),
+                        "groups": [],
+                        "hulls": [],
+                        "text": "",
+                        "matches": [summary],
+                        "label": summary,
+                    }
                 return {
-                    "status": st,
-                    "targets": [],
+                    "status": "ok",
+                    "targets": targets_to_dicts(norm),
                     "groups": [],
                     "hulls": [],
                     "text": msg_text,
-                    "matches": labels,
-                    "label": "",
+                    "matches": [summary],
+                    "label": summary,
                 }
-            all_targets.extend(tgts)
-        norm = normalize_targets(all_targets)
-        summary = format_targets_summary(norm)
-        if not msg_text:
-            return {
-                "status": "no_text",
-                "targets": targets_to_dicts(norm),
-                "groups": [],
-                "hulls": [],
-                "text": "",
-                "matches": [summary],
-                "label": summary,
-            }
-        return {
-            "status": "ok",
-            "targets": targets_to_dicts(norm),
-            "groups": [],
-            "hulls": [],
-            "text": msg_text,
-            "matches": [summary],
-            "label": summary,
-        }
 
     # Single-recipient form: check longest multi-word prefix first (class/ship/alias), then first word.
     raw_cf = raw.casefold()

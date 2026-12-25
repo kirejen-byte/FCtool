@@ -3231,23 +3231,17 @@ class HubWiringMixin:
             fn = getattr(ui, "restore_failed_call", None)
             if callable(fn):
                 try:
-                    try:
-                        fn(text, list(groups), list(hulls), targets=targets)
-                    except TypeError:
-                        fn(text, list(groups), list(hulls))
+                    fn(text, list(groups), list(hulls), targets=targets)
                 except Exception:
-                    pass
+                    log.debug("[hub] restore_failed_call failed on hub UI", exc_info=True)
         strip = self._hub_calls_tile_strip()
         if strip is not None:
             fn = getattr(strip, "restore_failed_call", None)
             if callable(fn):
                 try:
-                    try:
-                        fn(text, list(groups), list(hulls), targets=targets)
-                    except TypeError:
-                        fn(text, list(groups), list(hulls))
+                    fn(text, list(groups), list(hulls), targets=targets)
                 except Exception:
-                    pass
+                    log.debug("[hub] restore_failed_call failed on tile strip", exc_info=True)
 
     def _hub_set_calls_error(self, text: str, *, is_rate_limit: bool = False) -> None:
         q = getattr(self, "_hub_call_queue", None)

@@ -357,6 +357,7 @@ class AutocompleteEntry(tk.Entry):
             self._close_after = None
 
     def _close_dropdown(self, event=None):
+        was_open = self._listbox is not None
         self._cancel_close_timer()
         self._cancel_topmost_recheck()
         if self._listbox:
@@ -365,6 +366,8 @@ class AutocompleteEntry(tk.Entry):
             self._lb = None
         self._dd_topmost = None          # band state dies with the window
         self._current_matches = []
+        if event is not None and was_open and self._matcher is not None:
+            return "break"
 
     def _on_focus_out(self, event):
         # Small delay to allow click events on the listbox to fire first

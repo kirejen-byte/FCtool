@@ -1421,15 +1421,9 @@ class HubTelemetryPanel:
         self._last_sent_msg_total = 0
         self._msg_status_is_error = False
         if self._cb.send_fc_message is not None:
-            try:
-                return self._cb.send_fc_message(
-                    text, groups, hulls, desc=desc, targets=targets  # type: ignore[call-arg]
-                )
-            except TypeError:
-                try:
-                    return self._cb.send_fc_message(text, groups, hulls, desc=desc)  # type: ignore[call-arg]
-                except TypeError:
-                    return self._cb.send_fc_message(text, groups, hulls)
+            return self._cb.send_fc_message(
+                text, groups, hulls, desc=desc, targets=targets  # type: ignore[call-arg]
+            )
         return None
 
     def _on_open_calls_editor(self) -> None:
@@ -1508,10 +1502,7 @@ class HubTelemetryPanel:
     ) -> bool:
         if not self.exists() or self._calls_strip is None:
             return False
-        try:
-            return bool(self._calls_strip.restore_failed_call(text, groups, hulls, targets=targets))
-        except TypeError:
-            return bool(self._calls_strip.restore_failed_call(text, groups, hulls))
+        return bool(self._calls_strip.restore_failed_call(text, groups, hulls, targets=targets))
 
     def set_calls_last_status(self, text: str, color: str = FG_DIM) -> None:
         if not self.exists() or self._calls_strip is None:

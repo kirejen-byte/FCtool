@@ -266,7 +266,7 @@ class _TargetSelector(tk.Frame):
         self._search_entry: autocomplete.AutocompleteEntry | None = None
         self._added_max_h: int = 44 if self._compact else 52
 
-        # Row 1: To: [Everyone] [DPS] [Logi] [EWAR] [Webs]   [keep] [edit]
+        # Header row: To:   [keep] [edit]
         self._row_btns1 = tk.Frame(self, bg=bg)
         self._row_btns1.pack(side=tk.TOP, fill=tk.X)
         if right_controls_factory is not None:
@@ -277,29 +277,21 @@ class _TargetSelector(tk.Frame):
             self._row_btns1, text="To:", font=_FONT_BOLD,
             fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
         ).pack(side=tk.LEFT, anchor="n", padx=(0, 3), pady=(1, 0))
-        btns1_inner = tk.Frame(self._row_btns1, bg=bg)
-        btns1_inner.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # Row 2: [Tackle] [Cyno] [Titans] [Dreads] [Capitals]
+        # Fixed equal-width grid for the 10 target buttons (5, 4, or 3 columns by width only).
         self._row_btns2 = tk.Frame(self, bg=bg)
         self._row_btns2.pack(side=tk.TOP, fill=tk.X, pady=(1, 0))
-        tk.Label(
-            self._row_btns2, text="   ", font=_FONT_BOLD,
-            fg=palette["FG_ACCENT"], bg=bg, bd=0, padx=0, pady=0,
-        ).pack(side=tk.LEFT, padx=(0, 3))
-        btns2_inner = tk.Frame(self._row_btns2, bg=bg)
-        btns2_inner.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._btn_grid_cols: int = 0
+        self._btn_col_w: int = self._measure_fixed_button_width()
 
         for idx, (kind, name, label) in enumerate(mt.FIXED_BUTTONS):
-            host_row = btns1_inner if idx < 5 else btns2_inner
             tk_key = mt.target_key(kind, name)
             btn = tk.Button(
-                host_row,
+                self._row_btns2,
                 text=f"{label} 0",
                 command=lambda _k=kind, _n=name: self.toggle_target(_k, _n),
                 **self._btn_opts(active=False, fg=palette["FG_DIM"]),
             )
-            btn.pack(side=tk.LEFT, padx=(0, 2))
             ui_helpers.attach_tooltip(
                 btn,
                 mt.tooltip_for_target((kind, name), {}, {}),
@@ -307,6 +299,9 @@ class _TargetSelector(tk.Frame):
             )
             self._fixed_btns[tk_key] = btn
             self._fixed_btn_order.append(btn)
+
+        self._apply_fixed_grid(5)
+        self._row_btns2.bind("<Configure>", self._on_btns_grid_configure)
 
         # Row 3 (Hub tab / Editor only): Search autocomplete entry
         self._row_search: tk.Frame | None = None
@@ -359,6 +354,60 @@ class _TargetSelector(tk.Frame):
         self._added_flow.bind("<MouseWheel>", self._on_added_wheel)
 
         self.refresh_visuals()
+
+    def _measure_fixed_button_width(self) -> int:
+        """Measure pixel width of the longest fixed button text once (independent of live counts)."""
+        max_w = 0
+        opts = self._btn_opts(active=True)
+        for _k, _n, label in mt.FIXED_BUTTONS:
+            probe = tk.Button(self._row_btns2, text=f"{label} 250/250", **opts)
+            try:
+                max_w = max(max_w, int(probe.winfo_reqwidth()))
+            finally:
+                try:
+                    probe.destroy()
+                except tk.TclError:
+                    pass
+        return max(40, max_w)
+
+    def _choose_btn_cols(self, avail_w: int) -> int:
+        cw = max(1, self._btn_col_w)
+        gap = 2
+        for n in (5, 4, 3):
+            if avail_w >= (n * cw + (n - 1) * gap):
+                return n
+        return 3
+
+    def _apply_fixed_grid(self, cols: int) -> None:
+        if cols == self._btn_grid_cols:
+            return
+        self._btn_grid_cols = cols
+        cw = max(40, self._btn_col_w)
+        for c in range(5):
+            if c < cols:
+                self._row_btns2.grid_columnconfigure(c, minsize=cw, uniform="msg_tgt_btn", weight=0)
+            else:
+                self._row_btns2.grid_columnconfigure(c, minsize=0, uniform="", weight=0)
+        for idx, btn in enumerate(self._fixed_btn_order):
+            r, c = divmod(idx, cols)
+            btn.grid(
+                row=r,
+                column=c,
+                sticky="ew",
+                padx=(0 if c == 0 else 2, 0),
+                pady=(0 if r == 0 else 1, 0),
+            )
+
+    def _on_btns_grid_configure(self, event: Any = None) -> None:
+        if event is not None and event.widget is not self._row_btns2:
+            return
+        try:
+            avail_w = int(event.width if event is not None else self._row_btns2.winfo_width())
+        except tk.TclError:
+            return
+        if avail_w <= 20:
+            return
+        self._apply_fixed_grid(self._choose_btn_cols(avail_w))
 
     def _btn_opts(self, *, active: bool = False, fg: str | None = None) -> dict[str, Any]:
         pal = self._pal
@@ -625,6 +674,9 @@ class _TargetSelector(tk.Frame):
                     )
                 except tk.TclError:
                     pass
+                ui_helpers.update_tooltip(
+                    chip, mt.tooltip_for_target((k, n), self._message_reach, tag_idx)
+                )
             self._added_flow.invalidate_and_reflow()
             self._sync_added_scroll()
             return
@@ -1770,10 +1822,7 @@ class CallsStrip(tk.Frame):
         if self._on_open_type_popup_cb is None:
             return
         targets = mt.targets_to_dicts(self._selector.get_targets())
-        try:
-            self._on_open_type_popup_cb([], [], self._selected_text, targets=targets)
-        except TypeError:
-            self._on_open_type_popup_cb([], [], self._selected_text)
+        self._on_open_type_popup_cb([], [], self._selected_text, targets=targets)
 
     def _toggle_pin(self) -> None:
         self._pinned = not self._pinned
@@ -1807,13 +1856,7 @@ class CallsStrip(tk.Frame):
         }
         accepted = True
         if self._on_send_cb is not None:
-            try:
-                res = self._on_send_cb(text, [], [], desc=desc, targets=targets_dicts)
-            except TypeError:
-                try:
-                    res = self._on_send_cb(text, [], [], desc=desc)
-                except TypeError:
-                    res = self._on_send_cb(text, [], [])
+            res = self._on_send_cb(text, [], [], desc=desc, targets=targets_dicts)
             if res is False:
                 accepted = False
         if accepted:
@@ -2537,19 +2580,18 @@ class CallHotkeyPopup:
         return parsed
 
     def _on_return(self, _e: Any = None) -> str:
+        # While the suggestion dropdown is open, Enter accepts the highlighted item (like Tab).
+        if self._suggest_win is not None and self._suggest_lb is not None and self._suggest_items:
+            if self._accept_suggestion():
+                return "break"
         parsed = self._update_preview()
         if parsed["status"] != "ok":
-            if self._suggest_lb is not None and self._suggest_items and self._accept_suggestion():
-                return "break"
             return "break"
         text = parsed["text"]
         targets = list(parsed["targets"])
         self._close_and_restore()
         if self._on_send is not None:
-            try:
-                self._on_send(text, [], [], targets=targets)
-            except TypeError:
-                self._on_send(text, [], [])
+            self._on_send(text, [], [], targets=targets)
         return "break"
 
     def _on_escape(self, _e: Any = None) -> str:
