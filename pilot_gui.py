@@ -3331,19 +3331,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._links_pilots_frame.pack(fill=tk.X, padx=8, pady=(2, 6))
         self._refresh_links_ui()
 
-        # 4. Recent FC Messages (last 10) — packed BEFORE role_box with side=BOTTOM
-        # so it stays visible at 780x560 and with multiple tracked pilots.
+        # UX-13: FC Messages placed ABOVE Role Tracker with 10pt font so
+        # messages from the FC are immediately prominent and readable.
         msg_box = tk.LabelFrame(
-            parent, text="FC Messages", font=("Consolas", 9, "bold"),
+            parent, text="FC Messages", font=("Consolas", 10, "bold"),
             fg=FG_ACCENT, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
             highlightbackground=BORDER_COLOR, highlightthickness=1,
         )
-        msg_box.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 10))
+        msg_box.pack(fill=tk.X, padx=10, pady=(4, 4))
         msg_wrap = tk.Frame(msg_box, bg=BG_PANEL)
         msg_wrap.pack(fill=tk.X, padx=6, pady=4)
         self._fc_messages_list = tk.Listbox(
             msg_wrap, height=4, bg=BG_ENTRY, fg=FG_TEXT,
-            font=("Consolas", 8), relief=tk.FLAT, bd=0,
+            font=("Consolas", 10), relief=tk.FLAT, bd=0,
             activestyle="none", highlightthickness=0,
         )
         msg_sb = ttk.Scrollbar(msg_wrap, orient=tk.VERTICAL, command=self._fc_messages_list.yview)
