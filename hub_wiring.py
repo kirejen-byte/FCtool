@@ -5207,9 +5207,15 @@ class HubWiringMixin:
                         p.name = canonical[orig_name]
                     if not p.standing and orig_name in buckets:
                         b = buckets[orig_name]
-                        p.standing = "friendly" if b == "friendly" else (
-                            "hostile" if b == "enemies" else "unresolved"
-                        )
+                        if b == "friendly":
+                            p.standing = "friendly"
+                        elif b == "enemies":
+                            p.standing = "hostile"
+                        elif b == "unknown":
+                            p.standing = "unknown"
+                            p.uncertain = True
+                        else:
+                            p.standing = "unresolved"
                     if p.char_id <= 0 and orig_name in ids:
                         p.char_id = int(ids[orig_name])
             except Exception as exc:

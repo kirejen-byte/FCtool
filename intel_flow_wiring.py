@@ -541,6 +541,11 @@ class IntelFlowMixin:
                         # its clip is taken as cut off
                         session.resolve_clipped(set(canonical) - suspect)
                         session.apply_standings(buckets, canonical, suspect)
+                        aff_unknown = sum(1 for v in buckets.values() if v == "unknown")
+                        if aff_unknown:
+                            notes.append(
+                                f"ESI did not answer for {aff_unknown} pilot{'s' if aff_unknown != 1 else ''}"
+                            )
                         # every resolved id, suspects included: the rescue's
                         # held ids and capture-kind evidence...
                         ids_full = {canonical.get(n, n): cid for n, cid in ids.items()}
@@ -1091,6 +1096,10 @@ class IntelFlowMixin:
         bucket = buckets.get(name)
         if bucket == "unresolved" or bucket is None:
             pilot.standing, pilot.uncertain = "unresolved", True
+        elif bucket == "unknown":
+            pilot.name = canonical.get(name, name)
+            pilot.char_id = int(ids.get(name, 0) or 0)
+            pilot.standing, pilot.uncertain = "unknown", True
         else:
             pilot.name = canonical.get(name, name)
             pilot.char_id = int(ids.get(name, 0) or 0)

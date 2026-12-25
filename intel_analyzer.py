@@ -8,7 +8,7 @@ session state) and returns a structured result that the GUI renders.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
 
@@ -31,6 +31,7 @@ class LocalScanResult:
     hostile_pilots: list[tuple[str, int | None, int | None]]  # (name, corp_id, alliance_id)
     top_hostile_alliances: list[tuple[int, int]]  # [(alliance_id, count), ...]
     top_hostile_corps: list[tuple[int, int]]
+    unknown_affiliations: list[str] = field(default_factory=list)
 
 
 def analyze_local_scan(
@@ -47,12 +48,19 @@ def analyze_local_scan(
 
     friendly = 0
     hostile = 0
+    unknown_affiliations: list[str] = []
     hostile_pilots: list[tuple[str, int | None, int | None]] = []
     hostile_corp_counter: Counter[int] = Counter()
     hostile_alliance_counter: Counter[int] = Counter()
 
     for name, cid in name_to_id.items():
-        aff = aff_by_char.get(cid, {})
+        if cid not in aff_by_char:
+            if is_friendly(cid, None, None, friendly_ids, own_character_ids):
+                friendly += 1
+            else:
+                unknown_affiliations.append(name)
+            continue
+        aff = aff_by_char[cid]
         corp = aff.get("corporation_id")
         alliance = aff.get("alliance_id")
         if is_friendly(cid, corp, alliance, friendly_ids, own_character_ids):
@@ -65,8 +73,8 @@ def analyze_local_scan(
             if alliance is not None:
                 hostile_alliance_counter[alliance] += 1
 
-    # NOTE: unresolved names are reported separately (see formatter). They are
-    # NOT folded into hostile_count, so total = friendly + hostile + unresolved.
+    # NOTE: unresolved names and missing affiliations are reported separately
+    # (see formatter). They are NOT folded into hostile_count.
 
     return LocalScanResult(
         total=len(scan.pilot_names),
@@ -76,6 +84,7 @@ def analyze_local_scan(
         hostile_pilots=hostile_pilots,
         top_hostile_alliances=hostile_alliance_counter.most_common(5),
         top_hostile_corps=hostile_corp_counter.most_common(5),
+        unknown_affiliations=unknown_affiliations,
     )
 
 
@@ -242,6 +251,11 @@ def format_local_scan_result(
         )
     else:
         lines.append(f"  Hostile:  {r.hostile_count}")
+    if r.unknown_affiliations:
+        n = len(r.unknown_affiliations)
+        lines.append(
+            f"  Unknown:  {n} (ESI did not answer for {n} pilot{'s' if n != 1 else ''})"
+        )
     if r.top_hostile_alliances:
         lines.append("  Top hostile alliances:")
         for aid, count in r.top_hostile_alliances:

@@ -82,7 +82,7 @@ class Episode:
 
     # -- views ----------------------------------------------------------
     def hostiles(self) -> list[EpisodePilot]:
-        return [p for p in self.pilots if p.standing != "friendly"]
+        return [p for p in self.pilots if p.standing not in ("friendly", "unknown")]
 
     def stamp(self) -> str:
         """Local ``HH:MM``; ``?`` for a time the clock cannot show (never
@@ -101,7 +101,7 @@ class Episode:
 
     def summary(self) -> str:
         hostile = self.hostiles()
-        unknown = sum(1 for p in hostile if p.standing == "unresolved")
+        unknown = sum(1 for p in self.pilots if p.standing in ("unresolved", "unknown"))
         bits = [self.stamp()]
         if self.source:
             bits.append(self.source)

@@ -31340,9 +31340,13 @@ $bmp.Dispose()
                     effective_hostile = (
                         result.hostile_count + len(result.unresolved_names)
                     )
+                    unk_str = ""
+                    if getattr(result, "unknown_affiliations", None):
+                        n_unk = len(result.unknown_affiliations)
+                        unk_str = f", {n_unk} unknown (ESI did not answer)"
                     self._append_intel_summary_line(
                         f"Local {system} — {result.friendly_count} friendly, "
-                        f"{effective_hostile} hostile{delta_str}"
+                        f"{effective_hostile} hostile{unk_str}{delta_str}"
                     )
 
                 self._post_ui(_finish)

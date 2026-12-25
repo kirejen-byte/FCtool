@@ -154,7 +154,14 @@ def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
         canon, cid = hit
         canonical[n] = canon
         ids[n] = cid
-        a = aff.get(cid, {})
+        a = aff.get(cid)
+        if a is None:
+            buckets[n] = (
+                "friendly"
+                if is_friendly(cid, None, None, friendly_ids, own_ids)
+                else "unknown"
+            )
+            continue
         friendly = is_friendly(cid, a.get("corporation_id"),
                                a.get("alliance_id"), friendly_ids, own_ids)
         buckets[n] = "friendly" if friendly else "enemies"
@@ -677,6 +684,11 @@ class OverviewScanMixin(IntelFlowMixin):
         unresolved = sum(1 for v in buckets.values() if v == "unresolved")
         if unresolved:
             bits.append(f"{unresolved} name(s) unknown to ESI (yellow)")
+        aff_unknown = sum(1 for v in buckets.values() if v == "unknown")
+        if aff_unknown:
+            bits.append(
+                f"ESI did not answer for {aff_unknown} pilot{'s' if aff_unknown != 1 else ''}"
+            )
         doubtful = sum(1 for p in s.pilots     # friendlies are never yellow
                        if p.esi_suspect and p.last_scan == s.scans
                        and p.standing != "friendly")
@@ -690,7 +702,9 @@ class OverviewScanMixin(IntelFlowMixin):
         if parsed.mode == "content":
             text += (" No header row in the capture, so the columns were "
                      "guessed. Include the header for exact reads.")
-        self._ovscan_status(text, "#ff8c00" if parsed.mode == "content" else "#00ff88")
+        self._ovscan_status(
+            text, "#ff8c00" if (parsed.mode == "content" or aff_unknown) else "#00ff88"
+        )
 
     # -- table edits -----------------------------------------------------------
     def _ovscan_clear(self):

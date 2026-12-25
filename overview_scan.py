@@ -1237,7 +1237,7 @@ class Pilot:
     first_scan: int = 0
     last_scan: int = 0
     previous_ships: list[str] = field(default_factory=list)
-    standing: str = ""      # "" unknown, "hostile", "friendly", "unresolved"
+    standing: str = ""      # "" unset, "hostile", "friendly", "unresolved", "unknown"
     # ScanRow.name_clipped, until resolve_clipped settles it: a name ESI
     # resolves is complete, any other becomes name_truncated.
     name_clipped: bool = False
@@ -1278,7 +1278,7 @@ class Pilot:
         not resolve or matched only suspectly, that one capture read for two
         pilots, or that the rescue only guessed from alliance mates (D5)."""
         return (self.name_truncated or self.name_clipped
-                or self.name_conf < 0.85 or self.standing == "unresolved"
+                or self.name_conf < 0.85 or self.standing in ("unresolved", "unknown")
                 or self.duplicate_read or self.esi_suspect
                 or self.rescued == "context")
 
@@ -1567,8 +1567,9 @@ class ScanSession:
             if b is None:
                 continue
             p.standing = ("friendly" if b in FRIENDLY_BUCKETS
-                          else "unresolved" if b == "unresolved" else "hostile")
-            p.esi_suspect = b != "unresolved" and p.key in doubted
+                          else "unresolved" if b == "unresolved"
+                          else "unknown" if b == "unknown" else "hostile")
+            p.esi_suspect = b not in ("unresolved", "unknown") and p.key in doubted
             if p.esi_suspect:
                 p.name_confirmed = False
             elif p.key in spelled and b != "unresolved":
@@ -1650,7 +1651,10 @@ class ScanSession:
             target.char_id = int(r.char_id) if r.basis != "context" else 0
             b = folded.get(_norm(name))
             if b is not None and b != "unresolved":
-                target.standing = "friendly" if b in FRIENDLY_BUCKETS else "hostile"
+                target.standing = (
+                    "friendly" if b in FRIENDLY_BUCKETS
+                    else "unknown" if b == "unknown" else "hostile"
+                )
             if r.basis != "context":
                 target.name_conf = max(target.name_conf, 0.99)
                 target.name_confirmed, target.esi_suspect = True, False
@@ -1696,7 +1700,7 @@ class ScanSession:
     def table(self, include_friendly: bool = False) -> list[Pilot]:
         """Pilots in target-priority order (tier, group, hull, number)."""
         rows = [p for p in self.pilots
-                if include_friendly or p.standing != "friendly"]
+                if include_friendly or p.standing not in ("friendly", "unknown")]
         return sorted(rows, key=self._sort_key)
 
     def ship_counts(self, include_friendly: bool = False) -> list[tuple[Ship, int]]:

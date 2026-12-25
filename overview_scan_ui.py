@@ -654,7 +654,11 @@ class OverviewScanWindow:
         counts = session.ship_counts(inc)
         total = sum(n for _, n in counts)
         classes = "  ".join(f"{k} {v}" for k, v in session.group_counts(inc))
-        self._summary.config(text=f"Hostiles {total}:  {classes}")
+        unk = sum(1 for p in session.pilots if p.standing == "unknown")
+        if not inc and unk:
+            self._summary.config(text=f"Hostiles {total} ({unk} unknown):  {classes}")
+        else:
+            self._summary.config(text=f"Hostiles {total}:  {classes}")
         self._render_assignments()
 
     def _render_assignments(self):
