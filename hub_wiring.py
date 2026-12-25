@@ -668,19 +668,23 @@ class HubWiringMixin:
         self._member_sync_after_id: Any = None
         self._member_choose_dlg: Any = None
         self._member_active_toasts: list[Any] = []
+
+        def _safe_hub_cfg() -> dict[str, Any]:
+            if not isinstance(getattr(self, "config", None), dict):
+                return {}
+            return self._hub_cfg(create=False, side_effects=False)
+
         self._member_link = member_link.MemberLinkManager(
             app_dir=app_path.app_dir(),
-            get_hub_url=lambda: str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip(),
-            get_motd_prefix=lambda: str(self._hub_cfg(create=False, side_effects=False).get("motd_prefix") or "MC"),
+            get_hub_url=lambda: str(_safe_hub_cfg().get("url") or "").strip(),
+            get_motd_prefix=lambda: str(_safe_hub_cfg().get("motd_prefix") or "MC"),
             get_logs_path=self._member_resolve_chat_logs_path,
-            is_enabled=lambda: bool(self._hub_cfg(create=False, side_effects=False).get("member_enabled", True)),
-            get_disabled_chars=lambda: list(self._hub_cfg(create=False, side_effects=False).get("member_disabled_chars") or ()),
+            is_enabled=lambda: bool(_safe_hub_cfg().get("member_enabled", True)),
+            get_disabled_chars=lambda: list(_safe_hub_cfg().get("member_disabled_chars") or ()),
             discover_chars_fn=self._member_discover_live_clients,
             on_toast=lambda k, n, m: self._post_ui(self._member_show_fc_toast, k, n, m),
             on_status_changed=lambda: self._post_ui(self._member_refresh_ui),
         )
-        # Only start threads/timers when a hub URL is actually configured.
-        self._member_sync()
 
     def _member_resolve_chat_logs_path(self) -> str:
         raw = ""
@@ -1782,6 +1786,12 @@ class HubWiringMixin:
 
     def _hub_restore_normal_badge(self) -> None:
         if not self._hub_is_enabled():
+            ms = self._member_get_status() if not getattr(self, "_hub_room", None) else {}
+            if ms.get("has_url") and ms.get("enabled"):
+                badge = str(ms.get("badge") or "HUB: waiting")
+                color = FG_GREEN if ms.get("linked", 0) > 0 else FG_TEXT
+                self._hub_set_badge(badge, color)
+                return
             lbl = getattr(self, "_hub_status", None)
             if lbl is not None:
                 try:
