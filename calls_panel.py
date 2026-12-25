@@ -265,6 +265,8 @@ class _TargetSelector(tk.Frame):
         self._search_placeholder_active: bool = False
         self._search_entry: autocomplete.AutocompleteEntry | None = None
         self._added_max_h: int = 44 if self._compact else 52
+        self._btn_font = ("Consolas", 7) if self._compact else _FONT
+        self._btn_font_bold = ("Consolas", 7, "bold") if self._compact else _FONT_BOLD
 
         # Header row: To:   [keep] [edit]
         self._row_btns1 = tk.Frame(self, bg=bg)
@@ -412,14 +414,14 @@ class _TargetSelector(tk.Frame):
     def _btn_opts(self, *, active: bool = False, fg: str | None = None) -> dict[str, Any]:
         pal = self._pal
         return {
-            "font": _FONT_BOLD if active else _FONT,
+            "font": self._btn_font_bold if active else self._btn_font,
             "bg": pal["FG_ACCENT"] if active else pal["BG_ENTRY"],
             "fg": pal["BG_DARK"] if active else (fg or pal["FG_TEXT"]),
             "activebackground": pal["FG_ACCENT"] if active else pal["BORDER_COLOR"],
             "activeforeground": pal["BG_DARK"] if active else pal["FG_WHITE"],
             "relief": tk.RIDGE,
             "bd": 1,
-            "padx": 3 if self._compact else 5,
+            "padx": 2 if self._compact else 5,
             "pady": 0 if self._compact else 1,
             "highlightthickness": 0,
             "takefocus": 0,
@@ -612,15 +614,15 @@ class _TargetSelector(tk.Frame):
             if is_dim_active:
                 bg = pal["BORDER_COLOR"]
                 fg = pal["FG_DIM"]
-                font = _FONT_BOLD
+                font = self._btn_font_bold
             elif active:
                 bg = pal["FG_ACCENT"]
                 fg = pal["BG_DARK"]
-                font = _FONT_BOLD
+                font = self._btn_font_bold
             else:
                 bg = pal["BG_ENTRY"]
                 fg = pal["FG_DIM"] if total <= 0 else pal["FG_TEXT"]
-                font = _FONT
+                font = self._btn_font
             try:
                 btn.configure(
                     text=btn_text,
