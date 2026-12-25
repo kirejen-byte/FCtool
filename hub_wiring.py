@@ -965,10 +965,13 @@ class HubWiringMixin:
         canvas.configure(yscrollcommand=sb.set)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
-        canvas.bind(
-            "<MouseWheel>",
-            lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
-        )
+        def _on_wheel(e: Any) -> None:
+            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        body.bind("<MouseWheel>", _on_wheel)
+        self._member_roles_canvas = canvas
+        self._member_roles_on_wheel = _on_wheel
         self._member_roles_body = body
         dlg.protocol("WM_DELETE_WINDOW", lambda: (dlg.destroy(), setattr(self, "_member_roles_dlg", None)))
         self._member_refresh_roles_dialog()
@@ -1044,31 +1047,41 @@ class HubWiringMixin:
                     st_fg = FG_DIM
                 row = tk.Frame(body, bg=BG_PANEL)
                 row.pack(fill=tk.X, pady=1)
-                tk.Label(
+                lbl_t = tk.Label(
                     row, text=title, font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, width=18, anchor="w"
-                ).pack(side=tk.LEFT)
-                tk.Label(
+                )
+                lbl_t.pack(side=tk.LEFT)
+                lbl_s = tk.Label(
                     row, text=disp_state, font=("Consolas", 8), fg=st_fg, bg=BG_PANEL, width=26, anchor="w"
-                ).pack(side=tk.LEFT)
+                )
+                lbl_s.pack(side=tk.LEFT)
+                on_wheel = getattr(self, "_member_roles_on_wheel", None)
+                if callable(on_wheel):
+                    for w in (row, lbl_t, lbl_s):
+                        w.bind("<MouseWheel>", on_wheel)
                 if is_pending:
                     btn = ttk.Button(row, text="Waiting...", style="HubCompact.TButton", state="disabled")
                     btn.pack(side=tk.RIGHT, padx=(2, 0))
                 elif st_key in ("waiting", "placed"):
-                    ttk.Button(
+                    btn = ttk.Button(
                         row, text="Cancel", style="HubCompact.TButton",
                         command=lambda _pk=pk, _rk=rk: (
                             ml.queue_role_signup(_pk, _rk, "leave"),
                             self._member_refresh_roles_dialog(),
                         ),
-                    ).pack(side=tk.RIGHT, padx=(2, 0))
+                    )
+                    btn.pack(side=tk.RIGHT, padx=(2, 0))
                 else:
-                    ttk.Button(
+                    btn = ttk.Button(
                         row, text="Sign up", style="HubCompact.TButton",
                         command=lambda _pk=pk, _rk=rk: (
                             ml.queue_role_signup(_pk, _rk, "join"),
                             self._member_refresh_roles_dialog(),
                         ),
-                    ).pack(side=tk.RIGHT, padx=(2, 0))
+                    )
+                    btn.pack(side=tk.RIGHT, padx=(2, 0))
+                if callable(on_wheel):
+                    btn.bind("<MouseWheel>", on_wheel)
 
     def _member_show_role_placed_toast(self, pilot_name: str, status_item: dict[str, Any]) -> None:
         root = getattr(self, "root", None)
