@@ -5561,8 +5561,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # K-space; pair with Max Jumps to bound the firehose.
         tk.Label(
             self._intel_filter_body,
-            text="(bypass + Max Jumps=0 → hostile-cap alerts from all of "
-                 "K-space; set Max Jumps to bound it)",
+            text="With this on and Max Jumps 0 you get capital alerts from everywhere.",
             font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
         ).pack(anchor="w", padx=12, pady=(0, 2))
 
@@ -5631,10 +5630,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             loc_add, list(self._system_names), width=18,
             font=("Consolas", 10), bg=BG_ENTRY, fg=FG_WHITE,
             insertbackground=FG_WHITE, borderwidth=1, relief=tk.RIDGE,
-            # Disabled/readonly (when "Anywhere" is checked) shows a dark muted
-            # red tint instead of Tk's default white, signalling "can't type
-            # here right now" against the dark theme.
-            disabledbackground="#3a1620", readonlybackground="#3a1620",
+            # Disabled/readonly (when "Anywhere" is checked) uses neutral grey
+            # rather than dark red so it does not look like an error state.
+            disabledbackground=BG_PANEL, readonlybackground=BG_PANEL,
             disabledforeground=FG_DIM,
         )
         self._loc_add_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
@@ -5694,10 +5692,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             par_add, [], width=16, font=("Consolas", 10), bg=BG_ENTRY,
             fg=FG_WHITE, insertbackground=FG_WHITE, borderwidth=1,
             relief=tk.RIDGE,
-            # Disabled/readonly (when "Anyone" is checked) shows a dark muted
-            # red tint instead of Tk's default white, signalling "can't type
-            # here right now" against the dark theme.
-            disabledbackground="#3a1620", readonlybackground="#3a1620",
+            # Disabled/readonly (when "Anyone" is checked) uses neutral grey
+            # rather than dark red so it does not look like an error state.
+            disabledbackground=BG_PANEL, readonlybackground=BG_PANEL,
             disabledforeground=FG_DIM,
         )
         self._par_add_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
@@ -5825,8 +5822,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """
         anywhere = bool(self._loc_anywhere_var.get())
         try:
-            self._loc_add_entry.config(
-                state=tk.DISABLED if anywhere else tk.NORMAL)
+            if anywhere:
+                self._loc_add_entry.config(state=tk.NORMAL)
+                self._loc_add_entry.delete(0, tk.END)
+                self._loc_add_entry.insert(0, "untick Anywhere to choose")
+                self._loc_add_entry.config(state=tk.DISABLED)
+            else:
+                self._loc_add_entry.config(state=tk.NORMAL)
+                if self._loc_add_entry.get() == "untick Anywhere to choose":
+                    self._loc_add_entry.delete(0, tk.END)
         except Exception:
             pass
         # Rebuild chips so their dim/normal styling and the ignored hint match.
@@ -5835,8 +5839,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _sync_parties_enabled(self):
         anyone = bool(self._par_anyone_var.get())
         try:
-            self._par_add_entry.config(
-                state=tk.DISABLED if anyone else tk.NORMAL)
+            if anyone:
+                self._par_add_entry.config(state=tk.NORMAL)
+                self._par_add_entry.delete(0, tk.END)
+                self._par_add_entry.insert(0, "untick Anyone to choose")
+                self._par_add_entry.config(state=tk.DISABLED)
+            else:
+                self._par_add_entry.config(state=tk.NORMAL)
+                if self._par_add_entry.get() == "untick Anyone to choose":
+                    self._par_add_entry.delete(0, tk.END)
         except Exception:
             pass
         self._refresh_intel_filter_lists()
@@ -12502,7 +12513,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         if not has_caps:
             tk.Label(panel._cap_frame,
-                     text="No capabilities detected (asset scope may not be granted)",
+                     text="Nothing found (cyno, dictor and so on). If that is wrong, log this character in again.",
                      font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
                      ).pack(anchor=tk.W)
 
