@@ -3285,22 +3285,25 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             fg=FG_YELLOW, bg=BG_PANEL,
         )
         self._lbl_beacon_status.pack(side=tk.LEFT, padx=(12, 0))
+        attach_tooltip(self._lbl_beacon_status, "Sent: 0 | Fail: 0")
         self._lbl_beacon_stats = tk.Label(
-            r1, text="Sent: 0 | Updates every 1.5 s", font=("Consolas", 9),
+            r1, text="Updates every 1.5 s", font=("Consolas", 9),
             fg=FG_DIM, bg=BG_PANEL,
         )
         self._lbl_beacon_stats.pack(side=tk.RIGHT)
 
         r2 = tk.Frame(hub_box, bg=BG_PANEL)
         r2.pack(fill=tk.X, padx=8, pady=(2, 6))
-        tk.Label(r2, text="Manual code:", font=("Consolas", 9),
+        self._manual_code_wrap = tk.Frame(r2, bg=BG_PANEL)
+        self._manual_code_wrap.pack(side=tk.LEFT)
+        tk.Label(self._manual_code_wrap, text="Fleet code:", font=("Consolas", 9),
                  fg=FG_TEXT, bg=BG_PANEL).pack(side=tk.LEFT)
         self._manual_code_var = tk.StringVar()
-        tk.Entry(r2, textvariable=self._manual_code_var, font=("Consolas", 9),
+        tk.Entry(self._manual_code_wrap, textvariable=self._manual_code_var, font=("Consolas", 9),
                  bg=BG_ENTRY, fg=FG_WHITE, insertbackground=FG_WHITE, width=14,
                  relief=tk.RIDGE, bd=1).pack(side=tk.LEFT, padx=(4, 6))
-        ttk.Button(r2, text="Link", style="Dark.TButton",
-                   command=self._on_manual_link).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(self._manual_code_wrap, text="Link", style="Dark.TButton",
+                   command=self._on_manual_link).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(r2, text="Unlink", style="Dark.TButton",
                    command=self._on_manual_unlink).pack(side=tk.LEFT, padx=(0, 10))
         self._btn_cyno = ttk.Button(r2, text="Cyno up", style="Dark.TButton",
@@ -3309,8 +3312,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._lbl_cyno_hint = tk.Label(r2, text="", font=("Consolas", 8),
                                        fg=FG_ORANGE, bg=BG_PANEL)
         self._lbl_cyno_hint.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(r2, text="Inspect Outbound Data...", style="Dark.TButton",
-                   command=self._open_inspector).pack(side=tk.RIGHT)
 
         self._pilot_status_frame = tk.Frame(hub_box, bg=BG_PANEL)
         self._pilot_status_frame.pack(fill=tk.X, padx=8, pady=(0, 6))
@@ -4434,6 +4435,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             font=("Consolas", 9), fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
             activebackground=BG_PANEL, activeforeground=FG_TEXT,
         ).pack(side=tk.LEFT)
+        ttk.Button(
+            hr3, text="Inspect Outbound Data...", style="Dark.TButton",
+            command=self._open_inspector,
+        ).pack(side=tk.RIGHT)
 
         # 4. Pilot Fleet Command Line (excludes FC-only refit & form)
         cbox = tk.Frame(body, bg=BG_PANEL, bd=1, relief=tk.RIDGE)
@@ -5502,11 +5507,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             cad_txt = f"Updates every {iv_txt} s"
         except (TypeError, ValueError):
             cad_txt = "Updates every --"
-        self._lbl_beacon_stats.configure(
-            text=f"Sent: {st.get('packets_sent', 0)} | "
-                 f"Fail: {st.get('packets_failed', 0)} | "
-                 f"{cad_txt}"
-        )
+        # UX-27: show manual fleet code entry only while NOT linked.
+        mwrap = getattr(self, "_manual_code_wrap", None)
+        if mwrap is not None:
+            try:
+                is_linked = (state == "linked")
+                if is_linked and mwrap.winfo_manager():
+                    mwrap.pack_forget()
+                elif not is_linked and not mwrap.winfo_manager():
+                    mwrap.pack(side=tk.LEFT, before=self._btn_cyno)
+            except Exception:
+                pass
+        tip_txt = f"Sent: {st.get('packets_sent', 0)} | Fail: {st.get('packets_failed', 0)}"
+        try:
+            update_tooltip(self._lbl_beacon_status, tip_txt)
+        except Exception:
+            pass
+        self._lbl_beacon_stats.configure(text=cad_txt)
         FCToolPilotGUI._refresh_scout_send_status(self, st)
 
     def _open_inspector(self) -> None:
