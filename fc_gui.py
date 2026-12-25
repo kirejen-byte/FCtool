@@ -24880,10 +24880,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # full TOC. pack_propagate(False) pins it to the narrow fixed width.
         ribbon = tk.Frame(tab, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
                           highlightbackground=BORDER_COLOR, highlightthickness=1,
-                          width=_SETTINGS_TOC_RIBBON_W)
+                          width=max(_SETTINGS_TOC_RIBBON_W, 24))
         ribbon.pack_propagate(False)
-        glyph = tk.Label(ribbon, text="≡", font=("Consolas", 11, "bold"),
-                         fg=FG_DIM, bg=BG_PANEL, cursor="hand2")
+        glyph = tk.Label(
+            ribbon, text="≡\nS\ne\nc\nt\ni\no\nn\ns",
+            font=("Consolas", 8, "bold"),
+            fg=FG_TEXT, bg=BG_PANEL, cursor="hand2",
+        )
         glyph.pack(fill=tk.BOTH, expand=True)
 
         def _ribbon_enter(e):
