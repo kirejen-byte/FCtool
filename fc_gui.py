@@ -3024,6 +3024,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         is needed (mirrors _save_staging_systems)."""
         self.config["intel_filter"] = self._intel_filter
         self._save_config()
+        hdr = getattr(self, "_intel_filter_header", None)
+        if hdr is not None:
+            arrow = "▼ " if getattr(self, "_intel_filter_expanded", False) else "▶ "
+            hdr.config(text=arrow + self._intel_filter_summary())
 
     def _rebind_intel_filter(self):
         """Restore the invariant ``self._intel_filter is self.config["intel_filter"]``.
@@ -4767,10 +4771,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         reset_btn = ttk.Button(role_header, text="Reset All", style="Red.TButton",
                                width=-9, command=self._reset_all_roles)
         collapse_btn = ttk.Button(
-            role_header, text="Collapse All", style="Dark.TButton",
+            role_header, text="Collapse", style="Dark.TButton", width=-8,
             command=lambda: self._set_all_roles_collapsed(True))
         expand_btn = ttk.Button(
-            role_header, text="Expand All", style="Dark.TButton", width=-10,
+            role_header, text="Expand", style="Dark.TButton", width=-6,
             command=lambda: self._set_all_roles_collapsed(False))
         shot_btn = ttk.Button(role_header, text="Screenshot", style="Dark.TButton",
                               width=-10, command=self._take_screenshot)
@@ -15336,19 +15340,21 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             bg=BG_PANEL, width=2)
         self._motd_dirty_label.pack(side=tk.LEFT)
 
-        brow = tk.Frame(cstrip, bg=BG_PANEL)
-        brow.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(brow, text="Import MOTD", style="Dark.TButton", width=-11,
-                   command=self._import_current_motd).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(brow, text="Save", style="Green.TButton", width=-5,
+        brow1 = tk.Frame(cstrip, bg=BG_PANEL)
+        brow1.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(brow1, text="Save", style="Green.TButton", width=-5,
                    command=self._motd_save_template).pack(side=tk.LEFT, padx=(0, 2))
-        ttk.Button(brow, text="Save as…", style="Dark.TButton", width=-8,
+        ttk.Button(brow1, text="Save as…", style="Dark.TButton", width=-8,
                    command=self._link_motd_to_doctrine).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Rename", style="Dark.TButton", width=-6,
+        ttk.Button(brow1, text="Rename", style="Dark.TButton", width=-6,
                    command=self._rename_linked_motd).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Delete", style="Red.TButton", width=-6,
-                   command=self._delete_linked_motd).pack(side=tk.LEFT, padx=2)
-        ttk.Button(brow, text="Reset", style="Dark.TButton", width=-5,
+        brow2 = tk.Frame(cstrip, bg=BG_PANEL)
+        brow2.pack(fill=tk.X, pady=(2, 0))
+        ttk.Button(brow2, text="Import MOTD", style="Dark.TButton", width=-11,
+                   command=self._import_current_motd).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(brow2, text="Delete", style="Red.TButton", width=-6,
+                   command=self._delete_linked_motd).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Button(brow2, text="Reset", style="Dark.TButton", width=-5,
                    command=self._motd_reset_to_default).pack(side=tk.LEFT, padx=2)
 
         # Palette (search bar + Quick-Add tray) then the pill canvas below it.
@@ -26122,22 +26128,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._hub_panel.open_setup()
 
     def _open_settings_chat_logs(self):
-        """UX-12: switch to Settings tab and scroll to Tracking / Chat Logs."""
-        tab = getattr(self, "_settings_toc_tab", None)
-        nb = getattr(self, "notebook", None)
-        if nb is not None and tab is not None:
-            try:
-                nb.select(tab)
-            except Exception:
-                pass
-        scroll_to = getattr(self, "_settings_toc_jump", None)
-        anchors = getattr(self, "_settings_toc_anchors", None) or ()
-        for title, widget in anchors:
-            if title == "Tracking" and callable(scroll_to):
-                try:
-                    scroll_to(widget)
-                except Exception:
-                    pass
+        """AY11/UX-12: switch to Settings tab and scroll to Chat Logs."""
+        tab = self._settings_toc_tab
+        self.notebook.select(tab)
+        for title, widget in self._settings_toc_anchors:
+            if title == "Chat Logs":
+                self._settings_toc_jump(
+                    self._settings_toc_canvas,
+                    self._settings_toc_scroll_frame,
+                    widget,
+                )
                 break
 
     def _browse_logs(self):

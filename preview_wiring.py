@@ -8689,6 +8689,11 @@ class PreviewWiringMixin:
         win = tk.Toplevel(self.root)
         win.title("Monitor pinning")
         make_modal(win, self.root, base_bg=BG_DARK)
+        # AY11/PREV-5: pack Close at the very bottom BEFORE build_settings_section.
+        btns = tk.Frame(win, bg=BG_PANEL)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=8)
+        ttk.Button(btns, text="Close", style="Dark.TButton",
+                   command=win.destroy).pack(side=tk.LEFT, padx=8)
         self._preview_monitor_pin_section = monitor_pin.build_settings_section(
             win, monitors=monitors, assignments=assigns, default_device=default,
             chars=chars, on_default_change=self._preview_pin_set_default,
@@ -8704,10 +8709,6 @@ class PreviewWiringMixin:
                 font=("Consolas", 9), justify=tk.LEFT, wraplength=460)
             self._preview_pin_notice.pack(anchor="w", padx=10, pady=(0, 4))
 
-        btns = tk.Frame(win, bg=BG_PANEL)
-        btns.pack(fill=tk.X, pady=8)
-        ttk.Button(btns, text="Close", style="Dark.TButton",
-                   command=win.destroy).pack(side=tk.LEFT, padx=8)
         if not _test_no_wait:
             self.root.wait_window(win)
         return win

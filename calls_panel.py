@@ -1233,6 +1233,18 @@ class CallsStrip(tk.Frame):
         self._update_button_highlights()
         self._refresh_action_row()
 
+    def set_calls_hotkey_hint(self, has_hotkey: bool) -> None:
+        """AY11/UX-16: hide the quick-call tip once a global hotkey is configured."""
+        tip = getattr(self, "_lbl_hk_tip", None)
+        if tip is None:
+            return
+        if has_hotkey:
+            if tip.winfo_manager():
+                tip.pack_forget()
+        else:
+            if not tip.winfo_manager():
+                tip.pack(side=tk.RIGHT, padx=(4, 6))
+
     def _blink_preview_hint(self) -> None:
         """UX-16: briefly highlight 'Select target & message' when Enter cannot send."""
         lbl = getattr(self, "_lbl_preview", None)

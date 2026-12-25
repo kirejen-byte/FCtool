@@ -4097,6 +4097,11 @@ class HubWiringMixin:
             self._hub_stop_calls_hotkeys()
             return ""
         self._hub_calls_hotkey_map = mapping
+        _panel = getattr(self, "_hub_panel", None)
+        if _panel is not None:
+            _ap = getattr(_panel, "active_panel", None)
+            if _ap is not None:
+                _ap.set_calls_hotkey_hint(bool(self._hub_get_calls_hotkey()))
         svc = getattr(self, "_hub_calls_hotkey_svc", None)
         if svc is None:
             svc = hotkey_service.HotkeyService()

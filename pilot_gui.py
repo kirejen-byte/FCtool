@@ -797,6 +797,22 @@ def _normalize_pilot_list(raw: Any) -> list[str]:
     return out
 
 
+def _is_allowed_hub_url(url: str) -> bool:
+    """AY11/UX-3: allow https:// always; allow http:// ONLY for localhost."""
+    from urllib.parse import urlparse
+    clean = str(url or "").strip()
+    if not clean:
+        return True
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        return bool(parsed.hostname)
+    if scheme == "http":
+        host = (parsed.hostname or "").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    return False
+
+
 def _format_pilot_header_text(names: list[str]) -> str:
     """Header label text: 'Choose your pilot...', 'Name', or 'Name +N'."""
     if not names:
@@ -4694,9 +4710,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         hcfg = self.config.setdefault("hub", {})
         old_url = str(hcfg.get("url") or "").strip().rstrip("/")
         new_url = self._hub_url_var.get().strip()
-        if new_url and not new_url.startswith(("https://", "http://")):
+        if new_url and not _is_allowed_hub_url(new_url):
             self._set_settings_save_feedback(
-                "Hub address must start with https:// (not saved).", FG_ORANGE
+                "Hub address must start with https:// (http:// only for localhost).", FG_ORANGE
             )
             return
         hcfg["url"] = new_url
@@ -5240,9 +5256,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             if err_lbl is not None:
                 err_lbl.configure(text="Paste the hub address from your FC.", fg=FG_ORANGE)
             return
-        if not raw.startswith(("https://", "http://")):
+        if not _is_allowed_hub_url(raw):
             if err_lbl is not None:
-                err_lbl.configure(text="Hub address must start with https://", fg=FG_ORANGE)
+                err_lbl.configure(
+                    text="Hub address must start with https:// (http:// only for localhost).",
+                    fg=FG_ORANGE,
+                )
             return
         hcfg = self.config.setdefault("hub", {})
         hcfg["url"] = raw
@@ -5391,6 +5410,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         fg=FG_DIM, bg=BG_PANEL, anchor="w",
                     )
                     lbl_state.pack(side=tk.LEFT, fill=tk.X, expand=True)
+                    attach_tooltip(lbl_state, "")
                     lbl_counts = tk.Label(
                         row, text="", font=("Consolas", 8),
                         fg=FG_DIM, bg=BG_PANEL, anchor="e",
@@ -5409,9 +5429,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 _row, lbl_name, lbl_state, lbl_counts = row_cache[slot.key]
                 lbl_name.configure(text=slot.name)
                 lbl_state.configure(text=label_txt, fg=color)
-                lbl_counts.configure(
-                    text=f"sent {st.get('packets_sent', 0)}  fail {st.get('packets_failed', 0)}"
-                )
+                # AY11/UX-27: keep sent/fail out of row text; show as tooltip instead.
+                lbl_counts.configure(text="")
+                row_tip = f"Sent: {st.get('packets_sent', 0)} | Fail: {st.get('packets_failed', 0)}"
+                update_tooltip(lbl_state, row_tip)
+            # AY11/UX-27: keep manual fleet code field visible while ANY pilot is unlinked.
+            mwrap = getattr(self, "_manual_code_wrap", None)
+            if mwrap is not None:
+                all_linked = bool(snaps) and all(self._slot_is_linked(st) for _s, st in snaps)
+                if all_linked and mwrap.winfo_manager():
+                    mwrap.pack_forget()
+                elif not all_linked and not mwrap.winfo_manager():
+                    mwrap.pack(side=tk.LEFT, before=self._btn_cyno)
 
         if len(snaps) == 1:
             slot0, st0 = snaps[0]
@@ -5444,7 +5473,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 status_lbl.configure(text=f"Waiting for Fleet MOTD ({total} pilots)", fg=FG_YELLOW)
         stats_lbl = getattr(self, "_lbl_beacon_stats", None)
         if stats_lbl is not None:
-            stats_lbl.configure(text=f"Sent: {total_sent} | Fail: {total_fail} | Pilots: {total}")
+            stats_lbl.configure(text=f"Pilots: {total}")
+        if status_lbl is not None:
+            update_tooltip(status_lbl, f"Sent: {total_sent} | Fail: {total_fail}")
         scout_slot = FCToolPilotGUI._primary_scout_slot(self)
         if scout_slot is not None:
             FCToolPilotGUI._refresh_scout_send_status(self, scout_slot.beacon.status_snapshot(), slot=scout_slot)
@@ -5527,17 +5558,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             cad_txt = f"Updates every {iv_txt} s"
         except (TypeError, ValueError):
             cad_txt = "Updates every --"
-        # UX-27: show manual fleet code entry only while NOT linked.
-        mwrap = getattr(self, "_manual_code_wrap", None)
-        if mwrap is not None:
-            try:
+        # AY11/UX-27: _refresh_hub_status_ui manages _manual_code_wrap for multi-pilot;
+        # keep single-pilot fallback consistent when _pilot_slots is absent.
+        if getattr(self, "_pilot_slots", None) is None:
+            mwrap = getattr(self, "_manual_code_wrap", None)
+            if mwrap is not None:
                 is_linked = (state == "linked")
                 if is_linked and mwrap.winfo_manager():
                     mwrap.pack_forget()
                 elif not is_linked and not mwrap.winfo_manager():
                     mwrap.pack(side=tk.LEFT, before=self._btn_cyno)
-            except Exception:
-                pass
         tip_txt = f"Sent: {st.get('packets_sent', 0)} | Fail: {st.get('packets_failed', 0)}"
         try:
             update_tooltip(self._lbl_beacon_status, tip_txt)

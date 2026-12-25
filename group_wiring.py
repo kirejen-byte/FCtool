@@ -650,11 +650,10 @@ class GroupConfigMixin:
             ttk.Button(strip, text=IMPORT_LABEL, style=_PLAIN_STYLE,
                        command=lambda: self._open_group_window("import", pick=True)
                        ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
-            login_cmd = getattr(self, "_esi_add_character", None)
-            if callable(login_cmd):
-                ttk.Button(strip, text=WELCOME_LOGIN, style=_PLAIN_STYLE,
-                           command=login_cmd
-                           ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
+            login_cmd = self._esi_login
+            ttk.Button(strip, text=WELCOME_LOGIN, style=_PLAIN_STYLE,
+                       command=login_cmd
+                       ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
             tk.Label(strip, text=WELCOME_TEXT, font=_LABEL_FONT, fg=FG_TEXT, bg=BG_PANEL,
                      anchor=tk.W, justify=tk.LEFT, wraplength=640).pack(
                          side=tk.LEFT, fill=tk.X, expand=True, padx=(15, 0))

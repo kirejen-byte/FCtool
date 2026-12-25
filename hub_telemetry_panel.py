@@ -1506,6 +1506,10 @@ class HubTelemetryPanel:
         if self._calls_strip is not None:
             self._calls_strip.update_config(quick_texts, saved_calls)
 
+    def set_calls_hotkey_hint(self, has_hotkey: bool) -> None:
+        if self._calls_strip is not None:
+            self._calls_strip.set_calls_hotkey_hint(bool(has_hotkey))
+
     def clear_calls_after_send(self) -> None:
         if not self.exists() or self._calls_strip is None:
             return
