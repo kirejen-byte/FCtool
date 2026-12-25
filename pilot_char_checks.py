@@ -1004,6 +1004,7 @@ class PilotCharChecks:
 
             online: bool | None = None
             docked: bool | None = None
+            loc: dict | None = None
             system_name = ""
             ship_name = ""
 
@@ -1063,7 +1064,6 @@ class PilotCharChecks:
                             )
                 else:
                     prior = ov_states.get(key) if (ov_states is not None) else None
-                    loc: dict | None = None
                     with self._tile_lock:
                         last_loc_ts = self._tile_last_loc_ts.get(key)
                     tile_loc_due = bool(
