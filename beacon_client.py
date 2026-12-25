@@ -568,31 +568,37 @@ class BeaconClient:
         if not self._token_store_path:
             return {}
         with self._token_store_lock:
-            if not os.path.exists(self._token_store_path):
+            res = app_io.load_json_safe(self._token_store_path, require_dict=True)
+            if res.status == "missing":
                 return {}
-            try:
-                with open(self._token_store_path, "r", encoding="utf-8") as fh:
-                    raw = json.load(fh)
-                if not isinstance(raw, dict):
-                    return {}
-                out: dict[str, dict[str, str]] = {}
-                for k, v in raw.items():
-                    if not isinstance(k, str) or not k:
-                        continue
-                    if _is_valid_beacon_token(v):
-                        # Legacy plain-string token format.
-                        out[k] = {"token": v, "nonce": ""}
-                    elif isinstance(v, dict):
-                        raw_tok = v.get("token", "")
-                        raw_nonce = v.get("nonce", "")
-                        tok_val = raw_tok if _is_valid_beacon_token(raw_tok) else ""
-                        nonce_val = raw_nonce if _is_valid_claim_nonce(raw_nonce) else ""
-                        if tok_val or nonce_val:
-                            out[k] = {"token": tok_val, "nonce": nonce_val}
-                return out
-            except (OSError, ValueError):
-                log.warning("[beacon] failed to load saved client state; starting fresh")
+            if res.status == "unreadable":
+                log.warning("[beacon] failed to read saved client state (%s); starting fresh", res.error)
                 return {}
+            if res.status == "corrupt":
+                log.warning(
+                    "[beacon] saved client state is damaged (%s); backed up to %s and starting fresh",
+                    res.error,
+                    res.backup_path,
+                )
+                return {}
+            raw = res.data
+            if not isinstance(raw, dict):
+                return {}
+            out: dict[str, dict[str, str]] = {}
+            for k, v in raw.items():
+                if not isinstance(k, str) or not k:
+                    continue
+                if _is_valid_beacon_token(v):
+                    # Legacy plain-string token format.
+                    out[k] = {"token": v, "nonce": ""}
+                elif isinstance(v, dict):
+                    raw_tok = v.get("token", "")
+                    raw_nonce = v.get("nonce", "")
+                    tok_val = raw_tok if _is_valid_beacon_token(raw_tok) else ""
+                    nonce_val = raw_nonce if _is_valid_claim_nonce(raw_nonce) else ""
+                    if tok_val or nonce_val:
+                        out[k] = {"token": tok_val, "nonce": nonce_val}
+            return out
 
     def _save_token_store_locked(self) -> None:
         if not self._token_store_path:
@@ -603,17 +609,20 @@ class BeaconClient:
                 if parent and not os.path.isdir(parent):
                     os.makedirs(parent, exist_ok=True)
                 merged: dict[str, Any] = {}
-                if os.path.exists(self._token_store_path):
-                    try:
-                        with open(self._token_store_path, "r", encoding="utf-8") as fh:
-                            disk_raw = json.load(fh)
-                        if not isinstance(disk_raw, dict):
-                            log.warning("[beacon] saved client state is not a JSON object; aborting save to preserve peer tokens")
-                            return
-                        merged.update(disk_raw)
-                    except (OSError, ValueError):
-                        log.warning("[beacon] failed to read existing client state; aborting save to preserve peer tokens")
-                        return
+                res = app_io.load_json_safe(self._token_store_path, require_dict=True)
+                if res.status == "ok" and isinstance(res.data, dict):
+                    merged.update(res.data)
+                elif res.status == "unreadable" or res.save_blocked:
+                    log.warning(
+                        "[beacon] failed to read existing client state (%s); aborting save to preserve peer tokens",
+                        res.error,
+                    )
+                    return
+                elif res.status == "corrupt":
+                    log.warning(
+                        "[beacon] damaged client state backed up to %s; replacing on save",
+                        res.backup_path,
+                    )
                 dirty_keys = getattr(self, "_dirty_token_keys", None)
                 if dirty_keys is not None:
                     for k in list(dirty_keys):
