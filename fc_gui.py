@@ -16535,27 +16535,63 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         return info
 
     def _fleet_boss_session(self):
-        """Current fleet-boss AuthEsiSession, or None if no authed boss."""
+        """Current fleet-boss AuthEsiSession, or None if no authed boss.
+
+        GUI1-5: tries the MOTD-selected FC character first, then falls back
+        to the primary character if the selected FC is not boss."""
         import fleet_esi
-        auth = self._motd_selected_fc_auth() or self.esi_auth
-        if auth is None or not auth.is_authenticated:
-            return None
-        if not auth.has_scope("esi-fleets.write_fleet.v1"):
-            return None
-        info = self._cached_fleet_info(auth)
-        if not info or not auth.is_boss(info, auth.character_id):
-            return None
-        return fleet_esi.AuthEsiSession(auth)
+        candidates = []
+        sel = self._motd_selected_fc_auth()
+        if sel is not None:
+            candidates.append(sel)
+        if self.esi_auth is not None and self.esi_auth is not sel:
+            candidates.append(self.esi_auth)
+        for auth in candidates:
+            if not auth.is_authenticated:
+                continue
+            if not auth.has_scope("esi-fleets.write_fleet.v1"):
+                continue
+            info = self._cached_fleet_info(auth)
+            if info and auth.is_boss(info, auth.character_id):
+                return fleet_esi.AuthEsiSession(auth)
+        return None
 
     def _fleet_boss_info(self):
-        auth = self._motd_selected_fc_auth() or self.esi_auth
-        if auth is None or not auth.is_authenticated:
-            return None
-        info = self._cached_fleet_info(auth)
-        if not info:
-            return None
-        return {"fleet_id": info["fleet_id"],
-                "is_boss": auth.is_boss(info, auth.character_id)}
+        """Return fleet/boss info, falling back to primary if MOTD FC is not boss (GUI1-5)."""
+        candidates = []
+        sel = self._motd_selected_fc_auth()
+        if sel is not None:
+            candidates.append(sel)
+        if self.esi_auth is not None and self.esi_auth is not sel:
+            candidates.append(self.esi_auth)
+        checked_names = []
+        last_info = None
+        for auth in candidates:
+            if not auth.is_authenticated:
+                continue
+            nm = getattr(auth, "character_name", "") or "Unknown"
+            if nm not in checked_names:
+                checked_names.append(nm)
+            info = self._cached_fleet_info(auth)
+            if not info:
+                continue
+            is_boss = bool(auth.is_boss(info, auth.character_id))
+            if is_boss:
+                return {
+                    "fleet_id": info["fleet_id"],
+                    "is_boss": True,
+                    "character_name": nm,
+                    "checked_names": checked_names,
+                }
+            last_info = {
+                "fleet_id": info["fleet_id"],
+                "is_boss": False,
+                "character_name": nm,
+                "checked_names": checked_names,
+            }
+        if last_info is not None:
+            return last_info
+        return {"fleet_id": None, "is_boss": False, "checked_names": checked_names} if checked_names else None
 
     def _authed_character_names(self):
         names = []

@@ -505,11 +505,21 @@ class HubWiringMixin:
         room = getattr(self, "_hub_room", None)
         if not room or room.get("is_cofc_secret", False):
             return
+        # FCHUB-4: mark roster stale when primary lost boss and schedule one alt check.
+        self._hub_roster_stale_non_boss = True
         if getattr(self, "_hub_roster_sync_pending_motd", False):
             self._hub_set_badge("HUB: WAIT ROSTER", FG_ORANGE)
             panel = getattr(self, "_hub_panel", None)
             if panel is not None and panel.exists():
                 panel.set_message(_NON_BOSS_ROSTER_MSG, FG_ORANGE)
+        elif room.get("is_owner", False) and not getattr(self, "_hub_boss_auth", None):
+            panel = getattr(self, "_hub_panel", None)
+            if panel is not None and panel.exists():
+                panel.set_message("Fleet list is no longer updated.", FG_ORANGE)
+            # Trigger one scan of other signed-in characters for this fleet.
+            nudge_fn = getattr(self, "_hub_nudge_fleet_poll", None)
+            if callable(nudge_fn):
+                nudge_fn()
 
     def _hub_init(self) -> None:
         self._hub_client = hub_client.HubClient()
@@ -1105,13 +1115,22 @@ class HubWiringMixin:
                     active_alt_end_mark = True
                 continue
             enriched = _enrich_fleet_members(members)
+            self._hub_alt_no_fleet_misses = 0
             with self._hub_get_fleet_log_lock():
                 self._fleet_nudge_until = 0.0
             self._post_ui(self._hub_on_fleet_roster, fleet_id, enriched, acct)
             return True
 
-        if active_alt_end_mark is not None and active_alt is not None:
-            self._post_ui(self._hub_on_alt_fleet_ended, active_alt, active_alt_end_mark)
+        if active_alt_end_mark is True and active_alt is not None:
+            # FCHUB-3: require 3 consecutive misses before ending alt fleet (matches primary).
+            misses = int(getattr(self, "_hub_alt_no_fleet_misses", 0) or 0) + 1
+            self._hub_alt_no_fleet_misses = misses
+            if misses >= 3:
+                self._hub_alt_no_fleet_misses = 0
+                self._post_ui(self._hub_on_alt_fleet_ended, active_alt, True)
+        elif active_alt_end_mark is False and active_alt is not None:
+            self._hub_alt_no_fleet_misses = 0
+            self._post_ui(self._hub_on_alt_fleet_ended, active_alt, False)
         return False
 
     def _hub_on_alt_fleet_ended(self, ended_auth: Any, mark_ended: bool = True) -> None:
@@ -1934,7 +1953,10 @@ class HubWiringMixin:
             get_cfg=lambda: dict(self._hub_cfg()),
             save_cfg=self._hub_save_cfg,
             start_room=lambda rid, tok: self._hub_start_or_join_room(
-                eve_fleet_id=getattr(self, "_last_polled_fleet_id", None),
+                eve_fleet_id=(
+                    getattr(self, "_last_polled_fleet_id", None)
+                    or getattr(self, "_hub_last_fleet_id", None)
+                ),
                 room_id=rid,
                 token_override=tok,
                 _auto_created=False,
@@ -2399,7 +2421,7 @@ class HubWiringMixin:
                 persisted_rid = getattr(wl, "room_id", "")
                 switching_room = bool(
                     (old_rid and old_rid != rid)
-                    or (not old_rid and persisted_rid and persisted_rid != rid)
+                    or (not old_rid and persisted_rid and persisted_rid != rid and not getattr(wl, "has_session_signups", False))
                 )
                 if switching_room:
                     wl.reset_all()
@@ -2943,12 +2965,21 @@ class HubWiringMixin:
             return
         rid = str(room["room_id"])
         tok_override = self._hub_room_token_override
-        threading.Thread(
-            target=lambda: self._safe_rest(
-                self._hub_client.set_muted, rid, pilot, muted, token_override=tok_override
-            ),
-            daemon=True, name="hub-mute",
-        ).start()
+
+        def _do_mute() -> None:
+            try:
+                self._hub_client.set_muted(rid, pilot, muted, token_override=tok_override)
+            except Exception as exc:
+                log.warning("[hub] set_muted failed: %s", exc)
+                # FCHUB-13: surface Mute failure on the Hub panel instead of swallowing silently.
+                msg = f"Mute failed for {pilot}: {exc}"
+                def _show() -> None:
+                    panel = getattr(self, "_hub_panel", None)
+                    if panel is not None and panel.exists():
+                        panel.set_message(msg, FG_RED)
+                self._post_ui(_show)
+
+        threading.Thread(target=_do_mute, daemon=True, name="hub-mute").start()
 
     def _hub_migrate_legacy_quick_texts(self) -> None:
         raw_cfg = getattr(self, "config", None)
@@ -3423,8 +3454,17 @@ class HubWiringMixin:
                 raw_signups, now_wall=now_wall, ship_by_pilot=ships
             ):
                 changed = True
-        if in_fleet:
+        if in_fleet and not getattr(self, "_hub_roster_stale_non_boss", False):
             if wl.update_fleet_presence(in_fleet, ships, now_wall=now_wall):
+                changed = True
+        elif isinstance(raw_signups, list):
+            # FCHUB-5: when our own fleet list is frozen (non-boss/handover), trust hub's in_fleet flag.
+            hub_in_fleet = {
+                str(e.get("pilot") or "").strip().casefold()
+                for e in raw_signups
+                if isinstance(e, dict) and e.get("in_fleet") is True
+            }
+            if hub_in_fleet and wl.update_fleet_presence(hub_in_fleet, ships, now_wall=now_wall):
                 changed = True
         if wl.expire_stale(now_wall=now_wall):
             changed = True
@@ -3567,9 +3607,16 @@ class HubWiringMixin:
         tok_override = getattr(self, "_hub_room_token_override", "")
         sender_char = self._hub_active_sender_character()
         sent_call = (clean_text, list(clean_groups), list(clean_hulls), call_desc)
+        # FCHUB-12: reuse a stable client_msg_id for the exact same retried call.
+        import hashlib
+        cid_raw = f"{rid}|{clean_text}|{','.join(sorted(clean_groups))}|{','.join(sorted(clean_hulls))}|{int(time.time() // 60)}"
+        client_msg_id = hashlib.sha256(cid_raw.encode("utf-8")).hexdigest()[:24]
 
         def _work() -> None:
-            kwargs: dict[str, Any] = {"token_override": tok_override}
+            kwargs: dict[str, Any] = {
+                "token_override": tok_override,
+                "client_msg_id": client_msg_id,
+            }
             if sender_char:
                 kwargs["sender_character"] = sender_char
             ok, res = self._hub_client.send_fc_message(
@@ -4144,7 +4191,13 @@ class HubWiringMixin:
                 )
                 self._hub_set_badge("HUB: ...", FG_YELLOW)
                 self._hub_auto_inflight = True
-                self._hub_start_or_join_room(eve_fleet_id=fid, _auto_created=True)
+                # FCHUB-6: preserve alt boss_auth when reopening a room the hub lost.
+                saved_boss = getattr(self, "_hub_boss_auth", None) or getattr(self, "_hub_last_boss_auth", None)
+                self._hub_start_or_join_room(
+                    eve_fleet_id=fid,
+                    _auto_created=True,
+                    boss_auth=saved_boss,
+                )
             else:
                 self._hub_auto_retry_after = max(
                     self._hub_auto_retry_after, self._hub_recreate_after
@@ -4208,6 +4261,22 @@ class HubWiringMixin:
             return
         self._hub_latest_snapshot = snap
         self._hub_snapshot_at = time.monotonic()
+        # SYS-3: follow effective ownership promoted by the hub.
+        cur_room = getattr(self, "_hub_room", None)
+        if (
+            cur_room is not None
+            and not cur_room.get("is_cofc_secret", False)
+            and isinstance(snap, dict)
+            and isinstance(snap.get("is_owner"), bool)
+        ):
+            cur_room["is_owner"] = snap["is_owner"]
+        # SYS-13: reconcile active cynos from snapshot when hub provides the list.
+        if isinstance(snap, dict) and isinstance(snap.get("active_cynos"), list):
+            cynos: dict[str, Any] = {}
+            for cy in snap["active_cynos"]:
+                if isinstance(cy, dict) and cy.get("pilot"):
+                    cynos[str(cy["pilot"]).strip().casefold()] = cy
+            self._hub_active_cynos = cynos
         if (
             getattr(self, "_hub_roster_sync_pending_motd", False)
             and isinstance(snap, dict)
@@ -4512,6 +4581,15 @@ class HubWiringMixin:
                 )
             is_exempt_fn = _is_ex
         roster = getattr(self, "_booster_roster", None)
+        # FCHUB-7: fall back to last fleet list sent to the hub when _booster_roster is empty.
+        if not isinstance(roster, dict) or not roster:
+            last_enriched = getattr(self, "_hub_last_enriched_members", None)
+            if isinstance(last_enriched, list) and last_enriched:
+                roster = {
+                    str(m.get("name") or "").strip().casefold(): int(m.get("ship_type_id") or 0)
+                    for m in last_enriched
+                    if isinstance(m, dict) and m.get("name")
+                }
         agg = fit_compliance.aggregate_fleet_compliance(
             fit_checks,
             roster if isinstance(roster, dict) else None,
@@ -4863,6 +4941,11 @@ class HubWiringMixin:
             self._hub_clear_pending_own_fleet()
 
         self._hub_boss_auth = boss_auth
+        # FCHUB-4/FCHUB-8: remember last valid fleet/boss and mark roster fresh.
+        self._hub_roster_stale_non_boss = False
+        if fleet_id is not None:
+            self._hub_last_fleet_id = fleet_id
+            self._hub_last_boss_auth = boss_auth
 
         prev_fid = getattr(self, "_hub_last_roster_fleet_id", None)
         try:

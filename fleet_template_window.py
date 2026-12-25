@@ -1812,10 +1812,13 @@ class FleetTemplateWindow:
             # abandon this (stale) entry attempt.
             return
         if not info or not info.get("is_boss"):
+            names = [n for n in ((info or {}).get("checked_names") or ()) if n]
+            who = f" ({', '.join(names)})" if names else ""
             messagebox.showwarning(
                 "Live mode unavailable",
-                "The selected FC character must be the current fleet boss to "
-                "read and manage fleet structure.", parent=self.win)
+                f"The selected FC character{who} must be the current fleet boss to "
+                "read and manage fleet structure. You can change the FC character "
+                "in the MOTD tab.", parent=self.win)
             # Mode was never flipped, so just restore the resting template UI.
             self._apply_mode_ui("template")
             self._refresh_add_buttons()
