@@ -1093,8 +1093,9 @@ def run_install(plan, progress_cb, cancel_event, *,
                                  f"{product.name} could not create its updates folder.")
 
         size = getattr(plan.asset, "size", None)
+        prod_kw = {} if product is FCTOOL_PRODUCT else {"product": product}
         reason = download(getattr(plan.asset, "url", None), plan.part_path, size,
-                          progress_cb, cancel_event, product=product)
+                          progress_cb, cancel_event, **prod_kw)
         if reason:
             _remove_quiet(plan.part_path)
             return InstallResult(False, "download", reason)
@@ -1108,12 +1109,12 @@ def run_install(plan, progress_cb, cancel_event, *,
                                  "The download could not be finished.")
 
         reason = verify_zip(plan.zip_path, size, getattr(plan.asset, "digest", ""),
-                            product=product)
+                            **prod_kw)
         if reason:
             _remove_quiet(plan.zip_path)
             return InstallResult(False, "verify", reason)
 
-        reason = extract_exe(plan.zip_path, plan.new_path, product=product)
+        reason = extract_exe(plan.zip_path, plan.new_path, **prod_kw)
         if reason:
             _remove_quiet(plan.new_path)
             _remove_quiet(plan.zip_path)
