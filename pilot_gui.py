@@ -1296,6 +1296,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._eve_identity_auth = None
         self._eve_identity_accounts: dict[str, Any] = {}
         self._eve_sso_unreadable_entries: dict[str, dict[str, Any]] = {}
+        self._eve_sso_load_failed: bool = False
+        self._eve_sso_removed_keys: set[str] = set()
         self._eve_auth_lock = threading.Lock()
         self._eve_store_lock = threading.Lock()
         self._eve_sso_path = os.path.join(app_path.app_dir(), PILOT_EVE_SSO_NAME)
@@ -3733,19 +3735,54 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             log.warning("[pilot] map tab visibility hook failed: %s", type(exc).__name__)
 
     def _save_eve_sso_store(self) -> None:
-        """Persist all signed-in identity sessions encrypted via DPAPI (v2 multi-account)."""
+        """Persist all signed-in identity sessions encrypted via DPAPI (v2 multi-account).
+
+        NET-6: Re-reads and merges any existing disk entries before writing so a
+        transient read failure at startup can never erase previously saved accounts.
+        If the store file exists but still cannot be read, aborts the write and keeps
+        the active logins in memory (NET-5)."""
         import dpapi_helper
         store_lock = getattr(self, "_eve_store_lock", None)
         if store_lock is None:
             store_lock = threading.Lock()
             self._eve_store_lock = store_lock
         with store_lock:
+            disk_entries: dict[str, dict[str, Any]] = {}
+            if os.path.exists(self._eve_sso_path):
+                try:
+                    raw = app_io.read_bytes_retrying(
+                        self._eve_sso_path,
+                        attempts=app_io.SETTINGS_READ_ATTEMPTS,
+                        delay=app_io.SETTINGS_READ_DELAY_S,
+                    )
+                    disk_data = json.loads(app_io.decode_bom_text(raw))
+                    if isinstance(disk_data, dict):
+                        if isinstance(disk_data.get("accounts"), dict):
+                            for k, v in disk_data["accounts"].items():
+                                if isinstance(v, dict):
+                                    disk_entries[str(k)] = dict(v)
+                        elif disk_data.get("refresh_token") or disk_data.get("access_token"):
+                            cname_hint = str(disk_data.get("character_name") or "legacy").strip().casefold() or "legacy"
+                            disk_entries[cname_hint] = dict(disk_data)
+                except OSError:
+                    if getattr(self, "_eve_sso_load_failed", False):
+                        log.warning(
+                            "[pilot] saved EVE login store is still unreadable; aborting save to preserve existing logins"
+                        )
+                        return
+                except ValueError:
+                    log.warning("[pilot] saved EVE login store on disk is corrupt; preserving unreadable entries")
+
             with self._eve_auth_lock:
+                removed = set(getattr(self, "_eve_sso_removed_keys", ()) or ())
                 entries: dict[str, dict[str, Any]] = {
                     k: dict(v)
-                    for k, v in getattr(self, "_eve_sso_unreadable_entries", {}).items()
-                    if isinstance(v, dict)
+                    for k, v in disk_entries.items()
+                    if k not in removed
                 }
+                for k, v in getattr(self, "_eve_sso_unreadable_entries", {}).items():
+                    if isinstance(v, dict) and k not in removed:
+                        entries[k] = dict(v)
                 for key, auth in list(self._eve_identity_accounts.items()):
                     if not getattr(auth, "is_authenticated", False):
                         continue
@@ -3763,10 +3800,16 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                         "character_id": cid,
                         "character_name": cname,
                     }
+                    removed.discard(key)
             parent = os.path.dirname(self._eve_sso_path)
             if parent and not os.path.isdir(parent):
                 os.makedirs(parent, exist_ok=True)
             app_io.atomic_write_json(self._eve_sso_path, {"version": 2, "accounts": entries}, indent=2)
+            with self._eve_auth_lock:
+                self._eve_sso_load_failed = False
+                rem_set = getattr(self, "_eve_sso_removed_keys", None)
+                if isinstance(rem_set, set):
+                    rem_set.clear()
 
     def _hydrate_eve_auth_from_record(self, rec: dict[str, Any]) -> tuple[Any, bool]:
         import dpapi_helper
@@ -3802,16 +3845,20 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _load_eve_sso_store(self) -> None:
         """Load multi-account v2 or legacy single-account pilot_eve_sso.json."""
-        if not os.path.exists(self._eve_sso_path):
+        res = app_io.load_json_safe(self._eve_sso_path, require_dict=True)
+        if res.status == "missing":
+            self._eve_sso_load_failed = False
             return
-        try:
-            with open(self._eve_sso_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except Exception as exc:
-            log.warning("[pilot] failed to read saved EVE login store: %s", type(exc).__name__)
+        if res.status == "unreadable":
+            self._eve_sso_load_failed = True
+            log.warning("[pilot] failed to read saved EVE login store (%s); leaving it untouched", res.error)
             return
-        if not isinstance(data, dict):
+        if res.status != "ok" or not isinstance(res.data, dict):
+            self._eve_sso_load_failed = False
+            log.warning("[pilot] saved EVE login store could not be parsed (%s); backed up to %s", res.error, res.backup_path)
             return
+        self._eve_sso_load_failed = False
+        data = res.data
         raw_accounts = data.get("accounts")
         items: list[tuple[str, dict[str, Any]]] = []
         legacy = False
@@ -4061,12 +4108,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             if callable(clear_fn):
                 clear_fn()
         with self._eve_auth_lock:
+            rem_set = getattr(self, "_eve_sso_removed_keys", None)
+            if not isinstance(rem_set, set):
+                rem_set = set()
+                self._eve_sso_removed_keys = rem_set
             if target_cf:
+                rem_set.add(target_cf)
                 target_auth = self._eve_identity_accounts.pop(target_cf, None)
                 if self._eve_identity_auth is target_auth:
                     self._eve_identity_auth = next(iter(self._eve_identity_accounts.values()), None)
                 to_logout = [target_auth] if target_auth is not None else []
             else:
+                rem_set.update(self._eve_identity_accounts.keys())
                 to_logout = list(self._eve_identity_accounts.values())
                 if self._eve_identity_auth is not None and self._eve_identity_auth not in to_logout:
                     to_logout.append(self._eve_identity_auth)

@@ -693,8 +693,12 @@ class ESIAuth:
         if success:
             # character_id is known now; move token_file from the temp/legacy
             # path to the per-character canonical path once, then save.
-            self._migrate_to_per_character_path()
-            self._save_tokens()
+            try:
+                self._migrate_to_per_character_path()
+                self._save_tokens()
+            except Exception as e:
+                log.warning("[ESI Auth] Could not save new login tokens: %s", exc_where(e))
+                print(f"[ESI Auth] Warning: login succeeded but tokens could not be saved: {e}")
             print(f"[ESI Auth] Logged in as {self._character_name} "
                   f"(ID: {self._character_id})")
 
@@ -877,13 +881,18 @@ class ESIAuth:
                     seconds=data.get("expires_in", 1199)
                 )
                 self._clear_refresh_backoff()
-                self._save_tokens()
-                return True
             except Exception as e:
                 print(f"[ESI Auth] Refresh response parse error: {e}")
                 self._access_token = None
                 self._note_refresh_failure()
                 return False
+            # NET-5: Keep the working access/refresh token in memory even if saving fails.
+            try:
+                self._save_tokens()
+            except Exception as e:
+                log.warning("[ESI Auth] Could not persist refreshed tokens: %s", exc_where(e))
+                print(f"[ESI Auth] Warning: tokens refreshed in memory but could not be saved: {e}")
+            return True
 
     @staticmethod
     def _decode_jwt_payload(token: str) -> dict:
@@ -1079,8 +1088,15 @@ class ESIAuth:
         if not os.path.exists(self.token_file):
             return
         try:
-            with open(self.token_file) as f:
-                data = json.load(f)
+            raw = app_io.read_bytes_retrying(
+                self.token_file,
+                attempts=app_io.SETTINGS_READ_ATTEMPTS,
+                delay=app_io.SETTINGS_READ_DELAY_S,
+            )
+            data = json.loads(app_io.decode_bom_text(raw))
+            if not isinstance(data, dict):
+                log.warning("[ESI Auth] Token file %s is not a JSON object; leaving it untouched", self.token_file)
+                return
             self._refresh_token = data.get("refresh_token")
             self._character_id = data.get("character_id")
             self._character_name = data.get("character_name")
@@ -2764,8 +2780,14 @@ def _migrate_legacy_tokens():
     if not os.path.exists(legacy):
         return
     try:
-        with open(legacy) as f:
-            data = json.load(f)
+        raw = app_io.read_bytes_retrying(
+            legacy,
+            attempts=app_io.SETTINGS_READ_ATTEMPTS,
+            delay=app_io.SETTINGS_READ_DELAY_S,
+        )
+        data = json.loads(app_io.decode_bom_text(raw))
+        if not isinstance(data, dict):
+            return
         char_id = data.get("character_id")
         if char_id:
             new_path = os.path.join(TOKEN_DIR, f"esi_tokens_{char_id}.json")
