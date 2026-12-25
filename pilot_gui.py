@@ -5724,10 +5724,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _send_selected_episode(self) -> None:
         tree = getattr(self, "_intelflow_tree", None)
         store = getattr(self, "_intelflow_store", None)
+        lbl = getattr(self, "_lbl_intel_send", None)
         if tree is None or store is None:
+            if lbl is not None:
+                lbl.configure(text="Select a capture first", fg=FG_ORANGE)
             return
         sel = tree.selection()
         if not sel:
+            if lbl is not None:
+                lbl.configure(text="Select a capture first", fg=FG_ORANGE)
             return
         item_id = str(sel[0])
         ep_id = item_id[3:] if item_id.startswith("ep:") else item_id
@@ -5739,6 +5744,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 ep = store.get(parent_ep_id)
         if ep is not None:
             self._send_episode_to_fc(ep)
+        elif lbl is not None:
+            lbl.configure(text="Select a capture first", fg=FG_ORANGE)
 
     def _send_quick_intel(self) -> None:
         sys_name = self._canonicalize_system_name(self._scout_sys_var.get())
@@ -5759,6 +5766,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         bcn.trigger_flush()
         self._scout_msg_var.set("")
+        rep_lbl = getattr(self, "_lbl_intel_report_status", None)
+        if rep_lbl is not None and str(rep_lbl.cget("text") or "") == "Nothing to send yet":
+            rep_lbl.configure(text="")
         FCToolPilotGUI._refresh_scout_send_status(self, bcn.status_snapshot(), slot=slot)
 
     def _send_paste_intel(self) -> None:
@@ -5997,11 +6007,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         scout_txt = self._scout_msg_var.get().strip()
         note_txt = self._intel_rep_note_var.get().strip()
         if has_draft:
+            rep_lbl = getattr(self, "_lbl_intel_report_status", None)
+            if rep_lbl is not None and str(rep_lbl.cget("text") or "") == "Nothing to send yet":
+                rep_lbl.configure(text="")
             self._send_intel_report()
             if scout_txt:
                 self._send_quick_intel()
             return
         if scout_txt or note_txt:
+            rep_lbl = getattr(self, "_lbl_intel_report_status", None)
+            if rep_lbl is not None and str(rep_lbl.cget("text") or "") == "Nothing to send yet":
+                rep_lbl.configure(text="")
             if scout_txt and note_txt:
                 combined = f"{scout_txt} ({note_txt})"
                 self._scout_msg_var.set(combined)
