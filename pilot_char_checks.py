@@ -49,6 +49,7 @@ _OFFLINE_ONLINE_POLL_S = 60.0
 _TILE_LOC_EVERY_S = 10.0
 _TILE_SHIP_EVERY_S = 30.0
 _TILE_ONLINE_EVERY_S = 60.0
+_STATUS_STALE_S = 300.0
 
 PILOT_PRIVACY_NOTE = (
     "EVE login can read: location, ship, online status, active implants, and "
@@ -291,6 +292,7 @@ class PilotCharChecks:
         # Per-character UI status snapshot keyed by casefold()
         self._status_lock = threading.Lock()
         self._status: dict[str, dict[str, Any]] = {}
+        self._status_field_ts: dict[str, dict[str, float]] = {}
 
         # Per-character /online/ throttle cache for offline windows (Y30)
         self._online_cache_lock = threading.Lock()
@@ -523,6 +525,7 @@ class PilotCharChecks:
             return
         with self._status_lock:
             self._status.pop(k, None)
+            self._status_field_ts.pop(k, None)
 
     def snooze_implant(self, key: str) -> None:
         with self._implant_lock:
@@ -970,7 +973,16 @@ class PilotCharChecks:
             else set()
         )
 
+        with self._status_lock:
+            for k in [k for k in self._status if k not in live_keys]:
+                self._status.pop(k, None)
+            for k in [k for k in self._status_field_ts if k not in live_keys]:
+                self._status_field_ts.pop(k, None)
+            prev_status_snap = {k: dict(v) for k, v in self._status.items()}
+            prev_field_ts_snap = {k: dict(v) for k, v in self._status_field_ts.items()}
+
         new_status: dict[str, dict[str, Any]] = {}
+        new_field_ts: dict[str, dict[str, float]] = {}
         for key, name, auth in accounts:
             is_open = key in open_keys
             granted = read_pilot_scopes(auth)
@@ -1259,21 +1271,61 @@ class PilotCharChecks:
                     if need_fit_for_key and ship is not None:
                         self._fit_check_observe(key, name, ship, auth, ts)
 
-            new_status[key] = {
-                "name": name,
-                "key": key,
-                "missing_scopes": missing,
-                "online": online,
-                "docked": docked,
-                "system_name": system_name,
-                "ship_name": ship_name,
-            }
+            prev_row = prev_status_snap.get(key) or {}
+            prev_fts = prev_field_ts_snap.get(key) or {}
+            cur_fts: dict[str, float] = {}
+
+            if online is not None:
+                cur_fts["online"] = ts
+            elif (ts - prev_fts.get("online", -1e9)) <= _STATUS_STALE_S:
+                online = prev_row.get("online")
+                if online is not None:
+                    cur_fts["online"] = prev_fts["online"]
+
+            if loc:
+                cur_fts["docked"] = ts
+                if system_name:
+                    cur_fts["system_name"] = ts
+            else:
+                if (ts - prev_fts.get("docked", -1e9)) <= _STATUS_STALE_S and prev_row.get("docked") is not None:
+                    docked = prev_row.get("docked")
+                    cur_fts["docked"] = prev_fts["docked"]
+                if (ts - prev_fts.get("system_name", -1e9)) <= _STATUS_STALE_S and prev_row.get("system_name"):
+                    system_name = str(prev_row.get("system_name") or "")
+                    cur_fts["system_name"] = prev_fts["system_name"]
+
+            if ship_name:
+                cur_fts["ship_name"] = ts
+            elif (ts - prev_fts.get("ship_name", -1e9)) <= _STATUS_STALE_S and prev_row.get("ship_name"):
+                ship_name = str(prev_row.get("ship_name") or "")
+                cur_fts["ship_name"] = prev_fts["ship_name"]
+
+            with self._tile_lock:
+                still_same_gen = (self._tile_gen.get(key, 0) == tile_gen_start)
+            if still_same_gen:
+                new_field_ts[key] = cur_fts
+                new_status[key] = {
+                    "name": name,
+                    "key": key,
+                    "missing_scopes": missing,
+                    "online": online,
+                    "docked": docked,
+                    "system_name": system_name,
+                    "ship_name": ship_name,
+                }
 
         changed = False
         with self._status_lock:
+            # Never resurrect a character cleared/signed out while poll_once ran.
+            live_now = {k for k in new_status if k in live_keys}
+            for k in list(new_status.keys()):
+                if k not in live_now:
+                    new_status.pop(k, None)
+                    new_field_ts.pop(k, None)
             if new_status != self._status:
                 self._status = new_status
                 changed = True
+            self._status_field_ts = new_field_ts
         if changed and callable(self._on_status_change):
             self._post_ui(self._on_status_change)
 
