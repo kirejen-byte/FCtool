@@ -398,6 +398,10 @@ class HubKeysDialog:
         on_close: Callable[[], None] | None = None,
         post_ui: Callable[..., Any] | None = None,
         app_post_ui: Callable[..., Any] | None = None,
+        begin_own_replace: Callable[[], bool] | None = None,
+        end_own_replace: Callable[[], None] | None = None,
+        is_own_replace_inflight: Callable[[], bool] | None = None,
+        get_hub_creds: Callable[[], tuple[str, str]] | None = None,
     ) -> None:
         self._client = client
         self._me_info = dict(me_info or {})
@@ -408,6 +412,10 @@ class HubKeysDialog:
         self._on_close_cb = on_close
         self._ext_post_ui = post_ui
         self._app_post_ui = app_post_ui if app_post_ui is not None else post_ui
+        self._begin_own_replace = begin_own_replace
+        self._end_own_replace = end_own_replace
+        self._is_own_replace_inflight = is_own_replace_inflight
+        self._get_hub_creds = get_hub_creds
         self._ui_queue: queue.Queue[tuple[Callable[..., Any], tuple[Any, ...]]] = queue.Queue()
         self._ui_poll_after: str | None = None
 
@@ -938,6 +946,9 @@ class HubKeysDialog:
         fid = str(row.get("fc_id") or "")
         name = str(row.get("callsign") or fid)
         is_self = (fid == self._my_fc_id)
+        if is_self and self._is_own_replace_inflight is not None and self._is_own_replace_inflight():
+            self._set_status("Still waiting for the hub.", FG_ORANGE)
+            return
         if is_self:
             prompt = (
                 "Replace your own key?\n\n"
@@ -948,15 +959,41 @@ class HubKeysDialog:
             prompt = f"Replace the key for {name}?\n\nThe old key stops working at once."
         if not messagebox.askyesno("New key", prompt, parent=self.win):
             return
+        # N1: Acquire app-wide lock so closing and reopening FC keys cannot start
+        # a second own-key replace while the first is still waiting for the hub.
+        if is_self and self._begin_own_replace is not None and not self._begin_own_replace():
+            self._set_status("Still waiting for the hub.", FG_ORANGE)
+            return
+        # N3(b): Capture hub URL and current key at request start.
+        req_url = self._hub_url
+        req_old_key = ""
+        if is_self and self._get_hub_creds is not None:
+            try:
+                u, k = self._get_hub_creds()
+                req_url = str(u or self._hub_url).strip()
+                req_old_key = str(k or "").strip()
+            except Exception:
+                pass
         org_arg = self._org_kwarg()
         group_name = self._selected_org_name
         self._set_busy(True)
         self._set_status(f"Replacing key for {name}...", FG_DIM)
 
+        def _release_lock() -> None:
+            if is_self and self._end_own_replace is not None:
+                try:
+                    self._end_own_replace()
+                except Exception:
+                    pass
+
         def _work() -> None:
             try:
                 res = self._client.replace_org_key(fid, org_id=org_arg)
             except Exception as exc:
+                if is_self and self._app_post_ui is not None:
+                    self._app_post_ui(_release_lock)
+                else:
+                    _release_lock()
                 if is_self and int(getattr(exc, "status", 0) or 0) == 0:
                     msg = "No answer. Your old key still works, try again."
                 else:
@@ -973,19 +1010,42 @@ class HubKeysDialog:
                         raw_key,
                         name,
                         group_name,
+                        req_url,
+                        req_old_key,
                     )
                     return
+            if is_self:
+                _release_lock()
             self._post_ui(self._on_replace_done, fid, name, raw_key, group_name, is_self)
 
         threading.Thread(target=_work, daemon=True, name="hub-keys-replace").start()
 
-    def _deliver_own_key_app(self, raw_key: str, name: str, group_name: str) -> None:
+    def _deliver_own_key_app(
+        self,
+        raw_key: str,
+        name: str,
+        group_name: str,
+        expected_url: str = "",
+        expected_old_key: str = "",
+    ) -> None:
+        if self._end_own_replace is not None:
+            try:
+                self._end_own_replace()
+            except Exception:
+                pass
         cb = self._on_own_key_replaced
         if self.exists():
             self._set_busy(False)
         if cb is not None:
             try:
-                cb(raw_key, dialog=self, callsign=name, group_name=group_name)
+                cb(
+                    raw_key,
+                    dialog=self,
+                    callsign=name,
+                    group_name=group_name,
+                    expected_url=expected_url,
+                    expected_old_key=expected_old_key,
+                )
             except TypeError:
                 saved_ok = bool(cb(raw_key))
                 if self.exists():
