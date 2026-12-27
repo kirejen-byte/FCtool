@@ -478,6 +478,8 @@ class HubSetupDialog:
         if invite:
             self._cb.copy_text(invite)
             self.set_message("Copied co-FC invite (room ID + secret).", FG_GREEN)
+        elif self._room_meta.get("_fc_code_needs_rotate"):
+            self.set_message("Click New co-FC code.", FG_ORANGE)
         else:
             self.set_message("No co-FC invite (only shown to room creator).", FG_ORANGE)
 

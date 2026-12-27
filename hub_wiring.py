@@ -2696,14 +2696,46 @@ class HubWiringMixin:
             hub_url=hub_url,
             copy_text=_copy,
             on_own_key_replaced=self._hub_on_own_key_replaced,
+            on_self_demoted=self._hub_on_self_demoted,
             on_close=lambda: setattr(self, "_hub_keys_dlg", None),
             post_ui=self._post_ui,
+            app_post_ui=self._post_ui,
         )
         if tab_host is not None and getattr(self, "_hub_room", None):
             tab_host.update_room_meta(self._hub_room, self._hub_state)
 
-    def _hub_on_own_key_replaced(self, new_raw_key: str) -> bool:
-        """Persist a replaced own FC key, restart SSE, and rotate own room co-FC codes."""
+    def _hub_on_self_demoted(self) -> None:
+        self._hub_me_info = None
+        tab_host = getattr(self, "_hub_tab_host", None)
+        setup_dlg = getattr(tab_host, "_setup_dlg", None) if tab_host is not None else None
+        if setup_dlg is not None and setup_dlg.exists():
+            try:
+                setup_dlg._refresh_fc_keys_button()
+            except Exception:
+                pass
+
+    def _hub_clear_stale_auth_text(self) -> None:
+        for obj in (getattr(self, "_hub_panel", None), getattr(self, "_hub_tab_host", None)):
+            if obj is None:
+                continue
+            try:
+                ap = getattr(obj, "active_panel", None) or obj
+                lbl = getattr(ap, "_msg_lbl", None)
+                cur_msg = str(lbl.cget("text") or "") if lbl is not None else ""
+                if "did not accept your fc key" in cur_msg.lower():
+                    obj.set_message("", FG_DIM)
+            except Exception:
+                pass
+
+    def _hub_on_own_key_replaced(
+        self,
+        new_raw_key: str,
+        *,
+        dialog: Any = None,
+        callsign: str = "",
+        group_name: str = "",
+    ) -> bool:
+        """Persist a replaced own FC key, activate it on the hub, restart SSE, and rotate own codes."""
         raw_key = str(new_raw_key or "").strip()
         if not raw_key:
             return False
@@ -2714,13 +2746,31 @@ class HubWiringMixin:
         self._hub_key_unreadable = False
         self._hub_last_error_msg = ""
         self._hub_last_error_color = FG_DIM
+        # K2: Advance stream gen immediately so revoked events from the old stream are ignored.
+        self._hub_stream_gen = getattr(self, "_hub_stream_gen", 0) + 1
         self._hub_client.configure(url, raw_key)
+
+        room = getattr(self, "_hub_room", None)
+        cur_rid = ""
+        cur_is_owned = False
+        if isinstance(room, dict) and room.get("room_id") and not room.get("is_cofc_secret"):
+            cur_rid = str(room["room_id"])
+            cur_is_owned = bool(room.get("is_owner"))
+            if cur_is_owned:
+                # K6(e): Drop stale co-FC code immediately so a dead invite is never copied.
+                room["fc_code"] = ""
+                room["_fc_code_needs_rotate"] = True
+                self._hub_saved_fc_codes.pop(cur_rid, None)
+                fc_codes = cfg.get("fc_codes")
+                if isinstance(fc_codes, dict):
+                    fc_codes.pop(cur_rid, None)
+
         try:
             saved_ok = bool(self._save_config())
         except Exception:
             log.warning("[hub] failed saving replaced own FC key", exc_info=True)
             saved_ok = False
-        # Keep an open Hub Setup dialog in sync without clearing its state.
+
         tab_host = getattr(self, "_hub_tab_host", None)
         setup_dlg = getattr(tab_host, "_setup_dlg", None) if tab_host is not None else None
         if setup_dlg is not None and setup_dlg.exists():
@@ -2728,51 +2778,128 @@ class HubWiringMixin:
                 setup_dlg._token_var.set(raw_key)
             except Exception:
                 pass
-        # Restart current room SSE with the new key (new stream generation).
-        room = getattr(self, "_hub_room", None)
-        cur_rid = ""
-        cur_is_owned = False
-        if isinstance(room, dict) and room.get("room_id") and not room.get("is_cofc_secret"):
-            cur_rid = str(room["room_id"])
-            cur_is_owned = bool(room.get("is_owner"))
+        self._hub_clear_stale_auth_text()
+        self._hub_restore_normal_badge()
+        self._hub_refresh_motd_preview()
+        if tab_host is not None and isinstance(room, dict) and room.get("room_id"):
+            tab_host.update_room_meta(room, self._hub_state)
+
+        dlg_alive = dialog is not None and dialog.exists()
+        if not saved_ok:
+            if dlg_alive:
+                dialog._set_status(
+                    "New key could not be saved. Copy it from the window.", FG_RED
+                )
+            import hub_keys_dialog
+            parent_win = dialog.win if dlg_alive else self.root
+            once = hub_keys_dialog.KeyOnceDialog(
+                parent_win,
+                callsign=callsign,
+                api_key=raw_key,
+                hub_url=url,
+                group_name=group_name,
+                save_failed=True,
+                copy_text=(getattr(dialog, "_copy_text_cb", None) if dialog is not None else None),
+            )
+            if dlg_alive:
+                dialog._child_dlgs.append(once)
+            else:
+                self._hub_own_key_once_dlg = once
+        elif dlg_alive:
+            dialog._set_status("New key saved to your Hub Setup.", FG_GREEN)
+
+        # K1: Zero network when hub is switched off; pending key stays ready on the hub.
+        if not self._hub_is_enabled():
+            return saved_ok
+
+        if cur_rid:
             self._hub_state = "connecting"
             self._hub_set_badge("HUB: ...", FG_YELLOW)
-            self._hub_start_room_stream(cur_rid, raw_key)
-        # Rotate co-FC codes for our own open rooms (the hub excluded us from broadcast).
         my_fc_id = str(getattr(self, "_hub_my_fc_id", "") or "").strip()
-        if cur_rid or my_fc_id:
-            def _rotate_own_rooms() -> None:
-                target_rids: list[str] = []
-                if cur_rid and cur_is_owned:
-                    target_rids.append(cur_rid)
-                try:
-                    for r in self._hub_client.list_rooms():
-                        if not isinstance(r, dict):
-                            continue
-                        r_id = str(r.get("room_id") or "").strip()
-                        owner_id = str(r.get("owner_fc_id") or "").strip()
-                        if r_id and my_fc_id and owner_id == my_fc_id and r_id not in target_rids:
-                            target_rids.append(r_id)
-                except Exception as exc:
-                    log.debug("[hub] list_rooms during own key rotate skipped: %s", type(exc).__name__)
-                for r_id in target_rids:
+
+        def _activate_and_rotate() -> None:
+            # First request with the pending key promotes it on the hub atomically.
+            try:
+                self._hub_client.me()
+            except Exception as exc:
+                log.debug("[hub] pending own key activation call failed: %s", type(exc).__name__)
+            if cur_rid:
+                self._post_ui(self._hub_restart_stream_after_own_key, cur_rid, raw_key, dialog)
+            elif dialog is not None:
+                self._post_ui(self._hub_refresh_keys_dlg_if_open, dialog)
+
+            target_rids: list[str] = []
+            if cur_rid and cur_is_owned:
+                target_rids.append(cur_rid)
+            try:
+                for r in self._hub_client.list_rooms():
+                    if not isinstance(r, dict):
+                        continue
+                    r_id = str(r.get("room_id") or "").strip()
+                    owner_id = str(r.get("owner_fc_id") or "").strip()
+                    if r_id and my_fc_id and owner_id == my_fc_id and r_id not in target_rids:
+                        target_rids.append(r_id)
+            except Exception as exc:
+                log.debug("[hub] list_rooms during own key rotate skipped: %s", type(exc).__name__)
+
+            for r_id in target_rids:
+                new_code = ""
+                for attempt in range(2):
                     try:
                         res = self._hub_client.rotate_secret(r_id)
+                        new_code = str((res or {}).get("fc_code") or "").strip() if isinstance(res, dict) else ""
+                        if new_code:
+                            break
                     except Exception as exc:
-                        log.debug("[hub] rotate_secret failed for room %s: %s", r_id, type(exc).__name__)
-                        continue
-                    new_code = str((res or {}).get("fc_code") or "").strip() if isinstance(res, dict) else ""
-                    if new_code:
-                        self._post_ui(self._hub_apply_own_rotated_code, r_id, new_code)
+                        log.debug(
+                            "[hub] rotate_secret attempt %d failed for room %s: %s",
+                            attempt + 1, r_id, type(exc).__name__,
+                        )
+                    if attempt == 0:
+                        time.sleep(0.5)
+                if new_code:
+                    self._post_ui(self._hub_apply_own_rotated_code, r_id, new_code)
+                elif r_id == cur_rid:
+                    self._post_ui(self._hub_on_own_rotate_failed, r_id)
 
-            threading.Thread(target=_rotate_own_rooms, daemon=True, name="hub-own-rotate").start()
+        threading.Thread(target=_activate_and_rotate, daemon=True, name="hub-own-rotate").start()
         return saved_ok
+
+    def _hub_restart_stream_after_own_key(self, rid: str, raw_key: str, dialog: Any) -> None:
+        if self._hub_is_enabled() and self._hub_matches_room(rid) and self._hub_room:
+            if not self._hub_room.get("is_cofc_secret"):
+                self._hub_start_room_stream(rid, raw_key)
+        self._hub_refresh_keys_dlg_if_open(dialog)
+
+    @staticmethod
+    def _hub_refresh_keys_dlg_if_open(dialog: Any) -> None:
+        if dialog is not None:
+            try:
+                if dialog.exists():
+                    dialog._load_keys(preserve_status=True)
+            except Exception:
+                pass
+
+    def _hub_on_own_rotate_failed(self, rid: str) -> None:
+        if not self._hub_matches_room(rid) or not self._hub_room:
+            return
+        self._hub_room["_fc_code_needs_rotate"] = True
+        self._hub_room["fc_code"] = ""
+        tab_host = getattr(self, "_hub_tab_host", None)
+        msg = "Could not make a new co-FC code. Click New co-FC code."
+        if tab_host is not None:
+            tab_host.update_room_meta(self._hub_room, self._hub_state)
+            tab_host.set_message(msg, FG_ORANGE)
+        elif self._hub_panel and self._hub_panel.exists():
+            self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
+            self._hub_panel.set_message(msg, FG_ORANGE)
 
     def _hub_apply_own_rotated_code(self, rid: str, new_code: str) -> None:
         self._hub_save_fc_code(rid, new_code)
         if not self._hub_matches_room(rid) or not self._hub_room:
             return
         self._hub_room["fc_code"] = new_code
+        self._hub_room.pop("_fc_code_needs_rotate", None)
         tab_host = getattr(self, "_hub_tab_host", None)
         if tab_host is not None:
             tab_host.update_room_meta(self._hub_room, self._hub_state)
@@ -5166,6 +5293,7 @@ class HubWiringMixin:
             self._hub_last_error_msg = ""
             self._hub_last_error_color = FG_DIM
             self._hub_restore_normal_badge()
+            self._hub_refresh_motd_preview()
             if self._hub_panel and self._hub_panel.exists():
                 try:
                     ap = getattr(self._hub_panel, "active_panel", None) or self._hub_panel
@@ -5173,7 +5301,10 @@ class HubWiringMixin:
                     cur_msg = str(lbl.cget("text") or "") if lbl is not None else ""
                 except Exception:
                     cur_msg = ""
-                if cur_msg in ("Reconnecting to hub...", "Connecting to hub..."):
+                if (
+                    cur_msg in ("Reconnecting to hub...", "Connecting to hub...")
+                    or "did not accept your fc key" in cur_msg.lower()
+                ):
                     if code:
                         self._hub_panel.set_message(f"Room ready ({code}).", FG_GREEN)
                     else:

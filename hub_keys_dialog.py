@@ -11,6 +11,7 @@ import logging
 import queue
 import threading
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
@@ -19,7 +20,9 @@ from ui_theme import (
     BG_DARK,
     BG_ENTRY,
     BG_PANEL,
+    BG_SELECT,
     BORDER_COLOR,
+    FG_ACCENT,
     FG_DIM,
     FG_GREEN,
     FG_ORANGE,
@@ -32,6 +35,7 @@ log = logging.getLogger(__name__)
 
 _FONT = ("Consolas", 9)
 _FONT_BOLD = ("Consolas", 9, "bold")
+_TREE_STYLE = "HubKeys.Treeview"
 
 # Centralized setup-message texts (easy for the hub owner to edit).
 FCTOOL_DOWNLOAD_URL = "https://github.com/kirejen-byte/FCtool/releases/latest"
@@ -42,16 +46,52 @@ SETUP_MESSAGE_TEMPLATE = (
     "1. Download FCTool: {download_url}\n"
     "2. Install Tailscale: {tailscale_url}\n"
     "3. Join the tailnet: {tailscale_invite}\n"
-    "4. Open FCTool: Settings > Fleet hub > Open hub setup\n"
+    "4. Open FCTool: Settings > Fleet hub: tick \"Use a fleet hub\", then click \"Open hub setup\"\n"
     "5. Hub URL: {hub_url}\n"
     "6. Org FC Key: {api_key}\n"
+    "7. Click Save\n"
     "Keep the key private."
 )
 KEY_ONCE_WARNING = "This key is shown only once. If it gets lost, use New key."
 KEY_SAVE_FAILED_WARNING = (
     "Could not save your new key to your settings file.\n"
-    "Copy and save it now — it is shown only once, and your old key already stopped working."
+    "Copy and save it now — it is shown only once, and your old key stops working "
+    "as soon as FCTool uses the new one."
 )
+
+
+def _configure_tree_style(win: tk.Misc) -> int:
+    """Configure a dark Treeview style whose row height tracks DPI font metrics."""
+    style = ttk.Style(win)
+    linespace = tkfont.Font(root=win, font=_FONT).metrics("linespace")
+    rowheight = max(20, int(linespace) + 6)
+    style.configure(
+        _TREE_STYLE,
+        background=BG_ENTRY,
+        fieldbackground=BG_ENTRY,
+        foreground=FG_TEXT,
+        bordercolor=BORDER_COLOR,
+        borderwidth=0,
+        font=_FONT,
+        rowheight=rowheight,
+    )
+    style.map(
+        _TREE_STYLE,
+        background=[("selected", BG_SELECT)],
+        foreground=[("selected", FG_WHITE)],
+    )
+    style.configure(
+        f"{_TREE_STYLE}.Heading",
+        background=BG_PANEL,
+        foreground=FG_ACCENT,
+        font=_FONT_BOLD,
+        relief="flat",
+    )
+    style.map(
+        f"{_TREE_STYLE}.Heading",
+        background=[("active", BG_ENTRY)],
+    )
+    return rowheight
 
 
 def format_setup_message(
@@ -251,9 +291,11 @@ class _SmallPromptDialog:
         fields: list[tuple[str, str]],
         ok_text: str,
         on_submit: Callable[[list[str]], None],
+        subtitle: str = "",
     ) -> None:
         self._on_submit = on_submit
         self._vars: list[tk.StringVar] = []
+        self._subtitle = str(subtitle or "").strip()
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -272,6 +314,12 @@ class _SmallPromptDialog:
             highlightbackground=BORDER_COLOR, highlightthickness=1,
         )
         box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        if self._subtitle:
+            tk.Label(
+                box, text=self._subtitle, font=_FONT, fg=FG_DIM, bg=BG_PANEL,
+                anchor="w",
+            ).pack(fill=tk.X, padx=10, pady=(8, 0))
 
         first_entry: tk.Entry | None = None
         for label_text, initial in fields:
@@ -345,17 +393,21 @@ class HubKeysDialog:
         me_info: dict[str, Any],
         hub_url: str,
         copy_text: Callable[[str], None] | None = None,
-        on_own_key_replaced: Callable[[str], bool] | None = None,
+        on_own_key_replaced: Callable[..., Any] | None = None,
+        on_self_demoted: Callable[[], None] | None = None,
         on_close: Callable[[], None] | None = None,
         post_ui: Callable[..., Any] | None = None,
+        app_post_ui: Callable[..., Any] | None = None,
     ) -> None:
         self._client = client
         self._me_info = dict(me_info or {})
         self._hub_url = str(hub_url or "").strip()
         self._copy_text_cb = copy_text
         self._on_own_key_replaced = on_own_key_replaced
+        self._on_self_demoted = on_self_demoted
         self._on_close_cb = on_close
         self._ext_post_ui = post_ui
+        self._app_post_ui = app_post_ui if app_post_ui is not None else post_ui
         self._ui_queue: queue.Queue[tuple[Callable[..., Any], tuple[Any, ...]]] = queue.Queue()
         self._ui_poll_after: str | None = None
 
@@ -376,8 +428,8 @@ class HubKeysDialog:
         win = tk.Toplevel(parent)
         self.win = win
         win.title("FC keys")
-        win.minsize(560, 340)
         win.configure(bg=BG_DARK)
+        _configure_tree_style(win)
         try:
             win.transient(parent)
         except tk.TclError:
@@ -435,7 +487,12 @@ class HubKeysDialog:
         tree_wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=(8, 6))
         cols = ("name", "role", "since", "you")
         self._tree = ttk.Treeview(
-            tree_wrap, columns=cols, show="headings", selectmode="browse", height=9
+            tree_wrap,
+            columns=cols,
+            show="headings",
+            selectmode="browse",
+            height=9,
+            style=_TREE_STYLE,
         )
         self._tree.heading("name", text="Name", anchor="w")
         self._tree.heading("role", text="Role", anchor="w")
@@ -481,6 +538,11 @@ class HubKeysDialog:
         self._status_lbl.pack(fill=tk.X, padx=10, pady=(2, 8))
 
         self._sync_buttons()
+        try:
+            self.win.update_idletasks()
+            self.win.minsize(self.win.winfo_reqwidth(), self.win.winfo_reqheight())
+        except tk.TclError:
+            pass
         ui_helpers.center_over(self.win, parent)
         if self._ext_post_ui is None:
             self._schedule_ui_poll()
@@ -649,6 +711,11 @@ class HubKeysDialog:
             k_word = "key" if keys_n == 1 else "keys"
             r_word = "room" if rooms_n == 1 else "rooms"
             lbl.configure(text=f"{keys_n} active {k_word}, {rooms_n} open {r_word}")
+            self.win.update_idletasks()
+            self.win.minsize(
+                max(self.win.minsize()[0], self.win.winfo_reqwidth()),
+                max(self.win.minsize()[1], self.win.winfo_reqheight()),
+            )
         except (TypeError, ValueError, tk.TclError):
             pass
 
@@ -662,6 +729,16 @@ class HubKeysDialog:
         except tk.TclError:
             pass
 
+    def _clear_keys_table(self) -> None:
+        self._keys = []
+        self._keys_by_id = {}
+        try:
+            for iid in self._tree.get_children():
+                self._tree.delete(iid)
+        except tk.TclError:
+            pass
+        self._sync_buttons()
+
     def _on_group_selected(self, _event: Any = None) -> None:
         cb = self._group_cb
         if cb is None or not self._groups:
@@ -674,6 +751,7 @@ class HubKeysDialog:
         self._selected_org_name = str(chosen.get("name") or self._selected_org_id)
         self._update_group_counts(chosen)
         self._sync_group_menu()
+        self._clear_keys_table()
         self._load_keys()
 
     # -- keys table ---------------------------------------------------------
@@ -798,21 +876,35 @@ class HubKeysDialog:
 
     # -- actions ------------------------------------------------------------
 
+    def _org_kwarg_for(self, org_id: str) -> str:
+        if self._hub_admin and org_id and org_id != self._my_org_id:
+            return org_id
+        return ""
+
     def _prompt_add_fc(self) -> None:
         if self._busy:
             return
+        target_org_id = self._selected_org_id
+        target_org_name = self._selected_org_name
+        subtitle = f"Group: {target_org_name}" if self._hub_admin else ""
         dlg = _SmallPromptDialog(
             self.win,
             title="Add FC",
             fields=[("Name:", "")],
             ok_text="Add",
-            on_submit=lambda vals: self._do_add_fc(vals[0]),
+            subtitle=subtitle,
+            on_submit=lambda vals, oid=target_org_id, oname=target_org_name: self._do_add_fc(
+                vals[0], oid, oname
+            ),
         )
         self._child_dlgs.append(dlg)
 
-    def _do_add_fc(self, callsign: str) -> None:
-        org_arg = self._org_kwarg()
-        group_name = self._selected_org_name
+    def _do_add_fc(
+        self, callsign: str, target_org_id: str = "", target_org_name: str = ""
+    ) -> None:
+        org_id = target_org_id or self._selected_org_id
+        group_name = target_org_name or self._selected_org_name
+        org_arg = self._org_kwarg_for(org_id)
         self._set_busy(True)
         self._set_status("Adding FC...", FG_DIM)
 
@@ -846,12 +938,15 @@ class HubKeysDialog:
         fid = str(row.get("fc_id") or "")
         name = str(row.get("callsign") or fid)
         is_self = (fid == self._my_fc_id)
-        extra = "\nYour Hub Setup will be updated with the new key." if is_self else ""
-        if not messagebox.askyesno(
-            "New key",
-            f"Replace the key for {name}?\n\nThe old key stops working at once.{extra}",
-            parent=self.win,
-        ):
+        if is_self:
+            prompt = (
+                "Replace your own key?\n\n"
+                "The old key stops working as soon as FCTool uses the new one.\n"
+                "Your Hub Setup will be updated with the new key."
+            )
+        else:
+            prompt = f"Replace the key for {name}?\n\nThe old key stops working at once."
+        if not messagebox.askyesno("New key", prompt, parent=self.win):
             return
         org_arg = self._org_kwarg()
         group_name = self._selected_org_name
@@ -862,12 +957,51 @@ class HubKeysDialog:
             try:
                 res = self._client.replace_org_key(fid, org_id=org_arg)
             except Exception as exc:
-                self._post_ui(self._on_action_err, f"Could not replace key: {exc}")
+                if is_self and int(getattr(exc, "status", 0) or 0) == 0:
+                    msg = "No answer. Your old key still works, try again."
+                else:
+                    msg = f"Could not replace key: {exc}"
+                self._post_ui(self._on_action_err, msg)
                 return
             raw_key = str(res.get("api_key") or "") if isinstance(res, dict) else ""
+            if is_self and raw_key and self._on_own_key_replaced is not None:
+                # K1: Always deliver own replacement key via app-level _post_ui so
+                # closing this window, Setup, or turning the hub off never drops it.
+                if self._app_post_ui is not None:
+                    self._app_post_ui(
+                        self._deliver_own_key_app,
+                        raw_key,
+                        name,
+                        group_name,
+                    )
+                    return
             self._post_ui(self._on_replace_done, fid, name, raw_key, group_name, is_self)
 
         threading.Thread(target=_work, daemon=True, name="hub-keys-replace").start()
+
+    def _deliver_own_key_app(self, raw_key: str, name: str, group_name: str) -> None:
+        cb = self._on_own_key_replaced
+        if self.exists():
+            self._set_busy(False)
+        if cb is not None:
+            try:
+                cb(raw_key, dialog=self, callsign=name, group_name=group_name)
+            except TypeError:
+                saved_ok = bool(cb(raw_key))
+                if self.exists():
+                    if saved_ok:
+                        self._set_status("New key saved to your Hub Setup.", FG_GREEN)
+                    else:
+                        self._set_status(
+                            "New key could not be saved. Copy it from the window.", FG_RED
+                        )
+                        self._show_key_once(
+                            callsign=name,
+                            api_key=raw_key,
+                            group_name=group_name,
+                            save_failed=True,
+                        )
+                    self._load_keys(preserve_status=True)
 
     def _on_replace_done(
         self, fid: str, name: str, raw_key: str, group_name: str, is_self: bool
@@ -928,12 +1062,18 @@ class HubKeysDialog:
             except Exception as exc:
                 self._post_ui(self._on_action_err, f"Could not change role: {exc}")
                 return
-            self._post_ui(self._on_role_done, name, new_role)
+            self._post_ui(self._on_role_done, fid, name, new_role)
 
         threading.Thread(target=_work, daemon=True, name="hub-keys-role").start()
 
-    def _on_role_done(self, name: str, new_role: str) -> None:
+    def _on_role_done(self, fid: str, name: str, new_role: str) -> None:
         self._set_busy(False)
+        if fid == self._my_fc_id and new_role != "admin":
+            cb = self._on_self_demoted
+            self.close()
+            if cb is not None:
+                cb()
+            return
         label = "admin" if new_role == "admin" else "FC"
         self._set_status(f"{name} is now {label}.", FG_GREEN)
         self._load_keys(preserve_status=True)
@@ -1018,17 +1158,20 @@ class HubKeysDialog:
     def _prompt_rename_group(self) -> None:
         if not self._hub_admin or self._busy or not self._selected_org_id:
             return
+        target_org_id = self._selected_org_id
+        target_org_name = self._selected_org_name
         dlg = _SmallPromptDialog(
             self.win,
             title="Rename group",
-            fields=[("Group name:", self._selected_org_name)],
+            fields=[("Group name:", target_org_name)],
             ok_text="Rename",
-            on_submit=lambda vals: self._do_rename_group(vals[0]),
+            subtitle=f"Group: {target_org_name}",
+            on_submit=lambda vals, oid=target_org_id: self._do_rename_group(vals[0], oid),
         )
         self._child_dlgs.append(dlg)
 
-    def _do_rename_group(self, new_name: str) -> None:
-        oid = self._selected_org_id
+    def _do_rename_group(self, new_name: str, target_org_id: str = "") -> None:
+        oid = target_org_id or self._selected_org_id
         self._set_busy(True)
         self._set_status("Renaming group...", FG_DIM)
 
