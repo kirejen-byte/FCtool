@@ -3555,6 +3555,8 @@ class HubWiringMixin:
             )
             if tr["stash"] == "live" and live_slots:
                 wl.set_own_slots(live_slots)
+            elif tr["stash"] == "saved" and saved_slots:
+                wl.set_own_slots(saved_slots)
 
             persisted_rid = getattr(wl, "room_id", "")
             switching_room = bool(
@@ -4077,10 +4079,9 @@ class HubWiringMixin:
                 wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
             if hasattr(wl, "set_fleet_room_id"):
                 wl.set_fleet_room_id(tr["new_fleet_room_id"])
-            try:
-                wl.save_to_file(self._hub_role_state_path())
-            except Exception:
-                pass
+            # E1: Use _hub_save_role_waiting_state() so restored own slots are written to disk.
+            self._hub_role_slots_restored = True
+            self._hub_save_role_waiting_state()
         self._hub_exit_cofc_role_view()
         ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
         if callable(ref_fn):
@@ -4574,6 +4575,11 @@ class HubWiringMixin:
         )
         if not changed:
             return
+        # E1: When starting without a room from origin "fleet", reset_all() clears the
+        # fleet's room_id, saved_slots, and waiting pilots while keeping own_slots and
+        # fleet_room_id intact so a second restart still keeps the user's own list.
+        if prev_orig == "fleet":
+            wl.reset_all()
         if tr["clear_saved_slots"]:
             wl.set_saved_slots([])
         if tr["clear_live"]:
@@ -4604,6 +4610,7 @@ class HubWiringMixin:
             wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
         if hasattr(wl, "set_fleet_room_id"):
             wl.set_fleet_room_id(tr["new_fleet_room_id"])
+        self._hub_role_slots_restored = True
         self._hub_save_role_waiting_state()
 
     def _hub_enter_cofc_role_view(self) -> None:
@@ -5091,6 +5098,10 @@ class HubWiringMixin:
                 slots_data = None
             else:
                 slots_data = export_fn() if callable(export_fn) else None
+            if not isinstance(room, dict) and slots_data:
+                # E1: Slots prepared/saved while NO room is open belong to no room (""),
+                # never to a previously closed room ID.
+                rid = ""
             wl.save_to_file(
                 self._hub_role_state_path(),
                 room_id=rid,
@@ -6260,9 +6271,10 @@ class HubWiringMixin:
                         or (snap["can_manage_roles"] and getattr(self, "_hub_awaiting_role_adopt", False))
                     )
                     if need_adopt and isinstance(snap.get("role_state"), dict):
-                        rs_adopt = getattr(self, "_hub_cofc_role_state", None)
+                        # E4: Prefer the fresh snapshot role_state over cached _hub_cofc_role_state.
+                        rs_adopt = snap.get("role_state")
                         if not isinstance(rs_adopt, dict):
-                            rs_adopt = snap.get("role_state")
+                            rs_adopt = getattr(self, "_hub_cofc_role_state", None)
                         hub_signups = snap.get("role_signups") if isinstance(snap.get("role_signups"), list) else None
                         hub_leaves = snap.get("role_leaves") if isinstance(snap.get("role_leaves"), list) else None
                         tr_adopt = True
@@ -6289,6 +6301,8 @@ class HubWiringMixin:
                             tr_publish = bool(tr["publish"])
                             if tr["stash"] == "live" and live_slots:
                                 wl_snap.set_own_slots(live_slots)
+                            elif tr["stash"] == "saved" and saved_slots:
+                                wl_snap.set_own_slots(saved_slots)
                             if tr["clear_saved_slots"]:
                                 wl_snap.set_saved_slots([])
                             if tr["clear_live"]:
@@ -6345,6 +6359,8 @@ class HubWiringMixin:
                             )
                             if tr["stash"] == "live" and live_slots:
                                 wl_snap.set_own_slots(live_slots)
+                            elif tr["stash"] == "saved" and saved_slots:
+                                wl_snap.set_own_slots(saved_slots)
                             if hasattr(wl_snap, "set_origin"):
                                 wl_snap.set_origin(tr["new_origin"], tr["new_origin_room_id"])
                             if hasattr(wl_snap, "set_fleet_room_id"):

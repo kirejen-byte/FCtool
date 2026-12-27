@@ -264,6 +264,7 @@ def plan_role_list_transition(
     fl_rid = str(fleet_room_id or "").strip() or orig_rid
     s_rid = str(saved_room_id or "").strip()
     rid = str(room_id or "").strip()
+    stash_source = "live" if has_live_slots else ("saved" if has_saved_slots else "")
 
     out: dict[str, Any] = {
         "stash": "",
@@ -323,8 +324,9 @@ def plan_role_list_transition(
 
     if event == "enter_unmanaged_room":
         # Rule 2 (not managing roles): put own list aside (only when origin is own), co-FC view.
-        if orig == "own" and has_live_slots:
-            out["stash"] = "live"
+        # E2: If screen is empty and origin is own, stash saved_slots too.
+        if orig == "own" and stash_source:
+            out["stash"] = stash_source
         out["clear_live"] = True
         out["show_cofc_view"] = True
         out["new_origin"] = "fleet"
@@ -349,8 +351,9 @@ def plan_role_list_transition(
             out["publish"] = True
             return out
         # Not own list: put own aside (only when origin is own), adopt hub state before publish.
-        if orig == "own" and has_live_slots:
-            out["stash"] = "live"
+        # E2: If screen is empty and origin is own, stash saved_slots too.
+        if orig == "own" and stash_source:
+            out["stash"] = stash_source
         out["new_origin"] = "fleet"
         out["new_origin_room_id"] = rid
         out["new_fleet_room_id"] = rid
@@ -624,10 +627,11 @@ class RoleWaitingList:
                         "left_fleet_ts": None,
                         "source": "app",
                     }
-            # D3: Only mark leaves from BEFORE the FC's last published state as done.
+            # D3 + E3: Only mark leaves from BEFORE the FC's last published state as done.
             # Newer leaves (received_ts > published_ts) remain unapplied so they kick
-            # pilots who left while the FC was away. Older hubs without published_ts
-            # keep the prior behavior (mark all snapshot leaves as done).
+            # pilots who left while the FC was away, AND drop any waiting entry (chat or
+            # app) for that pilot/role so chat pilots do not stay in the queue (E3).
+            # Older hubs without published_ts keep the prior behavior.
             pub_ts = _finite_float(published_ts, 0.0) if published_ts is not None else 0.0
             for raw_lv in hub_leaves or ():
                 if not isinstance(raw_lv, dict):
@@ -638,9 +642,10 @@ class RoleWaitingList:
                 recv_ts = _finite_float(raw_lv.get("received_ts"), 0.0)
                 if not rk or not pilot or op_id < 1:
                     continue
-                if pub_ts > 0.0 and recv_ts > pub_ts:
-                    continue
                 lk = (rk, pilot.casefold())
+                if pub_ts > 0.0 and recv_ts > pub_ts:
+                    new_entries.pop(lk, None)
+                    continue
                 self._applied_leave_ops[lk] = max(self._applied_leave_ops.get(lk, 0), op_id)
                 if recv_ts > 0.0:
                     self._applied_leave_ts[lk] = max(self._applied_leave_ts.get(lk, 0.0), recv_ts)

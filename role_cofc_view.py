@@ -10,6 +10,8 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
+import ui_helpers
+
 from ui_theme import (
     BG_DARK,
     BG_PANEL,
@@ -116,6 +118,8 @@ class _RoleSlotPrompt(tk.Toplevel):
 
         self.bind("<Return>", lambda _e: self._submit())
         self.bind("<Escape>", lambda _e: self.destroy())
+        # E5: Center prompt over parent window so it never opens on another monitor.
+        ui_helpers.center_over(self, parent)
         self.title_entry.focus_set()
 
     def _submit(self) -> None:
@@ -332,12 +336,12 @@ class RoleCoFcView(tk.Frame):
             label = str(p.get("label") or p.get("title") or pkey).strip()
             if not pkey or not label:
                 continue
-            est_w = max(48, len(label) * 8 + 20)
-            if cur_row is None or (used_w > 0 and used_w + est_w > avail_width):
+            if cur_row is None:
                 cur_row = tk.Frame(self._preset_bar, bg=BG_DARK)
                 cur_row.pack(fill=tk.X, pady=(0, 2))
                 self._preset_rows.append(cur_row)
                 used_w = 0
+            # E6(b): Measure the actual button winfo_reqwidth() instead of guessing width.
             b = ttk.Button(
                 cur_row,
                 text=label,
@@ -347,9 +351,25 @@ class RoleCoFcView(tk.Frame):
                     self._on_add_slot(preset_key=_pk) if self._on_add_slot is not None else None
                 ),
             )
+            bw = max(36, int(b.winfo_reqwidth()) + 3)
+            if used_w > 0 and used_w + bw > avail_width:
+                b.destroy()
+                cur_row = tk.Frame(self._preset_bar, bg=BG_DARK)
+                cur_row.pack(fill=tk.X, pady=(0, 2))
+                self._preset_rows.append(cur_row)
+                used_w = 0
+                b = ttk.Button(
+                    cur_row,
+                    text=label,
+                    style="Preset.TButton",
+                    state=(tk.NORMAL if enabled else tk.DISABLED),
+                    command=lambda _pk=pkey: (
+                        self._on_add_slot(preset_key=_pk) if self._on_add_slot is not None else None
+                    ),
+                )
             b.pack(side=tk.LEFT, padx=(0, 3))
             self._preset_btns.append(b)
-            used_w += est_w + 3
+            used_w += bw
 
     def _apply_enabled_in_place(self, enabled: bool) -> None:
         st = tk.NORMAL if enabled else tk.DISABLED
@@ -571,6 +591,18 @@ class RoleCoFcView(tk.Frame):
 
         hdr_btns = tk.Frame(card, bg=BG_PANEL)
         hdr_btns.pack(fill=tk.X, padx=6, pady=(0, 3))
+        # E6(a): Pack X (RIGHT) FIRST so narrow windows at 150% DPI never clip it.
+        b_rm = ttk.Button(
+            hdr_btns,
+            text="X",
+            style="Red.TButton",
+            width=2,
+            state=(tk.NORMAL if can_edit_card else tk.DISABLED),
+            command=lambda _sid=slot_id: (
+                self._on_remove_slot(_sid) if (self._on_remove_slot and _sid) else None
+            ),
+        )
+        b_rm.pack(side=tk.RIGHT)
         ttk.Button(
             hdr_btns,
             text="Copy",
@@ -597,17 +629,6 @@ class RoleCoFcView(tk.Frame):
             ),
         )
         b_clr.pack(side=tk.LEFT, padx=(0, 3))
-        b_rm = ttk.Button(
-            hdr_btns,
-            text="X",
-            style="Red.TButton",
-            width=2,
-            state=(tk.NORMAL if can_edit_card else tk.DISABLED),
-            command=lambda _sid=slot_id: (
-                self._on_remove_slot(_sid) if (self._on_remove_slot and _sid) else None
-            ),
-        )
-        b_rm.pack(side=tk.RIGHT)
         btns_meta.extend([(b_rm, False), (b_clr, True), (b_edit, False)])
 
         body = tk.Frame(card, bg=BG_DARK)
