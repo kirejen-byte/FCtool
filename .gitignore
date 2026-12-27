@@ -121,7 +121,14 @@ pilot_chat_state.json
 member_beacon_tokens.json
 member_chat_state.json
 account_char_map.json
-account_char_map.json.corrupt
+account_char_map.json.corrupt*
+# Backups of damaged JSON files written by app_io.backup_corrupt_bytes (may hold logins/tokens/user data).
+config.json.corrupt*
+pilot_*.json.corrupt*
+member_beacon_tokens.json.corrupt*
+fittings_library.json.corrupt*
+fleet_templates.json.corrupt*
+overview_packs.json.corrupt*
 pilot_intel_episodes.json*
 pilot_chat_state_cmd.json
 pilot_beacon_tokens.json
