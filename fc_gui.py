@@ -12663,10 +12663,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                      anchor=tk.W).pack(side=tk.LEFT, padx=(5, 0))
 
         if not has_caps:
-            tk.Label(panel._cap_frame,
+            row = tk.Frame(panel._cap_frame, bg=BG_PANEL)
+            row.pack(fill=tk.X, pady=1)
+            tk.Label(row,
                      text="Nothing found (cyno, dictor and so on). If that is wrong, log this character in again.",
                      font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
-                     ).pack(anchor=tk.W)
+                     anchor=tk.W, justify=tk.LEFT, wraplength=wraplen,
+                     ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     # ── Character Filter Logic ─────────────────────────────────────────────
 
