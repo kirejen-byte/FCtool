@@ -4,6 +4,8 @@ A desktop intel & fleet-command assistant for **EVE Online** — live zKillboard
 
 [![Download latest](https://img.shields.io/github/v/release/kirejen-byte/FCtool?label=Download&logo=github)](https://github.com/kirejen-byte/FCtool/releases/latest)
 
+> **Fleet member or scout, not an FC?** If your group runs a fleet hub, the small companion program **FCToolPilot** may be all you need. See [FCToolPilot](#fctoolpilot-for-fleet-members).
+
 > **Windows desktop app — [⬇ Download the latest release](https://github.com/kirejen-byte/FCtool/releases/latest):** grab the `.zip`, unzip, set up `config.json`, run `FCTool.exe`. No Python required. Launching FCTool again while it is running just brings the running window forward instead of starting a second copy.
 
 ---
@@ -42,6 +44,9 @@ A desktop intel & fleet-command assistant for **EVE Online** — live zKillboard
 - **Custom Specialized Roles** — a **Custom...** button in the **Specialized Roles** header on the **Fleet Management** tab adds up to twelve categories of your own, shown after the ten built-in ones. Give each a title, the hulls and/or the doctrine tags that belong to it, and an optional minimum (shown as `3 / 5`). A pilot counts when their ship is one of the hulls, or the active doctrine tags their hull with one of the tags. Nothing changes until you add one, and your categories can travel in a group file.
 - **Discord ping** — a yellow **Copy ping ▾** button in the MOTD composer that puts a ready-to-paste Discord form-up message on your clipboard in one click, built from a per-doctrine template. See [Discord ping](#discord-ping) below. Nothing is ever sent to Discord.
 - **Wormhole routing**, an **X-up fleet counter** (configurable trigger / clear words + threshold), **character & asset tracking**, and **text-to-speech audio alerts**.
+
+- **Fleet hub** (optional, off until you set it up) — if your group runs a private hub server, FCs see the whole fleet's damage, EWAR and events live, and can send short messages to the pilots. See [Fleet hub](#fleet-hub-optional) below. Everything else in FCTool works without one.
+- **d-scan links in intel** — a recent `dscan.info` link in a tracked intel channel is opened for you, and a short ship summary appears in the stream. FCTool fetches the page from dscan.info directly, as a browser would. Hovering a system on the star map shows its intel lines from the last 30 minutes.
 
 ## Client Previews (native)
 
@@ -100,7 +105,7 @@ Native previews work under **Proton / Wine** as well as on Windows. Wine has no 
 
 ### Compliance
 
-Previews are **view-only**: they mirror the full client area of **your own** running clients (no cropped sub-regions, no overlays that read another client's screen, overview, or local). Clicking a tile or pressing a focus hotkey performs **exactly one OS window-focus change** and **nothing else** — no input of any kind is ever sent into an EVE client. All caption/label/flash/icon data comes **only from your own SSO-authorized characters' ESI and your own chat/combat log files** — never another player's data, no scraping, no injection, no telemetry, everything stays local. This matches CCP's stated position that view-only full-client previews (as EVE-O Preview does them) are fine, and that switching clients must bring the client to the front. The one thing FCTool ever asks an EVE client to do is **close**: the **Close Clients** button on the Fleet Management tab sends each client window you confirmed a standard window close request — the same request as the window's own close button, only after the slide-to-confirm in its dialog, with no keyboard or mouse input sent and nothing ever force-closed — and that button is not covered by the CCP statement above.
+Previews are **view-only**: they mirror the full client area of **your own** running clients (no cropped sub-regions, no overlays that read another client's screen, overview, or local). Clicking a tile or pressing a focus hotkey performs **exactly one OS window-focus change** and **nothing else** — no input of any kind is ever sent into an EVE client. All caption/label/flash/icon data comes **only from your own SSO-authorized characters' ESI and your own chat/combat log files** — never another player's data, no scraping, no injection, and the previews send nothing anywhere. (The optional [fleet hub](#fleet-hub-optional) is separate: once you set it up, combat data from your own log files goes to your group's hub.) This matches CCP's stated position that view-only full-client previews (as EVE-O Preview does them) are fine, and that switching clients must bring the client to the front. The one thing FCTool ever asks an EVE client to do is **close**: the **Close Clients** button on the Fleet Management tab sends each client window you confirmed a standard window close request — the same request as the window's own close button, only after the slide-to-confirm in its dialog, with no keyboard or mouse input sent and nothing ever force-closed — and that button is not covered by the CCP statement above.
 
 ## Discord ping
 
@@ -163,6 +168,36 @@ Overviews longer than the window take several captures: scroll and capture again
 
 In-space ship links (the ones dragged from *Selected Item* that can be targeted) cannot be generated: they need the hostile ship's in-space item ID, which neither a screenshot nor ESI provides.
 
+## Fleet hub (optional)
+
+A fleet hub is a private server that a group runs for itself. It collects live combat data from the fleet's pilots and shows it to the FC. **There is no public hub, and the server is not part of this repository.** If your group has one, your FC gives you the address. Without one, nothing is sent and the rest of FCTool works as usual.
+
+**Turn it on.** Tick **Use a fleet hub** in **Settings → Fleet hub**, press **Open hub setup** and enter the hub address. FCs also enter their FC key, or an invite from another FC. A group file can carry the hub address, but never a key.
+
+**For FCs.** The **Hub** tab (it can be popped out into its own window) shows:
+- fleet damage out and in, focus, and lists for combat, EWAR, pilots and events; the FC HUD has optional tiles for the same data,
+- whether pilots' fits match the active doctrine, role sign-ups, and scout reports, which also appear on the **Intelligence** tab and the star map,
+- a message bar: a short text to everyone or to a group such as Logi, Dictors or Dreads. It pops up on those pilots' screens.
+
+FCTool opens a room for your fleet and puts a short fleet code into the fleet MOTD, so pilots link by themselves. Both can be switched off in the hub setup.
+
+**For fleet members.** With a hub address saved, FCTool links the characters running on this PC by the code in the MOTD and sends their data. **My ships** on the Hub tab shows what is linked, and **choose...** picks the characters.
+
+**What goes to the hub.**
+- From members: character name; damage, misses and EWAR with the other pilot's name and ship; cyno and decloak events with the system; role sign-ups; which messages arrived; and the result of the fit check.
+- From the FC: the fleet list (names, ships, places and roles), the active doctrine's fits, role lists and messages.
+- Never: your EVE logins.
+
+**To stop sending your ships,** untick **send my ships** on the Hub tab, or turn off **Use a fleet hub** in Settings. With the hub off, nothing at all goes to it.
+
+EVE does not log webs, target painters, damps or tracking disruptors, so the hub cannot show them. Combat and EWAR data need the EVE client in English.
+
+## FCToolPilot (for fleet members)
+
+**FCToolPilot** is a small separate program for pilots and scouts whose group runs a fleet hub. It sends their combat data to the FC, shows the FC's messages, and handles role sign-ups. It also has client previews, off by default. You need a hub address from your FC.
+
+It comes from the same [releases page](https://github.com/kirejen-byte/FCtool/releases), under the tags that start with `pilot-v`. How to install and use it: [README_PILOT.md](README_PILOT.md). Only one of the two programs shows previews at a time, and a character's data is sent by only one of them.
+
 ## Download & run (end users)
 
 1. Open **[releases/latest](https://github.com/kirejen-byte/FCtool/releases/latest)** and download the `.zip`.
@@ -203,6 +238,9 @@ pyinstaller --clean --noconfirm FCTool.spec
 - **Pop-ups on a scaled display** — the small windows FCTool puts over an EVE client (the **range check** answer, the **refit** confirmation, *Save my implants*, *Watch my ozone* and the FC HUD intel pop-up) were sized in fixed pixels, so on a monitor running Windows **display scaling** at 125% or 150% the text grew but the box did not — and the bottom row, the closing hint or a long line could be cut off. Every one of them now grows with the display it opens on, so the whole message fits whatever your scaling is, and an over-long entry on the range check's *ignored* line now wraps instead of running off the edge. Nothing to turn on.
 - **Long-session CPU** — FCTool used to get steadily more expensive the longer it stayed open, enough that after a few hours the rest of the desktop felt slow. This release cuts the idle cost sharply: chat logs are polled in tiers rather than every file every second (the log your fleet is actually in is read every second; an old log nothing is writing to is looked at occasionally, and cloud-only OneDrive copies are never opened at all), the kill feed reuses one connection per thread instead of opening a new encrypted one per killmail, and the preview tick enumerates windows once per pass and only re-stacks tiles when something actually changed. Nothing you configure changes. Four small files (`chat_monitor_state.json`, `chat_monitor_state_intel.json`, `chat_monitor_state_range.json`, and `chat_monitor_state_cmd.json` for the `intel` chat command) now sit next to the exe remembering how far each log has been read — they are local state, safe to delete, and are never part of a release download. The Overview Scan capture list is kept beside them in `intel_episodes.json` — also local and never shipped; deleting it empties the list.
 - **Group configuration files** — next to the exe FCTool may now keep `ui_palette.json` (your colours), `group_config_state.json` (your import history and group tag), a `backups` folder (copies of your settings files from before each import, the last five kept, and `before-restore-...` copies of them from before each History restore, the last three kept) and, between pressing Apply and the next start, `group_import_pending.json`. They are local state and are never part of a release download. A group file you create (`*.fctg`) is saved wherever you choose — it holds your stagings, doctrines and channels, so share it only with your group.
+- **Intel and fleet hub files** — next to the exe FCTool keeps `intel_reports_state.json` (d-scan, Local and scout reports) and, with a fleet hub in use, `hub_episodes.json`, `role_signup_state.json`, `member_chat_state.json` and `member_beacon_tokens.json`. The last one is your sign-in to the hub: do not share it.
+- **Damaged files** — a settings or library file that FCTool finds damaged is kept as a `.corrupt` copy beside it, and older copies are not overwritten. A file it cannot read at all is left alone, and FCTool warns you instead of saving over it. A `.corrupt` copy can hold the same private data as the original, so do not share it.
+- **Doctrine import limits** — a `.fctdoc` file with a broken fit imports the rest and lists warnings. Tags can have 40 characters and a slot 12 tags; notes over 20,000 characters are left out.
 - Every dialog — settings prompts, pickers, confirmations, file choosers — now opens **centred over the FCTool window** on whichever monitor it is on, instead of wherever Windows last felt like putting it, and the keyboard focus lands in the first field as before. That now covers the windows built outside the main one too — the **FC HUD settings** popup, the **Fleet Templates** dialogs, the **Overview Manager** prompts and the **MOTD pill canvas** prompts.
 - **Sharing the app:** sign-in uses PKCE, so you can hand someone `FCTool.exe` + a `config.json` containing only your **`client_id`** (with `client_secret` left blank) — there's no secret to leak. Each person signs in with their own EVE character.
 - Runtime caches (`esi_cache.json`, `systems_cache.json`, `regions_cache.json`, …) plus your `config.json` and ESI tokens are gitignored and regenerate locally on first run. The static EVE stargate graph (`stargate_jumps.json`) **is** committed so the project builds from a clean clone.
