@@ -3868,7 +3868,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         from datetime import datetime, timezone
         try:
             now = datetime.now(timezone.utc)
-            self._eve_clock.config(text=now.strftime("EVE  %Y.%m.%d  %H:%M:%S"))
+            full_txt = now.strftime("EVE  %Y.%m.%d  %H:%M:%S")
+            self._eve_clock_full_text = full_txt
+            shown_txt = (
+                now.strftime("EVE %H:%M:%S")
+                if getattr(self, "_update_link_yield", 0) >= self.UPDATE_LINK_YIELD_SUBTITLE
+                else full_txt
+            )
+            self._eve_clock.config(text=shown_txt)
         except tk.TclError:
             return  # widget gone (app closing)
         # The battle ledger rides this beat rather than opening a timer of its
@@ -3995,11 +4002,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             compact = stage >= self.UPDATE_LINK_YIELD_SUBTITLE
             if compact:
                 self._title_subtitle.pack_forget()
+                clk = getattr(self, "_eve_clock", None)
+                if clk is not None:
+                    cur_txt = str(clk.cget("text") or "")
+                    parts = cur_txt.split()
+                    if len(parts) >= 3 and parts[0] == "EVE":
+                        self._eve_clock_full_text = cur_txt
+                        clk.config(text=f"EVE {parts[-1]}")
             else:
                 # ``before=`` restores the ORDER, not just the visibility -- a
                 # bare re-pack would append the subtitle to the end of the row.
                 self._title_subtitle.pack(side=tk.LEFT, padx=5,
                                           before=self._staging_display)
+                clk = getattr(self, "_eve_clock", None)
+                full_txt = getattr(self, "_eve_clock_full_text", "")
+                if clk is not None and full_txt:
+                    clk.config(text=full_txt)
             # Tighten horizontal padding in compact yield stages so an update
             # notice, HUB badge, long system name, and CHAT/ZKILL all fit at 1000 px.
             for attr, pad_normal, pad_compact in (
@@ -4213,6 +4231,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._fit_update_link()                 # roomier: probe stage 0 too
         else:
             self._fit_update_link(self._update_link_yield)   # tighter: no strobe
+        try:
+            self._update_link_fit_state = self._update_link_fit_snapshot()
+        except (tk.TclError, AttributeError):
+            pass
 
     def _refit_update_link(self):
         """Coalesced <Configure> tail: clear the pending id, then re-fit.
