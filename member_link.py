@@ -1872,6 +1872,19 @@ class MemberLinkManager:
             except Exception:
                 pass
 
+    def get_slot_hub_room(self, pilot_key: str) -> tuple[str, str]:
+        """Return ``(hub_url, room_code)`` for *pilot_key*, or ``("", "")``."""
+        key = str(pilot_key or "").strip().casefold()
+        with self._lock:
+            slot = self._slots.get(key)
+        if slot is None:
+            return ("", "")
+        try:
+            snap = slot.beacon.status_snapshot()
+            return (str(snap.get("hub_url") or ""), str(snap.get("room_code") or ""))
+        except Exception:
+            return ("", "")
+
     def status_summary(self) -> dict[str, Any]:
         """Return summary dict for the Hub tab ``My ships:`` line and badge."""
         url = self._active_url()

@@ -228,7 +228,7 @@ class ClientToast:
     def __init__(self, root, title, body, *, win32=None, seconds=12.0,
                  width=DEFAULT_W, height=DEFAULT_H,
                  on_dismiss=None, on_snooze=None, accent=FG_YELLOW,
-                 hint=DEFAULT_HINT):
+                 hint=DEFAULT_HINT, subtitle=None, subtitle_fg=None):
         if win32 is None:                                  # pragma: no cover
             from preview_tile import _real_tile_win32
             win32 = _real_tile_win32()
@@ -237,6 +237,9 @@ class ClientToast:
         self._on_snooze = on_snooze
         self._w = max(1, int(width))
         self._h = max(1, int(height))
+        self._x = None
+        self._y = None
+        self._fit_content = subtitle is not None
         try:
             self._seconds = max(0.5, float(seconds))
         except (TypeError, ValueError):
@@ -258,6 +261,15 @@ class ClientToast:
             font=("Consolas", 11, "bold"))
         self._title_lbl.pack(fill="x", padx=8, pady=(6, 0))
 
+        if subtitle is not None:
+            self._subtitle_lbl = tk.Label(
+                inner, text=str(subtitle), bg=BG_PANEL,
+                fg=(subtitle_fg or accent), anchor="w", justify="left",
+                font=("Consolas", 9, "bold"))
+            self._subtitle_lbl.pack(fill="x", padx=8, pady=(1, 1))
+        else:
+            self._subtitle_lbl = None
+
         self._body_lbl = tk.Label(
             inner, text=str(body), bg=BG_PANEL, fg=FG_TEXT, anchor="w",
             justify="left", font=("Consolas", 9))
@@ -268,8 +280,11 @@ class ClientToast:
             font=("Consolas", 7))
         self._hint_lbl.pack(fill="x", padx=8, pady=(1, 4))
 
-        for w in (self.top, inner, self._title_lbl, self._body_lbl,
-                  self._hint_lbl):
+        bind_widgets = [self.top, inner, self._title_lbl, self._body_lbl,
+                        self._hint_lbl]
+        if self._subtitle_lbl is not None:
+            bind_widgets.append(self._subtitle_lbl)
+        for w in bind_widgets:
             w.bind("<Button-1>", self._on_click)
             w.bind("<Button-3>", self._on_right_click)
 
@@ -325,7 +340,7 @@ class ClientToast:
         # the caller deliberately asked for.
         self._max_w = max(w, _scaled(MAX_W, k))
         self._max_h = max(h, _scaled(MAX_H, k))
-        if k > 1.0:
+        if k > 1.0 or self._fit_content:
             try:
                 w = max(w, min(int(self.top.winfo_reqwidth()), self._max_w))
                 h = max(h, min(int(self.top.winfo_reqheight()), self._max_h))
@@ -424,6 +439,67 @@ class ClientToast:
     def alive(self):
         return self._alive
 
+    @property
+    def rect(self):
+        """Current ``(left, top, right, bottom)`` rect in physical px, or None."""
+        if self._x is None or self._y is None:
+            return None
+        return (self._x, self._y, self._x + self._w, self._y + self._h)
+
+    def update_text(self, *, title=None, subtitle=None, body=None,
+                    bounds_rect=None, reset_timer=True):
+        """Update toast text in place, optionally grow to fit and reset timer."""
+        if not self._alive:
+            return False
+        if title is not None:
+            try:
+                self._title_lbl.configure(text=str(title))
+            except tk.TclError:
+                return False
+        if subtitle is not None and self._subtitle_lbl is not None:
+            try:
+                self._subtitle_lbl.configure(text=str(subtitle))
+            except tk.TclError:
+                return False
+        if body is not None:
+            try:
+                self._body_lbl.configure(text=str(body))
+            except tk.TclError:
+                return False
+        if reset_timer:
+            self._cancel_timers()
+            if self._alpha < ALPHA:
+                self._set_alpha(ALPHA)
+            self._after(RETOP_MS, self._retop_once)
+            self._after(int(self._seconds * 1000), self._begin_fade)
+        try:
+            self.top.update_idletasks()
+            req_w = int(self.top.winfo_reqwidth())
+            req_h = int(self.top.winfo_reqheight())
+        except tk.TclError:
+            return True
+        new_w = max(self._w, min(req_w, self._max_w))
+        new_h = max(self._h, min(req_h, self._max_h))
+        if self._x is not None and self._y is not None:
+            x, y = self._x, self._y
+            if bounds_rect is not None:
+                try:
+                    bl, bt, br, bb = (int(v) for v in bounds_rect)
+                    if br > bl and bb > bt:
+                        x = max(bl, min(x, br - new_w))
+                        y = max(bt, min(y, bb - new_h))
+                except (TypeError, ValueError):
+                    pass
+            if (x, y, new_w, new_h) != (self._x, self._y, self._w, self._h):
+                self._x, self._y, self._w, self._h = x, y, new_w, new_h
+                try:
+                    self._win32.set_window_pos(self._hwnd, x, y, new_w, new_h)
+                except Exception:
+                    pass
+        else:
+            self._w, self._h = new_w, new_h
+        return True
+
     def show(self, client_rect, fallback_xy=None):
         """Place over ``client_rect`` (EDGES, physical px) and start the hold.
 
@@ -439,6 +515,7 @@ class ClientToast:
             self.dismiss()
             return False
         x, y = int(xy[0]), int(xy[1])
+        self._x, self._y = x, y
         # Map INVISIBLE, place, then raise the opacity. The Toplevel carries no
         # Tk geometry (placement is SetWindowPos-only, physical px), so anything
         # that lets it paint before the move — a stray update_idletasks() in

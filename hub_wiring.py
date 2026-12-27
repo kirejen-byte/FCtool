@@ -25,6 +25,7 @@ from typing import Any
 import app_path
 import dpapi_helper
 import fast_calls
+import fc_toast_helper
 import hotkey_service
 import hub_client
 import hub_protocol
@@ -1136,11 +1137,16 @@ class HubWiringMixin:
         except Exception:
             log.debug("[member] role placed toast failed", exc_info=True)
 
-    def _member_show_fc_toast(self, _pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
+    def _find_fc_toast_rect(
+        self, pilot_name: str
+    ) -> tuple[tuple[int, int, int, int] | None, bool, tuple[int, int] | None]:
+        """Locate physical-px rect for *pilot_name*'s EVE client window."""
+        return fc_toast_helper.find_toast_target(pilot_name, getattr(self, "root", None))
+
+    def _member_show_fc_toast(self, pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
         root = getattr(self, "root", None)
         if root is None or not isinstance(msg, dict):
             return
-        import textwrap
         import client_toast
 
         sender = hub_protocol.sanitize_text(msg.get("sender"), hub_protocol.MAX_NAME_LEN, allow_newline=False) or "FC"
@@ -1148,54 +1154,38 @@ class HubWiringMixin:
         if not text:
             return
         is_everyone = bool(msg.get("everyone", False))
-        title = sender if (is_everyone or not pilot_name) else f"{sender} ({pilot_name})"
-        wrapped = "\n".join(textwrap.wrap(text, width=56) or [text])
-        toast_h = client_toast.height_for(wrapped.count("\n") + 1)
+        hub_url = ""
+        room_code = ""
+        mgr = getattr(self, "_member_link", None)
+        if mgr is not None:
+            getter = getattr(mgr, "get_slot_hub_room", None)
+            if callable(getter):
+                try:
+                    hub_url, room_code = getter(pilot_key)
+                except Exception:
+                    hub_url, room_code = "", ""
         toasts = getattr(self, "_member_active_toasts", None)
         if toasts is None:
             toasts = []
             self._member_active_toasts = toasts
-        ref: list[Any] = []
-
-        def _dismiss() -> None:
-            if ref and ref[0] in toasts:
-                try:
-                    toasts.remove(ref[0])
-                except ValueError:
-                    pass
-
+        rect, _is_fb, fallback_xy = self._find_fc_toast_rect(pilot_name)
+        msg_key = fc_toast_helper.make_message_key(hub_url, room_code, msg.get("id"))
         try:
-            toast = client_toast.ClientToast(
-                root, title, wrapped, seconds=10.0, height=toast_h,
-                accent=FG_ACCENT, hint="click to dismiss", on_dismiss=_dismiss,
+            fc_toast_helper.show_or_merge_fc_toast(
+                root,
+                toasts,
+                msg_key=msg_key,
+                sender=sender,
+                text=text,
+                pilot_name=pilot_name,
+                everyone=is_everyone,
+                rect=rect,
+                fallback_xy=fallback_xy,
+                seconds=10.0,
+                accent=FG_ACCENT,
+                hint="click to dismiss",
+                toast_cls=client_toast.ClientToast,
             )
-            ref.append(toast)
-            toasts.append(toast)
-            sw = int(root.winfo_screenwidth() or 1280)
-            sh = int(root.winfo_screenheight() or 720)
-            offset_y = (len(toasts) - 1) * (toast_h + 6)
-            fallback_xy = (
-                max(0, sw - client_toast.DEFAULT_W - 24),
-                max(0, sh // 6 + offset_y),
-            )
-            client_rect = None
-            if pilot_name:
-                try:
-                    import eve_client_tracker
-                    want_cf = pilot_name.strip().casefold()
-                    for c in eve_client_tracker.find_clients():
-                        if (
-                            not getattr(c, "is_login", False)
-                            and not getattr(c, "is_iconic", False)
-                            and str(getattr(c, "key", "") or "").strip().casefold() == want_cf
-                        ):
-                            r = tuple(int(v) for v in c.rect)
-                            if len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
-                                client_rect = r
-                            break
-                except Exception:
-                    client_rect = None
-            toast.show(client_rect, fallback_xy=fallback_xy)
         except Exception:
             log.debug("[member] failed to display FC message toast", exc_info=True)
 
