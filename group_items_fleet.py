@@ -173,6 +173,9 @@ def _judge(raw):
     if not isinstance(raw, dict):
         return None, "not a preset"
     entry = {"cap": raw.get("cap")}
+    if "key" in raw:
+        key_val = raw.get("key")
+        entry["key"] = clean_text(key_val, role_presets.ROLE_KEY_MAX) if isinstance(key_val, str) else key_val
     for key, limit in (("label", _MAX_LABEL), ("letter", 16), ("title", MAX_NAME)):
         value = raw.get(key)
         entry[key] = clean_text(value, limit) if isinstance(value, str) else value
@@ -534,6 +537,15 @@ class _BuiltinPresetsItem(Item):
         new_5 = [tuple(preset[key] for key in _PRESET_KEYS) for preset in presets]
         current_all = role_presets.default_presets(_view(state))
         current_5 = current_all[:5]
+        other_keys = {role_presets.label_key(row[0]) for row in current_all[5:]}
+        for preset in presets:
+            if role_presets.label_key(preset["label"]) in other_keys:
+                result.status = "skipped"
+                result.skipped.append(self.ROW)
+                result.warnings.append(
+                    f"{self.label}: skipped ({preset['label']} is already used by another built-in preset)"
+                )
+                return result
         if new_5 == current_5:
             result.unchanged.append(self.ROW)
             return result
@@ -620,6 +632,15 @@ class _ExtraBuiltinPresetsItem(Item):
         new_3 = [tuple(preset[key] for key in _PRESET_KEYS) for preset in presets]
         current_all = role_presets.default_presets(_view(state))
         current_3 = current_all[5:]
+        other_keys = {role_presets.label_key(row[0]) for row in current_all[:5]}
+        for preset in presets:
+            if role_presets.label_key(preset["label"]) in other_keys:
+                result.status = "skipped"
+                result.skipped.append(self.ROW)
+                result.warnings.append(
+                    f"{self.label}: skipped ({preset['label']} is already used by another built-in preset)"
+                )
+                return result
         if new_3 == current_3:
             result.unchanged.append(self.ROW)
             return result
