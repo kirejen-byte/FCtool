@@ -1821,7 +1821,7 @@ class ESIAuth:
             return None, None, "No access token"
         path = f"/characters/{character_id}/fittings/"
         try:
-            rate_limit('esi')
+            rate_limit('esi', route_group="characters")
             resp = self._session.post(
                 f"{ESI_BASE}{path}",
                 headers={"Authorization": f"Bearer {token}"},
