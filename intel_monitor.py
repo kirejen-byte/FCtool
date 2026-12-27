@@ -99,20 +99,27 @@ BARE_COUNT_PROXIMITY = 10
 # Regex for clear reports (MAP-4/AX8: "nv"/"nvi" mean no visual; negated clear is not clear)
 CLEAR_PATTERN = re.compile(r"\bclr\b|\bclear\b", re.IGNORECASE)
 _NEGATED_CLEAR_RE = re.compile(
-    r"\b(?:not|no\s+longer|isn'?t|isnt|ain'?t)\s+(?:\w+\s+)?(?:clr|clear)\b",
+    r"\b(?:not|no\s+longer|isn['\u2019\u2018]?t|ain['\u2019\u2018]?t)\s+(?:\w+\s+)?(?:clr|clear)\b",
     re.IGNORECASE,
 )
+_URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_QUESTION_CLEAR_RE = re.compile(r"\b(?:clr|clear)\s*\?", re.IGNORECASE)
 
 
 def is_clear_text(text: str) -> bool:
     """True iff *text* states an un-negated, non-question all-clear ('clear'/'clr')."""
     if not text:
         return False
-    if text.rstrip().endswith("?"):
+    cleaned = _URL_STRIP_RE.sub("", text).strip()
+    if not cleaned:
         return False
-    if _NEGATED_CLEAR_RE.search(text):
+    if cleaned.rstrip("! ").endswith("?"):
         return False
-    return bool(CLEAR_PATTERN.search(text))
+    if _QUESTION_CLEAR_RE.search(cleaned):
+        return False
+    if _NEGATED_CLEAR_RE.search(cleaned):
+        return False
+    return bool(CLEAR_PATTERN.search(cleaned))
 
 # Regex for gate camp / bubble mentions
 CAMP_PATTERN = re.compile(r"\bcamp\b|\bbubble[ds]?\b|\bgate\s*camp", re.IGNORECASE)
