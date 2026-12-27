@@ -2619,7 +2619,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _startup_storage_banner_text(self) -> str:
         """Build a concise main-window warning banner for blocked or damaged files."""
         parts: list[str] = []
-        if getattr(self, "_config_save_blocked", False):
+        if getattr(self, "_config_load_status", "") == "newer_version":
+            parts.append(
+                "Settings file needs a newer FCTool version. "
+                "Nothing was changed; changes are not saved."
+            )
+        elif getattr(self, "_config_save_blocked", False):
             parts.append(SETTINGS_UNREADABLE_MSG)
         elif getattr(self, "_config_load_status", "") == "corrupt":
             parts.append(
@@ -2627,7 +2632,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             )
         ft = getattr(self, "fleet_templates", None)
         if ft is not None:
-            if getattr(ft, "save_blocked", False):
+            if getattr(ft, "load_status", "") == "newer_version":
+                parts.append(
+                    "Fleet templates file needs a newer FCTool version. "
+                    "Nothing was changed; changes are not saved."
+                )
+            elif getattr(ft, "save_blocked", False):
                 parts.append(
                     "Fleet templates could not be read, changes are not saved. "
                     "Restart to try again."
@@ -2638,7 +2648,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 )
         fit = getattr(self, "fittings", None)
         if fit is not None:
-            if getattr(fit, "save_blocked", False):
+            if getattr(fit, "load_status", "") == "newer_version":
+                parts.append(
+                    "Fittings library needs a newer FCTool version. "
+                    "Nothing was changed; changes are not saved."
+                )
+            elif getattr(fit, "save_blocked", False):
                 parts.append(
                     "Fittings library could not be read, changes are not saved. "
                     "Restart to try again."
@@ -2649,7 +2664,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 )
         ov = getattr(self, "_overview_store", None)
         if ov is not None:
-            if getattr(ov, "save_blocked", False):
+            if getattr(ov, "load_status", "") == "newer_version":
+                parts.append(
+                    "Overview packs file needs a newer FCTool version. "
+                    "Nothing was changed; changes are not saved."
+                )
+            elif getattr(ov, "save_blocked", False):
                 parts.append(
                     "Overview packs could not be read, changes are not saved. "
                     "Restart to try again."
