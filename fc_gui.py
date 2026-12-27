@@ -1333,6 +1333,23 @@ def _ozone_fill_cyno(info, generator_type_id, ozone, cfg):
 _MOTD_NO_INFO = object()   # "fleet could not be re-resolved" marker (set-MOTD push)
 
 
+def _shorten_title_system(text: str) -> str:
+    """Shorten 'System: Name (Region)' to 'System: Name' for compact title bars."""
+    if text.startswith("System: ") and text.endswith(")"):
+        rest = text[len("System: "):]
+        idx = rest.rfind(" (")
+        if idx > 0:
+            return f"System: {rest[:idx]}"
+    return text
+
+
+def _shorten_title_chat(text: str) -> str:
+    """Shorten 'CHAT: ON (Pilot Name)' to 'CHAT: ON' for compact title bars."""
+    if text.startswith("CHAT: ON (") and text.endswith(")"):
+        return "CHAT: ON"
+    return text
+
+
 class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                fit_edit_wiring.FitEditWiringMixin,
                temp_fit_wiring.TempFitWiringMixin,
@@ -3811,8 +3828,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             font=("Consolas", 10, "bold"), fg=FG_GREEN, bg=BG_DARK,
         )
         self._current_system_display.pack(side=tk.LEFT, padx=(0, 8))
+        attach_tooltip(self._current_system_display, "")
         self._current_system_name = ""
         self._current_system_region = ""
+        self._current_system_full_text = ""
 
         # Status indicators on right (yield before HUB and clock)
         self._status_frame = tk.Frame(title_frame, bg=BG_DARK)
@@ -3823,6 +3842,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._chat_status.pack(side=tk.LEFT, padx=4)
         self._chat_status.bind("<Button-1>", lambda _e: self._open_settings_chat_logs())
         attach_tooltip(self._chat_status, "Click to open Chat Logs in Settings")
+        self._chat_status_full_text = ""
         self._zkill_status = tk.Label(self._status_frame, text="ZKILL: --",
                                        font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
         self._zkill_status.pack(side=tk.LEFT, padx=4)
@@ -3989,6 +4009,42 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         if user_initiated:
             self._post_ui(self._apply_update_status, info)
 
+    def _set_current_system_text(self, text: str, fg: str | None = None) -> None:
+        """Update the title-bar system label, honoring compact yield shortening."""
+        lbl = getattr(self, "_current_system_display", None)
+        if lbl is None:
+            return
+        self._current_system_full_text = text
+        short_labels = getattr(self, "_update_link_yield", 0) >= self.UPDATE_LINK_YIELD_STATUS
+        shown = _shorten_title_system(text) if short_labels else text
+        cfg = {"text": shown}
+        if fg is not None:
+            cfg["fg"] = fg
+        try:
+            lbl.config(**cfg)
+            update_tooltip(lbl, text if shown != text else "")
+        except tk.TclError:
+            pass
+
+    def _set_chat_status_text(self, text: str, fg: str | None = None) -> None:
+        """Update the title-bar chat label, honoring compact yield shortening."""
+        lbl = getattr(self, "_chat_status", None)
+        if lbl is None:
+            return
+        self._chat_status_full_text = text
+        short_labels = getattr(self, "_update_link_yield", 0) >= self.UPDATE_LINK_YIELD_STATUS
+        shown = _shorten_title_chat(text) if short_labels else text
+        cfg = {"text": shown}
+        if fg is not None:
+            cfg["fg"] = fg
+        base_tip = "Click to open Chat Logs in Settings"
+        tip = f"{text} — {base_tip}" if shown != text else base_tip
+        try:
+            lbl.config(**cfg)
+            update_tooltip(lbl, tip)
+        except tk.TclError:
+            pass
+
     def _set_update_link_yield(self, stage):
         """Apply one yield ``stage`` to the title row. Idempotent; guarded.
 
@@ -4000,6 +4056,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         """
         try:
             compact = stage >= self.UPDATE_LINK_YIELD_SUBTITLE
+            short_labels = stage >= self.UPDATE_LINK_YIELD_STATUS
             if compact:
                 self._title_subtitle.pack_forget()
                 clk = getattr(self, "_eve_clock", None)
@@ -4018,6 +4075,47 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 full_txt = getattr(self, "_eve_clock_full_text", "")
                 if clk is not None and full_txt:
                     clk.config(text=full_txt)
+            # Shorten System (drop region) and CHAT (drop pilot name) only in the
+            # tightest yield stage; restore full texts once room returns.
+            sys_lbl = getattr(self, "_current_system_display", None)
+            if sys_lbl is not None:
+                cur_sys = str(sys_lbl.cget("text") or "")
+                if short_labels:
+                    short_sys = _shorten_title_system(cur_sys)
+                    if short_sys != cur_sys:
+                        self._current_system_full_text = cur_sys
+                        sys_lbl.config(text=short_sys)
+                        update_tooltip(sys_lbl, cur_sys)
+                    else:
+                        full_sys = getattr(self, "_current_system_full_text", "")
+                        if full_sys and _shorten_title_system(full_sys) == cur_sys and full_sys != cur_sys:
+                            update_tooltip(sys_lbl, full_sys)
+                else:
+                    full_sys = getattr(self, "_current_system_full_text", "")
+                    if full_sys and cur_sys == _shorten_title_system(full_sys) and cur_sys != full_sys:
+                        sys_lbl.config(text=full_sys)
+                        update_tooltip(sys_lbl, "")
+                        self._current_system_full_text = ""
+            chat_lbl = getattr(self, "_chat_status", None)
+            if chat_lbl is not None:
+                base_tip = "Click to open Chat Logs in Settings"
+                cur_chat = str(chat_lbl.cget("text") or "")
+                if short_labels:
+                    short_chat = _shorten_title_chat(cur_chat)
+                    if short_chat != cur_chat:
+                        self._chat_status_full_text = cur_chat
+                        chat_lbl.config(text=short_chat)
+                        update_tooltip(chat_lbl, f"{cur_chat} — {base_tip}")
+                    else:
+                        full_chat = getattr(self, "_chat_status_full_text", "")
+                        if full_chat and _shorten_title_chat(full_chat) == cur_chat and full_chat != cur_chat:
+                            update_tooltip(chat_lbl, f"{full_chat} — {base_tip}")
+                else:
+                    full_chat = getattr(self, "_chat_status_full_text", "")
+                    if full_chat and cur_chat == _shorten_title_chat(full_chat) and cur_chat != full_chat:
+                        chat_lbl.config(text=full_chat)
+                        update_tooltip(chat_lbl, base_tip)
+                        self._chat_status_full_text = ""
             # Tighten horizontal padding in compact yield stages so an update
             # notice, HUB badge, long system name, and CHAT/ZKILL all fit at 1000 px.
             for attr, pad_normal, pad_compact in (
@@ -9154,8 +9252,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Show pending state right away
         if hasattr(self, "_current_system_display"):
             name = acct.character_name or "..."
-            self._current_system_display.config(
-                text=f"System: (switching to {name}...)", fg=FG_DIM,
+            self._set_current_system_text(
+                f"System: (switching to {name}...)", fg=FG_DIM,
             )
 
         # Trigger one-off refreshes using the NEW primary character
@@ -9252,9 +9350,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         self._current_system_region = region_name
                         region_str = f" ({region_name})" if region_name else ""
                         self._post_ui(
-                            self._current_system_display.config,
-                            {"text": f"System: {sys_name}{region_str}",
-                             "fg": FG_GREEN},
+                            self._set_current_system_text,
+                            f"System: {sys_name}{region_str}",
+                            FG_GREEN,
                         )
             except Exception as e:
                 print(f"[Primary Switch] Location fetch error: {e}")
@@ -9295,7 +9393,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if self.esi_auth:
                 self._fetch_current_system_once()
             elif hasattr(self, "_current_system_display"):
-                self._current_system_display.config(text="System: --", fg=FG_DIM)
+                self._set_current_system_text("System: --", fg=FG_DIM)
         self._refresh_char_card_primary_tags()
         self._rebuild_esi_char_list()
         self._update_esi_status()
@@ -26329,7 +26427,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         text="Used until you close FCTool, but not saved.", fg=FG_ORANGE
                     )
             else:
-                self._chat_status.config(text="CHAT: folder not found", fg=FG_ORANGE)
+                self._set_chat_status_text("CHAT: folder not found", fg=FG_ORANGE)
 
     def _apply_logs_path_now(self, logs_path: str):
         channel = self.config.get("xup", {}).get("channel_name", "Fleet")
@@ -26361,7 +26459,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             )
             self._chat_thread.start()
         char_label = f" ({tracked_char})" if tracked_char else ""
-        self._chat_status.config(text=f"CHAT: ON{char_label}", fg=FG_GREEN)
+        self._set_chat_status_text(f"CHAT: ON{char_label}", fg=FG_GREEN)
         self._ensure_intel_monitor()
         self._auto_scan_characters_if_needed()
         self._auto_scan_intel_channels_if_needed()
@@ -26419,7 +26517,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 self._links_backfill_key = key
                 self._links_backfill_attempts = self._LINKS_BACKFILL_ATTEMPTS
             char_label = f" ({tracked_char})" if tracked_char else ""
-            self._chat_status.config(text=f"CHAT: ON{char_label}", fg=FG_GREEN)
+            self._set_chat_status_text(f"CHAT: ON{char_label}", fg=FG_GREEN)
         # Intel ingest is deliberately character-AGNOSTIC (it tails every
         # account's copy of the tracked channels), so this normally short-
         # circuits — but it is also the moment a first-run user finally has a
@@ -27499,7 +27597,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 self._links_backfill_key = key
                 self._links_backfill_attempts = self._LINKS_BACKFILL_ATTEMPTS
             char_label = f" ({tracked_char})" if tracked_char else ""
-            self._chat_status.config(text=f"CHAT: ON{char_label}", fg=FG_GREEN)
+            self._set_chat_status_text(f"CHAT: ON{char_label}", fg=FG_GREEN)
         else:
             self.chat_monitor = None
             self._range_monitor = None
@@ -27509,7 +27607,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # force say nothing about.
             self._links_backfill_key = None
             self._links_backfill_attempts = 0
-            self._chat_status.config(text="CHAT: folder not found", fg=FG_ORANGE)
+            self._set_chat_status_text("CHAT: folder not found", fg=FG_ORANGE)
 
         # zKillboard
         zk_cfg = self.config.get("zkillboard", {})
@@ -30692,8 +30790,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         self._current_system_region = region_name
                         region_str = f" ({region_name})" if region_name else ""
                         self._post_ui(
-                            self._current_system_display.config,
-                            {"text": f"System: {sys_name}{region_str}"},
+                            self._set_current_system_text,
+                            f"System: {sys_name}{region_str}",
                         )
             except Exception as e:
                 print(f"[Location] Current system fetch error: {e}")
