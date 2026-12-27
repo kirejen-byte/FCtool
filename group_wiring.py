@@ -656,7 +656,7 @@ class GroupConfigMixin:
                        command=login_cmd
                        ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
             tk.Label(strip, text=WELCOME_TEXT, font=_LABEL_FONT, fg=FG_TEXT, bg=BG_PANEL,
-                     anchor=tk.W, justify=tk.LEFT, wraplength=640).pack(
+                     anchor=tk.W, justify=tk.LEFT, wraplength=460).pack(
                          side=tk.LEFT, fill=tk.X, expand=True, padx=(15, 0))
             strip.pack(fill=tk.X, before=notebook)
         except tk.TclError:

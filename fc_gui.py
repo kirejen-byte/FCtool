@@ -3749,7 +3749,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._eve_clock = tk.Label(
             title_frame, text="EVE --:--:--",
             font=("Consolas", 12, "bold"), fg=FG_ACCENT, bg=BG_DARK)
-        self._eve_clock.pack(side=tk.RIGHT, padx=(8, 15))
+        self._eve_clock.pack(side=tk.RIGHT, padx=(6, 10))
 
         # HUB badge (Part 2): packed directly on title_frame immediately after
         # _eve_clock so it shares top packing priority and NEVER gets clipped or
@@ -3766,7 +3766,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # can sit under the word. With no tag it requests exactly what the bare
         # label did -- the notice fitting below measures this row's slaves.
         self._title_logo = tk.Frame(title_frame, bg=BG_DARK)
-        self._title_logo.pack(side=tk.LEFT, padx=15)
+        self._title_logo.pack(side=tk.LEFT, padx=(10, 6))
         tk.Label(self._title_logo, text="FCTool", font=("Consolas", 18, "bold"),
                  fg=FG_ACCENT, bg=BG_DARK).pack(side=tk.TOP)
         # The one piece of pure DECORATION in the row, and therefore the first
@@ -3783,29 +3783,29 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             title_frame, text=f"Staging: {staging_name}" if staging_name else "Staging: --",
             font=("Consolas", 10, "bold"), fg=FG_YELLOW, bg=BG_DARK,
         )
-        self._staging_display.pack(side=tk.LEFT, padx=20)
+        self._staging_display.pack(side=tk.LEFT, padx=(10, 8))
 
         # Current system indicator (pulled from ESI location)
         self._current_system_display = tk.Label(
             title_frame, text="System: --",
             font=("Consolas", 10, "bold"), fg=FG_GREEN, bg=BG_DARK,
         )
-        self._current_system_display.pack(side=tk.LEFT, padx=(0, 20))
+        self._current_system_display.pack(side=tk.LEFT, padx=(0, 8))
         self._current_system_name = ""
         self._current_system_region = ""
 
         # Status indicators on right (yield before HUB and clock)
         self._status_frame = tk.Frame(title_frame, bg=BG_DARK)
-        self._status_frame.pack(side=tk.RIGHT, padx=15)
+        self._status_frame.pack(side=tk.RIGHT, padx=(6, 4))
         self._chat_status = tk.Label(self._status_frame, text="CHAT: --",
                                       font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
                                       cursor="hand2")
-        self._chat_status.pack(side=tk.LEFT, padx=8)
+        self._chat_status.pack(side=tk.LEFT, padx=4)
         self._chat_status.bind("<Button-1>", lambda _e: self._open_settings_chat_logs())
         attach_tooltip(self._chat_status, "Click to open Chat Logs in Settings")
         self._zkill_status = tk.Label(self._status_frame, text="ZKILL: --",
                                        font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK)
-        self._zkill_status.pack(side=tk.LEFT, padx=8)
+        self._zkill_status.pack(side=tk.LEFT, padx=4)
 
         # Show HUB badge immediately at startup if a Hub URL is configured.
         self._hub_restore_normal_badge()
@@ -3972,19 +3972,36 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         the row on hide must not resurrect it.
         """
         try:
-            if stage >= self.UPDATE_LINK_YIELD_SUBTITLE:
+            compact = stage >= self.UPDATE_LINK_YIELD_SUBTITLE
+            if compact:
                 self._title_subtitle.pack_forget()
             else:
                 # ``before=`` restores the ORDER, not just the visibility -- a
                 # bare re-pack would append the subtitle to the end of the row.
                 self._title_subtitle.pack(side=tk.LEFT, padx=5,
                                           before=self._staging_display)
+            # Tighten horizontal padding in compact yield stages so an update
+            # notice, HUB badge, long system name, and CHAT/ZKILL all fit at 1000 px.
+            for attr, pad_normal, pad_compact in (
+                ("_eve_clock", (6, 10), (3, 4)),
+                ("_title_logo", (10, 6), (4, 3)),
+                ("_staging_display", (10, 8), (3, 3)),
+                ("_current_system_display", (0, 8), (0, 3)),
+                ("_status_frame", (6, 4), (1, 1)),
+                ("_chat_status", (4, 4), (1, 2)),
+                ("_zkill_status", (4, 4), (2, 1)),
+                ("_hub_status", (8, 4), (2, 2)),
+            ):
+                w = getattr(self, attr, None)
+                if w is not None and w.winfo_manager() == "pack":
+                    w.pack_configure(padx=(pad_compact if compact else pad_normal))
             if self._update_link_text:
+                upd_pad = (2, 2) if compact else (6, 6)
                 if stage >= self.UPDATE_LINK_YIELD_STATUS:
-                    self._update_link.pack(side=tk.RIGHT, padx=15,
+                    self._update_link.pack(side=tk.RIGHT, padx=upd_pad,
                                            before=self._status_frame)
                 else:
-                    self._update_link.pack(side=tk.RIGHT, padx=15,
+                    self._update_link.pack(side=tk.RIGHT, padx=upd_pad,
                                            after=self._status_frame)
         except tk.TclError:
             return False
@@ -4039,8 +4056,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     return
                 try:
                     self.root.update_idletasks()
+                    sf = getattr(self, "_status_frame", None)
+                    status_ok = (
+                        sf is None
+                        or (sf.winfo_ismapped() and sf.winfo_width() >= sf.winfo_reqwidth())
+                    )
                     if (link.winfo_ismapped()
-                            and link.winfo_width() >= link.winfo_reqwidth()):
+                            and link.winfo_width() >= link.winfo_reqwidth()
+                            and (stage >= self.UPDATE_LINK_YIELD_STATUS or status_ok)):
                         return
                 except tk.TclError:
                     return
@@ -4071,17 +4094,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         row_w = row.winfo_width()
                         if row_w > 100:
                             fixed = (
-                                (self._title_logo.winfo_reqwidth() + 30
+                                (self._title_logo.winfo_reqwidth() + 16
                                  if getattr(self, "_title_logo", None) is not None else 0)
-                                + stg.winfo_reqwidth() + 40
-                                + (self._current_system_display.winfo_reqwidth() + 20
+                                + stg.winfo_reqwidth() + 18
+                                + (self._current_system_display.winfo_reqwidth() + 8
                                    if getattr(self, "_current_system_display", None) is not None else 0)
-                                + (self._eve_clock.winfo_reqwidth() + 23
+                                + (self._eve_clock.winfo_reqwidth() + 16
                                    if getattr(self, "_eve_clock", None) is not None else 0)
                                 + (self._hub_status.winfo_reqwidth() + 12
                                    if getattr(self, "_hub_status", None) is not None
                                    and self._hub_status.winfo_manager() == "pack" else 0)
-                                + sf.winfo_reqwidth() + 30
+                                + sf.winfo_reqwidth() + 10
                             )
                             needed_with_sub = fixed + sub.winfo_reqwidth() + 10
                             status_clipped = (
