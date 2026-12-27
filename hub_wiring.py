@@ -2766,15 +2766,27 @@ class HubWiringMixin:
             except Exception:
                 pass
 
-    def _hub_close_prev_own_key_once_dlg(self) -> None:
+    def _hub_close_prev_own_key_once_dlg(self, *, hub_url: str = "") -> None:
+        # E8(d): Only close an earlier unsaved key window if it belongs to the same hub URL.
         prev = getattr(self, "_hub_own_key_once_dlg", None)
+        if prev is None:
+            return
+        try:
+            if not prev.exists():
+                self._hub_own_key_once_dlg = None
+                return
+        except Exception:
+            self._hub_own_key_once_dlg = None
+            return
+        want = str(hub_url or "").strip()
+        prev_url = str(getattr(prev, "_hub_url", "") or "").strip()
+        if want and prev_url and prev_url != want:
+            return
         self._hub_own_key_once_dlg = None
-        if prev is not None:
-            try:
-                if prev.exists():
-                    prev.close()
-            except Exception:
-                pass
+        try:
+            prev.close()
+        except Exception:
+            pass
 
     def _hub_active_keys_dlg(self, fallback: Any = None) -> Any:
         cur = getattr(self, "_hub_keys_dlg", None)
@@ -2792,12 +2804,24 @@ class HubWiringMixin:
                 pass
         return None
 
-    def _hub_on_own_key_replace_failed(self, message: str, dialog: Any = None) -> None:
-        # D6(a): Write failure status into whichever FC keys window is open NOW.
+    def _hub_on_own_key_replace_failed(
+        self, message: str, dialog: Any = None, expected_url: str = ""
+    ) -> None:
+        # E8(b): Free buttons ONLY in the dialog that started the request, and write
+        # failure status into the active dialog ONLY if its hub URL matches.
+        if dialog is not None:
+            try:
+                if dialog.exists():
+                    dialog._set_busy(False)
+            except Exception:
+                pass
         active = self._hub_active_keys_dlg(dialog)
         if active is not None:
+            exp_u = str(expected_url or "").strip()
+            act_u = str(getattr(active, "_hub_url", "") or "").strip()
+            if exp_u and act_u and act_u != exp_u:
+                return
             try:
-                active._set_busy(False)
                 active._set_status(str(message or ""), FG_RED)
             except Exception:
                 pass
@@ -2826,18 +2850,25 @@ class HubWiringMixin:
         exp_url = str(expected_url or "").strip()
         exp_old = str(expected_old_key or "").strip()
         if (exp_url and url != exp_url) or (exp_old and cur_raw_key != exp_old):
-            if active_dlg is not None:
+            if dialog is not None:
                 try:
-                    active_dlg._set_busy(False)
-                    active_dlg._set_status(
-                        "Hub changed while waiting. Copy your new key from the window.",
-                        FG_ORANGE,
-                    )
+                    if dialog.exists():
+                        dialog._set_busy(False)
                 except Exception:
                     pass
+            if active_dlg is not None:
+                act_u = str(getattr(active_dlg, "_hub_url", "") or "").strip()
+                if active_dlg is dialog or (exp_url and act_u == exp_url) or (not act_u):
+                    try:
+                        active_dlg._set_status(
+                            "Hub changed while waiting. Copy your new key from the window.",
+                            FG_ORANGE,
+                        )
+                    except Exception:
+                        pass
             import hub_keys_dialog
-            # D6(b): Close any earlier unsaved key window so dead keys never stack.
-            self._hub_close_prev_own_key_once_dlg()
+            # E8(d): Close any earlier unsaved key window only for the same hub URL.
+            self._hub_close_prev_own_key_once_dlg(hub_url=exp_url or url)
             # N3(c): Always parent unsaved key window to self.root so closing FC keys keeps it open.
             self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
                 self.root,
@@ -2906,8 +2937,8 @@ class HubWiringMixin:
                 except Exception:
                     pass
             import hub_keys_dialog
-            # D6(b): Close any earlier unsaved key window so dead keys never stack.
-            self._hub_close_prev_own_key_once_dlg()
+            # E8(d): Close any earlier unsaved key window only for the same hub URL.
+            self._hub_close_prev_own_key_once_dlg(hub_url=url)
             # N3(c): Always parent to self.root so closing FC keys keeps it open.
             self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
                 self.root,
@@ -2918,12 +2949,15 @@ class HubWiringMixin:
                 save_failed=True,
                 copy_text=(getattr(active_dlg or dialog, "_copy_text_cb", None)),
             )
-        elif active_dlg is not None:
-            try:
-                active_dlg._set_busy(False)
-                active_dlg._set_status("New key saved to your Hub Setup.", FG_GREEN)
-            except Exception:
-                pass
+        else:
+            # E8(c): Save succeeded -> close any earlier dead-key window for this same hub.
+            self._hub_close_prev_own_key_once_dlg(hub_url=url)
+            if active_dlg is not None:
+                try:
+                    active_dlg._set_busy(False)
+                    active_dlg._set_status("New key saved to your Hub Setup.", FG_GREEN)
+                except Exception:
+                    pass
 
         # K1: Zero network when hub is switched off; pending key stays ready on the hub.
         if not self._hub_is_enabled():
@@ -2994,10 +3028,8 @@ class HubWiringMixin:
         if target is not None:
             try:
                 if getattr(target, "_hub_admin", False):
-                    target._load_groups(
-                        select_org_id=getattr(target, "_selected_org_id", ""),
-                        preserve_status=True,
-                    )
+                    # E8(a): Keep whichever group is selected when the answer arrives.
+                    target._load_groups(select_org_id="", preserve_status=True)
                 else:
                     target._load_keys(preserve_status=True)
             except Exception:
