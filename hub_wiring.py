@@ -2727,6 +2727,7 @@ class HubWiringMixin:
             hub_url=hub_url,
             copy_text=_copy,
             on_own_key_replaced=self._hub_on_own_key_replaced,
+            on_own_key_replace_failed=self._hub_on_own_key_replace_failed,
             on_self_demoted=self._hub_on_self_demoted,
             on_close=lambda: setattr(self, "_hub_keys_dlg", None),
             post_ui=self._post_ui,
@@ -2765,6 +2766,42 @@ class HubWiringMixin:
             except Exception:
                 pass
 
+    def _hub_close_prev_own_key_once_dlg(self) -> None:
+        prev = getattr(self, "_hub_own_key_once_dlg", None)
+        self._hub_own_key_once_dlg = None
+        if prev is not None:
+            try:
+                if prev.exists():
+                    prev.close()
+            except Exception:
+                pass
+
+    def _hub_active_keys_dlg(self, fallback: Any = None) -> Any:
+        cur = getattr(self, "_hub_keys_dlg", None)
+        if cur is not None:
+            try:
+                if cur.exists():
+                    return cur
+            except Exception:
+                pass
+        if fallback is not None:
+            try:
+                if fallback.exists():
+                    return fallback
+            except Exception:
+                pass
+        return None
+
+    def _hub_on_own_key_replace_failed(self, message: str, dialog: Any = None) -> None:
+        # D6(a): Write failure status into whichever FC keys window is open NOW.
+        active = self._hub_active_keys_dlg(dialog)
+        if active is not None:
+            try:
+                active._set_busy(False)
+                active._set_status(str(message or ""), FG_RED)
+            except Exception:
+                pass
+
     def _hub_on_own_key_replaced(
         self,
         new_raw_key: str,
@@ -2782,19 +2819,25 @@ class HubWiringMixin:
         cfg = self._hub_cfg(create=True)
         url = str(cfg.get("url") or "").strip()
         cur_raw_key = self._hub_get_raw_api_key()
-        dlg_alive = dialog is not None and dialog.exists()
+        active_dlg = self._hub_active_keys_dlg(dialog)
 
         # N3(b): If the user switched to another hub or key while the request was
         # in flight, do NOT overwrite the new hub's config — show the key window.
         exp_url = str(expected_url or "").strip()
         exp_old = str(expected_old_key or "").strip()
         if (exp_url and url != exp_url) or (exp_old and cur_raw_key != exp_old):
-            if dlg_alive:
-                dialog._set_status(
-                    "Hub changed while waiting. Copy your new key from the window.",
-                    FG_ORANGE,
-                )
+            if active_dlg is not None:
+                try:
+                    active_dlg._set_busy(False)
+                    active_dlg._set_status(
+                        "Hub changed while waiting. Copy your new key from the window.",
+                        FG_ORANGE,
+                    )
+                except Exception:
+                    pass
             import hub_keys_dialog
+            # D6(b): Close any earlier unsaved key window so dead keys never stack.
+            self._hub_close_prev_own_key_once_dlg()
             # N3(c): Always parent unsaved key window to self.root so closing FC keys keeps it open.
             self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
                 self.root,
@@ -2803,7 +2846,7 @@ class HubWiringMixin:
                 hub_url=exp_url or url,
                 group_name=group_name,
                 save_failed=True,
-                copy_text=(getattr(dialog, "_copy_text_cb", None) if dialog is not None else None),
+                copy_text=(getattr(active_dlg or dialog, "_copy_text_cb", None)),
             )
             return False
 
@@ -2854,11 +2897,17 @@ class HubWiringMixin:
             tab_host.update_room_meta(room, self._hub_state)
 
         if not saved_ok:
-            if dlg_alive:
-                dialog._set_status(
-                    "New key could not be saved. Copy it from the window.", FG_RED
-                )
+            if active_dlg is not None:
+                try:
+                    active_dlg._set_busy(False)
+                    active_dlg._set_status(
+                        "New key could not be saved. Copy it from the window.", FG_RED
+                    )
+                except Exception:
+                    pass
             import hub_keys_dialog
+            # D6(b): Close any earlier unsaved key window so dead keys never stack.
+            self._hub_close_prev_own_key_once_dlg()
             # N3(c): Always parent to self.root so closing FC keys keeps it open.
             self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
                 self.root,
@@ -2867,10 +2916,14 @@ class HubWiringMixin:
                 hub_url=url,
                 group_name=group_name,
                 save_failed=True,
-                copy_text=(getattr(dialog, "_copy_text_cb", None) if dialog is not None else None),
+                copy_text=(getattr(active_dlg or dialog, "_copy_text_cb", None)),
             )
-        elif dlg_alive:
-            dialog._set_status("New key saved to your Hub Setup.", FG_GREEN)
+        elif active_dlg is not None:
+            try:
+                active_dlg._set_busy(False)
+                active_dlg._set_status("New key saved to your Hub Setup.", FG_GREEN)
+            except Exception:
+                pass
 
         # K1: Zero network when hub is switched off; pending key stays ready on the hub.
         if not self._hub_is_enabled():
@@ -2889,7 +2942,7 @@ class HubWiringMixin:
                 log.debug("[hub] pending own key activation call failed: %s", type(exc).__name__)
             if cur_rid:
                 self._post_ui(self._hub_restart_stream_after_own_key, cur_rid, raw_key, dialog)
-            elif dialog is not None:
+            else:
                 self._post_ui(self._hub_refresh_keys_dlg_if_open, dialog)
 
             target_rids: list[str] = []
@@ -2935,12 +2988,18 @@ class HubWiringMixin:
                 self._hub_start_room_stream(rid, raw_key)
         self._hub_refresh_keys_dlg_if_open(dialog)
 
-    @staticmethod
-    def _hub_refresh_keys_dlg_if_open(dialog: Any) -> None:
-        if dialog is not None:
+    def _hub_refresh_keys_dlg_if_open(self, dialog: Any = None) -> None:
+        # D6(a): Always reload the currently open FC keys window if any.
+        target = self._hub_active_keys_dlg(dialog)
+        if target is not None:
             try:
-                if dialog.exists():
-                    dialog._load_keys(preserve_status=True)
+                if getattr(target, "_hub_admin", False):
+                    target._load_groups(
+                        select_org_id=getattr(target, "_selected_org_id", ""),
+                        preserve_status=True,
+                    )
+                else:
+                    target._load_keys(preserve_status=True)
             except Exception:
                 pass
 
