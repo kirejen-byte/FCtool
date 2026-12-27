@@ -1832,6 +1832,7 @@ class ESIAuth:
                 data = resp.json() if resp.text else {}
                 fid = data.get("fitting_id") if isinstance(data, dict) else None
                 return fid, resp.status_code, ""
+            _record_esi_backoff(resp, route_group="characters")
             err_txt = ""
             try:
                 err_body = resp.json()
@@ -1842,6 +1843,8 @@ class ESIAuth:
             print(f"[ESI] POST {path} returned {resp.status_code}")
             return None, resp.status_code, err_txt
         except Exception as e:
+            if type(e).__name__ == "RateLimitedError":
+                return None, 429, str(e)
             print(f"[ESI] Error: {e}")
             return None, None, str(e)
 
