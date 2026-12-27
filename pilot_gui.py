@@ -1872,7 +1872,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._pilot_suggestions = _normalize_pilot_list(found)
         self._refresh_pilot_pickers()
         if not self._configured_pilots():
-            self._pilot_status_rows = {}
             self._refresh_hub_status_ui()
 
     def _open_pilot_picker(self) -> None:
