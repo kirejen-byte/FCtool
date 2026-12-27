@@ -3558,7 +3558,7 @@ class HubWiringMixin:
             elif tr["stash"] == "saved" and saved_slots:
                 wl.set_own_slots(saved_slots)
 
-            persisted_rid = getattr(wl, "room_id", "")
+            persisted_rid = getattr(wl, "room_id", "") or getattr(wl, "queue_room_id", "")
             switching_room = bool(
                 (old_rid and old_rid != rid)
                 or (not old_rid and persisted_rid and persisted_rid != rid and not wl.has_session_signups)
@@ -3607,6 +3607,8 @@ class HubWiringMixin:
             set_rid = getattr(wl, "set_room_id", None)
             if callable(set_rid):
                 set_rid(rid)
+            if hasattr(wl, "set_queue_room_id"):
+                wl.set_queue_room_id("")
             self._hub_role_slots_restored = True
             self._hub_save_role_waiting_state()
             if tr["show_cofc_view"]:
@@ -5099,8 +5101,11 @@ class HubWiringMixin:
             else:
                 slots_data = export_fn() if callable(export_fn) else None
             if not isinstance(room, dict) and slots_data:
-                # E1: Slots prepared/saved while NO room is open belong to no room (""),
-                # never to a previously closed room ID.
+                # E1 + F2: Slots prepared/saved while NO room is open belong to no room (""),
+                # never to a previously closed room ID. Remember the queue's room ID in its
+                # own field so opening a different fleet clears yesterday's waiting pilots.
+                if rid and hasattr(wl, "set_queue_room_id") and not getattr(wl, "queue_room_id", ""):
+                    wl.set_queue_room_id(rid)
                 rid = ""
             wl.save_to_file(
                 self._hub_role_state_path(),

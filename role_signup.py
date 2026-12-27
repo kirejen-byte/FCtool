@@ -393,6 +393,9 @@ class RoleWaitingList:
         self._applied_leave_ts: dict[tuple[str, str], float] = {}
         # Persisted room context and open slots across FCTool restarts (AE4).
         self._room_id: str = ""
+        # F2: Room ID that the persisted waiting queue belongs to when room_id is cleared
+        # for offline-prepared slots (cleared on reset_all and when entering a room).
+        self._queue_room_id: str = ""
         self._saved_slots: list[dict[str, Any]] = []
         # Own slots stashed while viewing a co-FC role view (never cleared by reset_all).
         self._own_slots: list[dict[str, Any]] = []
@@ -419,6 +422,16 @@ class RoleWaitingList:
         clean = str(room_id or "").strip()
         with self._lock:
             self._room_id = clean
+
+    @property
+    def queue_room_id(self) -> str:
+        with self._lock:
+            return self._queue_room_id
+
+    def set_queue_room_id(self, room_id: str) -> None:
+        clean = str(room_id or "").strip()
+        with self._lock:
+            self._queue_room_id = clean
 
     @property
     def saved_slots(self) -> list[dict[str, Any]]:
@@ -1312,6 +1325,7 @@ class RoleWaitingList:
                 or self._applied_leave_ops
                 or self._applied_leave_ts
                 or self._room_id
+                or self._queue_room_id
                 or self._saved_slots
             )
             self._entries.clear()
@@ -1321,6 +1335,7 @@ class RoleWaitingList:
             self._applied_leave_ops.clear()
             self._applied_leave_ts.clear()
             self._room_id = ""
+            self._queue_room_id = ""
             self._saved_slots = []
             self._has_session_signups = False
             if had_data:
@@ -1538,6 +1553,7 @@ class RoleWaitingList:
             payload = {
                 "v": 1,
                 "room_id": self._room_id,
+                "queue_room_id": self._queue_room_id,
                 "origin": self._origin,
                 "origin_room_id": self._origin_room_id,
                 "fleet_room_id": self._fleet_room_id,
@@ -1703,6 +1719,7 @@ class RoleWaitingList:
                 applied_leave_ts[(rk, pcf)] = max(applied_leave_ts.get((rk, pcf), 0.0), ts)
 
         room_id = str(data.get("room_id") or "").strip()
+        queue_room_id = str(data.get("queue_room_id") or "").strip()
         raw_orig = str(data.get("origin") or "own").strip().lower()
         origin = "fleet" if raw_orig == "fleet" else "own"
         origin_room_id = str(data.get("origin_room_id") or "").strip() if origin == "fleet" else ""
@@ -1718,6 +1735,7 @@ class RoleWaitingList:
             self._applied_leave_ops = applied_leave_ops
             self._applied_leave_ts = applied_leave_ts
             self._room_id = room_id
+            self._queue_room_id = queue_room_id
             self._origin = origin
             self._origin_room_id = origin_room_id
             self._fleet_room_id = fleet_room_id
