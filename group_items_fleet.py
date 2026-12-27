@@ -389,20 +389,25 @@ class _RolePresetsItem(Item):
 
         if mode == "replace":
             arriving = set()
+            replaced = []
             for preset in incoming:
                 key = role_presets.label_key(preset["label"])
                 arriving.add(key)
                 index = first.get(key)
+                effective = dict(preset)
+                if index is not None and "key" not in effective and "key" in cleaned[index]:
+                    effective["key"] = cleaned[index]["key"]
+                replaced.append(effective)
                 if index is None:
                     result.added.append(preset["label"])
-                elif cleaned[index] == preset:
+                elif cleaned[index] == effective:
                     result.unchanged.append(preset["label"])
                 else:
                     result.updated.append(preset["label"])
             result.removed.extend(
                 preset["label"] for preset in cleaned
                 if preset["label"] and role_presets.label_key(preset["label"]) not in arriving)
-            new = [dict(preset) for preset in incoming]
+            new = replaced
             changed = new != stored
         else:
             full = False
@@ -410,12 +415,15 @@ class _RolePresetsItem(Item):
                 key = role_presets.label_key(preset["label"])
                 index = first.get(key)
                 if index is not None:
-                    if cleaned[index] == preset:
+                    effective = dict(preset)
+                    if "key" not in effective and "key" in cleaned[index]:
+                        effective["key"] = cleaned[index]["key"]
+                    if cleaned[index] == effective:
                         result.unchanged.append(preset["label"])
                     elif conflict == "mine":
                         result.skipped.append(preset["label"])
                     else:
-                        new[index], cleaned[index] = dict(preset), preset
+                        new[index], cleaned[index] = dict(effective), effective
                         result.updated.append(preset["label"])
                 elif len(new) < role_presets.CUSTOM_MAX:
                     first[key] = len(new)
