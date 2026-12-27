@@ -655,7 +655,11 @@ class HubWiringMixin:
         self._hub_role_pending_done_cmds: list[dict[str, Any]] = []
         self._hub_cofc_role_view_active: bool = False
         self._hub_role_cmd_inflight: bool = False
+        self._hub_role_cmd_gen: int = 0
+        self._hub_awaiting_role_adopt: bool = False
         self._hub_role_hidden_pack_meta: dict[str, dict[str, Any]] = {}
+        self._hub_own_replace_inflight: bool = False
+        self._hub_own_key_once_dlg: Any = None
         self._hub_intel_reports_store: Any = None
         self._hub_intel_reports_panel: Any = None
         self._intel_reports_unread: int = 0
@@ -2675,6 +2679,26 @@ class HubWiringMixin:
         self._hub_me_info = dict(info)
         on_done(dict(info))
 
+    def _hub_get_raw_api_key(self) -> str:
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        raw_stored = str(cfg.get("fc_api_key") or "").strip()
+        if not raw_stored:
+            return ""
+        plain, ok = dpapi_helper.unprotect_secret_checked(raw_stored)
+        return plain.strip() if ok else ""
+
+    def _hub_begin_own_replace(self) -> bool:
+        if getattr(self, "_hub_own_replace_inflight", False):
+            return False
+        self._hub_own_replace_inflight = True
+        return True
+
+    def _hub_end_own_replace(self) -> None:
+        self._hub_own_replace_inflight = False
+
+    def _hub_is_own_replace_inflight(self) -> bool:
+        return bool(getattr(self, "_hub_own_replace_inflight", False))
+
     def _hub_open_fc_keys(self, parent: Any, me_info: dict[str, Any]) -> None:
         if not self._hub_is_enabled():
             return
@@ -2706,6 +2730,13 @@ class HubWiringMixin:
             on_close=lambda: setattr(self, "_hub_keys_dlg", None),
             post_ui=self._post_ui,
             app_post_ui=self._post_ui,
+            begin_own_replace=self._hub_begin_own_replace,
+            end_own_replace=self._hub_end_own_replace,
+            is_own_replace_inflight=self._hub_is_own_replace_inflight,
+            get_hub_creds=lambda: (
+                str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip(),
+                self._hub_get_raw_api_key(),
+            ),
         )
         if tab_host is not None and getattr(self, "_hub_room", None):
             tab_host.update_room_meta(self._hub_room, self._hub_state)
@@ -2740,6 +2771,8 @@ class HubWiringMixin:
         dialog: Any = None,
         callsign: str = "",
         group_name: str = "",
+        expected_url: str = "",
+        expected_old_key: str = "",
     ) -> bool:
         """Persist a replaced own FC key, activate it on the hub, restart SSE, and rotate own codes."""
         raw_key = str(new_raw_key or "").strip()
@@ -2747,29 +2780,58 @@ class HubWiringMixin:
             return False
         cfg = self._hub_cfg(create=True)
         url = str(cfg.get("url") or "").strip()
+        cur_raw_key = self._hub_get_raw_api_key()
+        dlg_alive = dialog is not None and dialog.exists()
+
+        # N3(b): If the user switched to another hub or key while the request was
+        # in flight, do NOT overwrite the new hub's config — show the key window.
+        exp_url = str(expected_url or "").strip()
+        exp_old = str(expected_old_key or "").strip()
+        if (exp_url and url != exp_url) or (exp_old and cur_raw_key != exp_old):
+            if dlg_alive:
+                dialog._set_status(
+                    "Hub changed while waiting. Copy your new key from the window.",
+                    FG_ORANGE,
+                )
+            import hub_keys_dialog
+            # N3(c): Always parent unsaved key window to self.root so closing FC keys keeps it open.
+            self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
+                self.root,
+                callsign=callsign,
+                api_key=raw_key,
+                hub_url=exp_url or url,
+                group_name=group_name,
+                save_failed=True,
+                copy_text=(getattr(dialog, "_copy_text_cb", None) if dialog is not None else None),
+            )
+            return False
+
         cfg["fc_api_key"] = dpapi_helper.protect_secret(raw_key)
         self._hub_auth_failed = False
         self._hub_key_unreadable = False
         self._hub_last_error_msg = ""
         self._hub_last_error_color = FG_DIM
-        # K2: Advance stream gen immediately so revoked events from the old stream are ignored.
-        self._hub_stream_gen = getattr(self, "_hub_stream_gen", 0) + 1
         self._hub_client.configure(url, raw_key)
+
+        # N3(a): Always drop ALL saved fc_codes and any code on the open room
+        # (even if not owned by us) so a dead invite can never be copied.
+        self._hub_saved_fc_codes.clear()
+        cfg.pop("fc_codes", None)
 
         room = getattr(self, "_hub_room", None)
         cur_rid = ""
         cur_is_owned = False
-        if isinstance(room, dict) and room.get("room_id") and not room.get("is_cofc_secret"):
-            cur_rid = str(room["room_id"])
-            cur_is_owned = bool(room.get("is_owner"))
-            if cur_is_owned:
-                # K6(e): Drop stale co-FC code immediately so a dead invite is never copied.
+        if isinstance(room, dict) and room.get("room_id"):
+            if room.get("fc_code"):
                 room["fc_code"] = ""
-                room["_fc_code_needs_rotate"] = True
-                self._hub_saved_fc_codes.pop(cur_rid, None)
-                fc_codes = cfg.get("fc_codes")
-                if isinstance(fc_codes, dict):
-                    fc_codes.pop(cur_rid, None)
+            if not room.get("is_cofc_secret"):
+                cur_rid = str(room["room_id"])
+                cur_is_owned = bool(room.get("is_owner"))
+                # N2: Advance stream gen ONLY when we are actually going to restart the stream.
+                if self._hub_is_enabled():
+                    self._hub_stream_gen = getattr(self, "_hub_stream_gen", 0) + 1
+                if cur_is_owned:
+                    room["_fc_code_needs_rotate"] = True
 
         try:
             saved_ok = bool(self._save_config())
@@ -2790,16 +2852,15 @@ class HubWiringMixin:
         if tab_host is not None and isinstance(room, dict) and room.get("room_id"):
             tab_host.update_room_meta(room, self._hub_state)
 
-        dlg_alive = dialog is not None and dialog.exists()
         if not saved_ok:
             if dlg_alive:
                 dialog._set_status(
                     "New key could not be saved. Copy it from the window.", FG_RED
                 )
             import hub_keys_dialog
-            parent_win = dialog.win if dlg_alive else self.root
-            once = hub_keys_dialog.KeyOnceDialog(
-                parent_win,
+            # N3(c): Always parent to self.root so closing FC keys keeps it open.
+            self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
+                self.root,
                 callsign=callsign,
                 api_key=raw_key,
                 hub_url=url,
@@ -2807,10 +2868,6 @@ class HubWiringMixin:
                 save_failed=True,
                 copy_text=(getattr(dialog, "_copy_text_cb", None) if dialog is not None else None),
             )
-            if dlg_alive:
-                dialog._child_dlgs.append(once)
-            else:
-                self._hub_own_key_once_dlg = once
         elif dlg_alive:
             dialog._set_status("New key saved to your Hub Setup.", FG_GREEN)
 
