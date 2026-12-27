@@ -646,18 +646,42 @@ class GroupConfigMixin:
         try:
             # Pack order is who keeps its room in a narrow window: the two controls, then
             # the sentence (docs: a row that outgrows its cavity starves what came last).
-            make_glyph_button(strip, CLOSE_GLYPH, WELCOME_HIDE, self._group_welcome_dismiss
-                              ).pack(side=tk.RIGHT, padx=(6, 12))
-            ttk.Button(strip, text=IMPORT_LABEL, style=_PLAIN_STYLE,
-                       command=lambda: self._open_group_window("import", pick=True)
-                       ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
+            close_btn = make_glyph_button(
+                strip, CLOSE_GLYPH, WELCOME_HIDE, self._group_welcome_dismiss)
+            close_btn.pack(side=tk.RIGHT, padx=(6, 12))
+            import_btn = ttk.Button(
+                strip, text=IMPORT_LABEL, style=_PLAIN_STYLE,
+                command=lambda: self._open_group_window("import", pick=True))
+            import_btn.pack(side=tk.RIGHT, padx=(6, 0), pady=4)
             login_cmd = self._esi_login
-            ttk.Button(strip, text=WELCOME_LOGIN, style=_PLAIN_STYLE,
-                       command=login_cmd
-                       ).pack(side=tk.RIGHT, padx=(6, 0), pady=4)
-            tk.Label(strip, text=WELCOME_TEXT, font=_LABEL_FONT, fg=FG_TEXT, bg=BG_PANEL,
-                     anchor=tk.W, justify=tk.LEFT, wraplength=460).pack(
-                         side=tk.LEFT, fill=tk.X, expand=True, padx=(15, 0))
+            login_btn = ttk.Button(
+                strip, text=WELCOME_LOGIN, style=_PLAIN_STYLE, command=login_cmd)
+            login_btn.pack(side=tk.RIGHT, padx=(6, 0), pady=4)
+            last_wrap = [260]
+            msg_lbl = tk.Label(
+                strip, text=WELCOME_TEXT, font=_LABEL_FONT, fg=FG_TEXT, bg=BG_PANEL,
+                anchor=tk.W, justify=tk.LEFT, wraplength=last_wrap[0])
+            msg_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(15, 0))
+
+            def _fit_wrap(event=None):
+                try:
+                    w = int(event.width) if event is not None else int(strip.winfo_width())
+                    if w <= 1:
+                        return
+                    used = (
+                        close_btn.winfo_reqwidth()
+                        + import_btn.winfo_reqwidth()
+                        + login_btn.winfo_reqwidth()
+                        + 51
+                    )
+                    target = max(120, w - used)
+                    if target != last_wrap[0]:
+                        last_wrap[0] = target
+                        msg_lbl.configure(wraplength=target)
+                except tk.TclError:
+                    pass
+
+            strip.bind("<Configure>", _fit_wrap, add="+")
             strip.pack(fill=tk.X, before=notebook)
         except tk.TclError:
             strip.destroy()
