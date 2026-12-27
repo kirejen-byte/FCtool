@@ -107,6 +107,7 @@ PILOT_FILES: tuple[str, ...] = (
     "esi_auth.py",
     # Transitive local module dependencies
     "client_toast.py",
+    "fc_toast_helper.py",
     "destination_scope.py",
     "dogma_data.py",
     "dscan_links.py",

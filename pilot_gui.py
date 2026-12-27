@@ -63,6 +63,7 @@ import eve_account
 import eve_client_tracker
 import eve_paths
 import ewar_state
+import fc_toast_helper
 import fcmap_command
 import gamelog_monitor
 import help_command
@@ -8921,47 +8922,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
         Returns ``(rect, is_fallback, fallback_xy)``.
         """
-        target_key = (pilot_name or "").strip().casefold()
-        try:
-            import eve_client_tracker
-
-            clients = eve_client_tracker.find_clients()
-            if target_key:
-                for c in clients:
-                    if c.key == target_key and not c.is_iconic:
-                        r = tuple(int(v) for v in c.rect)
-                        if len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
-                            return r, False, None
-            # Minimized or not found -> try active (foreground) window.
-            try:
-                w32 = eve_client_tracker._real_win32()
-                fg = w32.get_foreground()
-                if fg and not w32.is_iconic(fg):
-                    r = tuple(int(v) for v in w32.get_rect(fg))
-                    if len(r) == 4 and (r[2] - r[0]) >= 200 and (r[3] - r[1]) >= 100:
-                        return r, True, None
-            except Exception:
-                pass
-            for c in clients:
-                if not c.is_iconic:
-                    r = tuple(int(v) for v in c.rect)
-                    if len(r) == 4 and (r[2] - r[0]) >= 200 and (r[3] - r[1]) >= 100:
-                        return r, True, None
-        except Exception:
-            pass
-        fallback_xy = None
-        root = getattr(self, "root", None)
-        if root is not None:
-            try:
-                sw = int(root.winfo_screenwidth())
-                sh = int(root.winfo_screenheight())
-                fallback_xy = (
-                    max(0, (sw - client_toast.DEFAULT_W) // 2),
-                    max(0, sh // 6),
-                )
-            except Exception:
-                fallback_xy = None
-        return None, True, fallback_xy
+        return fc_toast_helper.find_toast_target(pilot_name, getattr(self, "root", None))
 
     def _on_fc_message_received(
         self, pilot_key: str, pilot_name: str, msg: dict[str, Any]
@@ -8979,23 +8940,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         text = hub_protocol.sanitize_fc_message_text(msg.get("text"))
         if not text:
             return
+        slot_url = ""
+        slot_code = ""
+        slots = getattr(self, "_pilot_slots", None)
+        slot_obj = slots.get(pilot_key) if isinstance(slots, dict) else None
+        if slot_obj is not None:
+            try:
+                snap = slot_obj.beacon.status_snapshot()
+                slot_url = str(snap.get("hub_url") or "")
+                slot_code = str(snap.get("room_code") or "")
+            except Exception:
+                pass
         is_everyone = bool(msg.get("everyone", False))
         if is_everyone:
             seen = getattr(self, "_seen_everyone_msg_ids", None)
             if seen is None:
                 seen = OrderedDict()
                 self._seen_everyone_msg_ids = seen
-            slot_url = ""
-            slot_code = ""
-            slots = getattr(self, "_pilot_slots", None)
-            slot_obj = slots.get(pilot_key) if isinstance(slots, dict) else None
-            if slot_obj is not None:
-                try:
-                    snap = slot_obj.beacon.status_snapshot()
-                    slot_url = str(snap.get("hub_url") or "")
-                    slot_code = str(snap.get("room_code") or "")
-                except Exception:
-                    pass
             seen_key = (slot_url.strip().rstrip("/"), slot_code.strip().upper(), msg_id)
             if seen_key in seen:
                 return
@@ -9027,100 +8988,28 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         root = getattr(self, "root", None)
         if root is None:
             return
-        rect, is_fallback, fallback_xy = self._find_fc_toast_rect(pilot_name)
-        if is_fallback and not is_everyone and pilot_name:
-            title = f"{sender} ({pilot_name})"
-        else:
-            title = sender
-        wrapped_lines = textwrap.wrap(text, width=56) or [text]
-        wrapped_body = "\n".join(wrapped_lines)
-        toast_h = client_toast.height_for(len(wrapped_lines))
-
+        rect, _is_fallback, fallback_xy = self._find_fc_toast_rect(pilot_name)
         toasts = getattr(self, "_active_fc_msg_toasts", None)
         if toasts is None:
             toasts = []
             self._active_fc_msg_toasts = toasts
-        target_key = rect if rect is not None else fallback_xy
-        active_same = [
-            t for t in toasts if getattr(t, "_fc_target_key", None) == target_key
-        ]
-
-        toast_ref: list[Any] = []
-
-        def _on_dismiss() -> None:
-            if toast_ref and toast_ref[0] in toasts:
-                try:
-                    toasts.remove(toast_ref[0])
-                except ValueError:
-                    pass
-
+        msg_key = fc_toast_helper.make_message_key(slot_url, slot_code, msg_id)
         try:
-            toast = client_toast.ClientToast(
+            fc_toast_helper.show_or_merge_fc_toast(
                 root,
-                title,
-                wrapped_body,
+                toasts,
+                msg_key=msg_key,
+                sender=sender,
+                text=text,
+                pilot_name=pilot_name,
+                everyone=is_everyone,
+                rect=rect,
+                fallback_xy=fallback_xy,
                 seconds=_FC_MESSAGE_TOAST_SECONDS,
-                height=toast_h,
                 accent=FG_ACCENT,
                 hint="click to dismiss",
-                on_dismiss=_on_dismiss,
+                toast_cls=client_toast.ClientToast,
             )
-            try:
-                sz = getattr(toast, "size", None)
-                actual_w = int(sz[0]) if sz and len(sz) >= 2 and int(sz[0]) > 0 else client_toast.DEFAULT_W
-                actual_h = int(sz[1]) if sz and len(sz) >= 2 and int(sz[1]) > 0 else toast_h
-            except (TypeError, ValueError, IndexError):
-                actual_w = client_toast.DEFAULT_W
-                actual_h = toast_h
-
-            occupied = sorted(
-                (
-                    int(getattr(t, "_fc_y_offset", 0)),
-                    int(getattr(t, "_fc_y_offset", 0)) + int(getattr(t, "_fc_h", actual_h)) + 6,
-                )
-                for t in active_same
-            )
-            y_offset = 0
-            need_end = y_offset + actual_h + 6
-            for occ_start, occ_end in occupied:
-                if need_end <= occ_start:
-                    break
-                if y_offset < occ_end:
-                    y_offset = occ_end
-                    need_end = y_offset + actual_h + 6
-
-            used_slots = {int(getattr(t, "_fc_slot_idx", 0)) for t in active_same}
-            slot_idx = 0
-            while slot_idx in used_slots:
-                slot_idx += 1
-
-            show_rect = rect
-            show_fallback = fallback_xy
-            if y_offset > 0:
-                if rect is not None:
-                    base_xy = client_toast.place_over(rect, actual_w, actual_h)
-                    if base_xy is not None:
-                        sx = base_xy[0]
-                        sy = min(max(rect[1], base_xy[1] + y_offset), max(rect[1], rect[3] - actual_h))
-                        show_rect = (sx, sy, sx + actual_w, sy + actual_h)
-                        show_fallback = (sx, sy)
-                elif fallback_xy is not None:
-                    sh = 1080
-                    try:
-                        sh = int(root.winfo_screenheight())
-                    except Exception:
-                        pass
-                    sx = fallback_xy[0]
-                    sy = min(fallback_xy[1] + y_offset, max(0, sh - actual_h))
-                    show_fallback = (sx, sy)
-
-            toast._fc_target_key = target_key
-            toast._fc_slot_idx = slot_idx
-            toast._fc_y_offset = y_offset
-            toast._fc_h = actual_h
-            toast_ref.append(toast)
-            toasts.append(toast)
-            toast.show(show_rect, fallback_xy=show_fallback)
         except Exception:
             log.warning("[pilot] failed to display FC message toast", exc_info=True)
 
