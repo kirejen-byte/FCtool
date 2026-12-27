@@ -678,12 +678,18 @@ class HubWiringMixin:
                 return {}
             return self._hub_cfg(create=False, side_effects=False)
 
+        def _member_effective_enabled() -> bool:
+            cfg = _safe_hub_cfg()
+            if cfg.get("enabled") is False:
+                return False
+            return bool(cfg.get("member_enabled", True))
+
         self._member_link = member_link.MemberLinkManager(
             app_dir=app_path.app_dir(),
             get_hub_url=lambda: str(_safe_hub_cfg().get("url") or "").strip(),
             get_motd_prefix=lambda: str(_safe_hub_cfg().get("motd_prefix") or "MC"),
             get_logs_path=self._member_resolve_chat_logs_path,
-            is_enabled=lambda: bool(_safe_hub_cfg().get("member_enabled", True)),
+            is_enabled=_member_effective_enabled,
             get_disabled_chars=lambda: list(_safe_hub_cfg().get("member_disabled_chars") or ()),
             discover_chars_fn=self._member_discover_live_clients,
             on_toast=lambda k, n, m: self._post_ui(self._member_show_fc_toast, k, n, m),
@@ -741,6 +747,15 @@ class HubWiringMixin:
         self._member_refresh_ui()
         self._member_schedule_tick()
 
+    def _member_hub_explicitly_off(self) -> bool:
+        """True iff config['hub']['enabled'] is explicitly False (missing stays ON)."""
+        if not isinstance(getattr(self, "config", None), dict):
+            return False
+        try:
+            return self._hub_cfg(create=False, side_effects=False).get("enabled") is False
+        except Exception:
+            return False
+
     def _member_schedule_tick(self) -> None:
         root = getattr(self, "root", None)
         ml = getattr(self, "_member_link", None)
@@ -753,6 +768,8 @@ class HubWiringMixin:
             except Exception:
                 pass
             self._member_sync_after_id = None
+        if self._member_hub_explicitly_off():
+            return
         if not ml.status_summary().get("has_url"):
             return
         try:
@@ -1092,6 +1109,8 @@ class HubWiringMixin:
                     btn.bind("<MouseWheel>", on_wheel)
 
     def _member_show_role_placed_toast(self, pilot_name: str, status_item: dict[str, Any]) -> None:
+        if self._member_hub_explicitly_off():
+            return
         root = getattr(self, "root", None)
         if root is None or not isinstance(status_item, dict):
             return
@@ -1146,6 +1165,8 @@ class HubWiringMixin:
         return fc_toast_helper.find_toast_target(pilot_name, getattr(self, "root", None))
 
     def _member_show_fc_toast(self, pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
+        if self._member_hub_explicitly_off():
+            return
         root = getattr(self, "root", None)
         if root is None or not isinstance(msg, dict):
             return
@@ -2093,9 +2114,10 @@ class HubWiringMixin:
 
     def _hub_save_cfg(self, values: dict[str, Any]) -> None:
         cfg = self._hub_cfg(create=True)
-        # Preserve effective enabled state before overwriting url (e.g. clearing URL in Setup).
+        # Never store enabled=False for a member who never switched the hub off.
         if "enabled" not in values and not isinstance(cfg.get("enabled"), bool):
-            cfg["enabled"] = bool(self._hub_is_enabled())
+            if self._hub_is_enabled():
+                cfg["enabled"] = True
         old_url = str(cfg.get("url") or "").strip()
         old_stored = str(cfg.get("fc_api_key") or "").strip()
         old_key, old_ok = dpapi_helper.unprotect_secret_checked(old_stored)
@@ -2663,6 +2685,7 @@ class HubWiringMixin:
                 tab_host.set_enabled(True, prefer_embedded=(not has_url))
             self._hub_restore_normal_badge()
             self._hub_start_fleet_log_watch()
+            self._member_sync()
             if tab_host is not None:
                 tab_host.bring_to_front()
                 if not str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip():
@@ -2744,6 +2767,13 @@ class HubWiringMixin:
             self._save_config()
         except Exception:
             log.warning("[hub] failed to save hub disabled state", exc_info=True)
+        self._member_cancel_tick()
+        self._member_sync()
+        for toast in list(getattr(self, "_member_active_toasts", ()) or ()):
+            try:
+                toast.dismiss()
+            except Exception:
+                pass
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
         self._hub_stop_calls_hotkeys()
