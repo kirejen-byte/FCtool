@@ -136,5 +136,9 @@ pilot_eve_sso.json
 hub_episodes.json
 hub_episodes.json.corrupt*
 pilot.log*
+# Self-update staging folders and previous-executable backups.
+pilot_updates/
+updates/
+*.exe.old
 *.tmp
 .fctool_write_test.*

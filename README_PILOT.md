@@ -11,7 +11,7 @@ Lightweight desktop companion app for fleet members and scouts using **FCToolHub
 ## First start (3 steps)
 
 1. Pick your character(s) with the pilot picker in the top bar (or on the **Settings** tab).
-2. Paste your FC's fleet hub address in **Settings** (and verify your **EVE Chat Logs** folder path if auto-detection did not find it).
+2. On the first-start card on the **Fleet** tab, paste your FC's fleet hub address into the hub address box and click **Connect** (you can also change it later in **Settings**, and verify your **EVE Chat Logs** folder path there if auto-detection did not find it).
 3. Join fleet in EVE — your room code in the Fleet chat MOTD links automatically (or enter a code manually on the **Fleet** tab).
 
 Optional: click **Log in with EVE** in the top bar for local alerts, doctrine fit checks, extra preview tile info, and an online-status-only proof of identity for the hub.
@@ -32,6 +32,12 @@ Local settings, state, and logs:
 - `pilot_intel_episodes.json` (and `.corrupt*` backups) — saved local scout captures.
 - `account_char_map.json` (and `.corrupt*` backups) — character-to-account grouping for previews.
 - `pilot.log` (and rotated `pilot.log.*`) — diagnostic log.
+
+Caches, updates, and optional debug files:
+- `routes_cache.json`, `esi_cache.json`, `stargate_jumps.json` — optional Navigation & Map tab caches (routes, system metadata, and fallback EVE SDE stargate graph if the bundled copy is missing).
+- `pilot_updates\` and `FCToolPilot.exe.old` — temporary staging folder and previous executable created during one-click self-updates.
+- `esi_auth_error.log` — created only if an EVE SSO login error occurs.
+- `ocr_debug\` — created only if overview-scan capture saving is enabled.
 
 ## What it does
 
