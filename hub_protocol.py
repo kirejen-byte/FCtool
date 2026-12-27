@@ -42,9 +42,11 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store")
 MAX_GROUPS = 20
 MAX_ACTIVE_KEYS_PER_GROUP = 100
+MAX_FC_LIST_ENTRIES = 300
+MAX_FC_LIST_BATCH = 500
 FC_ACCEPT_ROLE_COMMANDS_HEADER = "X-FCT-Accept-Role-Commands"
 MAX_ROLE_CMD_ID_LEN = 64
 MAX_ROLE_DONE_CMDS = 64

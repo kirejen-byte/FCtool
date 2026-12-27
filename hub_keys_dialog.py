@@ -122,6 +122,290 @@ def format_setup_message(
     )
 
 
+def parse_fc_list_text(text: str) -> list[str]:
+    """Parse plain-text FC list (one name per line).
+
+    Skips empty lines, lines starting with ``#``, and case-insensitive duplicates,
+    preserving first-seen order.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cf = line.casefold()
+        if cf in seen:
+            continue
+        seen.add(cf)
+        out.append(line)
+    return out
+
+
+def format_fc_list_text(entries: list[dict[str, Any]]) -> str:
+    """Format FC list entries as plain text (one name per line)."""
+    names = [str(e.get("name") or "").strip() for e in (entries or ()) if isinstance(e, dict)]
+    return "\n".join(nm for nm in names if nm)
+
+
+def plan_fc_list_paste(
+    names: list[str],
+    resolved_map: dict[str, tuple[int, str]] | dict[str, int],
+    existing_ids: set[int],
+) -> dict[str, Any]:
+    """Compute preview counts and additions for pasting names into the FC list.
+
+    Never removes existing entries. Counts duplicates once.
+    """
+    norm_res: dict[str, tuple[int, str]] = {}
+    for k, v in (resolved_map or {}).items():
+        cf = str(k or "").strip().casefold()
+        if not cf:
+            continue
+        if isinstance(v, tuple) and len(v) == 2:
+            cid, disp = int(v[0]), str(v[1]).strip()
+        elif isinstance(v, int) and not isinstance(v, bool):
+            cid, disp = int(v), str(k).strip()
+        else:
+            continue
+        if cid >= 1 and disp:
+            norm_res[cf] = (cid, disp)
+
+    to_add: list[dict[str, Any]] = []
+    seen_new_ids: set[int] = set()
+    already_count = 0
+    not_found: list[str] = []
+    for nm in parse_fc_list_text("\n".join(names or ())):
+        match = norm_res.get(nm.casefold())
+        if match is None:
+            not_found.append(nm)
+            continue
+        cid, disp = match
+        if cid in existing_ids or cid in seen_new_ids:
+            already_count += 1
+            continue
+        seen_new_ids.add(cid)
+        to_add.append({"character_id": cid, "name": disp})
+
+    total = len(to_add) + already_count + len(not_found)
+    parts = [f"{len(to_add)} new", f"{already_count} already on the list"]
+    if not_found:
+        shown = ", ".join(not_found[:5])
+        if len(not_found) > 5:
+            shown += f" (+{len(not_found) - 5} more)"
+        parts.append(f"{len(not_found)} not found: {shown}")
+    else:
+        parts.append("0 not found")
+    summary = f"{total} names: " + ", ".join(parts)
+    return {
+        "to_add": to_add,
+        "already_count": already_count,
+        "not_found": not_found,
+        "summary": summary,
+    }
+
+
+def resolve_character_names_public(
+    names: list[str],
+) -> tuple[dict[str, tuple[int, str]], list[str], str]:
+    """Resolve exact EVE character names via PUBLIC ``/universe/ids/`` (zero tokens).
+
+    Returns ``(resolved_map, failed_names, error_msg)`` where ``resolved_map``
+    maps ``name.casefold() -> (character_id, canonical_name)``.
+    """
+    from esi_auth import ESIAuth
+
+    cleaned = parse_fc_list_text("\n".join(names or ()))
+    out: dict[str, tuple[int, str]] = {}
+    failed: list[str] = []
+    err_msg = ""
+
+    def _run_chunk(chunk: list[str]) -> None:
+        nonlocal err_msg
+        if not chunk:
+            return
+        if len(chunk) > 500:
+            for i in range(0, len(chunk), 500):
+                _run_chunk(chunk[i : i + 500])
+            return
+        data, status = ESIAuth.esi_post_public_ex("/universe/ids/", chunk)
+        if isinstance(data, dict):
+            want = {n.casefold() for n in chunk}
+            for entry in data.get("characters") or ():
+                if not isinstance(entry, dict):
+                    continue
+                cid = entry.get("id")
+                nm = str(entry.get("name") or "").strip()
+                if isinstance(cid, int) and not isinstance(cid, bool) and cid >= 1 and nm:
+                    if nm.casefold() in want:
+                        out[nm.casefold()] = (cid, nm)
+            return
+        if data is True:
+            return
+        if status in (400, 404):
+            if len(chunk) == 1:
+                return
+            mid = len(chunk) // 2
+            _run_chunk(chunk[:mid])
+            _run_chunk(chunk[mid:])
+            return
+        failed.extend(chunk)
+        if not err_msg:
+            err_msg = "Could not reach EVE to look up names."
+
+    _run_chunk(cleaned)
+    return out, failed, err_msg
+
+
+class _FcListPasteDialog:
+    """Non-modal paste preview dialog for adding names to the FC list."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        existing_ids: set[int],
+        resolve_names: Callable[[list[str]], tuple[dict[str, tuple[int, str]], list[str], str]],
+        on_add: Callable[[list[dict[str, Any]]], None],
+        post_ui: Callable[..., Any],
+        subtitle: str = "",
+    ) -> None:
+        self._existing_ids = set(existing_ids)
+        self._resolve_names = resolve_names
+        self._on_add = on_add
+        self._post_ui = post_ui
+        self._to_add: list[dict[str, Any]] = []
+        self._closed = False
+        self._checking = False
+
+        win = tk.Toplevel(parent)
+        self.win = win
+        win.title("Paste FC list")
+        win.configure(bg=BG_DARK)
+        try:
+            win.transient(parent)
+        except tk.TclError:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", lambda _e: self.close())
+
+        box = tk.Frame(
+            win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        if subtitle:
+            tk.Label(box, text=subtitle, font=_FONT, fg=FG_DIM, bg=BG_PANEL, anchor="w").pack(
+                fill=tk.X, padx=10, pady=(8, 0)
+            )
+        tk.Label(
+            box,
+            text="Paste one character name per line (lines starting with # are skipped):",
+            font=_FONT, fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+        ).pack(fill=tk.X, padx=10, pady=(8, 4))
+
+        self._txt = tk.Text(
+            box, width=48, height=10, bg=BG_ENTRY, fg=FG_TEXT,
+            insertbackground=FG_WHITE, font=_FONT,
+        )
+        self._txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
+
+        self._summary_lbl = tk.Label(
+            box, text="", font=_FONT, fg=FG_DIM, bg=BG_PANEL,
+            anchor="w", justify=tk.LEFT, wraplength=420,
+        )
+        self._summary_lbl.pack(fill=tk.X, padx=10, pady=(0, 6))
+
+        btns = tk.Frame(box, bg=BG_PANEL)
+        btns.pack(fill=tk.X, padx=10, pady=(0, 8))
+        self._btn_check = ttk.Button(
+            btns, text="Check names", style="Dark.TButton", command=self._on_check
+        )
+        self._btn_check.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_add = ttk.Button(
+            btns, text="Add 0", style="Green.TButton", state=tk.DISABLED, command=self._on_commit
+        )
+        self._btn_add.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Cancel", style="Dark.TButton", command=self.close).pack(side=tk.RIGHT)
+
+        ui_helpers.center_over(win, parent)
+        try:
+            self._txt.focus_set()
+        except tk.TclError:
+            pass
+
+    def _on_check(self) -> None:
+        if self._checking:
+            return
+        names = parse_fc_list_text(self._txt.get("1.0", tk.END))
+        if not names:
+            self._to_add = []
+            self._btn_add.configure(text="Add 0", state=tk.DISABLED)
+            self._summary_lbl.configure(text="No names found.", fg=FG_ORANGE)
+            return
+        self._checking = True
+        self._btn_check.configure(state=tk.DISABLED)
+        self._btn_add.configure(state=tk.DISABLED)
+        self._summary_lbl.configure(text=f"Checking {len(names)} names with EVE...", fg=FG_DIM)
+
+        def _work() -> None:
+            try:
+                resolved, failed, err = self._resolve_names(names)
+            except Exception:
+                resolved, failed, err = {}, list(names), "Could not reach EVE to look up names."
+            self._post_ui(self._on_check_done, names, resolved, failed, err)
+
+        threading.Thread(target=_work, daemon=True, name="fc-list-resolve").start()
+
+    def _on_check_done(
+        self,
+        names: list[str],
+        resolved: dict[str, tuple[int, str]],
+        failed: list[str],
+        err: str,
+    ) -> None:
+        if self._closed:
+            return
+        self._checking = False
+        self._btn_check.configure(state=tk.NORMAL)
+        if failed or err:
+            self._to_add = []
+            self._btn_add.configure(text="Add 0", state=tk.DISABLED)
+            self._summary_lbl.configure(
+                text=err or "Could not reach EVE to look up names.", fg=FG_RED
+            )
+            return
+        plan = plan_fc_list_paste(names, resolved, self._existing_ids)
+        self._to_add = list(plan["to_add"])
+        n_add = len(self._to_add)
+        self._btn_add.configure(
+            text=f"Add {n_add}",
+            state=(tk.NORMAL if n_add > 0 else tk.DISABLED),
+        )
+        self._summary_lbl.configure(
+            text=plan["summary"],
+            fg=(FG_GREEN if n_add > 0 else FG_ORANGE),
+        )
+
+    def _on_commit(self) -> None:
+        if not self._to_add:
+            return
+        batch = list(self._to_add)
+        cb = self._on_add
+        self.close()
+        cb(batch)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.win.winfo_exists():
+                self.win.destroy()
+        except tk.TclError:
+            pass
+
+
 def _format_since(raw: Any) -> str:
     s = str(raw or "").strip()
     return s[:10] if len(s) >= 10 else s
@@ -402,6 +686,7 @@ class HubKeysDialog:
         end_own_replace: Callable[[], None] | None = None,
         is_own_replace_inflight: Callable[[], bool] | None = None,
         get_hub_creds: Callable[[], tuple[str, str]] | None = None,
+        resolve_names: Callable[[list[str]], tuple[dict[str, tuple[int, str]], list[str], str]] | None = None,
     ) -> None:
         self._client = client
         self._me_info = dict(me_info or {})
@@ -416,26 +701,36 @@ class HubKeysDialog:
         self._end_own_replace = end_own_replace
         self._is_own_replace_inflight = is_own_replace_inflight
         self._get_hub_creds = get_hub_creds
+        self._resolve_names = resolve_names or resolve_character_names_public
         self._ui_queue: queue.Queue[tuple[Callable[..., Any], tuple[Any, ...]]] = queue.Queue()
         self._ui_poll_after: str | None = None
 
         self._my_fc_id = str(self._me_info.get("fc_id") or "").strip()
         self._my_org_id = str(self._me_info.get("org_id") or "").strip()
+        self._my_role = str(self._me_info.get("role") or "fc").strip().lower()
+        self._is_admin = (self._my_role == "admin")
         self._hub_admin = bool(self._me_info.get("hub_admin", False))
+        feats = self._me_info.get("features")
+        feat_set = set(feats) if isinstance(feats, (list, tuple, set, frozenset)) else set()
+        self._has_fc_keys = self._is_admin and ("fc_keys" in feat_set or not feat_set)
+        self._has_fc_list_store = ("fc_list_store" in feat_set)
 
         self._groups: list[dict[str, Any]] = []
         self._selected_org_id: str = self._my_org_id
         self._selected_org_name: str = str(self._me_info.get("org_name") or self._my_org_id)
         self._keys: list[dict[str, Any]] = []
         self._keys_by_id: dict[str, dict[str, Any]] = {}
+        self._fc_list_entries: list[dict[str, Any]] = []
+        self._fc_list_by_id: dict[int, dict[str, Any]] = {}
         self._load_gen = 0
+        self._fc_list_gen = 0
         self._busy = False
         self._child_dlgs: list[Any] = []
         self._closed = False
 
         win = tk.Toplevel(parent)
         self.win = win
-        win.title("FC keys")
+        win.title("FC keys" if self._has_fc_keys else "FC list")
         win.configure(bg=BG_DARK)
         _configure_tree_style(win)
         try:
@@ -490,9 +785,25 @@ class HubKeysDialog:
             )
             self._group_counts_lbl.pack(side=tk.RIGHT)
 
+        self._notebook: ttk.Notebook | None = None
+        if self._has_fc_list_store:
+            nb = ttk.Notebook(box, style="Dark.TNotebook")
+            nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 4))
+            self._notebook = nb
+            if self._has_fc_keys:
+                keys_parent: tk.Misc = tk.Frame(nb, bg=BG_PANEL)
+                nb.add(keys_parent, text="FC keys")
+            else:
+                keys_parent = tk.Frame(box, bg=BG_PANEL)
+            list_parent: tk.Misc = tk.Frame(nb, bg=BG_PANEL)
+            nb.add(list_parent, text="FC list")
+        else:
+            keys_parent = box
+            list_parent = None
+
         # Active keys table (never displays key values or revoked rows).
-        tree_wrap = tk.Frame(box, bg=BG_PANEL)
-        tree_wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=(8, 6))
+        tree_wrap = tk.Frame(keys_parent, bg=BG_PANEL)
+        tree_wrap.pack(fill=tk.BOTH, expand=True, padx=(10 if keys_parent is box else 6), pady=(8, 6))
         cols = ("name", "role", "since", "you")
         self._tree = ttk.Treeview(
             tree_wrap,
@@ -517,8 +828,8 @@ class HubKeysDialog:
         self._tree.bind("<<TreeviewSelect>>", lambda _e: self._sync_buttons())
 
         # Action buttons.
-        btns = tk.Frame(box, bg=BG_PANEL)
-        btns.pack(fill=tk.X, padx=10, pady=(2, 4))
+        btns = tk.Frame(keys_parent, bg=BG_PANEL)
+        btns.pack(fill=tk.X, padx=(10 if keys_parent is box else 6), pady=(2, 4))
         self._btn_add = ttk.Button(
             btns, text="Add FC...", style="Dark.TButton", command=self._prompt_add_fc
         )
@@ -535,9 +846,64 @@ class HubKeysDialog:
             btns, text="Remove", style="Dark.TButton", command=self._confirm_remove_fc
         )
         self._btn_remove.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            btns, text="Close", style="Dark.TButton", command=self.close
-        ).pack(side=tk.RIGHT)
+        if keys_parent is box:
+            ttk.Button(
+                btns, text="Close", style="Dark.TButton", command=self.close
+            ).pack(side=tk.RIGHT)
+
+        # B1: FC list tab (read-only for regular fc keys; full edit for admins).
+        self._list_tree: ttk.Treeview | None = None
+        self._btn_list_add: ttk.Button | None = None
+        self._btn_list_remove: ttk.Button | None = None
+        self._btn_list_paste: ttk.Button | None = None
+        self._btn_list_copy: ttk.Button | None = None
+        if list_parent is not None:
+            lt_wrap = tk.Frame(list_parent, bg=BG_PANEL)
+            lt_wrap.pack(fill=tk.BOTH, expand=True, padx=6, pady=(8, 6))
+            lcols = ("name", "added", "by")
+            self._list_tree = ttk.Treeview(
+                lt_wrap,
+                columns=lcols,
+                show="headings",
+                selectmode="browse",
+                height=9,
+                style=_TREE_STYLE,
+            )
+            self._list_tree.heading("name", text="Character", anchor="w")
+            self._list_tree.heading("added", text="Added", anchor="w")
+            self._list_tree.heading("by", text="By", anchor="w")
+            self._list_tree.column("name", width=260, anchor="w")
+            self._list_tree.column("added", width=110, anchor="w")
+            self._list_tree.column("by", width=130, anchor="w")
+            lvsb = ttk.Scrollbar(lt_wrap, orient=tk.VERTICAL, command=self._list_tree.yview)
+            self._list_tree.configure(yscrollcommand=lvsb.set)
+            self._list_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            lvsb.pack(side=tk.RIGHT, fill=tk.Y)
+            self._list_tree.bind("<<TreeviewSelect>>", lambda _e: self._sync_list_buttons())
+
+            lbtns = tk.Frame(list_parent, bg=BG_PANEL)
+            lbtns.pack(fill=tk.X, padx=6, pady=(2, 4))
+            if self._is_admin:
+                self._btn_list_add = ttk.Button(
+                    lbtns, text="Add...", style="Dark.TButton", command=self._prompt_add_fc_list_one
+                )
+                self._btn_list_add.pack(side=tk.LEFT, padx=(0, 6))
+                self._btn_list_remove = ttk.Button(
+                    lbtns, text="Remove", style="Dark.TButton", command=self._on_remove_fc_list_selected
+                )
+                self._btn_list_remove.pack(side=tk.LEFT, padx=(0, 6))
+                self._btn_list_paste = ttk.Button(
+                    lbtns, text="Paste list...", style="Dark.TButton", command=self._prompt_paste_fc_list
+                )
+                self._btn_list_paste.pack(side=tk.LEFT, padx=(0, 6))
+            self._btn_list_copy = ttk.Button(
+                lbtns, text="Copy list", style="Dark.TButton", command=self._on_copy_fc_list
+            )
+            self._btn_list_copy.pack(side=tk.LEFT, padx=(0, 6))
+
+            footer = tk.Frame(box, bg=BG_PANEL)
+            footer.pack(fill=tk.X, padx=10, pady=(0, 2))
+            ttk.Button(footer, text="Close", style="Dark.TButton", command=self.close).pack(side=tk.RIGHT)
 
         self._status_lbl = tk.Label(
             box, text="", font=_FONT, fg=FG_DIM, bg=BG_PANEL,
@@ -546,6 +912,7 @@ class HubKeysDialog:
         self._status_lbl.pack(fill=tk.X, padx=10, pady=(2, 8))
 
         self._sync_buttons()
+        self._sync_list_buttons()
         try:
             self.win.update_idletasks()
             self.win.minsize(self.win.winfo_reqwidth(), self.win.winfo_reqheight())
@@ -557,7 +924,10 @@ class HubKeysDialog:
         if self._hub_admin:
             self._load_groups(select_org_id=self._my_org_id)
         else:
-            self._load_keys()
+            if self._has_fc_keys:
+                self._load_keys()
+            if self._has_fc_list_store:
+                self._load_fc_list(preserve_status=self._has_fc_keys)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -659,7 +1029,12 @@ class HubKeysDialog:
 
     def _load_groups(self, *, select_org_id: str = "", preserve_status: bool = False) -> None:
         if not self._hub_admin:
-            self._load_keys(preserve_status=preserve_status)
+            if self._has_fc_keys:
+                self._load_keys(preserve_status=preserve_status)
+            if self._has_fc_list_store:
+                self._load_fc_list(
+                    preserve_status=(preserve_status if not self._has_fc_keys else True)
+                )
             return
         if not preserve_status:
             self._set_status("Loading groups...", FG_DIM)
@@ -700,6 +1075,8 @@ class HubKeysDialog:
             self._update_group_counts(chosen)
             self._sync_group_menu()
         self._load_keys(preserve_status=preserve_status)
+        if self._has_fc_list_store:
+            self._load_fc_list(preserve_status=True)
 
     @staticmethod
     def _group_label(group: dict[str, Any]) -> str:
@@ -761,10 +1138,15 @@ class HubKeysDialog:
         self._sync_group_menu()
         self._clear_keys_table()
         self._load_keys()
+        if self._has_fc_list_store:
+            self._clear_fc_list_table()
+            self._load_fc_list(preserve_status=True)
 
     # -- keys table ---------------------------------------------------------
 
     def _load_keys(self, *, preserve_status: bool = False) -> None:
+        if not self._has_fc_keys:
+            return
         self._load_gen += 1
         gen = self._load_gen
         org_arg = self._org_kwarg()
@@ -859,6 +1241,7 @@ class HubKeysDialog:
     def _set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self._sync_buttons()
+        self._sync_list_buttons()
 
     # -- key once helper ----------------------------------------------------
 
@@ -1293,3 +1676,238 @@ class HubKeysDialog:
     def _on_action_err(self, message: str) -> None:
         self._set_busy(False)
         self._set_status(message, FG_RED)
+
+    # -- B1: FC list tab ----------------------------------------------------
+
+    def _clear_fc_list_table(self) -> None:
+        self._fc_list_entries = []
+        self._fc_list_by_id = {}
+        lt = self._list_tree
+        if lt is not None:
+            try:
+                for iid in lt.get_children():
+                    lt.delete(iid)
+            except tk.TclError:
+                pass
+        self._sync_list_buttons()
+
+    def _selected_fc_list_entry(self) -> dict[str, Any] | None:
+        lt = self._list_tree
+        if lt is None:
+            return None
+        try:
+            sel = lt.selection()
+            if not sel:
+                return None
+            return self._fc_list_by_id.get(int(sel[0]))
+        except (ValueError, tk.TclError):
+            return None
+
+    def _sync_list_buttons(self) -> None:
+        if not self._has_fc_list_store:
+            return
+        sel = self._selected_fc_list_entry()
+        if self._btn_list_add is not None:
+            self._btn_list_add.configure(state=(tk.DISABLED if self._busy else tk.NORMAL))
+        if self._btn_list_paste is not None:
+            self._btn_list_paste.configure(state=(tk.DISABLED if self._busy else tk.NORMAL))
+        if self._btn_list_remove is not None:
+            self._btn_list_remove.configure(
+                state=(tk.DISABLED if (self._busy or sel is None) else tk.NORMAL)
+            )
+        if self._btn_list_copy is not None:
+            self._btn_list_copy.configure(
+                state=(tk.NORMAL if self._fc_list_entries else tk.DISABLED)
+            )
+
+    def _load_fc_list(self, *, preserve_status: bool = False) -> None:
+        if not self._has_fc_list_store:
+            return
+        self._fc_list_gen += 1
+        gen = self._fc_list_gen
+        org_arg = self._org_kwarg()
+        if not preserve_status:
+            self._set_status("Loading FC list...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                rows = self._client.get_fc_list(org_id=org_arg)
+            except Exception as exc:
+                self._post_ui(self._on_fc_list_err, gen, str(exc))
+                return
+            self._post_ui(self._apply_fc_list, gen, rows, preserve_status)
+
+        threading.Thread(target=_work, daemon=True, name="hub-fc-list-load").start()
+
+    def _on_fc_list_err(self, gen: int, message: str) -> None:
+        if gen != self._fc_list_gen or not self.exists():
+            return
+        self._set_status(f"Could not load FC list: {message}", FG_RED)
+
+    def _apply_fc_list(
+        self, gen: int, rows: list[dict[str, Any]], preserve_status: bool = False
+    ) -> None:
+        if gen != self._fc_list_gen or not self.exists():
+            return
+        self._fc_list_entries = [r for r in (rows or []) if isinstance(r, dict)]
+        self._fc_list_by_id = {}
+        lt = self._list_tree
+        if lt is not None:
+            try:
+                for iid in lt.get_children():
+                    lt.delete(iid)
+                for r in self._fc_list_entries:
+                    cid = int(r.get("character_id") or 0)
+                    if cid < 1:
+                        continue
+                    self._fc_list_by_id[cid] = r
+                    nm = str(r.get("name") or "")
+                    added = str(r.get("added_at") or "")[:10]
+                    by = str(r.get("added_by") or "")
+                    lt.insert("", tk.END, iid=str(cid), values=(nm, added, by))
+            except tk.TclError:
+                pass
+        self._sync_list_buttons()
+        if not preserve_status:
+            self._set_status(f"{len(self._fc_list_entries)} character(s) on FC list.", FG_DIM)
+
+    def _on_copy_fc_list(self) -> None:
+        text = format_fc_list_text(self._fc_list_entries)
+        if not text:
+            return
+        if self._copy_text_cb is not None:
+            self._copy_text_cb(text)
+        else:
+            try:
+                self.win.clipboard_clear()
+                self.win.clipboard_append(text)
+                self.win.update_idletasks()
+            except tk.TclError:
+                pass
+        self._set_status(f"Copied {len(self._fc_list_entries)} name(s).", FG_GREEN)
+
+    def _prompt_add_fc_list_one(self) -> None:
+        if not self._is_admin or self._busy:
+            return
+        target_org_id = self._selected_org_id
+        target_org_name = self._selected_org_name
+        dlg = _SmallPromptDialog(
+            self.win,
+            title="Add to FC list",
+            fields=[("Character name:", "")],
+            ok_text="Add",
+            subtitle=f"Group: {target_org_name}",
+            on_submit=lambda vals, oid=target_org_id: self._do_add_fc_list_names([vals[0]], oid),
+        )
+        self._child_dlgs.append(dlg)
+
+    def _prompt_paste_fc_list(self) -> None:
+        if not self._is_admin or self._busy:
+            return
+        target_org_id = self._selected_org_id
+        target_org_name = self._selected_org_name
+        existing_ids = set(self._fc_list_by_id.keys())
+        dlg = _FcListPasteDialog(
+            self.win,
+            existing_ids=existing_ids,
+            resolve_names=self._resolve_names,
+            on_add=lambda items, oid=target_org_id: self._do_update_fc_list(add=items, target_org_id=oid),
+            post_ui=self._post_ui,
+            subtitle=f"Group: {target_org_name}",
+        )
+        self._child_dlgs.append(dlg)
+
+    def _do_add_fc_list_names(self, names: list[str], target_org_id: str) -> None:
+        clean = parse_fc_list_text("\n".join(names or ()))
+        if not clean:
+            return
+        self._set_busy(True)
+        self._sync_list_buttons()
+        self._set_status("Looking up character with EVE...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                resolved, failed, err = self._resolve_names(clean)
+            except Exception:
+                resolved, failed, err = {}, list(clean), "Could not reach EVE to look up names."
+            self._post_ui(self._on_add_names_resolved, clean, resolved, failed, err, target_org_id)
+
+        threading.Thread(target=_work, daemon=True, name="hub-fc-list-lookup").start()
+
+    def _on_add_names_resolved(
+        self,
+        names: list[str],
+        resolved: dict[str, tuple[int, str]],
+        failed: list[str],
+        err: str,
+        target_org_id: str,
+    ) -> None:
+        if failed or err:
+            self._set_busy(False)
+            self._sync_list_buttons()
+            self._set_status(err or "Could not reach EVE to look up names.", FG_RED)
+            return
+        existing_ids = set(self._fc_list_by_id.keys()) if target_org_id == self._selected_org_id else set()
+        plan = plan_fc_list_paste(names, resolved, existing_ids)
+        if not plan["to_add"]:
+            self._set_busy(False)
+            self._sync_list_buttons()
+            self._set_status(plan["summary"], FG_ORANGE)
+            return
+        self._do_update_fc_list(add=plan["to_add"], target_org_id=target_org_id)
+
+    def _on_remove_fc_list_selected(self) -> None:
+        if not self._is_admin or self._busy:
+            return
+        entry = self._selected_fc_list_entry()
+        if entry is None:
+            return
+        cid = int(entry.get("character_id") or 0)
+        if cid < 1:
+            return
+        self._do_update_fc_list(remove=[cid], target_org_id=self._selected_org_id)
+
+    def _do_update_fc_list(
+        self,
+        *,
+        add: list[dict[str, Any]] = (),
+        remove: list[int] = (),
+        target_org_id: str = "",
+    ) -> None:
+        eff_org_id = target_org_id or self._selected_org_id
+        org_arg = self._org_kwarg_for(eff_org_id)
+        self._set_busy(True)
+        self._sync_list_buttons()
+        self._set_status("Saving FC list...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                res = self._client.update_fc_list(add=add, remove=remove, org_id=org_arg)
+            except Exception as exc:
+                self._post_ui(self._on_fc_list_save_err, f"Could not update FC list: {exc}")
+                return
+            self._post_ui(self._on_fc_list_saved, res, eff_org_id)
+
+        threading.Thread(target=_work, daemon=True, name="hub-fc-list-save").start()
+
+    def _on_fc_list_save_err(self, message: str) -> None:
+        self._set_busy(False)
+        self._sync_list_buttons()
+        self._set_status(message, FG_RED)
+
+    def _on_fc_list_saved(self, res: dict[str, Any], eff_org_id: str = "") -> None:
+        self._set_busy(False)
+        entries = res.get("entries") if isinstance(res, dict) else []
+        added_n = int((res or {}).get("added") or 0)
+        removed_n = int((res or {}).get("removed") or 0)
+        if not eff_org_id or eff_org_id == self._selected_org_id:
+            self._apply_fc_list(self._fc_list_gen, entries, preserve_status=True)
+        if added_n and removed_n:
+            msg = f"Updated FC list (+{added_n}, -{removed_n})."
+        elif added_n:
+            msg = f"Added {added_n} to FC list."
+        elif removed_n:
+            msg = f"Removed {removed_n} from FC list."
+        else:
+            msg = "FC list unchanged."
+        self._set_status(msg, FG_GREEN)

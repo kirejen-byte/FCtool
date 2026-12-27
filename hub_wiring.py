@@ -2738,6 +2738,7 @@ class HubWiringMixin:
                 str(self._hub_cfg(create=False, side_effects=False).get("url") or "").strip(),
                 self._hub_get_raw_api_key(),
             ),
+            resolve_names=hub_keys_dialog.resolve_character_names_public,
         )
         if tab_host is not None and getattr(self, "_hub_room", None):
             tab_host.update_room_meta(self._hub_room, self._hub_state)

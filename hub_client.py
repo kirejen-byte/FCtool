@@ -598,6 +598,24 @@ class HubClient:
             body={"role": str(role or "fc").strip()},
         )
 
+    def get_fc_list(self, *, org_id: str = "") -> list[dict[str, Any]]:
+        data = self._request_json("GET", f"/fc/v1/orgs/fc-list{_org_query(org_id)}")
+        entries = data.get("entries")
+        return entries if isinstance(entries, list) else []
+
+    def update_fc_list(
+        self,
+        *,
+        add: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        remove: list[int] | tuple[int, ...] = (),
+        org_id: str = "",
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/fc/v1/orgs/fc-list{_org_query(org_id)}",
+            body={"add": list(add or ()), "remove": [int(x) for x in (remove or ())]},
+        )
+
     def release_pilot(
         self, room_id: str, pilot: str, *, token_override: str = ""
     ) -> dict[str, Any]:

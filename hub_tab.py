@@ -353,10 +353,15 @@ class HubSetupDialog:
             return
         role = str(info.get("role") or "").strip().lower()
         feats = info.get("features")
-        has_feat = isinstance(feats, (list, tuple, set)) and "fc_keys" in feats
-        if role != "admin" or not has_feat:
+        has_keys = (role == "admin") and isinstance(feats, (list, tuple, set)) and ("fc_keys" in feats)
+        has_list = isinstance(feats, (list, tuple, set)) and ("fc_list_store" in feats)
+        if not has_keys and not has_list:
             return
         self._fc_keys_me_info = dict(info)
+        try:
+            self._btn_fc_keys.configure(text=("FC keys..." if has_keys else "FC list..."))
+        except tk.TclError:
+            pass
         if not self._fc_keys_visible:
             try:
                 self._btn_fc_keys.pack(side=tk.LEFT, padx=(0, 6), before=self._btn_close)
