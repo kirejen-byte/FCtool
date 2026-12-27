@@ -919,6 +919,7 @@ class HubWiringMixin:
                 )
                 chk.pack(fill=tk.X, padx=8, pady=2)
                 chk.bind("<MouseWheel>", _on_wheel)
+        ui_helpers.center_over(win, root)
 
     def _member_open_roles_dialog(self) -> None:
         import tkinter as tk
@@ -976,6 +977,7 @@ class HubWiringMixin:
         self._member_roles_body = body
         dlg.protocol("WM_DELETE_WINDOW", lambda: (dlg.destroy(), setattr(self, "_member_roles_dlg", None)))
         self._member_refresh_roles_dialog()
+        ui_helpers.center_over(dlg, root)
 
     def _member_refresh_roles_dialog(self) -> None:
         import tkinter as tk
@@ -5525,6 +5527,7 @@ class HubWiringMixin:
                 else:
                     txt.insert(tk.END, f"[{age_m} min ago]\n")
         txt.configure(state=tk.DISABLED)
+        ui_helpers.center_over(win, root)
 
     def _hub_on_discrete_event(self, ev: dict[str, Any], expected_room_id: str | None = None) -> None:
         if not self._hub_matches_room(expected_room_id):

@@ -1929,6 +1929,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         win.protocol("WM_DELETE_WINDOW", _close_picker)
         picker.entry.focus_set()
         self._refresh_pilot_suggestions_async()
+        ui_helpers.center_over(win, root)
 
     def _apply_tracked_pilots(self, names: list[str], *, save: bool = True) -> None:
         new_names = _normalize_pilot_list(names)
@@ -6341,6 +6342,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ttk.Button(win, text="Refresh", style="Dark.TButton", command=_refresh).pack(pady=(0, 8))
         win.bind("<Escape>", lambda e: win.destroy())
         _refresh()
+        ui_helpers.center_over(win, self.root)
 
     # -- scout send actions -------------------------------------------------
 
