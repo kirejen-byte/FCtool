@@ -129,9 +129,10 @@ SETTINGS_TAB_COMPACT = "Settings"
 SETTINGS_TAB_MARKED_COMPACT = MARK + " Settings"
 SECTION_MARKET = "Market"
 SECTION_TRACKING = "Tracking"
+SECTION_HUB = "Fleet hub"
 # The sections an item of a group file can flag (every ``Item.sections`` of the registry;
 # a test keeps the two equal). The TOC keeps room for the sign on these rows only.
-FLAGGABLE_SECTIONS = (SECTION_TRACKING, SECTION_MARKET)
+FLAGGABLE_SECTIONS = (SECTION_TRACKING, SECTION_MARKET, SECTION_HUB)
 MARKET_ITEM = "settings.market_staging"     # the item whose structure is checked
 DISMISS_TIP = "Dismiss"
 CLOSE_GLYPH = chr(0x2715)

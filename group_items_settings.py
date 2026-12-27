@@ -806,7 +806,7 @@ class _HubAddressItem(Item):
         ("config", (_HUB_KEY, _HUB_PREFIX_KEY)),
         ("config", (_HUB_KEY, _HUB_FC_KEY)),
     )
-    sections = ("Hub",)
+    sections = ("Fleet hub",)
     conflicts = True
     conflict_choices = ("mine", "theirs")  # default: keep importer's own address
     default_export_checked = False
