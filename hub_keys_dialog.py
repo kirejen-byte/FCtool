@@ -1519,7 +1519,7 @@ class HubKeysDialog:
                 else:
                     msg = f"Could not replace key: {exc}"
                 if is_self and self._on_own_key_replace_failed is not None and self._app_post_ui is not None:
-                    self._app_post_ui(self._on_own_key_replace_failed, msg, self)
+                    self._app_post_ui(self._on_own_key_replace_failed, msg, self, req_url)
                 else:
                     self._post_ui(self._on_action_err, msg)
                 return
