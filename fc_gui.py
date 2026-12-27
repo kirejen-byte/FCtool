@@ -11523,8 +11523,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         panel._acct = acct
         panel._loc_label = loc_label
         panel._cap_frame = cap_frame
-        self._sync_character_panel_reauth(panel)
         self._char_panels.append(panel)
+        self._sync_character_panel_reauth(panel)
 
     def _on_startup_esi_refresh_done(self):
         """Main-thread callback after deferred startup token refresh finishes."""
