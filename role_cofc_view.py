@@ -118,8 +118,9 @@ class _RoleSlotPrompt(tk.Toplevel):
 
         self.bind("<Return>", lambda _e: self._submit())
         self.bind("<Escape>", lambda _e: self.destroy())
-        # E5: Center prompt over parent window so it never opens on another monitor.
-        ui_helpers.center_over(self, parent)
+        # E5 + F1: Center prompt over parent's toplevel window (not a nested Frame)
+        # so it never opens near (0, 0) or on another monitor.
+        ui_helpers.center_over(self, parent.winfo_toplevel())
         self.title_entry.focus_set()
 
     def _submit(self) -> None:
