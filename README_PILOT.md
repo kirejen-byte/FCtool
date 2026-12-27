@@ -2,10 +2,41 @@
 
 Lightweight desktop companion app for fleet members and scouts using **FCToolHub**.
 
+## Install
+
+1. Unzip the download into its own writable folder (do **not** put it in `Program Files` and do **not** put it inside FCTool's folder).
+2. Start `FCToolPilot.exe`.
+3. Windows Defender SmartScreen may show **"Windows protected your PC"** because the app is not code-signed. Click **More info**, then **Run anyway**.
+
+## First start (3 steps)
+
+1. Pick your character(s) with the pilot picker in the top bar (or on the **Settings** tab).
+2. Paste your FC's fleet hub address in **Settings** (and verify your **EVE Chat Logs** folder path if auto-detection did not find it).
+3. Join fleet in EVE — your room code in the Fleet chat MOTD links automatically (or enter a code manually on the **Fleet** tab).
+
+Optional: click **Log in with EVE** in the top bar for local alerts, doctrine fit checks, extra preview tile info, and an online-status-only proof of identity for the hub.
+
+## Updating
+
+FCToolPilot checks for updates automatically 10 seconds after startup and every 12 hours (you can turn this off in **Settings**). When a newer version is shown in the top bar, click it for one-click install. You can also update manually by closing `FCToolPilot.exe` and replacing it with the new executable while keeping your `.json` files.
+
+## Files created next to `FCToolPilot.exe`
+
+**NEVER SHARE these files** (they hold EVE logins or hub credentials):
+- `pilot_eve_sso.json` (and `.corrupt*` backups) — saved EVE logins (encrypted with Windows DPAPI on this PC).
+- `pilot_beacon_tokens.json` (and `.corrupt*` backups) — saved fleet hub link credentials.
+
+Local settings, state, and logs:
+- `pilot_config.json` (and `.corrupt*` backups) — your settings and tracked pilots.
+- `pilot_chat_state.json`, `pilot_chat_state_cmd.json`, `pilot_gamelog_state.json` — log reader positions.
+- `pilot_intel_episodes.json` (and `.corrupt*` backups) — saved local scout captures.
+- `account_char_map.json` (and `.corrupt*` backups) — character-to-account grouping for previews.
+- `pilot.log` (and rotated `pilot.log.*`) — diagnostic log.
+
 ## What it does
 
 - **Fleet link & beacon:** automatically detects your fleet room code from the Fleet chat MOTD (or accepts a manual code). Sends minimal telemetry for your tracked pilots only. It also shows short messages from your FC.
-- **Inspect Outbound Data:** click **Inspect Outbound Data...** on the **Fleet** tab at any time to see exactly what would be sent for each tracked pilot.
+- **Inspect Outbound Data:** click **Inspect Outbound Data...** in **Settings** at any time to see exactly what would be sent for each tracked pilot.
 - **Role sign-ups:** click a role button to sign up; active sign-ups appear under **Your sign-ups** with a **Cancel** button.
 - **Command burst icons:** live command burst coverage icons with hover details.
 - **Quick scout & paste intel:** send quick reports or pasted intel to your FC. System name fields autocomplete K-space systems (free text such as wormholes stays unchanged).
@@ -18,7 +49,7 @@ Use the pilot picker in the top bar (or **Settings**) to select one or more char
 
 ## Optional EVE login
 
-The **Log in with EVE** button in the top bar supports multiple characters using read-only scopes for local-only **Save my implants**, **Watch my ozone & fuel**, and preview tile ship/system/docked/online/implant info (on the always-visible **Characters** and **Previews** tabs), plus an online-status proof of identity for the hub. No EVE login is required for previews (character names, borders, flash, EWAR icons, decloak alert), hub telemetry, or local OCR scout captures.
+The **Log in with EVE** button in the top bar supports multiple characters using read-only scopes for local-only **Save my implants**, **Watch my ozone & fuel**, doctrine fit checks, and preview tile ship/system/docked/online/implant info (on the always-visible **Characters** and **Previews** tabs). When linked to a hub, a separate short-lived sign-in token that can only read your online status goes to the hub as proof of who the pilot is. No EVE login is required for previews (character names, borders, flash, EWAR icons, decloak alert), hub telemetry, or local OCR scout captures.
 
 ## Client Previews tab
 
@@ -28,5 +59,5 @@ The **Log in with EVE** button in the top bar supports multiple characters using
 - **Damage flash & EWAR icons:** flash preview borders on incoming player/NPC damage, show EWAR icons (scramble, disruption, jam, neut, nos), and show a decloak alert (with an optional offline-only **Decloak audio cue**, off by default).
 - **Hotkeys & cycle groups:** configure per-character focus keys, minimize-all keys, named cycle groups, and **Hotkeys only while EVE is focused** (releases global hotkeys when another app is active). If a hotkey is already used by another application or by Overview scan, the warning appears on the **Previews** tab while the remaining hotkeys keep working.
 - **View-only:** previews never send keys, clicks, or other input to EVE.
-- **Privacy:** Flash, EWAR icons, per-account tile positions, and tile ship/system/docked/online/implant info stay strictly on this PC and never go to the fleet hub. While linked, FCToolPilot sends telemetry for your tracked pilots, pass/fail fit-check and skill-check results (without raw assets, implants, or skill lists), any scout intel reports you choose to send, and an online-status-only proof of identity to your group's hub. See **Settings > Inspect Outbound Data...** to inspect exact packets.
+- **Privacy:** Flash, EWAR icons, per-account tile positions, and tile ship/system/docked/online/implant info stay strictly on this PC and never go to the fleet hub. While linked, FCToolPilot sends telemetry for your tracked pilots, fit check results (hull, matching fit, and missing module names, when checked), and any scout intel reports you choose to send. With an EVE login, a short-lived sign-in token that can only read your online status is sent to the hub to prove who the pilot is; your full EVE login, raw skills, implants, and assets stay on this PC. See **Settings > Inspect Outbound Data...** to inspect exact packets.
 - **One app at a time:** only one of **FCTool** or **FCToolPilot** shows previews and holds global hotkeys at a time. The second app waits with its switch left as set, displays who currently holds previews, and takes over automatically a few seconds after the other app closes or turns previews off.
