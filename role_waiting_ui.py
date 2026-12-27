@@ -127,12 +127,14 @@ class RoleWaitingPanel(tk.Frame):
         *,
         read_only: bool = False,
         header_note: str | None = None,
+        controls_disabled: bool = False,
     ) -> None:
         """Render ``[(role_key, display_title, rows), ...]`` cleanly.
 
         Only rebuilds row widgets when rendered data changes.
         """
         ro = bool(read_only)
+        ctrl_off = bool(ro or controls_disabled)
         total = sum(len(rows) for _, _, rows in groups)
         self._total_count = total
         self._read_only = ro
@@ -147,7 +149,7 @@ class RoleWaitingPanel(tk.Frame):
         )
         self._ro_lbl.config(text=note_txt)
         self._clear_btn.config(
-            state=(tk.DISABLED if (ro or total == 0) else tk.NORMAL)
+            state=(tk.DISABLED if (ctrl_off or total == 0) else tk.NORMAL)
         )
 
         # Structural cache key so 1 Hz ticks don't churn buttons under the cursor.
@@ -180,8 +182,16 @@ class RoleWaitingPanel(tk.Frame):
             )
         render_key = (ro, note_txt, total, tuple(visible_key_groups))
         if render_key == self._last_render_key:
+            # C9(b): Update button states in place without rebuilding rows.
+            for btn, min_pos in getattr(self, "_action_btns", ()):
+                try:
+                    st = tk.DISABLED if (ctrl_off or min_pos) else tk.NORMAL
+                    btn.config(state=st)
+                except tk.TclError:
+                    pass
             return
         self._last_render_key = render_key
+        self._action_btns: list[tuple[ttk.Button, bool]] = []
 
         for child in list(self._body.winfo_children()):
             child.destroy()
@@ -259,19 +269,27 @@ class RoleWaitingPanel(tk.Frame):
                     ).pack(side=tk.LEFT, padx=(0, 4))
 
                 if not ro:
-                    ttk.Button(
+                    b_rm = ttk.Button(
                         rf, text="\u00D7", style="Red.TButton", width=2,
+                        state=(tk.DISABLED if ctrl_off else tk.NORMAL),
                         command=lambda _rk=rk, _p=pilot: self._handle_remove(_rk, _p),
-                    ).pack(side=tk.RIGHT, padx=1)
-                    ttk.Button(
+                    )
+                    b_rm.pack(side=tk.RIGHT, padx=1)
+                    b_up = ttk.Button(
                         rf, text="\u2191", style="Dark.TButton", width=2,
-                        state=(tk.DISABLED if pos <= 1 else tk.NORMAL),
+                        state=(tk.DISABLED if (ctrl_off or pos <= 1) else tk.NORMAL),
                         command=lambda _rk=rk, _p=pilot: self._handle_move_up(_rk, _p),
-                    ).pack(side=tk.RIGHT, padx=1)
-                    ttk.Button(
+                    )
+                    b_up.pack(side=tk.RIGHT, padx=1)
+                    b_pl = ttk.Button(
                         rf, text="+", style="Dark.TButton", width=2,
+                        state=(tk.DISABLED if ctrl_off else tk.NORMAL),
                         command=lambda _rk=rk, _p=pilot: self._handle_place(_rk, _p),
-                    ).pack(side=tk.RIGHT, padx=1)
+                    )
+                    b_pl.pack(side=tk.RIGHT, padx=1)
+                    self._action_btns.append((b_rm, False))
+                    self._action_btns.append((b_up, pos <= 1))
+                    self._action_btns.append((b_pl, False))
 
         if total > shown:
             tk.Label(

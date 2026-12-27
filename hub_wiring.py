@@ -18,6 +18,7 @@ import re
 import secrets
 import threading
 import time
+import tkinter as tk
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -3434,15 +3435,34 @@ class HubWiringMixin:
             self._hub_role_cmd_history.clear()
             self._hub_role_pending_done_cmds.clear()
             self._hub_role_cmd_inflight = False
+            self._hub_role_cmd_gen = getattr(self, "_hub_role_cmd_gen", 0) + 1
+            self._hub_awaiting_role_adopt = False
             self._hub_set_role_cofc_activity("")
             entering_cofc = not bool(meta.get("can_manage_roles", False))
             wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
             if wl is not None:
-                if entering_cofc and hasattr(wl, "own_slots") and not wl.own_slots:
-                    export_fn = getattr(self, "_export_role_slots_for_save", None)
-                    live_slots = export_fn() if callable(export_fn) else []
-                    if live_slots:
-                        wl.set_own_slots(live_slots)
+                export_fn = getattr(self, "_export_role_slots_for_save", None)
+                live_slots = export_fn() if callable(export_fn) else []
+                saved_slots = getattr(wl, "saved_slots", None) or []
+                own_slots = getattr(wl, "own_slots", None) or []
+                has_hub_rs = isinstance(initial_snap, dict) and isinstance(initial_snap.get("role_state"), dict)
+                tr = role_signup.plan_role_list_transition(
+                    origin=getattr(wl, "origin", "own"),
+                    origin_room_id=getattr(wl, "origin_room_id", ""),
+                    saved_room_id=getattr(wl, "room_id", ""),
+                    has_live_slots=bool(live_slots),
+                    has_saved_slots=bool(saved_slots),
+                    has_own_slots=bool(own_slots),
+                    event=("enter_unmanaged_room" if entering_cofc else "manage_room"),
+                    room_id=rid,
+                    is_owner=bool(meta.get("is_owner", False)),
+                    has_hub_state=has_hub_rs,
+                )
+                if tr["stash"] == "live" and live_slots:
+                    wl.set_own_slots(live_slots)
+                elif tr["stash"] == "saved" and saved_slots:
+                    wl.set_own_slots(saved_slots)
+
                 persisted_rid = getattr(wl, "room_id", "")
                 switching_room = bool(
                     (old_rid and old_rid != rid)
@@ -3450,29 +3470,55 @@ class HubWiringMixin:
                 )
                 if switching_room:
                     wl.reset_all()
-                    self._hub_role_slots_restored = True
-                elif not entering_cofc:
-                    # AE4: Same room rejoined after FCTool restart (or fresh room) —
-                    # preserve waiting list and restore saved slots if currently empty.
-                    saved_slots = getattr(wl, "saved_slots", None)
-                    if saved_slots and not getattr(self, "_role_slots", None):
+                if tr["clear_live"]:
+                    clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
+                    if callable(clear_fn):
+                        clear_fn()
+                if tr["restore_own"]:
+                    own_now = wl.own_slots
+                    if own_now:
                         restore_fn = getattr(self, "_restore_role_slots_from_save", None)
                         if callable(restore_fn):
                             try:
-                                restore_fn(saved_slots)
+                                restore_fn(own_now)
+                            except Exception:
+                                log.debug("[hub] failed to restore own role slots", exc_info=True)
+                if tr["clear_own_slots"]:
+                    wl.set_own_slots([])
+                if tr["restore_saved_if_live_empty"]:
+                    s_now = getattr(wl, "saved_slots", None)
+                    if s_now and not getattr(self, "_role_slots", None):
+                        restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                        if callable(restore_fn):
+                            try:
+                                restore_fn(s_now)
                             except Exception:
                                 log.debug("[hub] failed to restore role slots", exc_info=True)
-                    self._hub_role_slots_restored = True
-                else:
-                    self._hub_role_slots_restored = True
+                if tr["adopt_hub"] and has_hub_rs:
+                    adopt_fn = getattr(self, "_adopt_hub_role_state", None)
+                    if callable(adopt_fn):
+                        adopt_fn(
+                            initial_snap.get("role_state"),
+                            initial_snap.get("role_signups") if isinstance(initial_snap.get("role_signups"), list) else None,
+                            initial_snap.get("role_leaves") if isinstance(initial_snap.get("role_leaves"), list) else None,
+                        )
+                self._hub_awaiting_role_adopt = bool(tr["await_adopt"])
+                if hasattr(wl, "set_origin"):
+                    wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
                 set_rid = getattr(wl, "set_room_id", None)
                 if callable(set_rid):
                     set_rid(rid)
+                self._hub_role_slots_restored = True
                 self._hub_save_role_waiting_state()
-            if entering_cofc:
-                self._hub_enter_cofc_role_view(stash_current=False)
+                if tr["show_cofc_view"]:
+                    self._hub_enter_cofc_role_view()
+                else:
+                    self._hub_exit_cofc_role_view()
             else:
-                self._hub_exit_cofc_role_view(restore_own=False)
+                if entering_cofc:
+                    self._hub_enter_cofc_role_view()
+                else:
+                    self._hub_exit_cofc_role_view()
             ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
             if callable(ref_fn):
                 try:
@@ -3896,16 +3942,44 @@ class HubWiringMixin:
         self._hub_role_cmd_history.clear()
         self._hub_role_pending_done_cmds.clear()
         self._hub_role_cmd_inflight = False
+        self._hub_role_cmd_gen = getattr(self, "_hub_role_cmd_gen", 0) + 1
+        self._hub_awaiting_role_adopt = False
         self._hub_set_role_cofc_activity("")
         self._hub_clear_pending_own_fleet()
         wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
         if wl is not None:
+            tr = role_signup.plan_role_list_transition(
+                origin=getattr(wl, "origin", "own"),
+                origin_room_id=getattr(wl, "origin_room_id", ""),
+                saved_room_id=getattr(wl, "room_id", ""),
+                has_live_slots=bool(getattr(self, "_role_slots", None)),
+                has_saved_slots=bool(getattr(wl, "saved_slots", None)),
+                has_own_slots=bool(getattr(wl, "own_slots", None)),
+                event="leave_or_close_room",
+            )
             wl.reset_all()
+            if tr["clear_live"]:
+                clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
+                if callable(clear_fn):
+                    clear_fn()
+            if tr["restore_own"]:
+                own_now = wl.own_slots
+                if own_now:
+                    restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                    if callable(restore_fn):
+                        try:
+                            restore_fn(own_now)
+                        except Exception:
+                            log.debug("[hub] failed to restore own role slots", exc_info=True)
+            if tr["clear_own_slots"]:
+                wl.set_own_slots([])
+            if hasattr(wl, "set_origin"):
+                wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
             try:
                 wl.save_to_file(self._hub_role_state_path())
             except Exception:
                 pass
-        self._hub_exit_cofc_role_view(restore_own=True)
+        self._hub_exit_cofc_role_view()
         ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
         if callable(ref_fn):
             try:
@@ -4358,7 +4432,7 @@ class HubWiringMixin:
                 lbl.config(text=clean)
                 if not lbl.winfo_manager():
                     outer = getattr(self, "_role_outer", None)
-                    if outer is not None:
+                    if outer is not None and outer.winfo_manager() == "pack":
                         lbl.pack(fill=tk.X, padx=12, pady=(0, 2), after=outer)
                     else:
                         lbl.pack(fill=tk.X, padx=12, pady=(0, 2))
@@ -4367,7 +4441,7 @@ class HubWiringMixin:
                 if lbl.winfo_manager():
                     lbl.pack_forget()
         except Exception:
-            pass
+            log.warning("[hub] failed to update role activity label", exc_info=True)
 
     def _hub_restore_own_slots_on_startup(self) -> None:
         if getattr(self, "_hub_room", None):
@@ -4375,28 +4449,30 @@ class HubWiringMixin:
         wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
         if wl is None or not hasattr(wl, "own_slots"):
             return
-        own = wl.own_slots
-        if not own:
+        tr = role_signup.plan_role_list_transition(
+            origin=getattr(wl, "origin", "own"),
+            origin_room_id=getattr(wl, "origin_room_id", ""),
+            saved_room_id=getattr(wl, "room_id", ""),
+            has_live_slots=bool(getattr(self, "_role_slots", None)),
+            has_saved_slots=bool(getattr(wl, "saved_slots", None)),
+            has_own_slots=bool(wl.own_slots),
+            event="startup_without_room",
+        )
+        if not tr["restore_own"]:
             return
-        if not getattr(self, "_role_slots", None):
+        own = wl.own_slots
+        if own and not getattr(self, "_role_slots", None):
             restore_fn = getattr(self, "_restore_role_slots_from_save", None)
             if callable(restore_fn):
                 try:
                     restore_fn(own)
                 except Exception:
                     log.debug("[hub] failed to restore own role slots", exc_info=True)
-        wl.set_own_slots([])
+        if tr["clear_own_slots"]:
+            wl.set_own_slots([])
         self._hub_save_role_waiting_state()
 
-    def _hub_enter_cofc_role_view(self, *, stash_current: bool = True) -> None:
-        if stash_current:
-            wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
-            if wl is not None and hasattr(wl, "own_slots") and not wl.own_slots:
-                export_fn = getattr(self, "_export_role_slots_for_save", None)
-                live_slots = export_fn() if callable(export_fn) else []
-                if live_slots:
-                    wl.set_own_slots(live_slots)
-                    self._hub_save_role_waiting_state()
+    def _hub_enter_cofc_role_view(self) -> None:
         clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
         if callable(clear_fn):
             try:
@@ -4442,7 +4518,7 @@ class HubWiringMixin:
         if callable(sync_h):
             sync_h()
 
-    def _hub_exit_cofc_role_view(self, *, restore_own: bool) -> None:
+    def _hub_exit_cofc_role_view(self) -> None:
         self._hub_cofc_role_view_active = False
         view = getattr(self, "_role_cofc_view", None)
         if view is not None:
@@ -4453,7 +4529,8 @@ class HubWiringMixin:
             except Exception:
                 pass
         meta_map = getattr(self, "_hub_role_hidden_pack_meta", None) or {}
-        for attr in ("_role_add_btn", "_role_reset_btn", "_preset_container"):
+        # C8: Restore _role_reset_btn BEFORE _role_add_btn so pack(before=...) keeps order.
+        for attr in ("_preset_container", "_role_reset_btn", "_role_add_btn"):
             w = getattr(self, attr, None)
             if w is None:
                 continue
@@ -4471,22 +4548,6 @@ class HubWiringMixin:
                     w.pack(**info)
             except Exception:
                 pass
-        if restore_own:
-            wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
-            if wl is not None and hasattr(wl, "own_slots"):
-                own = wl.own_slots
-                if own:
-                    clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
-                    if callable(clear_fn):
-                        clear_fn()
-                    restore_fn = getattr(self, "_restore_role_slots_from_save", None)
-                    if callable(restore_fn):
-                        try:
-                            restore_fn(own)
-                        except Exception:
-                            log.debug("[hub] failed to restore own role slots", exc_info=True)
-                    wl.set_own_slots([])
-                    self._hub_save_role_waiting_state()
         sync_h = getattr(self, "_sync_role_area_height", None)
         if callable(sync_h):
             sync_h()
@@ -4557,8 +4618,10 @@ class HubWiringMixin:
         pilot = hub_protocol.sanitize_text(cmd.get("pilot") or "", hub_protocol.MAX_NAME_LEN)
         slot_id = str(cmd.get("slot_id") or "").strip()
         preset_key = str(cmd.get("preset_key") or "").strip()
-        letter = hub_protocol.sanitize_text(cmd.get("letter") or "", 8)
-        title = hub_protocol.sanitize_text(cmd.get("title") or "", 40)
+        raw_letter = cmd.get("letter")
+        raw_title = cmd.get("title")
+        letter = hub_protocol.sanitize_text(raw_letter, 8) if raw_letter is not None else None
+        title = hub_protocol.sanitize_text(raw_title, 48) if raw_title is not None else None
         cap_raw = cmd.get("cap")
         clear_cap = bool(cmd.get("clear_cap", False))
         cap_val = int(cap_raw) if isinstance(cap_raw, int) and not isinstance(cap_raw, bool) and 1 <= cap_raw <= 500 else None
@@ -4572,7 +4635,7 @@ class HubWiringMixin:
         try:
             if action == "place_waiting":
                 if wl is None or not role_key or not pilot or not wl.has_waiting(role_key, pilot):
-                    reason = "Pilot is no longer waiting."
+                    reason = "Already placed or gone."
                 else:
                     rk_cf = role_key.casefold()
                     target = None
@@ -4583,48 +4646,47 @@ class HubWiringMixin:
                         else:
                             s_cap = role_cap.effective_cap(explicit["cap_enabled_var"].get(), explicit["cap_var"].get())
                             if any(k.casefold() == pilot.casefold() for k in explicit["people"]):
-                                reason = "Pilot is already in that role."
+                                reason = "Already placed or gone."
                             elif not role_cap.has_room(len(explicit["people"]), s_cap):
                                 reason = "Role slot is full."
                             else:
                                 target = explicit
                     else:
                         matching_slots = [s for s in slots if self._resolve_slot_role_key(s) == rk_cf]
-                        if matching_slots:
-                            if any(
-                                k.casefold() == pilot.casefold()
-                                for s in matching_slots
-                                for k in s["people"]
-                            ):
-                                reason = "Pilot is already in that role."
-                            else:
-                                for s in matching_slots:
-                                    s_cap = role_cap.effective_cap(s["cap_enabled_var"].get(), s["cap_var"].get())
-                                    if role_cap.has_room(len(s["people"]), s_cap):
-                                        target = s
-                                        break
-                                if target is None:
-                                    reason = "Role slot is full."
+                        if matching_slots and any(
+                            k.casefold() == pilot.casefold()
+                            for s in matching_slots
+                            for k in s["people"]
+                        ):
+                            reason = "Already placed or gone."
                         else:
-                            if len(self._role_slots) >= hub_protocol.MAX_ROLE_SLOTS:
-                                reason = "Maximum of 32 role slots reached."
-                            else:
-                                preset = next(
-                                    (p for p in self._role_presets_payload() if p["key"].casefold() == rk_cf),
-                                    None,
-                                )
-                                if preset is None:
-                                    reason = "No matching role slot or preset."
+                            for s in matching_slots:
+                                s_cap = role_cap.effective_cap(s["cap_enabled_var"].get(), s["cap_var"].get())
+                                if role_cap.has_room(len(s["people"]), s_cap):
+                                    target = s
+                                    break
+                            # C3: When all matching slots are full, open a new preset slot
+                            # (like the FC's own [+]), up to the 32-slot limit.
+                            if target is None:
+                                if len(self._role_slots) >= hub_protocol.MAX_ROLE_SLOTS:
+                                    reason = "No more than 32 slots."
                                 else:
-                                    self._add_role_preset(
-                                        preset["letter"], preset["title"], preset["cap"],
-                                        role_key=role_key, fill_waiting=False,
+                                    preset = next(
+                                        (p for p in self._role_presets_payload() if p["key"].casefold() == rk_cf),
+                                        None,
                                     )
-                                    target = self._role_slots[-1] if self._role_slots else None
+                                    if preset is None:
+                                        reason = "No matching role slot or preset."
+                                    else:
+                                        self._add_role_preset(
+                                            preset["letter"], preset["title"], preset["cap"],
+                                            role_key=role_key, fill_waiting=False,
+                                        )
+                                        target = self._role_slots[-1] if self._role_slots else None
                     if target is not None:
                         entry = wl.pop_one(role_key, pilot)
                         if entry is None:
-                            reason = "Pilot is no longer waiting."
+                            reason = "Already placed or gone."
                         else:
                             self._add_person_to_slot(
                                 target, entry["pilot"],
@@ -4679,7 +4741,7 @@ class HubWiringMixin:
                         activity = f"{sender} removed {match_name} from {slot_title}"
             elif action == "add_slot":
                 if len(self._role_slots) >= hub_protocol.MAX_ROLE_SLOTS:
-                    reason = "Maximum of 32 role slots reached."
+                    reason = "No more than 32 slots."
                 elif preset_key:
                     pk_cf = preset_key.casefold()
                     preset = next(
@@ -4696,7 +4758,7 @@ class HubWiringMixin:
                         ok = True
                         activity = f"{sender} added {preset['title']}"
                 elif title:
-                    self._add_role_slot(letter=letter, title=title, cap=cap_val)
+                    self._add_role_slot(letter=(letter or ""), title=title, cap=cap_val)
                     ok = True
                     activity = f"{sender} added {title}"
                 else:
@@ -4706,9 +4768,11 @@ class HubWiringMixin:
                 if slot is None:
                     reason = "Role slot not found."
                 else:
-                    if title:
+                    # C4: Only overwrite fields explicitly included in the delta command.
+                    if title is not None and title:
                         slot["title_var"].set(title)
-                    slot["letter_var"].set(letter)
+                    if letter is not None:
+                        slot["letter_var"].set(letter)
                     if clear_cap:
                         slot["cap_enabled_var"].set(False)
                         tog = slot.get("toggle_cap")
@@ -4777,8 +4841,8 @@ class HubWiringMixin:
         pilot: str = "",
         slot_id: str = "",
         preset_key: str = "",
-        letter: str = "",
-        title: str = "",
+        letter: str | None = "",
+        title: str | None = "",
         cap: int | None = None,
         clear_cap: bool = False,
     ) -> None:
@@ -4804,14 +4868,18 @@ class HubWiringMixin:
             "pilot": str(pilot or ""),
             "slot_id": str(slot_id or ""),
             "preset_key": str(preset_key or ""),
-            "letter": str(letter or ""),
-            "title": str(title or ""),
+            "letter": None if letter is None else str(letter),
+            "title": None if title is None else str(title),
             "cap": cap,
             "clear_cap": bool(clear_cap),
         }
         tok_override = getattr(self, "_hub_room_token_override", "")
+        cmd_gen = getattr(self, "_hub_role_cmd_gen", 0)
         self._hub_role_cmd_inflight = True
         self._hub_refresh_cofc_role_view()
+        ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
+        if callable(ref_fn):
+            ref_fn()
 
         def _work() -> None:
             ok_http = False
@@ -4825,6 +4893,9 @@ class HubWiringMixin:
                 res = {"ok": False, "reason": "The FC's FCTool did not answer."}
 
             def _done() -> None:
+                # C9(e): Ignore late answers from before leave/rejoin.
+                if cmd_gen != getattr(self, "_hub_role_cmd_gen", 0):
+                    return
                 self._hub_role_cmd_inflight = False
                 if self._hub_matches_room(rid):
                     if ok_http and isinstance(res, dict) and res.get("ok"):
@@ -4837,6 +4908,9 @@ class HubWiringMixin:
                         ) or "The FC's FCTool did not answer."
                         self._hub_set_role_cofc_activity(msg)
                     self._hub_refresh_cofc_role_view()
+                    rf = getattr(self, "_refresh_role_waiting_ui", None)
+                    if callable(rf):
+                        rf()
 
             post = getattr(self, "_post_ui", None)
             if callable(post):
@@ -4903,7 +4977,7 @@ class HubWiringMixin:
                     pass
 
     def _hub_schedule_role_state_publish(self, *, immediate: bool = False) -> None:
-        if not self._hub_is_role_owner():
+        if not self._hub_is_role_owner() or getattr(self, "_hub_awaiting_role_adopt", False):
             return
         room = getattr(self, "_hub_room", None)
         if not room or not self._hub_supports_role_signup():
@@ -4948,7 +5022,7 @@ class HubWiringMixin:
 
     def _hub_publish_role_state_now(self, *, force: bool = False) -> None:
         self._hub_role_publish_after_id = None
-        if not self._hub_is_role_owner():
+        if not self._hub_is_role_owner() or getattr(self, "_hub_awaiting_role_adopt", False):
             return
         room = getattr(self, "_hub_room", None)
         if not room or not self._hub_supports_role_signup():
@@ -6046,24 +6120,82 @@ class HubWiringMixin:
                 if isinstance(snap.get("can_manage_roles"), bool):
                     prev_can = bool(cur_room.get("can_manage_roles", cur_room.get("is_owner", False)))
                     cur_room["can_manage_roles"] = snap["can_manage_roles"]
-                    if not prev_can and snap["can_manage_roles"]:
+                    wl_snap = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
+                    need_adopt = bool(
+                        (not prev_can and snap["can_manage_roles"])
+                        or (snap["can_manage_roles"] and getattr(self, "_hub_awaiting_role_adopt", False))
+                    )
+                    if need_adopt and isinstance(snap.get("role_state"), dict):
                         rs_adopt = getattr(self, "_hub_cofc_role_state", None)
                         if not isinstance(rs_adopt, dict):
                             rs_adopt = snap.get("role_state")
                         hub_signups = snap.get("role_signups") if isinstance(snap.get("role_signups"), list) else None
-                        self._hub_exit_cofc_role_view(restore_own=False)
+                        hub_leaves = snap.get("role_leaves") if isinstance(snap.get("role_leaves"), list) else None
+                        if wl_snap is not None:
+                            export_fn = getattr(self, "_export_role_slots_for_save", None)
+                            live_slots = export_fn() if callable(export_fn) else []
+                            saved_slots = getattr(wl_snap, "saved_slots", None) or []
+                            own_slots = getattr(wl_snap, "own_slots", None) or []
+                            tr = role_signup.plan_role_list_transition(
+                                origin=getattr(wl_snap, "origin", "own"),
+                                origin_room_id=getattr(wl_snap, "origin_room_id", ""),
+                                saved_room_id=getattr(wl_snap, "room_id", ""),
+                                has_live_slots=bool(live_slots),
+                                has_saved_slots=bool(saved_slots),
+                                has_own_slots=bool(own_slots),
+                                event="manage_room",
+                                room_id=str(cur_room.get("room_id") or ""),
+                                is_owner=bool(cur_room.get("is_owner", False)),
+                                has_hub_state=True,
+                            )
+                            if tr["stash"] == "live" and live_slots:
+                                wl_snap.set_own_slots(live_slots)
+                            elif tr["stash"] == "saved" and saved_slots:
+                                wl_snap.set_own_slots(saved_slots)
+                            if hasattr(wl_snap, "set_origin"):
+                                wl_snap.set_origin(tr["new_origin"], tr["new_origin_room_id"])
+                        self._hub_awaiting_role_adopt = False
+                        self._hub_exit_cofc_role_view()
                         adopt_fn = getattr(self, "_adopt_hub_role_state", None)
                         if callable(adopt_fn):
-                            adopt_fn(rs_adopt, hub_signups)
+                            try:
+                                adopt_fn(rs_adopt, hub_signups, hub_leaves)
+                            except TypeError:
+                                adopt_fn(rs_adopt, hub_signups)
                         self._hub_cofc_role_state = None
                         self._hub_save_role_waiting_state()
                         self._hub_push_doctrine_fits()
                         self._hub_schedule_role_state_publish(immediate=True)
                     elif prev_can and not snap["can_manage_roles"]:
+                        if wl_snap is not None:
+                            export_fn = getattr(self, "_export_role_slots_for_save", None)
+                            live_slots = export_fn() if callable(export_fn) else []
+                            saved_slots = getattr(wl_snap, "saved_slots", None) or []
+                            own_slots = getattr(wl_snap, "own_slots", None) or []
+                            tr = role_signup.plan_role_list_transition(
+                                origin=getattr(wl_snap, "origin", "own"),
+                                origin_room_id=getattr(wl_snap, "origin_room_id", ""),
+                                saved_room_id=getattr(wl_snap, "room_id", ""),
+                                has_live_slots=bool(live_slots),
+                                has_saved_slots=bool(saved_slots),
+                                has_own_slots=bool(own_slots),
+                                event="enter_unmanaged_room",
+                                room_id=str(cur_room.get("room_id") or ""),
+                                is_owner=False,
+                                has_hub_state=isinstance(snap.get("role_state"), dict),
+                            )
+                            if tr["stash"] == "live" and live_slots:
+                                wl_snap.set_own_slots(live_slots)
+                            elif tr["stash"] == "saved" and saved_slots:
+                                wl_snap.set_own_slots(saved_slots)
+                            if hasattr(wl_snap, "set_origin"):
+                                wl_snap.set_origin(tr["new_origin"], tr["new_origin_room_id"])
+                            self._hub_save_role_waiting_state()
+                        self._hub_awaiting_role_adopt = False
                         self._hub_cofc_role_state = (
                             dict(snap["role_state"]) if isinstance(snap.get("role_state"), dict) else None
                         )
-                        self._hub_enter_cofc_role_view(stash_current=False)
+                        self._hub_enter_cofc_role_view()
             if getattr(self, "_hub_cofc_role_view_active", False):
                 self._hub_refresh_cofc_role_view()
         # SYS-13/AW4: reconcile active cynos from snapshot with lit_mono and generator.

@@ -3541,24 +3541,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         style.configure("Dark.TButton", background=BG_ENTRY, foreground=FG_TEXT,
                          font=self._btn_font, borderwidth=1, padding=(8, 4))
         style.map("Dark.TButton",
-                  background=[("active", BG_SELECT)],
-                  foreground=[("active", FG_WHITE)])
+                  background=[("disabled", BG_PANEL), ("active", BG_SELECT)],
+                  foreground=[("disabled", FG_DIM), ("active", FG_WHITE)])
         # Compact preset style so all 8 built-ins (with waiting counts) fit on
         # one row at 1000x700 scaling 1.5 (AE7).
         _preset_font = tkfont.Font(family=_btn_family, size=max(7, self._btn_font.cget("size") - 2))
         style.configure("Preset.TButton", background=BG_ENTRY, foreground=FG_TEXT,
                          font=_preset_font, borderwidth=1, padding=(3, 2))
         style.map("Preset.TButton",
-                  background=[("active", BG_SELECT)],
-                  foreground=[("active", FG_WHITE)])
+                  background=[("disabled", BG_PANEL), ("active", BG_SELECT)],
+                  foreground=[("disabled", FG_DIM), ("active", FG_WHITE)])
         style.configure("Green.TButton", background="#006644", foreground=FG_WHITE,
                          font=self._btn_font_bold, padding=(8, 4))
         style.map("Green.TButton",
-                  background=[("active", "#008855")])
+                  background=[("disabled", BG_PANEL), ("active", "#008855")],
+                  foreground=[("disabled", FG_DIM)])
         style.configure("Red.TButton", background="#660022", foreground=FG_WHITE,
                          font=self._btn_font_bold, padding=(8, 4))
         style.map("Red.TButton",
-                  background=[("active", "#882233")])
+                  background=[("disabled", BG_PANEL), ("active", "#882233")],
+                  foreground=[("disabled", FG_DIM)])
         style.configure("Yellow.TButton", background="#c9a400", foreground="#101010",
                          font=self._btn_font_bold, padding=(8, 4))
         style.map("Yellow.TButton",
@@ -29298,9 +29300,21 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self.root.clipboard_append(f"{title_txt}:\n{names}")
             self.root.update()
 
-    def _adopt_hub_role_state(self, role_state: dict | None, hub_signups: list | None = None) -> None:
+    def _adopt_hub_role_state(
+        self,
+        role_state: dict | None,
+        hub_signups: list | None = None,
+        hub_leaves: list | None = None,
+    ) -> None:
         rs = role_state if isinstance(role_state, dict) else {}
         self._clear_live_role_slots_widgets()
+        ship_map_fn = getattr(self, "_hub_role_ship_map", None)
+        fleet_names: dict[str, str] = {}
+        if callable(ship_map_fn):
+            in_fleet_set, _ships = ship_map_fn()
+            for nm in in_fleet_set:
+                if nm:
+                    fleet_names[str(nm).strip().casefold()] = str(nm).strip()
         slots_raw = rs.get("slot_summary") if isinstance(rs.get("slot_summary"), list) else []
         for s in slots_raw:
             if not isinstance(s, dict):
@@ -29319,10 +29333,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             for p_name in s.get("pilots") or ():
                 nm = str(p_name or "").strip()
                 if nm:
-                    self._add_person_to_slot(slot, nm, now_dt)
+                    real_nm = fleet_names.get(nm.casefold(), nm)
+                    self._add_person_to_slot(slot, real_nm, now_dt)
         wl = self._get_role_waiting()
         if hasattr(wl, "adopt_from_published"):
-            wl.adopt_from_published(rs.get("statuses_by_pilot"), hub_signups)
+            wl.adopt_from_published(
+                rs.get("statuses_by_pilot"),
+                hub_signups,
+                hub_leaves=hub_leaves,
+                fleet_names=fleet_names,
+            )
         self._sync_role_area_height()
 
     def _role_slots_data(self) -> list[dict]:
@@ -29372,6 +29392,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         can_send_fn = getattr(self, "_hub_can_send_role_commands", None)
         can_send_cofc = (not is_owner) and bool(can_send_fn() if callable(can_send_fn) else False)
         read_only = (not is_owner) and (not can_send_cofc)
+        cofc_busy = bool(can_send_cofc and getattr(self, "_hub_role_cmd_inflight", False))
         waiting_note = "" if is_owner else ("(co-FC)" if can_send_cofc else "(read-only co-FC)")
         cofc_rs = getattr(self, "_hub_cofc_role_state", None) if not is_owner else None
         if isinstance(cofc_rs, dict) and isinstance(cofc_rs.get("statuses_by_pilot"), dict):
@@ -29436,7 +29457,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     if waiting_by_role.get(rk)
                 ]
                 try:
-                    panel.update_groups(groups, read_only=read_only, header_note=waiting_note)
+                    panel.update_groups(
+                        groups,
+                        read_only=read_only,
+                        header_note=waiting_note,
+                        controls_disabled=cofc_busy,
+                    )
                     if groups:
                         panel.grid(row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=(0, 2))
                     else:
@@ -30327,8 +30353,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         ``note`` pre-fills the note field — used when `_apply_role_cap` moves a
         pilot between groups. Only a REAL note is carried: None, "" or the
         greyed placeholder leave the field in its placeholder state."""
-        if sender in slot["people"]:
-            return  # Already listed
+        if any(k.casefold() == sender.casefold() for k in slot["people"]):
+            return  # Already listed (case-insensitive)
 
         # Check cap if enabled
         if slot["cap_enabled_var"].get():

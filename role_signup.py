@@ -237,6 +237,96 @@ def _sanitize_saved_slots(raw_slots: Any) -> list[dict[str, Any]]:
     return out
 
 
+def plan_role_list_transition(
+    *,
+    origin: str,
+    origin_room_id: str,
+    saved_room_id: str,
+    has_live_slots: bool,
+    has_saved_slots: bool,
+    has_own_slots: bool,
+    event: str,
+    room_id: str = "",
+    is_owner: bool = False,
+    has_hub_state: bool = False,
+) -> dict[str, Any]:
+    """Pure decision table for C2 role-list ownership across room transitions.
+
+    ``origin`` is either ``"own"`` (the FC's own local/room list) or
+    ``"fleet"`` (a list belonging to ``origin_room_id``).
+    """
+    orig = "fleet" if str(origin or "").strip().lower() == "fleet" else "own"
+    orig_rid = str(origin_room_id or "").strip() if orig == "fleet" else ""
+    s_rid = str(saved_room_id or "").strip()
+    rid = str(room_id or "").strip()
+    stash_source = "live" if has_live_slots else ("saved" if has_saved_slots else "")
+
+    out: dict[str, Any] = {
+        "stash": "",
+        "clear_live": False,
+        "restore_saved_if_live_empty": False,
+        "restore_own": False,
+        "clear_own_slots": False,
+        "adopt_hub": False,
+        "await_adopt": False,
+        "show_cofc_view": False,
+        "publish": False,
+        "new_origin": orig,
+        "new_origin_room_id": orig_rid,
+    }
+
+    if event == "enter_unmanaged_room":
+        if orig == "own" and stash_source and not has_own_slots:
+            out["stash"] = stash_source
+        out["clear_live"] = True
+        out["show_cofc_view"] = True
+        out["new_origin"] = "fleet"
+        out["new_origin_room_id"] = rid
+        return out
+
+    if event == "manage_room":
+        if is_owner and orig == "own" and (not s_rid or s_rid == rid):
+            out["restore_saved_if_live_empty"] = True
+            out["new_origin"] = "own"
+            out["new_origin_room_id"] = ""
+            out["publish"] = True
+            return out
+        if is_owner and orig == "fleet" and orig_rid != rid:
+            out["clear_live"] = True
+            out["restore_own"] = bool(has_own_slots)
+            out["clear_own_slots"] = True
+            out["new_origin"] = "own"
+            out["new_origin_room_id"] = ""
+            out["publish"] = True
+            return out
+        if orig == "own" and stash_source and not has_own_slots:
+            out["stash"] = stash_source
+        out["new_origin"] = "fleet"
+        out["new_origin_room_id"] = rid
+        if has_hub_state:
+            out["adopt_hub"] = True
+            out["publish"] = True
+        else:
+            out["await_adopt"] = True
+        return out
+
+    if event == "leave_or_close_room":
+        out["clear_live"] = (orig == "fleet")
+        out["restore_own"] = bool(has_own_slots)
+        out["clear_own_slots"] = True
+        out["new_origin"] = "own"
+        out["new_origin_room_id"] = ""
+        return out
+
+    if event == "startup_without_room":
+        if orig == "own" and has_own_slots:
+            out["restore_own"] = True
+            out["clear_own_slots"] = True
+        return out
+
+    raise ValueError(f"unknown role list transition event: {event!r}")
+
+
 class RoleWaitingList:
     """In-memory waiting list for role sign-ups, serializable to JSON."""
 
@@ -262,6 +352,9 @@ class RoleWaitingList:
         self._saved_slots: list[dict[str, Any]] = []
         # Own slots stashed while viewing a co-FC role view (never cleared by reset_all).
         self._own_slots: list[dict[str, Any]] = []
+        # C2: Authoritative origin of the live/saved role list ("own" | "fleet").
+        self._origin: str = "own"
+        self._origin_room_id: str = ""
         # AW6/FCHUB-10: True when sign-ups arrived during this session (before first room open).
         self._has_session_signups: bool = False
         self._rev: int = 0
@@ -313,6 +406,23 @@ class RoleWaitingList:
         with self._lock:
             self._own_slots = clean
 
+    @property
+    def origin(self) -> str:
+        with self._lock:
+            return self._origin
+
+    @property
+    def origin_room_id(self) -> str:
+        with self._lock:
+            return self._origin_room_id
+
+    def set_origin(self, origin: str, room_id: str = "") -> None:
+        clean_orig = "fleet" if str(origin or "").strip().lower() == "fleet" else "own"
+        clean_rid = str(room_id or "").strip() if clean_orig == "fleet" else ""
+        with self._lock:
+            self._origin = clean_orig
+            self._origin_room_id = clean_rid
+
     def has_waiting(self, role_key: str, pilot: str, *, now_wall: float | None = None) -> bool:
         clean_role = _norm_role_key(role_key)
         pilot_cf = str(pilot or "").strip().casefold()
@@ -328,11 +438,21 @@ class RoleWaitingList:
         statuses_by_pilot: dict[str, Any] | None,
         hub_signups: list[dict[str, Any]] | None = None,
         *,
+        hub_leaves: list[dict[str, Any]] | None = None,
+        fleet_names: dict[str, str] | None = None,
         now_wall: float | None = None,
     ) -> int:
-        """Adopt the FC's last published waiting order on 3-minute role hand-over."""
+        """Adopt the FC's last published waiting order on role hand-over."""
         now = time.time() if now_wall is None else _finite_float(now_wall, time.time())
+        real_names: dict[str, str] = {}
+        if isinstance(fleet_names, dict):
+            for k, v in fleet_names.items():
+                ck = str(k or "").strip().casefold()
+                cv = hp.sanitize_text(v, hp.MAX_NAME_LEN)
+                if ck and cv:
+                    real_names[ck] = cv
         signup_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        earliest_hub = now
         for raw in hub_signups or ():
             if not isinstance(raw, dict):
                 continue
@@ -340,7 +460,13 @@ class RoleWaitingList:
             pilot = hp.sanitize_text(raw.get("pilot"), hp.MAX_NAME_LEN)
             if not rk or not pilot:
                 continue
-            signup_meta[(rk, pilot.casefold())] = raw
+            pcf = pilot.casefold()
+            signup_meta[(rk, pcf)] = raw
+            r_ts = _finite_float(raw.get("received_ts"), 0.0)
+            if r_ts > 0.0 and r_ts < earliest_hub:
+                earliest_hub = r_ts
+            if pcf not in real_names:
+                real_names[pcf] = pilot
 
         waiting_by_role: dict[str, list[tuple[int, str, int]]] = {}
         placed_keys: set[tuple[str, str]] = set()
@@ -363,11 +489,17 @@ class RoleWaitingList:
                         pos = _pos_int(st.get("pos"), 0)
                         op_id = _pos_int(st.get("op_id"), 0)
                         meta = signup_meta.get((rk, pcf))
-                        disp = hp.sanitize_text(meta.get("pilot"), hp.MAX_NAME_LEN) if meta else pilot_name
-                        waiting_by_role.setdefault(rk, []).append((pos or 999_999, disp or pilot_name, op_id))
+                        disp = (
+                            real_names.get(pcf)
+                            or (hp.sanitize_text(meta.get("pilot"), hp.MAX_NAME_LEN) if meta else "")
+                            or pilot_name
+                        )
+                        waiting_by_role.setdefault(rk, []).append((pos or 999_999, disp, op_id))
 
         new_entries: dict[tuple[str, str], dict[str, Any]] = {}
-        base_ts = now - 10.0
+        # C5(a): Always place adopted waiting pilots strictly ahead of sign-ups
+        # received while the FC was away, even after subsequent sync_hub_signups().
+        base_ts = min(now - 10.0, earliest_hub - 100.0)
         with self._lock:
             for rk, rows in waiting_by_role.items():
                 rows.sort(key=lambda t: (t[0], t[1].casefold()))
@@ -384,7 +516,7 @@ class RoleWaitingList:
                     has_chat = not has_app
                     new_entries[key] = {
                         "role_key": rk,
-                        "pilot": disp,
+                        "pilot": real_names.get(pcf, disp),
                         "pilot_cf": pcf,
                         "ts": syn_ts,
                         "chat_ts": syn_ts if has_chat else None,
@@ -411,10 +543,10 @@ class RoleWaitingList:
                 tail_by_role.setdefault(key[0], []).append((recv_ts, key, meta))
             for rk, tail_rows in tail_by_role.items():
                 tail_rows.sort(key=lambda t: (t[0], t[1][1]))
-                tail_base = base_ts + len(waiting_by_role.get(rk, ())) * 0.001 + 0.01
+                tail_base = max(earliest_hub, base_ts + len(waiting_by_role.get(rk, ())) * 0.001 + 1.0)
                 for idx, (recv_ts, key, meta) in enumerate(tail_rows):
                     _rk, pcf = key
-                    disp = hp.sanitize_text(meta.get("pilot"), hp.MAX_NAME_LEN)
+                    disp = real_names.get(pcf) or hp.sanitize_text(meta.get("pilot"), hp.MAX_NAME_LEN)
                     if not disp:
                         continue
                     op_id = _pos_int(meta.get("op_id"), 0)
@@ -436,6 +568,21 @@ class RoleWaitingList:
                         "left_fleet_ts": None,
                         "source": "app",
                     }
+            # C5(b): Mark leaves already in the takeover snapshot as done so they
+            # are never re-applied to kick already-placed pilots.
+            for raw_lv in hub_leaves or ():
+                if not isinstance(raw_lv, dict):
+                    continue
+                rk = _norm_role_key(raw_lv.get("role_key"))
+                pilot = hp.sanitize_text(raw_lv.get("pilot"), hp.MAX_NAME_LEN)
+                op_id = _pos_int(raw_lv.get("op_id"), 0)
+                recv_ts = _finite_float(raw_lv.get("received_ts"), 0.0)
+                if not rk or not pilot or op_id < 1:
+                    continue
+                lk = (rk, pilot.casefold())
+                self._applied_leave_ops[lk] = max(self._applied_leave_ops.get(lk, 0), op_id)
+                if recv_ts > 0.0:
+                    self._applied_leave_ts[lk] = max(self._applied_leave_ts.get(lk, 0.0), recv_ts)
             self._entries = new_entries
             self._bump_rev_locked()
             return len(new_entries)
@@ -1325,6 +1472,8 @@ class RoleWaitingList:
             payload = {
                 "v": 1,
                 "room_id": self._room_id,
+                "origin": self._origin,
+                "origin_room_id": self._origin_room_id,
                 "slots": [
                     {
                         **s,
@@ -1487,6 +1636,9 @@ class RoleWaitingList:
                 applied_leave_ts[(rk, pcf)] = max(applied_leave_ts.get((rk, pcf), 0.0), ts)
 
         room_id = str(data.get("room_id") or "").strip()
+        raw_orig = str(data.get("origin") or "own").strip().lower()
+        origin = "fleet" if raw_orig == "fleet" else "own"
+        origin_room_id = str(data.get("origin_room_id") or "").strip() if origin == "fleet" else ""
         saved_slots = _sanitize_saved_slots(data.get("slots"))
         own_slots = _sanitize_saved_slots(data.get("own_slots"))
 
@@ -1498,6 +1650,8 @@ class RoleWaitingList:
             self._applied_leave_ops = applied_leave_ops
             self._applied_leave_ts = applied_leave_ts
             self._room_id = room_id
+            self._origin = origin
+            self._origin_room_id = origin_room_id
             self._saved_slots = saved_slots
             self._own_slots = own_slots
             self._bump_rev_locked()
