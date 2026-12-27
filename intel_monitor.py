@@ -103,6 +103,17 @@ _NEGATED_CLEAR_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+def is_clear_text(text: str) -> bool:
+    """True iff *text* states an un-negated, non-question all-clear ('clear'/'clr')."""
+    if not text:
+        return False
+    if text.rstrip().endswith("?"):
+        return False
+    if _NEGATED_CLEAR_RE.search(text):
+        return False
+    return bool(CLEAR_PATTERN.search(text))
+
 # Regex for gate camp / bubble mentions
 CAMP_PATTERN = re.compile(r"\bcamp\b|\bbubble[ds]?\b|\bgate\s*camp", re.IGNORECASE)
 
@@ -335,8 +346,7 @@ def parse_intel_message(
         # Classify the remaining text
         remaining = remaining.strip()
 
-        is_question = remaining.rstrip().endswith("?")
-        if CLEAR_PATTERN.search(remaining) and not _NEGATED_CLEAR_RE.search(remaining) and not is_question:
+        if is_clear_text(remaining):
             report.report_type = "clear"
         elif report.dscan_url:
             report.report_type = "dscan"

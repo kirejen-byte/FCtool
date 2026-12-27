@@ -21,6 +21,7 @@ from intel_monitor import (
     HOSTILE_CONTEXT_PATTERN,
     BARE_COUNT_PROXIMITY,
     CLEAR_PATTERN,
+    is_clear_text,
     CAMP_PATTERN,
     SPIKE_PATTERN,
     CYNO_PATTERN,
@@ -135,7 +136,10 @@ def _keyword_and_url_spans(text: str, taken: list[Span]) -> list[Span]:
 
     for m in DSCAN_URL_PATTERN.finditer(text):
         _add(m.start(1), m.end(1), "dscan_url", {"url": m.group(1)})
+    clear_ok = is_clear_text(text)
     for kind, pat in _KEYWORD_PATTERNS:
+        if kind == "clear" and not clear_ok:
+            continue
         for m in pat.finditer(text):
             _add(m.start(), m.end(), kind, {})
     return out
