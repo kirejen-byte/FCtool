@@ -839,6 +839,19 @@ class _HubAddressItem(Item):
             return ["Hub address not shared: Works only on this PC"]
         return [f"Hub address not shared: {reason}"]
 
+    def subset(self, payload, keys):
+        """The hub address is required: a fleet code prefix is nothing without it."""
+        wanted = _key_set(keys)
+        if not isinstance(payload, dict) or _HUB_URL_KEY not in wanted:
+            return ABSENT
+        url = payload.get(_HUB_URL_KEY)
+        if not isinstance(url, str) or not url.strip():
+            return ABSENT
+        out = {_HUB_URL_KEY: url}
+        if _HUB_PREFIX_KEY in wanted and _HUB_PREFIX_KEY in payload:
+            out[_HUB_PREFIX_KEY] = payload[_HUB_PREFIX_KEY]
+        return out
+
     def validate(self, payload, ctx):
         if not isinstance(payload, dict):
             return ABSENT, [f"{self.label}: invalid hub address entry"]
@@ -846,31 +859,38 @@ class _HubAddressItem(Item):
         if not clean_url:
             return ABSENT, [f"{self.label}: skipped ({reason})"]
         problems = []
-        raw_prefix = payload.get(_HUB_PREFIX_KEY, _DEFAULT_HUB_PREFIX)
-        if _HUB_PREFIX_KEY in payload and (not isinstance(raw_prefix, str) or len(raw_prefix.strip()) > 16):
-            problems.append(f"{self.label}: invalid fleet code prefix, using {_DEFAULT_HUB_PREFIX}")
-            prefix = _DEFAULT_HUB_PREFIX
-        else:
-            prefix = _clean_hub_prefix(raw_prefix)
-        return {_HUB_URL_KEY: clean_url, _HUB_PREFIX_KEY: prefix}, problems
+        clean = {_HUB_URL_KEY: clean_url}
+        if _HUB_PREFIX_KEY in payload:
+            raw_prefix = payload[_HUB_PREFIX_KEY]
+            if not isinstance(raw_prefix, str) or len(raw_prefix.strip()) > 16:
+                problems.append(f"{self.label}: invalid fleet code prefix, using {_DEFAULT_HUB_PREFIX}")
+                clean[_HUB_PREFIX_KEY] = _DEFAULT_HUB_PREFIX
+            else:
+                clean[_HUB_PREFIX_KEY] = _clean_hub_prefix(raw_prefix)
+        return clean, problems
 
     def records(self, payload) -> list:
         if not isinstance(payload, dict):
             return []
         url = str(payload.get(_HUB_URL_KEY) or "")
-        prefix = _clean_hub_prefix(payload.get(_HUB_PREFIX_KEY))
         rows = []
         if url:
             rows.append(Record(_HUB_URL_KEY, "Hub address", url))
-            rows.append(Record(_HUB_PREFIX_KEY, "Fleet code prefix", prefix))
+            if _HUB_PREFIX_KEY in payload:
+                prefix = _clean_hub_prefix(payload.get(_HUB_PREFIX_KEY))
+                rows.append(Record(_HUB_PREFIX_KEY, "Fleet code prefix", prefix))
         return rows
 
     def summary(self, payload) -> str:
         if not isinstance(payload, dict):
             return ""
         url = str(payload.get(_HUB_URL_KEY) or "")
-        prefix = _clean_hub_prefix(payload.get(_HUB_PREFIX_KEY))
-        return f"{url} (prefix {prefix})" if url else ""
+        if not url:
+            return ""
+        if _HUB_PREFIX_KEY in payload:
+            prefix = _clean_hub_prefix(payload.get(_HUB_PREFIX_KEY))
+            return f"{url} (prefix {prefix})"
+        return url
 
     def lines(self, payload) -> list:
         return [(row.label, row.detail) for row in self.records(payload)]
@@ -883,7 +903,8 @@ class _HubAddressItem(Item):
             result.status = "skipped"
             return result.settle()
         new_url = clean[_HUB_URL_KEY]
-        new_prefix = clean[_HUB_PREFIX_KEY]
+        has_prefix = _HUB_PREFIX_KEY in clean
+        new_prefix = clean.get(_HUB_PREFIX_KEY)
         cfg_view = _view(state)
         raw_cur_url = get_path(cfg_view, (_HUB_KEY, _HUB_URL_KEY), "")
         cur_url = str(raw_cur_url or "").strip().rstrip("/") if isinstance(raw_cur_url, str) else ""
@@ -900,9 +921,15 @@ class _HubAddressItem(Item):
                 return result.settle()
             target = _writable(state)
             set_path(target, (_HUB_KEY, _HUB_URL_KEY), new_url)
-            set_path(target, (_HUB_KEY, _HUB_PREFIX_KEY), new_prefix)
-            result.updated.extend([_HUB_URL_KEY, _HUB_PREFIX_KEY])
+            result.updated.append(_HUB_URL_KEY)
             result.notes.append(f"Hub address: {cur_url} -> {new_url}")
+            if has_prefix:
+                if cur_prefix != new_prefix:
+                    set_path(target, (_HUB_KEY, _HUB_PREFIX_KEY), new_prefix)
+                    result.updated.append(_HUB_PREFIX_KEY)
+                    result.notes.append(f"Fleet code prefix: {cur_prefix or '(default)'} -> {new_prefix}")
+                else:
+                    result.unchanged.append(_HUB_PREFIX_KEY)
             if cur_key:
                 # SECURITY: never send old hub's FC key to the new hub address.
                 set_path(target, (_HUB_KEY, _HUB_FC_KEY), "")
@@ -929,15 +956,21 @@ class _HubAddressItem(Item):
                 result.attention.append(Attention(self.sections[0], self.id, _HUB_KEY_CLEARED_MSG))
         else:
             result.unchanged.append(_HUB_URL_KEY)
-        if cur_prefix != new_prefix:
-            set_path(_writable(state), (_HUB_KEY, _HUB_PREFIX_KEY), new_prefix)
-            result.updated.append(_HUB_PREFIX_KEY)
-            result.notes.append(f"Fleet code prefix: {cur_prefix or '(default)'} -> {new_prefix}")
-            changed = True
-        else:
-            result.unchanged.append(_HUB_PREFIX_KEY)
+        if has_prefix:
+            if cur_prefix == new_prefix:
+                result.unchanged.append(_HUB_PREFIX_KEY)
+            elif cur_url and conflict != "theirs":
+                result.skipped.append(_HUB_PREFIX_KEY)
+                result.notes.append(
+                    f"Kept your Fleet code prefix ({cur_prefix or _DEFAULT_HUB_PREFIX}); group has {new_prefix}"
+                )
+            else:
+                set_path(_writable(state), (_HUB_KEY, _HUB_PREFIX_KEY), new_prefix)
+                result.updated.append(_HUB_PREFIX_KEY)
+                result.notes.append(f"Fleet code prefix: {cur_prefix or '(default)'} -> {new_prefix}")
+                changed = True
         if not changed:
-            result.status = "unchanged"
+            result.status = "skipped" if result.skipped else "unchanged"
         return result.settle()
 
 
