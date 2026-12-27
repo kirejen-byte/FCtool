@@ -24291,11 +24291,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     fresh = info.get("fleet_id") if isinstance(info, dict) else None
                     if not fresh:
                         self._post_ui(self._apply_motd_fleet_status, None, False, "Not in a fleet.")
-                        self._post_ui(_done, False)
+                        self._post_ui(_done, False, True)
                         return
                     if not auth.is_boss(info, auth.character_id):
                         self._post_ui(self._apply_motd_fleet_status, fresh, False, "No longer fleet boss.")
-                        self._post_ui(_done, False)
+                        self._post_ui(_done, False, True)
                         return
                     push_fid = fresh
                     if fresh != fleet_id:
@@ -24317,7 +24317,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if n == 0:
                 temp_fit_wiring.notify(self, "motd_idle")
 
-        def _done(ok):
+        def _done(ok, status_already_set=False):
             try:
                 if ok:
                     # Keeps the auto-update link's baseline honest: if the FC
@@ -24330,7 +24330,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         self, "_motd_baseline_gen", 0) + 1
                     self._motd_set_fleet_status("MOTD set successfully (204).",
                                                 FG_GREEN)
-                else:
+                elif not status_already_set:
                     self._motd_set_fleet_status("Failed to set MOTD.", FG_RED)
             finally:
                 _release()
