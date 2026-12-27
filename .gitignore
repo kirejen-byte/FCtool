@@ -140,5 +140,8 @@ pilot.log*
 pilot_updates/
 updates/
 *.exe.old
+# Reading positions of the chat logs and the import lock (written at run time).
+chat_monitor_state_*.json
+group_import.lock
 *.tmp
 .fctool_write_test.*
