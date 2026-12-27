@@ -185,7 +185,7 @@ FCTool opens a room for your fleet and puts a short fleet code into the fleet MO
 
 **What goes to the hub.**
 - From members: character name; damage, misses and EWAR with the other pilot's name and ship; cyno and decloak events with the system; role sign-ups; which messages arrived; and the result of the fit check.
-- From the FC: the fleet list (names, ships, places and roles), the active doctrine's fits, role lists and messages.
+- From the FC: the fleet list (names, ships, places and roles), the active doctrine's fits, role lists, messages, and the names on the FC list.
 - Never: your EVE logins.
 
 **To stop sending your ships,** untick **send my ships** on the Hub tab, or turn off **Use a fleet hub** in Settings. With the hub off, nothing at all goes to it.
