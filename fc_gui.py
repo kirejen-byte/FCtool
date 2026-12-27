@@ -27855,7 +27855,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 log.warning("[fleet_chat] %s", form_command.stale_note(age))
                 mins = max(1, int(round(age / 60.0)))
                 self._post_ui(lambda m=mins: self._show_clock_skew_notice(
-                    f"PC clock looks {m} min fast, fleet chat and live intel are ignored"
+                    f"PC clock {m} min fast: chat + live intel ignored"
                 ))
             return
         if self.xup_counter:
