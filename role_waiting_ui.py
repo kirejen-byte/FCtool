@@ -126,6 +126,7 @@ class RoleWaitingPanel(tk.Frame):
         groups: list[tuple[str, str, list[dict[str, Any]]]],
         *,
         read_only: bool = False,
+        header_note: str | None = None,
     ) -> None:
         """Render ``[(role_key, display_title, rows), ...]`` cleanly.
 
@@ -135,12 +136,16 @@ class RoleWaitingPanel(tk.Frame):
         total = sum(len(rows) for _, _, rows in groups)
         self._total_count = total
         self._read_only = ro
+        if header_note is None:
+            note_txt = "(read-only co-FC)" if ro else ""
+        else:
+            note_txt = str(header_note)
 
         self._title_lbl.config(
             text=f"Waiting ({total})",
             fg=FG_ACCENT if total > 0 else FG_DIM,
         )
-        self._ro_lbl.config(text="(read-only co-FC)" if ro else "")
+        self._ro_lbl.config(text=note_txt)
         self._clear_btn.config(
             state=(tk.DISABLED if (ro or total == 0) else tk.NORMAL)
         )
@@ -173,7 +178,7 @@ class RoleWaitingPanel(tk.Frame):
                     ),
                 )
             )
-        render_key = (ro, total, tuple(visible_key_groups))
+        render_key = (ro, note_txt, total, tuple(visible_key_groups))
         if render_key == self._last_render_key:
             return
         self._last_render_key = render_key

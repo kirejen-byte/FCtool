@@ -198,6 +198,7 @@ def _sanitize_saved_slots(raw_slots: Any) -> list[dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         title = hp.sanitize_text(raw.get("title"), 48)
+        slot_id = hp.sanitize_text(raw.get("slot_id"), 64)
         letter = hp.sanitize_text(raw.get("letter"), 8)
         rk = _norm_role_key(raw.get("role_key"))
         cap_raw = raw.get("cap")
@@ -226,6 +227,7 @@ def _sanitize_saved_slots(raw_slots: Any) -> list[dict[str, Any]]:
                 "placed_by_chat": placed_by_chat,
             })
         out.append({
+            "slot_id": slot_id,
             "title": title,
             "letter": letter,
             "role_key": rk,
@@ -258,6 +260,8 @@ class RoleWaitingList:
         # Persisted room context and open slots across FCTool restarts (AE4).
         self._room_id: str = ""
         self._saved_slots: list[dict[str, Any]] = []
+        # Own slots stashed while viewing a co-FC role view (never cleared by reset_all).
+        self._own_slots: list[dict[str, Any]] = []
         # AW6/FCHUB-10: True when sign-ups arrived during this session (before first room open).
         self._has_session_signups: bool = False
         self._rev: int = 0
@@ -292,6 +296,149 @@ class RoleWaitingList:
         clean = _sanitize_saved_slots(slots or [])
         with self._lock:
             self._saved_slots = clean
+
+    @property
+    def own_slots(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    **s,
+                    "people": [dict(p) for p in s.get("people") or ()],
+                }
+                for s in self._own_slots
+            ]
+
+    def set_own_slots(self, slots: list[dict[str, Any]] | None) -> None:
+        clean = _sanitize_saved_slots(slots or [])
+        with self._lock:
+            self._own_slots = clean
+
+    def has_waiting(self, role_key: str, pilot: str, *, now_wall: float | None = None) -> bool:
+        clean_role = _norm_role_key(role_key)
+        pilot_cf = str(pilot or "").strip().casefold()
+        if not clean_role or not pilot_cf:
+            return False
+        self.expire_stale(now_wall=now_wall)
+        with self._lock:
+            entry = self._entries.get((clean_role, pilot_cf))
+            return entry is not None and entry.get("left_fleet_ts") is None
+
+    def adopt_from_published(
+        self,
+        statuses_by_pilot: dict[str, Any] | None,
+        hub_signups: list[dict[str, Any]] | None = None,
+        *,
+        now_wall: float | None = None,
+    ) -> int:
+        """Adopt the FC's last published waiting order on 3-minute role hand-over."""
+        now = time.time() if now_wall is None else _finite_float(now_wall, time.time())
+        signup_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        for raw in hub_signups or ():
+            if not isinstance(raw, dict):
+                continue
+            rk = _norm_role_key(raw.get("role_key"))
+            pilot = hp.sanitize_text(raw.get("pilot"), hp.MAX_NAME_LEN)
+            if not rk or not pilot:
+                continue
+            signup_meta[(rk, pilot.casefold())] = raw
+
+        waiting_by_role: dict[str, list[tuple[int, str, int]]] = {}
+        placed_keys: set[tuple[str, str]] = set()
+        if isinstance(statuses_by_pilot, dict):
+            for raw_pilot, items in statuses_by_pilot.items():
+                pilot_name = hp.sanitize_text(raw_pilot, hp.MAX_NAME_LEN)
+                if not pilot_name or not isinstance(items, list):
+                    continue
+                pcf = pilot_name.casefold()
+                for st in items:
+                    if not isinstance(st, dict):
+                        continue
+                    rk = _norm_role_key(st.get("role_key"))
+                    state = str(st.get("state") or "").strip().lower()
+                    if not rk:
+                        continue
+                    if state == "placed":
+                        placed_keys.add((rk, pcf))
+                    elif state == "waiting":
+                        pos = _pos_int(st.get("pos"), 0)
+                        op_id = _pos_int(st.get("op_id"), 0)
+                        meta = signup_meta.get((rk, pcf))
+                        disp = hp.sanitize_text(meta.get("pilot"), hp.MAX_NAME_LEN) if meta else pilot_name
+                        waiting_by_role.setdefault(rk, []).append((pos or 999_999, disp or pilot_name, op_id))
+
+        new_entries: dict[tuple[str, str], dict[str, Any]] = {}
+        base_ts = now - 10.0
+        with self._lock:
+            for rk, rows in waiting_by_role.items():
+                rows.sort(key=lambda t: (t[0], t[1].casefold()))
+                for idx, (_pos, disp, st_op_id) in enumerate(rows):
+                    pcf = disp.casefold()
+                    key = (rk, pcf)
+                    if key in placed_keys:
+                        continue
+                    meta = signup_meta.get(key) or {}
+                    ship = hp.sanitize_text(meta.get("ship"), hp.MAX_NAME_LEN)
+                    op_id = max(st_op_id, _pos_int(meta.get("op_id"), 0))
+                    syn_ts = base_ts + idx * 0.001
+                    has_app = bool(meta) or op_id > 0
+                    has_chat = not has_app
+                    new_entries[key] = {
+                        "role_key": rk,
+                        "pilot": disp,
+                        "pilot_cf": pcf,
+                        "ts": syn_ts,
+                        "chat_ts": syn_ts if has_chat else None,
+                        "app_ts": syn_ts if has_app else None,
+                        "front_ts": syn_ts,
+                        "has_chat": has_chat,
+                        "has_app": has_app,
+                        "op_id": op_id,
+                        "ship": ship,
+                        "wrong_ship": self._wrong_ship(rk, ship),
+                        "left_fleet_ts": None,
+                        "source": _format_source(has_chat, has_app),
+                    }
+            tail_by_role: dict[str, list[tuple[float, tuple[str, str], dict[str, Any]]]] = {}
+            for key, meta in signup_meta.items():
+                if key in new_entries or key in placed_keys:
+                    continue
+                op_id = _pos_int(meta.get("op_id"), 0)
+                if op_id > 0 and op_id <= self._removed_op_ids.get(key, 0):
+                    continue
+                recv_ts = _finite_float(meta.get("received_ts"), now)
+                if recv_ts <= 0.0:
+                    recv_ts = now
+                tail_by_role.setdefault(key[0], []).append((recv_ts, key, meta))
+            for rk, tail_rows in tail_by_role.items():
+                tail_rows.sort(key=lambda t: (t[0], t[1][1]))
+                tail_base = base_ts + len(waiting_by_role.get(rk, ())) * 0.001 + 0.01
+                for idx, (recv_ts, key, meta) in enumerate(tail_rows):
+                    _rk, pcf = key
+                    disp = hp.sanitize_text(meta.get("pilot"), hp.MAX_NAME_LEN)
+                    if not disp:
+                        continue
+                    op_id = _pos_int(meta.get("op_id"), 0)
+                    ship = hp.sanitize_text(meta.get("ship"), hp.MAX_NAME_LEN)
+                    syn_ts = max(recv_ts, tail_base + idx * 0.001)
+                    new_entries[key] = {
+                        "role_key": rk,
+                        "pilot": disp,
+                        "pilot_cf": pcf,
+                        "ts": syn_ts,
+                        "chat_ts": None,
+                        "app_ts": syn_ts,
+                        "front_ts": None,
+                        "has_chat": False,
+                        "has_app": True,
+                        "op_id": op_id,
+                        "ship": ship,
+                        "wrong_ship": self._wrong_ship(rk, ship),
+                        "left_fleet_ts": None,
+                        "source": "app",
+                    }
+            self._entries = new_entries
+            self._bump_rev_locked()
+            return len(new_entries)
 
     def applied_leave_ts(self, role_key: str, pilot: str) -> float:
         """Return the Hub ``received_ts`` of the latest applied leave, or 0.0."""
@@ -1056,6 +1203,8 @@ class RoleWaitingList:
             if not isinstance(raw_s, dict):
                 continue
             slot_name = hp.sanitize_text(raw_s.get("slot") or raw_s.get("title"), 48)
+            slot_id = hp.sanitize_text(raw_s.get("slot_id"), 64)
+            letter = hp.sanitize_text(raw_s.get("letter"), 8)
             role_key = _norm_role_key(raw_s.get("role_key"))
             cap_val = _pos_int(raw_s.get("cap"), 0)
             pilots_out: list[str] = []
@@ -1079,6 +1228,8 @@ class RoleWaitingList:
                     })
             slot_summary.append({
                 "slot": slot_name,
+                "slot_id": slot_id,
+                "letter": letter,
                 "role_key": role_key,
                 "cap": min(500, cap_val) if cap_val > 0 else None,
                 "pilots": pilots_out,
@@ -1180,6 +1331,13 @@ class RoleWaitingList:
                         "people": [dict(p) for p in s.get("people") or ()],
                     }
                     for s in self._saved_slots
+                ],
+                "own_slots": [
+                    {
+                        **s,
+                        "people": [dict(p) for p in s.get("people") or ()],
+                    }
+                    for s in self._own_slots
                 ],
                 "entries": [dict(e) for e in self._entries.values()],
                 "removed_op_ids": [
@@ -1330,6 +1488,7 @@ class RoleWaitingList:
 
         room_id = str(data.get("room_id") or "").strip()
         saved_slots = _sanitize_saved_slots(data.get("slots"))
+        own_slots = _sanitize_saved_slots(data.get("own_slots"))
 
         with self._lock:
             self._entries = entries
@@ -1340,5 +1499,6 @@ class RoleWaitingList:
             self._applied_leave_ts = applied_leave_ts
             self._room_id = room_id
             self._saved_slots = saved_slots
+            self._own_slots = own_slots
             self._bump_rev_locked()
         return True

@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import sys
 import shutil
 import tempfile
@@ -115,6 +116,7 @@ import role_cap
 import role_presets
 import role_signup
 import role_waiting_ui
+import role_cofc_view
 # Custom Specialized Role categories: the pure model, and its editor window +
 # Fleet-tab helpers (pure core + Tk shell in one module). Neither imports fc_gui.
 import spec_roles
@@ -4933,6 +4935,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                              width=-10, command=self._add_role_slot)
         reset_btn = ttk.Button(role_header, text="Reset All", style="Red.TButton",
                                width=-9, command=self._reset_all_roles)
+        self._role_add_btn = add_btn
+        self._role_reset_btn = reset_btn
         self._roles_all_collapsed = False
         self._roles_toggle_btn = ttk.Button(
             role_header, text="Collapse", style="Dark.TButton", width=-8,
@@ -4970,6 +4974,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # Preset role buttons — row 1: defaults, row 2: custom
         preset_container = tk.Frame(tab, bg=BG_DARK)
         preset_container.pack(fill=tk.X, padx=10, pady=(0, 2))
+        self._preset_container = preset_container
 
         _PRESET_LABEL_W = 8  # Fixed width so rows align
         preset_row1 = tk.Frame(preset_container, bg=BG_DARK)
@@ -5066,11 +5071,35 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             row=1, column=0, columnspan=2, sticky="ew", padx=6, pady=12
         )
 
+        self._role_cofc_view = role_cofc_view.RoleCoFcView(
+            self._role_container,
+            on_add_slot=lambda preset_key="", letter="", title="", cap=None: self._hub_send_role_command(
+                "add_slot", preset_key=preset_key, letter=letter, title=title, cap=cap
+            ),
+            on_edit_slot=lambda slot_id, letter, title, cap, clear_cap: self._hub_send_role_command(
+                "edit_slot", slot_id=slot_id, letter=letter, title=title, cap=cap, clear_cap=clear_cap
+            ),
+            on_clear_slot=lambda slot_id: self._hub_send_role_command("clear_slot", slot_id=slot_id),
+            on_remove_slot=lambda slot_id: self._hub_send_role_command("remove_slot", slot_id=slot_id),
+            on_remove_pilot=lambda slot_id, pilot: self._hub_send_role_command(
+                "remove_pilot", slot_id=slot_id, pilot=pilot
+            ),
+            on_copy_slot=self._copy_cofc_role_slot,
+        )
+        self._role_cofc_view.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=2, pady=2)
+        self._role_cofc_view.grid_remove()
+
+        self._role_cofc_activity_lbl = tk.Label(
+            tab, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor=tk.W
+        )
+
         # Mouse-wheel scrolling handled by the global router (_on_global_mousewheel).
         self._register_scroll_canvas(self._role_canvas)
 
         self._role_slots: list[dict] = []
         self._rebuild_preset_buttons()
+        if hasattr(self, "_hub_restore_own_slots_on_startup"):
+            self._hub_restore_own_slots_on_startup()
 
         # ── Fleet Loss Tracker (inline in status bar) ────────────────────────
         # No separate "LOSSES:" label: every writer of _loss_status_label
@@ -29120,6 +29149,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     "placed_by_chat": bool(info.get("placed_by_chat", False)),
                 })
             out.append({
+                "slot_id": str(slot.get("slot_id") or ""),
                 "title": title,
                 "letter": letter,
                 "role_key": rk,
@@ -29141,6 +29171,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 title=str(s.get("title") or ""),
                 cap=s.get("cap"),
                 role_key=str(s.get("role_key") or ""),
+                slot_id=str(s.get("slot_id") or ""),
             )
             if not self._role_slots:
                 continue
@@ -29247,6 +29278,53 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._on_role_state_changed(save=True, publish=True)
         return removed_any
 
+    def _clear_live_role_slots_widgets(self) -> None:
+        for slot in list(getattr(self, "_role_slots", None) or ()):
+            frame = slot.get("frame")
+            if frame is not None:
+                try:
+                    frame.destroy()
+                except Exception:
+                    pass
+        self._role_slots = []
+        self._relayout_role_slots()
+
+    def _copy_cofc_role_slot(self, slot: dict) -> None:
+        title_txt = str(slot.get("slot") or slot.get("title") or slot.get("letter") or "Role").strip()
+        pilots = [str(p).strip() for p in (slot.get("pilots") or ()) if str(p).strip()]
+        if pilots:
+            names = "\n".join(pilots)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(f"{title_txt}:\n{names}")
+            self.root.update()
+
+    def _adopt_hub_role_state(self, role_state: dict | None, hub_signups: list | None = None) -> None:
+        rs = role_state if isinstance(role_state, dict) else {}
+        self._clear_live_role_slots_widgets()
+        slots_raw = rs.get("slot_summary") if isinstance(rs.get("slot_summary"), list) else []
+        for s in slots_raw:
+            if not isinstance(s, dict):
+                continue
+            self._add_role_slot(
+                letter=str(s.get("letter") or ""),
+                title=str(s.get("slot") or s.get("title") or ""),
+                cap=s.get("cap"),
+                role_key=str(s.get("role_key") or ""),
+                slot_id=str(s.get("slot_id") or ""),
+            )
+            if not self._role_slots:
+                continue
+            slot = self._role_slots[-1]
+            now_dt = datetime.now(timezone.utc)
+            for p_name in s.get("pilots") or ():
+                nm = str(p_name or "").strip()
+                if nm:
+                    self._add_person_to_slot(slot, nm, now_dt)
+        wl = self._get_role_waiting()
+        if hasattr(wl, "adopt_from_published"):
+            wl.adopt_from_published(rs.get("statuses_by_pilot"), hub_signups)
+        self._sync_role_area_height()
+
     def _role_slots_data(self) -> list[dict]:
         out = []
         for slot in getattr(self, "_role_slots", None) or ():
@@ -29256,7 +29334,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 slot["cap_enabled_var"].get(), slot["cap_var"].get()
             )
             out.append({
+                "slot_id": str(slot.get("slot_id") or ""),
                 "slot": title,
+                "letter": slot["letter_var"].get().strip(),
                 "role_key": rk,
                 "cap": cap,
                 "pilots": list(slot["people"].keys()),
@@ -29288,8 +29368,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         wl = self._get_role_waiting()
         wl.expire_stale()
         ro_fn = getattr(self, "_hub_is_role_owner", None)
-        read_only = (not ro_fn()) if callable(ro_fn) else False
-        cofc_rs = getattr(self, "_hub_cofc_role_state", None) if read_only else None
+        is_owner = ro_fn() if callable(ro_fn) else True
+        can_send_fn = getattr(self, "_hub_can_send_role_commands", None)
+        can_send_cofc = (not is_owner) and bool(can_send_fn() if callable(can_send_fn) else False)
+        read_only = (not is_owner) and (not can_send_cofc)
+        waiting_note = "" if is_owner else ("(co-FC)" if can_send_cofc else "(read-only co-FC)")
+        cofc_rs = getattr(self, "_hub_cofc_role_state", None) if not is_owner else None
         if isinstance(cofc_rs, dict) and isinstance(cofc_rs.get("statuses_by_pilot"), dict):
             # Co-FC sees owner's authoritative merged waiting state from snap["role_state"].
             presets_src = cofc_rs.get("presets") or self._role_presets_payload()
@@ -29352,12 +29436,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     if waiting_by_role.get(rk)
                 ]
                 try:
-                    panel.update_groups(groups, read_only=True)
+                    panel.update_groups(groups, read_only=read_only, header_note=waiting_note)
                     if groups:
                         panel.grid(row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=(0, 2))
                     else:
                         panel.grid_remove()
-                        if not getattr(self, "_role_slots", None):
+                        if not getattr(self, "_role_slots", None) and not getattr(self, "_hub_cofc_role_view_active", False):
                             container = getattr(self, "_role_container", None)
                             canvas = getattr(self, "_role_canvas", None)
                             if container is not None:
@@ -29373,6 +29457,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                                     pass
                 except Exception:
                     log.debug("Failed to update co-FC role waiting panel", exc_info=True)
+            cofc_ref = getattr(self, "_hub_refresh_cofc_role_view", None)
+            if callable(cofc_ref):
+                cofc_ref()
+            self._sync_role_area_height()
             return
 
         # Update preset button waiting counts without destroying widgets.
@@ -29429,8 +29517,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _role_waiting_place(self, role_key: str, pilot: str) -> None:
         ro_fn = getattr(self, "_hub_is_role_owner", None)
         if callable(ro_fn) and not ro_fn():
+            can_send_fn = getattr(self, "_hub_can_send_role_commands", None)
+            if callable(can_send_fn) and can_send_fn():
+                self._hub_send_role_command("place_waiting", role_key=role_key, pilot=pilot)
             return
         wl = self._get_role_waiting()
+        if hasattr(wl, "has_waiting") and not wl.has_waiting(role_key, pilot):
+            return
         rk_cf = str(role_key or "").strip().casefold()
         target = None
         for s in self._role_slots:
@@ -29461,6 +29554,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _role_waiting_move_up(self, role_key: str, pilot: str) -> None:
         ro_fn = getattr(self, "_hub_is_role_owner", None)
         if callable(ro_fn) and not ro_fn():
+            can_send_fn = getattr(self, "_hub_can_send_role_commands", None)
+            if callable(can_send_fn) and can_send_fn():
+                self._hub_send_role_command("move_up_waiting", role_key=role_key, pilot=pilot)
             return
         if self._get_role_waiting().move_up(role_key, pilot):
             self._on_role_state_changed()
@@ -29468,6 +29564,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _role_waiting_remove(self, role_key: str, pilot: str) -> None:
         ro_fn = getattr(self, "_hub_is_role_owner", None)
         if callable(ro_fn) and not ro_fn():
+            can_send_fn = getattr(self, "_hub_can_send_role_commands", None)
+            if callable(can_send_fn) and can_send_fn():
+                self._hub_send_role_command("remove_waiting", role_key=role_key, pilot=pilot)
             return
         if self._get_role_waiting().remove_waiting(role_key, pilot):
             self._on_role_state_changed()
@@ -29475,6 +29574,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _role_waiting_clear(self) -> None:
         ro_fn = getattr(self, "_hub_is_role_owner", None)
         if callable(ro_fn) and not ro_fn():
+            can_send_fn = getattr(self, "_hub_can_send_role_commands", None)
+            if callable(can_send_fn) and can_send_fn():
+                self._hub_send_role_command("clear_waiting")
             return
         if self._get_role_waiting().clear_waiting():
             self._on_role_state_changed()
@@ -29974,8 +30076,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         else:
             self._on_role_state_changed(save=True, publish=True)
 
-    def _add_role_slot(self, letter: str = "", title: str = "", cap: int | None = None, *, role_key: str = ""):
+    def _add_role_slot(
+        self,
+        letter: str = "",
+        title: str = "",
+        cap: int | None = None,
+        *,
+        role_key: str = "",
+        slot_id: str = "",
+    ):
         """Add a new role tracking slot (letter + title + optional cap + per-person notes)."""
+        slot_id_val = str(slot_id or "").strip() or f"s_{secrets.token_hex(4)}"
         slot_frame = tk.Frame(self._role_container, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
                                highlightbackground=BORDER_COLOR, highlightthickness=1)
         # Grid position is assigned by _relayout_role_slots (called at end)
@@ -29992,21 +30103,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         tk.Label(top_row, text="Key:", font=("Consolas", 8),
                  fg=FG_DIM, bg=BG_PANEL).pack(side=tk.LEFT, padx=(0, 2))
         letter_var = tk.StringVar(value=letter)
-        tk.Entry(top_row, textvariable=letter_var,
+        letter_entry = tk.Entry(top_row, textvariable=letter_var,
                  font=("Consolas", 11, "bold"), width=2,
                  bg=BG_ENTRY, fg=FG_YELLOW,
                  insertbackground=FG_WHITE,
-                 borderwidth=1, relief=tk.RIDGE).pack(side=tk.LEFT, padx=(0, 6))
+                 borderwidth=1, relief=tk.RIDGE)
+        letter_entry.pack(side=tk.LEFT, padx=(0, 6))
 
         tk.Label(top_row, text="Role:", font=("Consolas", 8),
                  fg=FG_DIM, bg=BG_PANEL).pack(side=tk.LEFT, padx=(0, 2))
         title_var = tk.StringVar(value=title)
-        tk.Entry(top_row, textvariable=title_var,
+        title_entry = tk.Entry(top_row, textvariable=title_var,
                  font=("Consolas", 10), width=14,
                  bg=BG_ENTRY, fg=FG_WHITE,
                  insertbackground=FG_WHITE,
-                 borderwidth=1, relief=tk.RIDGE).pack(
-                 side=tk.LEFT, padx=(0, 6), fill=tk.X, expand=True)
+                 borderwidth=1, relief=tk.RIDGE)
+        title_entry.pack(side=tk.LEFT, padx=(0, 6), fill=tk.X, expand=True)
 
         count_label = tk.Label(top_row, text="0", font=("Consolas", 10, "bold"),
                                 fg=FG_ACCENT, bg=BG_PANEL)
@@ -30110,18 +30222,30 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         arrow_label.bind("<Button-1>", toggle_collapse)
 
         slot = {
+            "slot_id": slot_id_val,
             "frame": slot_frame,
             "letter_var": letter_var,
             "title_var": title_var,
             "role_key": str(role_key or "").strip() or role_presets.preset_role_key(title),
             "cap_var": cap_var,
             "cap_enabled_var": cap_enabled_var,
+            "toggle_cap": toggle_cap,
             "people_frame": people_frame,
             "expanded_var": expanded_var,
             "arrow_label": arrow_label,
             "people": {},  # sender -> {"timestamp": dt, "note_var": StringVar, "row": Frame}
             "count_label": count_label,
         }
+
+        def _publish_slot_edit(_e=None, _s=slot):
+            if any(x is _s for x in getattr(self, "_role_slots", ())):
+                self._on_role_state_changed(save=True, publish=True)
+
+        letter_entry.bind("<Return>", _publish_slot_edit)
+        letter_entry.bind("<FocusOut>", _publish_slot_edit)
+        title_entry.bind("<Return>", _publish_slot_edit)
+        title_entry.bind("<FocusOut>", _publish_slot_edit)
+
         self._role_slots.append(slot)
         self._relayout_role_slots()
 
@@ -30138,8 +30262,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 has_waiting = bool(waiting.winfo_ismapped() or waiting.grid_info())
             except Exception:
                 has_waiting = False
+        cofc_active = bool(getattr(self, "_hub_cofc_role_view_active", False))
         empty_lbl = getattr(self, "_role_empty_label", None)
-        if not slots and not has_waiting:
+        if not slots and not has_waiting and not cofc_active:
             if empty_lbl is not None:
                 try:
                     empty_lbl.grid(
@@ -30462,7 +30587,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     )
                     self._on_role_state_changed()
                 else:
-                    self._on_role_state_changed(save=True)
+                    self._on_role_state_changed(save=True, publish=True)
+            else:
+                self._on_role_state_changed(save=True, publish=True)
             for s in touched:
                 self._update_role_count_label(s)
         except Exception:
@@ -31662,6 +31789,10 @@ $bmp.Dispose()
         Fills open slots sequentially; when no open slot matches, exact chat
         letters join the waiting list (works even without a hub).
         """
+        if getattr(self, "_hub_room", None):
+            ro_fn = getattr(self, "_hub_is_role_owner", None)
+            if callable(ro_fn) and not ro_fn():
+                return
         msg_text = msg.message.strip().lower()
         for slot in self._role_slots:
             letter = slot["letter_var"].get().strip()

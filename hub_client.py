@@ -646,6 +646,45 @@ class HubClient:
             token_override=token_override,
         )
 
+    def send_role_command(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        *,
+        token_override: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Send a co-FC role change command and wait for the FC's FCTool answer."""
+        try:
+            rid = _validate_room_id(room_id)
+            data = self._request_json(
+                "POST",
+                f"/fc/v1/rooms/{rid}/role-commands",
+                body=dict(payload or {}),
+                token_override=token_override,
+                timeout=(5.0, 15.0),
+            )
+            return True, data
+        except HubClientError as exc:
+            err_dict: dict[str, Any] = {
+                "ok": False,
+                "reason": str(exc),
+                "error": str(exc),
+                "status": exc.status,
+                "code": exc.code,
+            }
+            if exc.retry_after_s is not None:
+                err_dict["retry_after_s"] = exc.retry_after_s
+            return False, err_dict
+        except Exception as exc:
+            log.warning("[hub] send_role_command failed: %s", exc)
+            return False, {
+                "ok": False,
+                "reason": "The FC's FCTool did not answer.",
+                "error": "Could not reach the hub.",
+                "status": 0,
+                "code": "",
+            }
+
     def send_fc_message(
         self,
         room_id: str,
@@ -717,6 +756,7 @@ class HubClient:
         on_discrete_event: Callable[[dict[str, Any]], None] | None = None,
         on_room_closed: Callable[[dict[str, Any]], None] | None = None,
         on_secret_rotated: Callable[[dict[str, Any]], None] | None = None,
+        on_role_command: Callable[[dict[str, Any]], None] | None = None,
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         self.stop_stream()
@@ -757,6 +797,7 @@ class HubClient:
             "discrete_event": on_discrete_event,
             "room_closed": on_room_closed,
             "secret_rotated": on_secret_rotated,
+            "role_command": on_role_command,
         }
 
         def _run() -> None:
@@ -767,6 +808,7 @@ class HubClient:
                 "Accept": "text/event-stream",
                 hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
                 hub_protocol.FC_COMPACT_INTEL_HEADER: "1",
+                hub_protocol.FC_ACCEPT_ROLE_COMMANDS_HEADER: "1",
             }
             # Dedicated Session on this worker thread avoids cross-thread pool races.
             sse_session = requests.Session()
