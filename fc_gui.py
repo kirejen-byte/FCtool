@@ -26242,8 +26242,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         pass
             if resolved and os.path.isdir(resolved):
                 self._apply_logs_path_now(resolved)
-                self._save_status.config(text="Saved!", fg=FG_GREEN)
-                self._schedule_save_status_clear()
+                if saved_ok:
+                    self._save_status.config(text="Saved!", fg=FG_GREEN)
+                    self._schedule_save_status_clear()
+                else:
+                    self._save_status.config(
+                        text="Used until you close FCTool, but not saved.", fg=FG_ORANGE
+                    )
             else:
                 self._chat_status.config(text="CHAT: folder not found", fg=FG_ORANGE)
 
