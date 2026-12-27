@@ -9044,7 +9044,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if needs_reauth:
                 flag = tk.Label(self._esi_chars_frame, text="⚠",
                                 font=("Consolas", 10), fg=FG_ORANGE, bg=row_bg)
-                tip = self._missing_scopes_tooltip(missing)
+                tip_parts = []
+                if bool(getattr(acct, "_reauth_required", False)):
+                    tip_parts.append(
+                        "EVE cancelled this login. Click Re-authorize to log in again."
+                    )
+                missing_tip = self._missing_scopes_tooltip(missing)
+                if missing_tip:
+                    tip_parts.append(missing_tip)
+                tip = "\n".join(tip_parts)
+                flag._tooltip_text = tip
                 flag.bind(
                     "<Enter>",
                     lambda e, t=tip: self._show_tooltip(e, t))
