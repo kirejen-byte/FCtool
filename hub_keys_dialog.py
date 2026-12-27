@@ -1208,6 +1208,8 @@ class HubKeysDialog:
             self._update_group_counts(chosen)
             self._sync_group_menu()
         if self._has_fc_list_store and self._selected_org_id != prev_org:
+            self._keys_load_failed = False
+            self._fc_list_load_failed = False
             self._clear_fc_list_table()
         self._load_keys(preserve_status=preserve_status)
         if self._has_fc_list_store:
@@ -1271,6 +1273,9 @@ class HubKeysDialog:
         self._selected_org_name = str(chosen.get("name") or self._selected_org_id)
         self._update_group_counts(chosen)
         self._sync_group_menu()
+        # E9(a): Reset load error flags when switching groups.
+        self._keys_load_failed = False
+        self._fc_list_load_failed = False
         self._clear_keys_table()
         self._load_keys()
         if self._has_fc_list_store:
@@ -1910,8 +1915,17 @@ class HubKeysDialog:
             except tk.TclError:
                 pass
         self._sync_list_buttons()
-        if not preserve_status and not self._keys_load_failed:
-            self._set_status(f"{len(self._fc_list_entries)} character(s) on FC list.", FG_DIM)
+        if not self._keys_load_failed:
+            if not preserve_status:
+                self._set_status(f"{len(self._fc_list_entries)} character(s) on FC list.", FG_DIM)
+            else:
+                # E9(a): Clear stale "Loading..." / "Could not load FC list" once the list arrives.
+                try:
+                    cur_msg = str(self._status_lbl.cget("text") or "")
+                except tk.TclError:
+                    cur_msg = ""
+                if cur_msg.startswith("Loading ") or cur_msg.startswith("Could not load FC list"):
+                    self._set_status("", FG_DIM)
 
     def _on_copy_fc_list(self) -> None:
         text = format_fc_list_text(self._fc_list_entries)
@@ -1952,8 +1966,9 @@ class HubKeysDialog:
         dlg = _FcListPasteDialog(
             self.win,
             existing_ids=existing_ids,
-            get_existing_ids=lambda oid=target_org_id: (
-                set(self._fc_list_by_id.keys()) if oid == self._selected_org_id else set()
+            # E9(c): When another group is shown, count against the IDs captured at open time.
+            get_existing_ids=lambda oid=target_org_id, orig=set(existing_ids): (
+                set(self._fc_list_by_id.keys()) if oid == self._selected_org_id else set(orig)
             ),
             resolve_names=self._resolve_names,
             on_add=lambda items, done_cb, oid=target_org_id: self._do_update_fc_list(
@@ -1999,7 +2014,14 @@ class HubKeysDialog:
         if not plan["to_add"]:
             self._set_busy(False)
             self._sync_list_buttons()
-            self._set_status(plan["summary"], FG_ORANGE)
+            # E9(d): Clear single-name messages for Add...
+            if len(names) == 1 and plan["not_found"]:
+                msg = f"Not found: {plan['not_found'][0]}"
+            elif len(names) == 1 and plan["already_count"]:
+                msg = f"Already on the list: {names[0]}"
+            else:
+                msg = plan["summary"]
+            self._set_status(msg, FG_ORANGE)
             return
         self._do_update_fc_list(add=plan["to_add"], target_org_id=target_org_id)
 
@@ -2024,9 +2046,8 @@ class HubKeysDialog:
     ) -> None:
         eff_org_id = target_org_id or self._selected_org_id
         org_arg = self._org_kwarg_for(eff_org_id)
-        # D10(d): Advance _fc_list_gen on save so an older load response never overwrites it.
-        self._fc_list_gen += 1
-        save_gen = self._fc_list_gen
+        # E9(b): Do NOT bump _fc_list_gen on save start; bump only in _on_fc_list_saved
+        # for the group currently shown so a failed save never blanks/freezes the list.
         self._set_busy(True)
         self._sync_list_buttons()
         self._set_status("Saving FC list...", FG_DIM)
@@ -2037,7 +2058,7 @@ class HubKeysDialog:
             except Exception as exc:
                 self._post_ui(self._on_fc_list_save_err, f"Could not update FC list: {exc}", on_done)
                 return
-            self._post_ui(self._on_fc_list_saved, res, eff_org_id, save_gen, on_done)
+            self._post_ui(self._on_fc_list_saved, res, eff_org_id, on_done)
 
         threading.Thread(target=_work, daemon=True, name="hub-fc-list-save").start()
 
@@ -2057,16 +2078,15 @@ class HubKeysDialog:
         self,
         res: dict[str, Any],
         eff_org_id: str = "",
-        save_gen: int | None = None,
         on_done: Callable[[bool, str], None] | None = None,
     ) -> None:
         self._set_busy(False)
         entries = res.get("entries") if isinstance(res, dict) else []
         added_n = int((res or {}).get("added") or 0)
         removed_n = int((res or {}).get("removed") or 0)
-        gen_to_use = self._fc_list_gen if save_gen is None else save_gen
-        if (not eff_org_id or eff_org_id == self._selected_org_id) and gen_to_use == self._fc_list_gen:
-            self._apply_fc_list(gen_to_use, entries, preserve_status=True)
+        if not eff_org_id or eff_org_id == self._selected_org_id:
+            self._fc_list_gen += 1
+            self._apply_fc_list(self._fc_list_gen, entries, preserve_status=True)
         if added_n and removed_n:
             msg = f"Updated FC list (+{added_n}, -{removed_n})."
         elif added_n:
