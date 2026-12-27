@@ -138,6 +138,9 @@ class HubSetupDialog:
         self._show_cofc_secret = False
         self._parsing_invite = False
         self._join_room_trace_id: str | None = None
+        self._me_probe_gen = 0
+        self._fc_keys_me_info: dict[str, Any] | None = None
+        self._fc_keys_visible = False
 
         win = tk.Toplevel(parent)
         self.win = win
@@ -257,8 +260,13 @@ class HubSetupDialog:
             command=self._on_rotate_secret,
         )
         self._btn_rotate_secret.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(row4, text="Close", style="Dark.TButton",
-                   command=self.close).pack(side=tk.RIGHT)
+        self._btn_fc_keys = ttk.Button(
+            row4, text="FC keys...", style="Dark.TButton",
+            command=self._on_open_fc_keys,
+        )
+        self._btn_close = ttk.Button(row4, text="Close", style="Dark.TButton",
+                   command=self.close)
+        self._btn_close.pack(side=tk.RIGHT)
 
         row5 = tk.Frame(box, bg=BG_PANEL)
         row5.pack(fill=tk.X, padx=10, pady=(2, 8))
@@ -319,6 +327,49 @@ class HubSetupDialog:
         if not self.exists():
             return
         self._apply_cfg_vars(dict(self._cb.get_cfg() or {}))
+        self._refresh_fc_keys_button()
+
+    def _refresh_fc_keys_button(self) -> None:
+        if not self.exists():
+            return
+        self._me_probe_gen += 1
+        gen = self._me_probe_gen
+        self._fc_keys_me_info = None
+        if self._fc_keys_visible:
+            try:
+                self._btn_fc_keys.pack_forget()
+            except tk.TclError:
+                pass
+            self._fc_keys_visible = False
+        probe = getattr(self._cb, "probe_hub_me", None)
+        if probe is None:
+            return
+        probe(lambda info, _g=gen: self._apply_fc_keys_me(_g, info))
+
+    def _apply_fc_keys_me(self, gen: int, info: dict[str, Any] | None) -> None:
+        if gen != self._me_probe_gen or not self.exists():
+            return
+        if not isinstance(info, dict):
+            return
+        role = str(info.get("role") or "").strip().lower()
+        feats = info.get("features")
+        has_feat = isinstance(feats, (list, tuple, set)) and "fc_keys" in feats
+        if role != "admin" or not has_feat:
+            return
+        self._fc_keys_me_info = dict(info)
+        if not self._fc_keys_visible:
+            try:
+                self._btn_fc_keys.pack(side=tk.LEFT, padx=(0, 6), before=self._btn_close)
+                self._fc_keys_visible = True
+            except tk.TclError:
+                pass
+
+    def _on_open_fc_keys(self) -> None:
+        opener = getattr(self._cb, "open_fc_keys", None)
+        info = self._fc_keys_me_info
+        if opener is None or not isinstance(info, dict):
+            return
+        opener(self.win, dict(info))
 
     def set_tidi(self, value: float) -> None:
         if not self.exists():
@@ -383,6 +434,7 @@ class HubSetupDialog:
         })
         if self.exists() and not getattr(self, "_msg_error_seen", False) and not self._msg_lbl.cget("text"):
             self.set_message("Saved.", FG_GREEN)
+        self._refresh_fc_keys_button()
 
     def _on_join_room_changed(self, *_args: Any) -> None:
         if self._parsing_invite:

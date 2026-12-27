@@ -1,0 +1,1092 @@
+"""Non-grabbing FC keys and groups management dialog for FCTool.
+
+FCTool-only module (never imported by ``pilot_gui.py``).
+Obeys the FCTool modal invariant: NEVER calls ``grab_set()``.
+Zero network calls on the Tk thread. Keys live only in the open
+one-time key dialog and are copied to the clipboard only by a button click.
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import tkinter as tk
+from tkinter import messagebox, ttk
+from typing import Any, Callable
+
+import ui_helpers
+from ui_theme import (
+    BG_DARK,
+    BG_ENTRY,
+    BG_PANEL,
+    BORDER_COLOR,
+    FG_DIM,
+    FG_GREEN,
+    FG_ORANGE,
+    FG_RED,
+    FG_TEXT,
+    FG_WHITE,
+)
+
+log = logging.getLogger(__name__)
+
+_FONT = ("Consolas", 9)
+_FONT_BOLD = ("Consolas", 9, "bold")
+
+# Centralized setup-message texts (easy for the hub owner to edit).
+FCTOOL_DOWNLOAD_URL = "https://github.com/kirejen-byte/FCtool/releases/latest"
+TAILSCALE_DOWNLOAD_URL = "https://tailscale.com/download"
+TAILSCALE_INVITE_PLACEHOLDER = "<Tailscale invite from the hub owner>"
+SETUP_MESSAGE_TEMPLATE = (
+    "FCTool Hub setup{group_line}\n"
+    "1. Download FCTool: {download_url}\n"
+    "2. Install Tailscale: {tailscale_url}\n"
+    "3. Join the tailnet: {tailscale_invite}\n"
+    "4. Open FCTool: Settings > Fleet hub > Open hub setup\n"
+    "5. Hub URL: {hub_url}\n"
+    "6. Org FC Key: {api_key}\n"
+    "Keep the key private."
+)
+KEY_ONCE_WARNING = "This key is shown only once. If it gets lost, use New key."
+KEY_SAVE_FAILED_WARNING = (
+    "Could not save your new key to your settings file.\n"
+    "Copy and save it now — it is shown only once, and your old key already stopped working."
+)
+
+
+def format_setup_message(
+    hub_url: str,
+    api_key: str,
+    *,
+    callsign: str = "",
+    group_name: str = "",
+) -> str:
+    """Build a ready-to-paste setup message for a co-FC."""
+    g = str(group_name or "").strip()
+    c = str(callsign or "").strip()
+    if g and c:
+        group_line = f" ({g} — {c})"
+    elif g:
+        group_line = f" ({g})"
+    elif c:
+        group_line = f" ({c})"
+    else:
+        group_line = ""
+    return SETUP_MESSAGE_TEMPLATE.format(
+        group_line=group_line,
+        download_url=FCTOOL_DOWNLOAD_URL,
+        tailscale_url=TAILSCALE_DOWNLOAD_URL,
+        tailscale_invite=TAILSCALE_INVITE_PLACEHOLDER,
+        hub_url=str(hub_url or "").strip(),
+        api_key=str(api_key or "").strip(),
+    )
+
+
+def _format_since(raw: Any) -> str:
+    s = str(raw or "").strip()
+    return s[:10] if len(s) >= 10 else s
+
+
+def _role_display(role: Any) -> str:
+    return "admin" if str(role or "").strip().lower() == "admin" else "FC"
+
+
+def _copy_to_clipboard(widget: tk.Misc, text: str) -> None:
+    try:
+        widget.clipboard_clear()
+        widget.clipboard_append(str(text))
+        widget.update_idletasks()
+    except tk.TclError:
+        pass
+
+
+class KeyOnceDialog:
+    """Non-grabbing one-time key display dialog."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        callsign: str,
+        api_key: str,
+        hub_url: str,
+        group_name: str = "",
+        save_failed: bool = False,
+        copy_text: Callable[[str], None] | None = None,
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
+        self._callsign = str(callsign or "").strip()
+        self._group_name = str(group_name or "").strip()
+        self._hub_url = str(hub_url or "").strip()
+        self._api_key = str(api_key or "").strip()
+        self._copy_text_cb = copy_text
+        self._on_close_cb = on_close
+
+        win = tk.Toplevel(parent)
+        self.win = win
+        win.title("New FC key")
+        win.resizable(False, False)
+        win.configure(bg=BG_DARK)
+        try:
+            win.transient(parent)
+        except tk.TclError:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", lambda _e: self.close())
+
+        box = tk.Frame(
+            win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        header = f"FC: {self._callsign}" if self._callsign else "New FC key"
+        if self._group_name:
+            header = f"{header}  ({self._group_name})"
+        tk.Label(
+            box, text=header, font=_FONT_BOLD, fg=FG_WHITE, bg=BG_PANEL, anchor="w"
+        ).pack(fill=tk.X, padx=10, pady=(10, 4))
+
+        warn_text = KEY_SAVE_FAILED_WARNING if save_failed else KEY_ONCE_WARNING
+        warn_color = FG_RED if save_failed else FG_ORANGE
+        tk.Label(
+            box, text=warn_text, font=_FONT, fg=warn_color, bg=BG_PANEL,
+            anchor="w", justify=tk.LEFT, wraplength=480,
+        ).pack(fill=tk.X, padx=10, pady=(0, 8))
+
+        self._key_var = tk.StringVar(value=self._api_key)
+        self._key_entry = tk.Entry(
+            box, textvariable=self._key_var, font=_FONT, bg=BG_ENTRY,
+            fg=FG_WHITE, readonlybackground=BG_ENTRY, state="readonly",
+            width=54, relief=tk.RIDGE, bd=1,
+        )
+        self._key_entry.pack(fill=tk.X, padx=10, pady=(0, 8))
+
+        btn_row = tk.Frame(box, bg=BG_PANEL)
+        btn_row.pack(fill=tk.X, padx=10, pady=(0, 6))
+        self._btn_copy_msg = ttk.Button(
+            btn_row, text="Copy setup message", style="Dark.TButton",
+            command=self._on_copy_message,
+        )
+        self._btn_copy_msg.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_copy_key = ttk.Button(
+            btn_row, text="Copy key only", style="Dark.TButton",
+            command=self._on_copy_key,
+        )
+        self._btn_copy_key.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btn_row, text="Close", style="Dark.TButton", command=self.close
+        ).pack(side=tk.RIGHT)
+
+        self._status_lbl = tk.Label(
+            box, text="", font=_FONT, fg=FG_GREEN, bg=BG_PANEL, anchor="w"
+        )
+        self._status_lbl.pack(fill=tk.X, padx=10, pady=(0, 8))
+
+        ui_helpers.center_over(self.win, parent)
+
+    def exists(self) -> bool:
+        try:
+            return bool(self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _do_copy(self, text: str) -> None:
+        if self._copy_text_cb is not None:
+            self._copy_text_cb(text)
+        else:
+            _copy_to_clipboard(self.win, text)
+
+    def _on_copy_message(self) -> None:
+        if not self._api_key:
+            return
+        msg = format_setup_message(
+            self._hub_url,
+            self._api_key,
+            callsign=self._callsign,
+            group_name=self._group_name,
+        )
+        self._do_copy(msg)
+        try:
+            self._status_lbl.configure(text="Copied setup message.", fg=FG_GREEN)
+        except tk.TclError:
+            pass
+
+    def _on_copy_key(self) -> None:
+        if not self._api_key:
+            return
+        self._do_copy(self._api_key)
+        try:
+            self._status_lbl.configure(text="Copied key.", fg=FG_GREEN)
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        # Drop the plaintext key from memory and widget on close.
+        self._api_key = ""
+        try:
+            self._key_var.set("")
+        except tk.TclError:
+            pass
+        try:
+            if self.exists():
+                self.win.destroy()
+        except tk.TclError:
+            pass
+        if self._on_close_cb is not None:
+            try:
+                self._on_close_cb()
+            except Exception:
+                pass
+
+
+class _SmallPromptDialog:
+    """Non-grabbing single- or two-field prompt dialog."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        title: str,
+        fields: list[tuple[str, str]],
+        ok_text: str,
+        on_submit: Callable[[list[str]], None],
+    ) -> None:
+        self._on_submit = on_submit
+        self._vars: list[tk.StringVar] = []
+
+        win = tk.Toplevel(parent)
+        self.win = win
+        win.title(title)
+        win.resizable(False, False)
+        win.configure(bg=BG_DARK)
+        try:
+            win.transient(parent)
+        except tk.TclError:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", lambda _e: self.close())
+
+        box = tk.Frame(
+            win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        first_entry: tk.Entry | None = None
+        for label_text, initial in fields:
+            row = tk.Frame(box, bg=BG_PANEL)
+            row.pack(fill=tk.X, padx=10, pady=(8, 2))
+            tk.Label(
+                row, text=label_text, font=_FONT, fg=FG_TEXT, bg=BG_PANEL,
+                width=14, anchor="w",
+            ).pack(side=tk.LEFT)
+            var = tk.StringVar(value=initial)
+            entry = tk.Entry(
+                row, textvariable=var, font=_FONT, bg=BG_ENTRY,
+                fg=FG_WHITE, insertbackground=FG_WHITE, width=30,
+                relief=tk.RIDGE, bd=1,
+            )
+            entry.pack(side=tk.LEFT, padx=(4, 0))
+            entry.bind("<Return>", lambda _e: self._submit())
+            if first_entry is None:
+                first_entry = entry
+            self._vars.append(var)
+
+        self._err_lbl = tk.Label(
+            box, text="", font=_FONT, fg=FG_RED, bg=BG_PANEL, anchor="w"
+        )
+        self._err_lbl.pack(fill=tk.X, padx=10, pady=(4, 2))
+
+        btns = tk.Frame(box, bg=BG_PANEL)
+        btns.pack(fill=tk.X, padx=10, pady=(4, 8))
+        ttk.Button(
+            btns, text=ok_text, style="Dark.TButton", command=self._submit
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btns, text="Cancel", style="Dark.TButton", command=self.close
+        ).pack(side=tk.RIGHT)
+
+        ui_helpers.center_over(self.win, parent)
+        if first_entry is not None:
+            try:
+                first_entry.focus_set()
+            except tk.TclError:
+                pass
+
+    def _submit(self) -> None:
+        vals = [v.get().strip() for v in self._vars]
+        if any(not v for v in vals):
+            try:
+                self._err_lbl.configure(text="Please fill in all fields.")
+            except tk.TclError:
+                pass
+            return
+        cb = self._on_submit
+        self.close()
+        cb(vals)
+
+    def close(self) -> None:
+        try:
+            if self.win.winfo_exists():
+                self.win.destroy()
+        except tk.TclError:
+            pass
+
+
+class HubKeysDialog:
+    """Non-grabbing dialog for managing FC keys (and groups for hub admins)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        client: Any,
+        me_info: dict[str, Any],
+        hub_url: str,
+        copy_text: Callable[[str], None] | None = None,
+        on_own_key_replaced: Callable[[str], bool] | None = None,
+        on_close: Callable[[], None] | None = None,
+        post_ui: Callable[..., Any] | None = None,
+    ) -> None:
+        self._client = client
+        self._me_info = dict(me_info or {})
+        self._hub_url = str(hub_url or "").strip()
+        self._copy_text_cb = copy_text
+        self._on_own_key_replaced = on_own_key_replaced
+        self._on_close_cb = on_close
+        self._ext_post_ui = post_ui
+        self._ui_queue: queue.Queue[tuple[Callable[..., Any], tuple[Any, ...]]] = queue.Queue()
+        self._ui_poll_after: str | None = None
+
+        self._my_fc_id = str(self._me_info.get("fc_id") or "").strip()
+        self._my_org_id = str(self._me_info.get("org_id") or "").strip()
+        self._hub_admin = bool(self._me_info.get("hub_admin", False))
+
+        self._groups: list[dict[str, Any]] = []
+        self._selected_org_id: str = self._my_org_id
+        self._selected_org_name: str = str(self._me_info.get("org_name") or self._my_org_id)
+        self._keys: list[dict[str, Any]] = []
+        self._keys_by_id: dict[str, dict[str, Any]] = {}
+        self._load_gen = 0
+        self._busy = False
+        self._child_dlgs: list[Any] = []
+        self._closed = False
+
+        win = tk.Toplevel(parent)
+        self.win = win
+        win.title("FC keys")
+        win.minsize(560, 340)
+        win.configure(bg=BG_DARK)
+        try:
+            win.transient(parent)
+        except tk.TclError:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", lambda _e: self.close())
+
+        box = tk.Frame(
+            win, bg=BG_PANEL, bd=1, relief=tk.RIDGE,
+            highlightbackground=BORDER_COLOR, highlightthickness=1,
+        )
+        box.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # Group row is shown ONLY to hub admins.
+        self._group_var = tk.StringVar()
+        self._group_cb: ttk.Combobox | None = None
+        self._group_counts_lbl: tk.Label | None = None
+        self._group_menu: tk.Menu | None = None
+        self._btn_group_more: ttk.Menubutton | None = None
+        if self._hub_admin:
+            grow = tk.Frame(box, bg=BG_PANEL)
+            grow.pack(fill=tk.X, padx=10, pady=(10, 4))
+            tk.Label(
+                grow, text="Group:", font=_FONT, fg=FG_TEXT, bg=BG_PANEL
+            ).pack(side=tk.LEFT)
+            self._group_cb = ttk.Combobox(
+                grow, textvariable=self._group_var, state="readonly", width=26
+            )
+            self._group_cb.pack(side=tk.LEFT, padx=(6, 8))
+            self._group_cb.bind("<<ComboboxSelected>>", self._on_group_selected)
+            ttk.Button(
+                grow, text="New group...", style="Dark.TButton",
+                command=self._prompt_new_group,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+            self._btn_group_more = ttk.Menubutton(
+                grow, text="...", style="Dark.TButton"
+            )
+            self._group_menu = tk.Menu(
+                self._btn_group_more, tearoff=0,
+                bg=BG_PANEL, fg=FG_TEXT, activebackground=BG_ENTRY,
+                activeforeground=FG_WHITE,
+            )
+            self._group_menu.add_command(label="Rename...", command=self._prompt_rename_group)
+            self._group_menu.add_command(label="Remove access...", command=self._confirm_remove_access)
+            self._btn_group_more.configure(menu=self._group_menu)
+            self._btn_group_more.pack(side=tk.LEFT)
+
+            self._group_counts_lbl = tk.Label(
+                grow, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL
+            )
+            self._group_counts_lbl.pack(side=tk.RIGHT)
+
+        # Active keys table (never displays key values or revoked rows).
+        tree_wrap = tk.Frame(box, bg=BG_PANEL)
+        tree_wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=(8, 6))
+        cols = ("name", "role", "since", "you")
+        self._tree = ttk.Treeview(
+            tree_wrap, columns=cols, show="headings", selectmode="browse", height=9
+        )
+        self._tree.heading("name", text="Name", anchor="w")
+        self._tree.heading("role", text="Role", anchor="w")
+        self._tree.heading("since", text="Since", anchor="w")
+        self._tree.heading("you", text="", anchor="w")
+        self._tree.column("name", width=250, anchor="w")
+        self._tree.column("role", width=80, anchor="w")
+        self._tree.column("since", width=110, anchor="w")
+        self._tree.column("you", width=60, anchor="w")
+        vsb = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self._tree.yview)
+        self._tree.configure(yscrollcommand=vsb.set)
+        self._tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._tree.bind("<<TreeviewSelect>>", lambda _e: self._sync_buttons())
+
+        # Action buttons.
+        btns = tk.Frame(box, bg=BG_PANEL)
+        btns.pack(fill=tk.X, padx=10, pady=(2, 4))
+        self._btn_add = ttk.Button(
+            btns, text="Add FC...", style="Dark.TButton", command=self._prompt_add_fc
+        )
+        self._btn_add.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_new_key = ttk.Button(
+            btns, text="New key", style="Dark.TButton", command=self._confirm_replace_key
+        )
+        self._btn_new_key.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_role = ttk.Button(
+            btns, text="Make admin", style="Dark.TButton", command=self._on_toggle_role
+        )
+        self._btn_role.pack(side=tk.LEFT, padx=(0, 6))
+        self._btn_remove = ttk.Button(
+            btns, text="Remove", style="Dark.TButton", command=self._confirm_remove_fc
+        )
+        self._btn_remove.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btns, text="Close", style="Dark.TButton", command=self.close
+        ).pack(side=tk.RIGHT)
+
+        self._status_lbl = tk.Label(
+            box, text="", font=_FONT, fg=FG_DIM, bg=BG_PANEL,
+            anchor="w", justify=tk.LEFT, wraplength=540,
+        )
+        self._status_lbl.pack(fill=tk.X, padx=10, pady=(2, 8))
+
+        self._sync_buttons()
+        ui_helpers.center_over(self.win, parent)
+        if self._ext_post_ui is None:
+            self._schedule_ui_poll()
+        if self._hub_admin:
+            self._load_groups(select_org_id=self._my_org_id)
+        else:
+            self._load_keys()
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def exists(self) -> bool:
+        if self._closed:
+            return False
+        try:
+            return bool(self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def bring_to_front(self) -> None:
+        if not self.exists():
+            return
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        aid = self._ui_poll_after
+        self._ui_poll_after = None
+        if aid is not None:
+            try:
+                self.win.after_cancel(aid)
+            except tk.TclError:
+                pass
+        for dlg in list(self._child_dlgs):
+            try:
+                dlg.close()
+            except Exception:
+                pass
+        self._child_dlgs.clear()
+        try:
+            if self.win.winfo_exists():
+                self.win.destroy()
+        except tk.TclError:
+            pass
+        if self._on_close_cb is not None:
+            try:
+                self._on_close_cb()
+            except Exception:
+                pass
+
+    def _schedule_ui_poll(self) -> None:
+        if self._closed:
+            return
+        try:
+            self._ui_poll_after = self.win.after(20, self._drain_ui_queue)
+        except tk.TclError:
+            self._ui_poll_after = None
+
+    def _drain_ui_queue(self) -> None:
+        self._ui_poll_after = None
+        if self._closed or not self.exists():
+            return
+        while True:
+            try:
+                fn, args = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if self._closed or not self.exists():
+                return
+            fn(*args)
+        self._schedule_ui_poll()
+
+    def _post_ui(self, fn: Callable[..., Any], *args: Any) -> None:
+        if self._closed:
+            return
+        if self._ext_post_ui is not None:
+            self._ext_post_ui(self._run_ui, fn, *args)
+            return
+        self._ui_queue.put((fn, args))
+
+    def _run_ui(self, fn: Callable[..., Any], *args: Any) -> None:
+        if self._closed or not self.exists():
+            return
+        fn(*args)
+
+    def _set_status(self, text: str, color: str = FG_DIM) -> None:
+        if not self.exists():
+            return
+        try:
+            self._status_lbl.configure(text=str(text or ""), fg=color)
+        except tk.TclError:
+            pass
+
+    def _org_kwarg(self) -> str:
+        if self._hub_admin and self._selected_org_id and self._selected_org_id != self._my_org_id:
+            return self._selected_org_id
+        return ""
+
+    # -- group helpers ------------------------------------------------------
+
+    def _load_groups(self, *, select_org_id: str = "", preserve_status: bool = False) -> None:
+        if not self._hub_admin:
+            self._load_keys(preserve_status=preserve_status)
+            return
+        if not preserve_status:
+            self._set_status("Loading groups...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                groups = self._client.list_groups()
+            except Exception as exc:
+                self._post_ui(self._set_status, f"Could not load groups: {exc}", FG_RED)
+                return
+            self._post_ui(self._apply_groups, groups, select_org_id, preserve_status)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-groups").start()
+
+    def _apply_groups(
+        self,
+        groups: list[dict[str, Any]],
+        select_org_id: str = "",
+        preserve_status: bool = False,
+    ) -> None:
+        self._groups = [g for g in (groups or []) if isinstance(g, dict)]
+        cb = self._group_cb
+        if cb is not None:
+            labels = [self._group_label(g) for g in self._groups]
+            cb.configure(values=labels)
+        target_id = select_org_id or self._selected_org_id or self._my_org_id
+        chosen_idx = 0
+        for idx, g in enumerate(self._groups):
+            if str(g.get("org_id") or "") == target_id:
+                chosen_idx = idx
+                break
+        if self._groups:
+            chosen = self._groups[chosen_idx]
+            self._selected_org_id = str(chosen.get("org_id") or "")
+            self._selected_org_name = str(chosen.get("name") or self._selected_org_id)
+            if cb is not None:
+                cb.current(chosen_idx)
+            self._update_group_counts(chosen)
+            self._sync_group_menu()
+        self._load_keys(preserve_status=preserve_status)
+
+    @staticmethod
+    def _group_label(group: dict[str, Any]) -> str:
+        name = str(group.get("name") or group.get("org_id") or "")
+        oid = str(group.get("org_id") or "")
+        if oid == "default":
+            return f"{name} (default)"
+        return name
+
+    def _update_group_counts(self, group: dict[str, Any]) -> None:
+        lbl = self._group_counts_lbl
+        if lbl is None:
+            return
+        try:
+            keys_n = int(group.get("active_keys") or 0)
+            rooms_n = int(group.get("open_rooms") or 0)
+            k_word = "key" if keys_n == 1 else "keys"
+            r_word = "room" if rooms_n == 1 else "rooms"
+            lbl.configure(text=f"{keys_n} active {k_word}, {rooms_n} open {r_word}")
+        except (TypeError, ValueError, tk.TclError):
+            pass
+
+    def _sync_group_menu(self) -> None:
+        menu = self._group_menu
+        if menu is None:
+            return
+        is_default = (self._selected_org_id == "default")
+        try:
+            menu.entryconfigure("Remove access...", state=(tk.DISABLED if is_default else tk.NORMAL))
+        except tk.TclError:
+            pass
+
+    def _on_group_selected(self, _event: Any = None) -> None:
+        cb = self._group_cb
+        if cb is None or not self._groups:
+            return
+        idx = cb.current()
+        if idx < 0 or idx >= len(self._groups):
+            return
+        chosen = self._groups[idx]
+        self._selected_org_id = str(chosen.get("org_id") or "")
+        self._selected_org_name = str(chosen.get("name") or self._selected_org_id)
+        self._update_group_counts(chosen)
+        self._sync_group_menu()
+        self._load_keys()
+
+    # -- keys table ---------------------------------------------------------
+
+    def _load_keys(self, *, preserve_status: bool = False) -> None:
+        self._load_gen += 1
+        gen = self._load_gen
+        org_arg = self._org_kwarg()
+        if not preserve_status:
+            self._set_status("Loading keys...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                rows = self._client.list_org_keys(org_id=org_arg)
+            except Exception as exc:
+                self._post_ui(self._on_keys_load_error, gen, str(exc))
+                return
+            self._post_ui(self._apply_keys, gen, rows, preserve_status)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-list").start()
+
+    def _on_keys_load_error(self, gen: int, message: str) -> None:
+        if gen != self._load_gen:
+            return
+        self._set_status(f"Could not load keys: {message}", FG_RED)
+
+    def _apply_keys(
+        self, gen: int, rows: list[dict[str, Any]], preserve_status: bool = False
+    ) -> None:
+        if gen != self._load_gen:
+            return
+        prev_sel = self._selected_fc_id()
+        active = [
+            r for r in (rows or [])
+            if isinstance(r, dict) and not r.get("revoked_at")
+        ]
+        self._keys = active
+        self._keys_by_id = {str(r.get("fc_id") or ""): r for r in active if r.get("fc_id")}
+        for iid in self._tree.get_children():
+            self._tree.delete(iid)
+        for r in active:
+            fid = str(r.get("fc_id") or "")
+            if not fid:
+                continue
+            you = "(you)" if fid == self._my_fc_id else ""
+            self._tree.insert(
+                "",
+                tk.END,
+                iid=fid,
+                values=(
+                    str(r.get("callsign") or ""),
+                    _role_display(r.get("role")),
+                    _format_since(r.get("created_at")),
+                    you,
+                ),
+            )
+        if prev_sel and prev_sel in self._keys_by_id:
+            try:
+                self._tree.selection_set(prev_sel)
+            except tk.TclError:
+                pass
+        if not preserve_status:
+            self._set_status("", FG_DIM)
+        self._sync_buttons()
+
+    def _selected_fc_id(self) -> str:
+        sel = self._tree.selection()
+        return str(sel[0]) if sel else ""
+
+    def _selected_row(self) -> dict[str, Any] | None:
+        fid = self._selected_fc_id()
+        return self._keys_by_id.get(fid) if fid else None
+
+    def _sync_buttons(self) -> None:
+        if not self.exists():
+            return
+        row = self._selected_row()
+        has_sel = row is not None
+        is_self = bool(row is not None and str(row.get("fc_id") or "") == self._my_fc_id)
+        is_admin = bool(row is not None and str(row.get("role") or "").lower() == "admin")
+        act_state = tk.DISABLED if self._busy else tk.NORMAL
+        sel_state = tk.NORMAL if (has_sel and not self._busy) else tk.DISABLED
+        rem_state = tk.NORMAL if (has_sel and not is_self and not self._busy) else tk.DISABLED
+        try:
+            self._btn_add.configure(state=act_state)
+            self._btn_new_key.configure(state=sel_state)
+            self._btn_role.configure(
+                text=("Make FC" if is_admin else "Make admin"),
+                state=sel_state,
+            )
+            self._btn_remove.configure(state=rem_state)
+            if self._btn_group_more is not None:
+                self._btn_group_more.configure(state=act_state)
+        except tk.TclError:
+            pass
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._sync_buttons()
+
+    # -- key once helper ----------------------------------------------------
+
+    def _show_key_once(
+        self,
+        *,
+        callsign: str,
+        api_key: str,
+        group_name: str = "",
+        save_failed: bool = False,
+    ) -> KeyOnceDialog:
+        dlg = KeyOnceDialog(
+            self.win,
+            callsign=callsign,
+            api_key=api_key,
+            hub_url=self._hub_url,
+            group_name=group_name,
+            save_failed=save_failed,
+            copy_text=self._copy_text_cb,
+        )
+        self._child_dlgs.append(dlg)
+        return dlg
+
+    # -- actions ------------------------------------------------------------
+
+    def _prompt_add_fc(self) -> None:
+        if self._busy:
+            return
+        dlg = _SmallPromptDialog(
+            self.win,
+            title="Add FC",
+            fields=[("Name:", "")],
+            ok_text="Add",
+            on_submit=lambda vals: self._do_add_fc(vals[0]),
+        )
+        self._child_dlgs.append(dlg)
+
+    def _do_add_fc(self, callsign: str) -> None:
+        org_arg = self._org_kwarg()
+        group_name = self._selected_org_name
+        self._set_busy(True)
+        self._set_status("Adding FC...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                res = self._client.create_org_key(callsign, role="fc", org_id=org_arg)
+            except Exception as exc:
+                self._post_ui(self._on_action_err, f"Could not add FC: {exc}")
+                return
+            ident = res.get("identity") if isinstance(res, dict) else {}
+            raw_key = str(res.get("api_key") or "") if isinstance(res, dict) else ""
+            name = str((ident or {}).get("callsign") or callsign)
+            self._post_ui(self._on_add_fc_done, name, raw_key, group_name)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-add").start()
+
+    def _on_add_fc_done(self, name: str, raw_key: str, group_name: str) -> None:
+        self._set_busy(False)
+        self._set_status(f"Added {name}.", FG_GREEN)
+        if self._hub_admin:
+            self._load_groups(select_org_id=self._selected_org_id, preserve_status=True)
+        else:
+            self._load_keys(preserve_status=True)
+        if raw_key:
+            self._show_key_once(callsign=name, api_key=raw_key, group_name=group_name)
+
+    def _confirm_replace_key(self) -> None:
+        row = self._selected_row()
+        if row is None or self._busy:
+            return
+        fid = str(row.get("fc_id") or "")
+        name = str(row.get("callsign") or fid)
+        is_self = (fid == self._my_fc_id)
+        extra = "\nYour Hub Setup will be updated with the new key." if is_self else ""
+        if not messagebox.askyesno(
+            "New key",
+            f"Replace the key for {name}?\n\nThe old key stops working at once.{extra}",
+            parent=self.win,
+        ):
+            return
+        org_arg = self._org_kwarg()
+        group_name = self._selected_org_name
+        self._set_busy(True)
+        self._set_status(f"Replacing key for {name}...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                res = self._client.replace_org_key(fid, org_id=org_arg)
+            except Exception as exc:
+                self._post_ui(self._on_action_err, f"Could not replace key: {exc}")
+                return
+            raw_key = str(res.get("api_key") or "") if isinstance(res, dict) else ""
+            self._post_ui(self._on_replace_done, fid, name, raw_key, group_name, is_self)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-replace").start()
+
+    def _on_replace_done(
+        self, fid: str, name: str, raw_key: str, group_name: str, is_self: bool
+    ) -> None:
+        self._set_busy(False)
+        if is_self and raw_key and self._on_own_key_replaced is not None:
+            saved_ok = False
+            try:
+                saved_ok = bool(self._on_own_key_replaced(raw_key))
+            except Exception:
+                log.warning("[hub] failed saving replaced own key", exc_info=True)
+                saved_ok = False
+            if saved_ok:
+                raw_key = ""
+                self._set_status("New key saved to your Hub Setup.", FG_GREEN)
+            else:
+                self._set_status(
+                    "New key could not be saved. Copy it from the window.", FG_RED
+                )
+                self._show_key_once(
+                    callsign=name,
+                    api_key=raw_key,
+                    group_name=group_name,
+                    save_failed=True,
+                )
+            self._load_keys(preserve_status=True)
+            return
+        self._set_status(f"Replaced key for {name}.", FG_GREEN)
+        self._load_keys(preserve_status=True)
+        if raw_key:
+            self._show_key_once(callsign=name, api_key=raw_key, group_name=group_name)
+
+    def _on_toggle_role(self) -> None:
+        row = self._selected_row()
+        if row is None or self._busy:
+            return
+        fid = str(row.get("fc_id") or "")
+        name = str(row.get("callsign") or fid)
+        cur_role = str(row.get("role") or "fc").lower()
+        new_role = "fc" if cur_role == "admin" else "admin"
+        if new_role == "admin" and self._selected_org_id == "default":
+            if not messagebox.askyesno(
+                "Make hub admin?",
+                f"Make {name} an admin of the default group?\n\n"
+                "An admin key in the default group is a full hub admin: "
+                "it can add groups and manage keys of every group.\n"
+                "Only the hub owner should have one.",
+                parent=self.win,
+            ):
+                return
+        org_arg = self._org_kwarg()
+        self._set_busy(True)
+        self._set_status("Updating role...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                self._client.update_org_key_role(fid, new_role, org_id=org_arg)
+            except Exception as exc:
+                self._post_ui(self._on_action_err, f"Could not change role: {exc}")
+                return
+            self._post_ui(self._on_role_done, name, new_role)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-role").start()
+
+    def _on_role_done(self, name: str, new_role: str) -> None:
+        self._set_busy(False)
+        label = "admin" if new_role == "admin" else "FC"
+        self._set_status(f"{name} is now {label}.", FG_GREEN)
+        self._load_keys(preserve_status=True)
+
+    def _confirm_remove_fc(self) -> None:
+        row = self._selected_row()
+        if row is None or self._busy:
+            return
+        fid = str(row.get("fc_id") or "")
+        if fid == self._my_fc_id:
+            return
+        name = str(row.get("callsign") or fid)
+        if not messagebox.askyesno(
+            "Remove FC",
+            f"Remove {name}?\n\nThe old key stops working at once.",
+            parent=self.win,
+        ):
+            return
+        org_arg = self._org_kwarg()
+        self._set_busy(True)
+        self._set_status(f"Removing {name}...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                self._client.revoke_org_key(fid, org_id=org_arg)
+            except Exception as exc:
+                self._post_ui(self._on_action_err, f"Could not remove {name}: {exc}")
+                return
+            self._post_ui(self._on_remove_done, name)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-remove").start()
+
+    def _on_remove_done(self, name: str) -> None:
+        self._set_busy(False)
+        self._set_status(f"Removed {name}.", FG_GREEN)
+        if self._hub_admin:
+            self._load_groups(select_org_id=self._selected_org_id, preserve_status=True)
+        else:
+            self._load_keys(preserve_status=True)
+
+    def _prompt_new_group(self) -> None:
+        if not self._hub_admin or self._busy:
+            return
+        dlg = _SmallPromptDialog(
+            self.win,
+            title="New group",
+            fields=[("Group name:", ""), ("First FC name:", "")],
+            ok_text="Create",
+            on_submit=lambda vals: self._do_new_group(vals[0], vals[1]),
+        )
+        self._child_dlgs.append(dlg)
+
+    def _do_new_group(self, group_name: str, callsign: str) -> None:
+        self._set_busy(True)
+        self._set_status("Creating group...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                res = self._client.create_group(group_name, callsign)
+            except Exception as exc:
+                self._post_ui(self._on_action_err, f"Could not create group: {exc}")
+                return
+            grp = res.get("group") if isinstance(res, dict) else {}
+            ident = res.get("identity") if isinstance(res, dict) else {}
+            raw_key = str(res.get("api_key") or "") if isinstance(res, dict) else ""
+            oid = str((grp or {}).get("org_id") or "")
+            gname = str((grp or {}).get("name") or group_name)
+            fc_name = str((ident or {}).get("callsign") or callsign)
+            self._post_ui(self._on_new_group_done, oid, gname, fc_name, raw_key)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-new-group").start()
+
+    def _on_new_group_done(
+        self, org_id: str, group_name: str, callsign: str, raw_key: str
+    ) -> None:
+        self._set_busy(False)
+        self._set_status(f"Created group {group_name}.", FG_GREEN)
+        self._load_groups(select_org_id=org_id, preserve_status=True)
+        if raw_key:
+            self._show_key_once(callsign=callsign, api_key=raw_key, group_name=group_name)
+
+    def _prompt_rename_group(self) -> None:
+        if not self._hub_admin or self._busy or not self._selected_org_id:
+            return
+        dlg = _SmallPromptDialog(
+            self.win,
+            title="Rename group",
+            fields=[("Group name:", self._selected_org_name)],
+            ok_text="Rename",
+            on_submit=lambda vals: self._do_rename_group(vals[0]),
+        )
+        self._child_dlgs.append(dlg)
+
+    def _do_rename_group(self, new_name: str) -> None:
+        oid = self._selected_org_id
+        self._set_busy(True)
+        self._set_status("Renaming group...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                self._client.rename_group(oid, new_name)
+            except Exception as exc:
+                self._post_ui(self._on_action_err, f"Could not rename group: {exc}")
+                return
+            self._post_ui(self._on_rename_group_done, oid, new_name)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-rename-group").start()
+
+    def _on_rename_group_done(self, org_id: str, new_name: str) -> None:
+        self._set_busy(False)
+        self._set_status(f"Renamed to {new_name}.", FG_GREEN)
+        self._load_groups(select_org_id=org_id, preserve_status=True)
+
+    def _confirm_remove_access(self) -> None:
+        if not self._hub_admin or self._busy:
+            return
+        oid = self._selected_org_id
+        gname = self._selected_org_name
+        if not oid or oid == "default":
+            return
+        if not messagebox.askyesno(
+            "Remove group access",
+            f"Remove access for {gname}?\n\n"
+            "All keys of this group stop working at once and all its open rooms close.\n"
+            "No data is deleted — you can add a new key later to give access again.",
+            parent=self.win,
+        ):
+            return
+        self._set_busy(True)
+        self._set_status(f"Removing access for {gname}...", FG_DIM)
+
+        def _work() -> None:
+            try:
+                res = self._client.remove_group_access(oid)
+            except Exception as exc:
+                self._post_ui(self._on_action_err, f"Could not remove access: {exc}")
+                return
+            self._post_ui(self._on_remove_access_done, oid, gname, res)
+
+        threading.Thread(target=_work, daemon=True, name="hub-keys-remove-access").start()
+
+    def _on_remove_access_done(
+        self, org_id: str, group_name: str, res: dict[str, Any]
+    ) -> None:
+        self._set_busy(False)
+        rk = int((res or {}).get("revoked_keys") or 0)
+        cr = int((res or {}).get("closed_rooms") or 0)
+        self._set_status(
+            f"Removed access for {group_name} ({rk} keys revoked, {cr} rooms closed).",
+            FG_GREEN,
+        )
+        self._load_groups(select_org_id=org_id, preserve_status=True)
+
+    def _on_action_err(self, message: str) -> None:
+        self._set_busy(False)
+        self._set_status(message, FG_RED)

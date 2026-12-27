@@ -190,6 +190,8 @@ class HubPanelCallbacks:
     open_member_choose: Callable[[], None] | None = None
     open_member_roles: Callable[[], None] | None = None
     get_member_status: Callable[[], dict[str, Any]] | None = None
+    probe_hub_me: Callable[[Callable[[dict[str, Any] | None], None]], None] | None = None
+    open_fc_keys: Callable[[tk.Misc, dict[str, Any]], None] | None = None
 
 
 _MAX_CONFLICT_ROWS = 1

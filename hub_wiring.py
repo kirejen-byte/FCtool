@@ -584,6 +584,9 @@ class HubWiringMixin:
         self._hub_ep_lock = threading.Lock()
         self._hub_known_ep_ids: set[str] = set()
         self._hub_my_fc_id: str = ""
+        self._hub_me_info: dict[str, Any] | None = None
+        self._hub_keys_dlg: Any = None
+        self._hub_stream_gen: int = 0
         self._hub_closed_fleet_ids: set[int] = set()
         self._hub_disbanded_fleet_ids: set[int] = set()
         self._hub_suppressed_fleet_ids: set[int] = set()
@@ -2167,6 +2170,8 @@ class HubWiringMixin:
             self._hub_auth_failed = False
             self._hub_last_error_msg = ""
             self._hub_last_error_color = FG_DIM
+            self._hub_me_info = None
+            self._hub_close_fc_keys_dialog()
         self._hub_toasts.set_enabled(bool(cfg.get("toasts_enabled", False)))
         self._hub_client.configure(new_url, raw_key)
         try:
@@ -2613,7 +2618,166 @@ class HubWiringMixin:
             open_member_choose=self._member_open_choose_dialog,
             open_member_roles=self._member_open_roles_dialog,
             get_member_status=self._member_get_status,
+            probe_hub_me=self._hub_probe_me,
+            open_fc_keys=self._hub_open_fc_keys,
         )
+
+    def _hub_close_fc_keys_dialog(self) -> None:
+        dlg = getattr(self, "_hub_keys_dlg", None)
+        self._hub_keys_dlg = None
+        if dlg is not None:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+
+    def _hub_probe_me(self, on_done: Callable[[dict[str, Any] | None], None]) -> None:
+        """Probe GET /fc/v1/me off the Tk thread to gate the FC keys button."""
+        if not self._hub_is_enabled():
+            on_done(None)
+            return
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        url = str(cfg.get("url") or "").strip()
+        raw_stored = str(cfg.get("fc_api_key") or "").strip()
+        raw_key, key_ok = dpapi_helper.unprotect_secret_checked(raw_stored)
+        raw_key = raw_key.strip()
+        if not url or not raw_key or not key_ok or not hub_client.is_https_or_loopback(url):
+            on_done(None)
+            return
+        self._hub_client.configure(url, raw_key)
+
+        def _work() -> None:
+            try:
+                info = self._hub_client.me()
+            except Exception as exc:
+                log.debug("[hub] /fc/v1/me probe skipped: %s", type(exc).__name__)
+                self._post_ui(on_done, None)
+                return
+            if isinstance(info, dict):
+                self._post_ui(self._hub_on_me_probed, info, on_done)
+            else:
+                self._post_ui(on_done, None)
+
+        threading.Thread(target=_work, daemon=True, name="hub-me-probe").start()
+
+    def _hub_on_me_probed(
+        self, info: dict[str, Any], on_done: Callable[[dict[str, Any] | None], None]
+    ) -> None:
+        fc_id = str(info.get("fc_id") or "").strip()
+        if fc_id:
+            self._hub_my_fc_id = fc_id
+        self._hub_me_info = dict(info)
+        on_done(dict(info))
+
+    def _hub_open_fc_keys(self, parent: Any, me_info: dict[str, Any]) -> None:
+        if not self._hub_is_enabled():
+            return
+        dlg = getattr(self, "_hub_keys_dlg", None)
+        if dlg is not None and dlg.exists():
+            dlg.bring_to_front()
+            return
+        import hub_keys_dialog
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        hub_url = str(cfg.get("url") or "").strip()
+        tab_host = getattr(self, "_hub_tab_host", None)
+
+        def _copy(text: str) -> None:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(text)
+                self.root.update_idletasks()
+            except Exception:
+                pass
+
+        self._hub_keys_dlg = hub_keys_dialog.HubKeysDialog(
+            parent,
+            client=self._hub_client,
+            me_info=me_info,
+            hub_url=hub_url,
+            copy_text=_copy,
+            on_own_key_replaced=self._hub_on_own_key_replaced,
+            on_close=lambda: setattr(self, "_hub_keys_dlg", None),
+            post_ui=self._post_ui,
+        )
+        if tab_host is not None and getattr(self, "_hub_room", None):
+            tab_host.update_room_meta(self._hub_room, self._hub_state)
+
+    def _hub_on_own_key_replaced(self, new_raw_key: str) -> bool:
+        """Persist a replaced own FC key, restart SSE, and rotate own room co-FC codes."""
+        raw_key = str(new_raw_key or "").strip()
+        if not raw_key:
+            return False
+        cfg = self._hub_cfg(create=True)
+        url = str(cfg.get("url") or "").strip()
+        cfg["fc_api_key"] = dpapi_helper.protect_secret(raw_key)
+        self._hub_auth_failed = False
+        self._hub_key_unreadable = False
+        self._hub_last_error_msg = ""
+        self._hub_last_error_color = FG_DIM
+        self._hub_client.configure(url, raw_key)
+        try:
+            saved_ok = bool(self._save_config())
+        except Exception:
+            log.warning("[hub] failed saving replaced own FC key", exc_info=True)
+            saved_ok = False
+        # Keep an open Hub Setup dialog in sync without clearing its state.
+        tab_host = getattr(self, "_hub_tab_host", None)
+        setup_dlg = getattr(tab_host, "_setup_dlg", None) if tab_host is not None else None
+        if setup_dlg is not None and setup_dlg.exists():
+            try:
+                setup_dlg._token_var.set(raw_key)
+            except Exception:
+                pass
+        # Restart current room SSE with the new key (new stream generation).
+        room = getattr(self, "_hub_room", None)
+        cur_rid = ""
+        cur_is_owned = False
+        if isinstance(room, dict) and room.get("room_id") and not room.get("is_cofc_secret"):
+            cur_rid = str(room["room_id"])
+            cur_is_owned = bool(room.get("is_owner"))
+            self._hub_state = "connecting"
+            self._hub_set_badge("HUB: ...", FG_YELLOW)
+            self._hub_start_room_stream(cur_rid, raw_key)
+        # Rotate co-FC codes for our own open rooms (the hub excluded us from broadcast).
+        my_fc_id = str(getattr(self, "_hub_my_fc_id", "") or "").strip()
+        if cur_rid or my_fc_id:
+            def _rotate_own_rooms() -> None:
+                target_rids: list[str] = []
+                if cur_rid and cur_is_owned:
+                    target_rids.append(cur_rid)
+                try:
+                    for r in self._hub_client.list_rooms():
+                        if not isinstance(r, dict):
+                            continue
+                        r_id = str(r.get("room_id") or "").strip()
+                        owner_id = str(r.get("owner_fc_id") or "").strip()
+                        if r_id and my_fc_id and owner_id == my_fc_id and r_id not in target_rids:
+                            target_rids.append(r_id)
+                except Exception as exc:
+                    log.debug("[hub] list_rooms during own key rotate skipped: %s", type(exc).__name__)
+                for r_id in target_rids:
+                    try:
+                        res = self._hub_client.rotate_secret(r_id)
+                    except Exception as exc:
+                        log.debug("[hub] rotate_secret failed for room %s: %s", r_id, type(exc).__name__)
+                        continue
+                    new_code = str((res or {}).get("fc_code") or "").strip() if isinstance(res, dict) else ""
+                    if new_code:
+                        self._post_ui(self._hub_apply_own_rotated_code, r_id, new_code)
+
+            threading.Thread(target=_rotate_own_rooms, daemon=True, name="hub-own-rotate").start()
+        return saved_ok
+
+    def _hub_apply_own_rotated_code(self, rid: str, new_code: str) -> None:
+        self._hub_save_fc_code(rid, new_code)
+        if not self._hub_matches_room(rid) or not self._hub_room:
+            return
+        self._hub_room["fc_code"] = new_code
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None:
+            tab_host.update_room_meta(self._hub_room, self._hub_state)
+        elif self._hub_panel and self._hub_panel.exists():
+            self._hub_panel.update_room_meta(self._hub_room, self._hub_state)
 
     def _hub_hydrate_panel(self, panel) -> None:
         if hasattr(panel, "set_calls_hotkey_hint"):
@@ -2785,6 +2949,8 @@ class HubWiringMixin:
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()
+        self._hub_close_fc_keys_dialog()
+        self._hub_me_info = None
         resolver = getattr(self, "_hub_intel_aff_resolver", None)
         if resolver is not None:
             try:
@@ -2948,6 +3114,8 @@ class HubWiringMixin:
         threading.Thread(target=_work, daemon=True, name="hub-room-open").start()
 
     def _hub_start_room_stream(self, rid: str, token: str) -> None:
+        self._hub_stream_gen = getattr(self, "_hub_stream_gen", 0) + 1
+        sgen = self._hub_stream_gen
         self._hub_client.start_stream(
             rid,
             token_override=token,
@@ -2958,7 +3126,7 @@ class HubWiringMixin:
             on_discrete_event=lambda ev, _rid=rid: self._post_ui(self._hub_on_discrete_event, ev, _rid),
             on_room_closed=lambda c, _rid=rid: self._post_ui(self._hub_on_room_closed, c, _rid),
             on_secret_rotated=lambda d, _rid=rid: self._post_ui(self._hub_on_secret_rotated, d, _rid),
-            on_state=lambda st, _rid=rid: self._post_ui(self._hub_on_stream_state, st, _rid),
+            on_state=lambda st, _rid=rid, _g=sgen: self._post_ui(self._hub_on_stream_state, st, _rid, _g),
         )
 
     def _hub_room_ready(
@@ -4983,7 +5151,11 @@ class HubWiringMixin:
 
     # -- SSE handlers -------------------------------------------------------
 
-    def _hub_on_stream_state(self, state: str, expected_room_id: str | None = None) -> None:
+    def _hub_on_stream_state(
+        self, state: str, expected_room_id: str | None = None, stream_gen: int | None = None
+    ) -> None:
+        if stream_gen is not None and stream_gen != getattr(self, "_hub_stream_gen", 0):
+            return
         if not self._hub_matches_room(expected_room_id):
             return
         self._hub_state = state
@@ -6979,6 +7151,8 @@ class HubWiringMixin:
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()
+        self._hub_close_fc_keys_dialog()
+        self._hub_me_info = None
         self._member_cancel_tick()
         dlg = getattr(self, "_member_choose_dlg", None)
         if dlg is not None:

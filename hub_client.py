@@ -15,6 +15,7 @@ import re
 import socket
 import threading
 from typing import Any, Callable
+from urllib.parse import quote
 
 import requests
 
@@ -41,6 +42,20 @@ def _validate_room_id(room_id: str) -> str:
             400, "That room ID does not look right. Check it and try again."
         )
     return rid
+
+
+def _validate_id(raw: str, label: str) -> str:
+    val = str(raw or "").strip()
+    if not _ROOM_ID_RE.match(val):
+        raise HubClientError(400, f"That {label} does not look right.")
+    return val
+
+
+def _org_query(org_id: str) -> str:
+    oid = str(org_id or "").strip()
+    if not oid:
+        return ""
+    return f"?org_id={quote(_validate_id(oid, 'group ID'), safe='')}"
 
 
 def _reject_json_constant(val: str) -> None:
@@ -516,6 +531,72 @@ class HubClient:
 
     def me(self) -> dict[str, Any]:
         return self._request_json("GET", "/fc/v1/me")
+
+    def list_groups(self) -> list[dict[str, Any]]:
+        data = self._request_json("GET", "/fc/v1/groups")
+        groups = data.get("groups")
+        return groups if isinstance(groups, list) else []
+
+    def create_group(self, name: str, callsign: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            "/fc/v1/groups",
+            body={
+                "name": str(name or "").strip(),
+                "callsign": str(callsign or "").strip(),
+            },
+        )
+
+    def rename_group(self, org_id: str, name: str) -> dict[str, Any]:
+        oid = _validate_id(org_id, "group ID")
+        return self._request_json(
+            "PATCH",
+            f"/fc/v1/groups/{oid}",
+            body={"name": str(name or "").strip()},
+        )
+
+    def remove_group_access(self, org_id: str) -> dict[str, Any]:
+        oid = _validate_id(org_id, "group ID")
+        return self._request_json("POST", f"/fc/v1/groups/{oid}/remove-access")
+
+    def list_org_keys(self, *, org_id: str = "") -> list[dict[str, Any]]:
+        data = self._request_json("GET", f"/fc/v1/orgs/keys{_org_query(org_id)}")
+        keys = data.get("keys")
+        return keys if isinstance(keys, list) else []
+
+    def create_org_key(
+        self, callsign: str, *, role: str = "fc", org_id: str = ""
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/fc/v1/orgs/keys{_org_query(org_id)}",
+            body={
+                "callsign": str(callsign or "").strip(),
+                "role": str(role or "fc").strip(),
+            },
+        )
+
+    def replace_org_key(self, fc_id: str, *, org_id: str = "") -> dict[str, Any]:
+        fid = _validate_id(fc_id, "FC ID")
+        return self._request_json(
+            "POST", f"/fc/v1/orgs/keys/{fid}/replace{_org_query(org_id)}"
+        )
+
+    def revoke_org_key(self, fc_id: str, *, org_id: str = "") -> dict[str, Any]:
+        fid = _validate_id(fc_id, "FC ID")
+        return self._request_json(
+            "DELETE", f"/fc/v1/orgs/keys/{fid}{_org_query(org_id)}"
+        )
+
+    def update_org_key_role(
+        self, fc_id: str, role: str, *, org_id: str = ""
+    ) -> dict[str, Any]:
+        fid = _validate_id(fc_id, "FC ID")
+        return self._request_json(
+            "PATCH",
+            f"/fc/v1/orgs/keys/{fid}{_org_query(org_id)}",
+            body={"role": str(role or "fc").strip()},
+        )
 
     def release_pilot(
         self, room_id: str, pilot: str, *, token_override: str = ""
