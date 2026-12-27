@@ -6305,7 +6305,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
         also_lbl.pack(fill=tk.X, padx=10, pady=(0, 4))
         txt = tk.Text(win, bg=BG_ENTRY, fg=FG_TEXT, font=("Consolas", 9), relief=tk.RIDGE, bd=1)
-        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 6))
 
         def _refresh():
             slots = getattr(self, "_pilot_slots", None)
@@ -6339,7 +6338,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 txt.insert(tk.END, header + json.dumps(item["payload"], indent=2) + "\n\n")
             txt.configure(state=tk.DISABLED)
 
-        ttk.Button(win, text="Refresh", style="Dark.TButton", command=_refresh).pack(pady=(0, 8))
+        ttk.Button(win, text="Refresh", style="Dark.TButton", command=_refresh).pack(
+            side=tk.BOTTOM, pady=(0, 8)
+        )
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 6))
         win.bind("<Escape>", lambda e: win.destroy())
         _refresh()
         ui_helpers.center_over(win, self.root)
