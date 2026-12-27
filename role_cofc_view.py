@@ -48,7 +48,7 @@ class _RoleSlotPrompt(tk.Toplevel):
         initial_letter: str = "",
         initial_cap: int | None = None,
         is_edit: bool = False,
-        is_busy: Callable[[], bool] | None = None,
+        get_block_reason: Callable[[], str] | None = None,
         on_submit: Callable[[str | None, str | None, int | None, bool], None],
     ) -> None:
         super().__init__(parent)
@@ -59,7 +59,7 @@ class _RoleSlotPrompt(tk.Toplevel):
         self._initial_letter = str(initial_letter or "").strip()[:8]
         self._initial_cap = int(initial_cap) if initial_cap else None
         self._is_edit = bool(is_edit)
-        self._is_busy = is_busy
+        self._get_block_reason = get_block_reason
         self._on_submit = on_submit
         try:
             self.transient(parent.winfo_toplevel())
@@ -119,10 +119,12 @@ class _RoleSlotPrompt(tk.Toplevel):
         self.title_entry.focus_set()
 
     def _submit(self) -> None:
-        # C9(a): Keep prompt open if another command is in flight.
-        if self._is_busy is not None and self._is_busy():
-            self.err_lbl.config(text="Still waiting for the previous change...")
-            return
+        # C9(a) + D5(c): Keep prompt open with the actual reason when blocked.
+        if self._get_block_reason is not None:
+            reason = str(self._get_block_reason() or "").strip()
+            if reason:
+                self.err_lbl.config(text=reason)
+                return
         title = self.title_var.get().strip()[:48]
         letter = self.letter_var.get().strip()[:8]
         ok, cap_val, cap_cleared = _norm_cap_text(self.cap_var.get())
@@ -179,9 +181,10 @@ class RoleCoFcView(tk.Frame):
         self._presets_key: Any = None
         self._preset_items: list[dict[str, Any]] = []
         self._preset_btns: list[ttk.Button] = []
+        self._preset_rows: list[tk.Frame] = []
         self._preset_wrap_width: int = 0
-        # Incremental card cache (C6): slot_key -> {"frame": Frame, "key": tuple, "grid": tuple, "btns": list}
-        self._card_entries: list[dict[str, Any]] = []
+        # Incremental card cache (D5a): matched by slot_id (not position).
+        self._cards_by_id: dict[str, dict[str, Any]] = {}
         self._empty_lbl: tk.Label | None = None
         self._last_enabled: bool | None = None
         self._last_banner: str | None = None
@@ -250,8 +253,14 @@ class RoleCoFcView(tk.Frame):
     def _controls_enabled(self) -> bool:
         return bool(self._supports_cofc_roles and self._can_send and not self._busy)
 
-    def _is_prompt_busy(self) -> bool:
-        return not self._controls_enabled()
+    def _prompt_block_reason(self) -> str:
+        if not self._supports_cofc_roles:
+            return "The hub must be updated to change roles."
+        if not self._can_send:
+            return "The FC's FCTool must be running and up to date to change roles."
+        if self._busy:
+            return "Still waiting for the previous change..."
+        return ""
 
     def _open_add_prompt(self) -> None:
         if not self._controls_enabled() or self._on_add_slot is None:
@@ -265,7 +274,7 @@ class RoleCoFcView(tk.Frame):
             self,
             heading="Add Role Slot",
             is_edit=False,
-            is_busy=self._is_prompt_busy,
+            get_block_reason=self._prompt_block_reason,
             on_submit=_submit,
         )
         self._track_prompt(dlg)
@@ -286,7 +295,7 @@ class RoleCoFcView(tk.Frame):
             initial_letter=str(slot.get("letter") or ""),
             initial_cap=slot.get("cap"),
             is_edit=True,
-            is_busy=self._is_prompt_busy,
+            get_block_reason=self._prompt_block_reason,
             on_submit=_submit,
         )
         self._track_prompt(dlg)
@@ -298,10 +307,15 @@ class RoleCoFcView(tk.Frame):
         if abs(width - self._preset_wrap_width) < 12:
             return
         self._preset_wrap_width = width
-        self._layout_preset_buttons(width)
+        self._rebuild_preset_rows(width)
 
-    def _layout_preset_buttons(self, avail_width: int = 0) -> None:
-        if not self._preset_btns:
+    def _rebuild_preset_rows(self, avail_width: int = 0) -> None:
+        # D5(b): One Frame per wrapped row so rows never share columns and buttons are never cut.
+        for child in list(self._preset_bar.winfo_children()):
+            child.destroy()
+        self._preset_rows = []
+        self._preset_btns = []
+        if not self._preset_items:
             return
         if avail_width <= 1:
             try:
@@ -310,23 +324,32 @@ class RoleCoFcView(tk.Frame):
                 avail_width = 0
         if avail_width <= 1:
             avail_width = 560
-        for child in list(self._preset_bar.grid_slaves()):
-            child.grid_forget()
-        row_i = 0
-        col_i = 0
+        enabled = self._controls_enabled()
+        cur_row: tk.Frame | None = None
         used_w = 0
-        for btn in self._preset_btns:
-            try:
-                bw = max(44, int(btn.winfo_reqwidth()) + 4)
-            except tk.TclError:
-                bw = 64
-            if col_i > 0 and used_w + bw > avail_width:
-                row_i += 1
-                col_i = 0
+        for p in self._preset_items:
+            pkey = str(p.get("key") or "").strip()
+            label = str(p.get("label") or p.get("title") or pkey).strip()
+            if not pkey or not label:
+                continue
+            est_w = max(48, len(label) * 8 + 20)
+            if cur_row is None or (used_w > 0 and used_w + est_w > avail_width):
+                cur_row = tk.Frame(self._preset_bar, bg=BG_DARK)
+                cur_row.pack(fill=tk.X, pady=(0, 2))
+                self._preset_rows.append(cur_row)
                 used_w = 0
-            btn.grid(row=row_i, column=col_i, sticky=tk.W, padx=(0, 3), pady=(0, 2))
-            col_i += 1
-            used_w += bw
+            b = ttk.Button(
+                cur_row,
+                text=label,
+                style="Preset.TButton",
+                state=(tk.NORMAL if enabled else tk.DISABLED),
+                command=lambda _pk=pkey: (
+                    self._on_add_slot(preset_key=_pk) if self._on_add_slot is not None else None
+                ),
+            )
+            b.pack(side=tk.LEFT, padx=(0, 3))
+            self._preset_btns.append(b)
+            used_w += est_w + 3
 
     def _apply_enabled_in_place(self, enabled: bool) -> None:
         st = tk.NORMAL if enabled else tk.DISABLED
@@ -339,7 +362,7 @@ class RoleCoFcView(tk.Frame):
                 btn.config(state=st)
             except tk.TclError:
                 pass
-        for entry in self._card_entries:
+        for entry in self._cards_by_id.values():
             can_edit = bool(enabled and entry["has_slot_id"])
             for btn, requires_pilots in entry["btns"]:
                 try:
@@ -399,32 +422,17 @@ class RoleCoFcView(tk.Frame):
         if presets_key != self._presets_key:
             self._presets_key = presets_key
             self._preset_items = clean_presets
-            for child in list(self._preset_bar.winfo_children()):
-                child.destroy()
-            self._preset_btns = []
-            for p in clean_presets:
-                pkey = str(p.get("key") or "").strip()
-                label = str(p.get("label") or p.get("title") or pkey).strip()
-                if not pkey or not label:
-                    continue
-                b = ttk.Button(
-                    self._preset_bar,
-                    text=label,
-                    style="Preset.TButton",
-                    state=(tk.NORMAL if enabled else tk.DISABLED),
-                    command=lambda _pk=pkey: (
-                        self._on_add_slot(preset_key=_pk) if self._on_add_slot is not None else None
-                    ),
-                )
-                self._preset_btns.append(b)
-            self._layout_preset_buttons(self._preset_wrap_width)
+            self._rebuild_preset_rows(self._preset_wrap_width)
 
         self._card_count = len(clean_slots)
         if not clean_slots:
-            if self._card_entries:
-                for entry in self._card_entries:
-                    entry["frame"].destroy()
-                self._card_entries = []
+            if self._cards_by_id:
+                for entry in self._cards_by_id.values():
+                    try:
+                        entry["frame"].destroy()
+                    except tk.TclError:
+                        pass
+                self._cards_by_id = {}
             if self._empty_lbl is None or not self._is_alive(self._empty_lbl):
                 self._empty_lbl = tk.Label(
                     self._cards_frame,
@@ -448,64 +456,76 @@ class RoleCoFcView(tk.Frame):
             self._empty_lbl = None
 
         two_col = len(clean_slots) > 1
-        new_keys = [
-            (
+        new_ids: list[str] = []
+        new_keys: list[tuple[Any, ...]] = []
+        for idx, s in enumerate(clean_slots):
+            sid = str(s.get("slot_id") or "").strip() or f"__idx_{idx}"
+            new_ids.append(sid)
+            new_keys.append((
                 str(s.get("slot_id") or ""),
                 str(s.get("slot") or ""),
                 str(s.get("letter") or ""),
                 str(s.get("role_key") or ""),
                 s.get("cap"),
                 tuple(str(nm) for nm in (s.get("pilots") or ())),
-            )
-            for s in clean_slots
-        ]
-        # Fast path (C6): if only enabled/busy changed, update button states in place.
+            ))
+
+        # Fast path (C6/D5a): if same slot IDs in same order with identical content,
+        # update button states in place only.
         if (
-            len(new_keys) == len(self._card_entries)
-            and all(new_keys[i] == self._card_entries[i]["key"] for i in range(len(new_keys)))
+            len(new_ids) == len(self._cards_by_id)
+            and all(
+                new_ids[i] in self._cards_by_id
+                and self._cards_by_id[new_ids[i]]["key"] == new_keys[i]
+                and self._cards_by_id[new_ids[i]]["order"] == i
+                for i in range(len(new_ids))
+            )
         ):
             if self._last_enabled != enabled:
                 self._last_enabled = enabled
                 self._apply_enabled_in_place(enabled)
             return
 
-        # Incremental rebuild (C6): keep cards whose key matches in place.
-        old_by_idx = self._card_entries
-        next_entries: list[dict[str, Any]] = []
+        # D5(a): Match cards by slot_id so removing/inserting a slot reuses all unchanged cards.
+        old_by_id = self._cards_by_id
+        next_by_id: dict[str, dict[str, Any]] = {}
         for idx, slot in enumerate(clean_slots):
+            sid = new_ids[idx]
             s_key = new_keys[idx]
             row_i = idx // 2 if two_col else idx
             col_i = idx % 2 if two_col else 0
             col_span = 1 if two_col else 2
             grid_pos = (row_i, col_i, col_span)
-            reuse = old_by_idx[idx] if idx < len(old_by_idx) and old_by_idx[idx]["key"] == s_key else None
-            if reuse is not None:
-                if reuse["grid"] != grid_pos:
-                    reuse["frame"].grid(row=row_i, column=col_i, columnspan=col_span, sticky="nsew", padx=3, pady=3)
-                    reuse["grid"] = grid_pos
-                next_entries.append(reuse)
+            existing = old_by_id.pop(sid, None)
+            if existing is not None and existing["key"] == s_key:
+                if existing["grid"] != grid_pos:
+                    existing["frame"].grid(row=row_i, column=col_i, columnspan=col_span, sticky="nsew", padx=3, pady=3)
+                    existing["grid"] = grid_pos
+                existing["order"] = idx
+                next_by_id[sid] = existing
             else:
-                if idx < len(old_by_idx):
+                if existing is not None:
                     try:
-                        old_by_idx[idx]["frame"].destroy()
+                        existing["frame"].destroy()
                     except tk.TclError:
                         pass
                 card, btns_meta, has_sid, has_pilots = self._build_card(slot, enabled=enabled)
                 card.grid(row=row_i, column=col_i, columnspan=col_span, sticky="nsew", padx=3, pady=3)
-                next_entries.append({
+                next_by_id[sid] = {
                     "frame": card,
                     "key": s_key,
                     "grid": grid_pos,
+                    "order": idx,
                     "btns": btns_meta,
                     "has_slot_id": has_sid,
                     "has_pilots": has_pilots,
-                })
-        for extra in old_by_idx[len(clean_slots):]:
+                }
+        for stale in old_by_id.values():
             try:
-                extra["frame"].destroy()
+                stale["frame"].destroy()
             except tk.TclError:
                 pass
-        self._card_entries = next_entries
+        self._cards_by_id = next_by_id
         self._last_enabled = enabled
         self._apply_enabled_in_place(enabled)
 
@@ -528,49 +548,8 @@ class RoleCoFcView(tk.Frame):
             highlightbackground=BORDER_COLOR,
             highlightthickness=1,
         )
-        hdr = tk.Frame(card, bg=BG_PANEL)
-        hdr.pack(fill=tk.X, padx=6, pady=(4, 2))
-
-        # C7: Pack action buttons RIGHT first so long titles never clip them.
-        b_rm = ttk.Button(
-            hdr,
-            text="X",
-            style="Red.TButton",
-            width=2,
-            state=(tk.NORMAL if can_edit_card else tk.DISABLED),
-            command=lambda _sid=slot_id: (
-                self._on_remove_slot(_sid) if (self._on_remove_slot and _sid) else None
-            ),
-        )
-        b_rm.pack(side=tk.RIGHT, padx=(2, 0))
-        b_clr = ttk.Button(
-            hdr,
-            text="Clear",
-            style="Dark.TButton",
-            state=(tk.NORMAL if (can_edit_card and pilots) else tk.DISABLED),
-            command=lambda _sid=slot_id: (
-                self._on_clear_slot(_sid) if (self._on_clear_slot and _sid) else None
-            ),
-        )
-        b_clr.pack(side=tk.RIGHT, padx=2)
-        b_edit = ttk.Button(
-            hdr,
-            text="Edit",
-            style="Dark.TButton",
-            state=(tk.NORMAL if can_edit_card else tk.DISABLED),
-            command=lambda _s=dict(slot): self._open_edit_prompt(_s),
-        )
-        b_edit.pack(side=tk.RIGHT, padx=2)
-        ttk.Button(
-            hdr,
-            text="Copy",
-            style="Dark.TButton",
-            command=lambda _s=dict(slot): (
-                self._on_copy_slot(_s) if self._on_copy_slot is not None else None
-            ),
-        ).pack(side=tk.RIGHT, padx=2)
-        btns_meta.extend([(b_rm, False), (b_clr, True), (b_edit, False)])
-
+        # D4: Title, letter, and count sit on their own row ABOVE the action buttons
+        # so cards never lose their title at narrow widths or 150% DPI.
         title_parts = [title]
         if letter:
             title_parts.append(f"[{letter}]")
@@ -579,14 +558,57 @@ class RoleCoFcView(tk.Frame):
         else:
             title_parts.append(f"({len(pilots)})")
 
+        hdr_title = tk.Frame(card, bg=BG_PANEL)
+        hdr_title.pack(fill=tk.X, padx=6, pady=(4, 1))
         tk.Label(
-            hdr,
+            hdr_title,
             text=" ".join(title_parts),
             font=("Consolas", 9, "bold"),
             fg=FG_ACCENT,
             bg=BG_PANEL,
             anchor=tk.W,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        hdr_btns = tk.Frame(card, bg=BG_PANEL)
+        hdr_btns.pack(fill=tk.X, padx=6, pady=(0, 3))
+        ttk.Button(
+            hdr_btns,
+            text="Copy",
+            style="Dark.TButton",
+            command=lambda _s=dict(slot): (
+                self._on_copy_slot(_s) if self._on_copy_slot is not None else None
+            ),
+        ).pack(side=tk.LEFT, padx=(0, 3))
+        b_edit = ttk.Button(
+            hdr_btns,
+            text="Edit",
+            style="Dark.TButton",
+            state=(tk.NORMAL if can_edit_card else tk.DISABLED),
+            command=lambda _s=dict(slot): self._open_edit_prompt(_s),
+        )
+        b_edit.pack(side=tk.LEFT, padx=(0, 3))
+        b_clr = ttk.Button(
+            hdr_btns,
+            text="Clear",
+            style="Dark.TButton",
+            state=(tk.NORMAL if (can_edit_card and pilots) else tk.DISABLED),
+            command=lambda _sid=slot_id: (
+                self._on_clear_slot(_sid) if (self._on_clear_slot and _sid) else None
+            ),
+        )
+        b_clr.pack(side=tk.LEFT, padx=(0, 3))
+        b_rm = ttk.Button(
+            hdr_btns,
+            text="X",
+            style="Red.TButton",
+            width=2,
+            state=(tk.NORMAL if can_edit_card else tk.DISABLED),
+            command=lambda _sid=slot_id: (
+                self._on_remove_slot(_sid) if (self._on_remove_slot and _sid) else None
+            ),
+        )
+        b_rm.pack(side=tk.RIGHT)
+        btns_meta.extend([(b_rm, False), (b_clr, True), (b_edit, False)])
 
         body = tk.Frame(card, bg=BG_DARK)
         body.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 5))

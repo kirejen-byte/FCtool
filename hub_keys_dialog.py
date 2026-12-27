@@ -678,6 +678,7 @@ class HubKeysDialog:
         hub_url: str,
         copy_text: Callable[[str], None] | None = None,
         on_own_key_replaced: Callable[..., Any] | None = None,
+        on_own_key_replace_failed: Callable[..., Any] | None = None,
         on_self_demoted: Callable[[], None] | None = None,
         on_close: Callable[[], None] | None = None,
         post_ui: Callable[..., Any] | None = None,
@@ -693,6 +694,7 @@ class HubKeysDialog:
         self._hub_url = str(hub_url or "").strip()
         self._copy_text_cb = copy_text
         self._on_own_key_replaced = on_own_key_replaced
+        self._on_own_key_replace_failed = on_own_key_replace_failed
         self._on_self_demoted = on_self_demoted
         self._on_close_cb = on_close
         self._ext_post_ui = post_ui
@@ -1381,7 +1383,10 @@ class HubKeysDialog:
                     msg = "No answer. Your old key still works, try again."
                 else:
                     msg = f"Could not replace key: {exc}"
-                self._post_ui(self._on_action_err, msg)
+                if is_self and self._on_own_key_replace_failed is not None and self._app_post_ui is not None:
+                    self._app_post_ui(self._on_own_key_replace_failed, msg, self)
+                else:
+                    self._post_ui(self._on_action_err, msg)
                 return
             raw_key = str(res.get("api_key") or "") if isinstance(res, dict) else ""
             if is_self and raw_key and self._on_own_key_replaced is not None:

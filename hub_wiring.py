@@ -2727,6 +2727,7 @@ class HubWiringMixin:
             hub_url=hub_url,
             copy_text=_copy,
             on_own_key_replaced=self._hub_on_own_key_replaced,
+            on_own_key_replace_failed=self._hub_on_own_key_replace_failed,
             on_self_demoted=self._hub_on_self_demoted,
             on_close=lambda: setattr(self, "_hub_keys_dlg", None),
             post_ui=self._post_ui,
@@ -2766,6 +2767,42 @@ class HubWiringMixin:
             except Exception:
                 pass
 
+    def _hub_close_prev_own_key_once_dlg(self) -> None:
+        prev = getattr(self, "_hub_own_key_once_dlg", None)
+        self._hub_own_key_once_dlg = None
+        if prev is not None:
+            try:
+                if prev.exists():
+                    prev.close()
+            except Exception:
+                pass
+
+    def _hub_active_keys_dlg(self, fallback: Any = None) -> Any:
+        cur = getattr(self, "_hub_keys_dlg", None)
+        if cur is not None:
+            try:
+                if cur.exists():
+                    return cur
+            except Exception:
+                pass
+        if fallback is not None:
+            try:
+                if fallback.exists():
+                    return fallback
+            except Exception:
+                pass
+        return None
+
+    def _hub_on_own_key_replace_failed(self, message: str, dialog: Any = None) -> None:
+        # D6(a): Write failure status into whichever FC keys window is open NOW.
+        active = self._hub_active_keys_dlg(dialog)
+        if active is not None:
+            try:
+                active._set_busy(False)
+                active._set_status(str(message or ""), FG_RED)
+            except Exception:
+                pass
+
     def _hub_on_own_key_replaced(
         self,
         new_raw_key: str,
@@ -2783,19 +2820,25 @@ class HubWiringMixin:
         cfg = self._hub_cfg(create=True)
         url = str(cfg.get("url") or "").strip()
         cur_raw_key = self._hub_get_raw_api_key()
-        dlg_alive = dialog is not None and dialog.exists()
+        active_dlg = self._hub_active_keys_dlg(dialog)
 
         # N3(b): If the user switched to another hub or key while the request was
         # in flight, do NOT overwrite the new hub's config — show the key window.
         exp_url = str(expected_url or "").strip()
         exp_old = str(expected_old_key or "").strip()
         if (exp_url and url != exp_url) or (exp_old and cur_raw_key != exp_old):
-            if dlg_alive:
-                dialog._set_status(
-                    "Hub changed while waiting. Copy your new key from the window.",
-                    FG_ORANGE,
-                )
+            if active_dlg is not None:
+                try:
+                    active_dlg._set_busy(False)
+                    active_dlg._set_status(
+                        "Hub changed while waiting. Copy your new key from the window.",
+                        FG_ORANGE,
+                    )
+                except Exception:
+                    pass
             import hub_keys_dialog
+            # D6(b): Close any earlier unsaved key window so dead keys never stack.
+            self._hub_close_prev_own_key_once_dlg()
             # N3(c): Always parent unsaved key window to self.root so closing FC keys keeps it open.
             self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
                 self.root,
@@ -2804,7 +2847,7 @@ class HubWiringMixin:
                 hub_url=exp_url or url,
                 group_name=group_name,
                 save_failed=True,
-                copy_text=(getattr(dialog, "_copy_text_cb", None) if dialog is not None else None),
+                copy_text=(getattr(active_dlg or dialog, "_copy_text_cb", None)),
             )
             return False
 
@@ -2855,11 +2898,17 @@ class HubWiringMixin:
             tab_host.update_room_meta(room, self._hub_state)
 
         if not saved_ok:
-            if dlg_alive:
-                dialog._set_status(
-                    "New key could not be saved. Copy it from the window.", FG_RED
-                )
+            if active_dlg is not None:
+                try:
+                    active_dlg._set_busy(False)
+                    active_dlg._set_status(
+                        "New key could not be saved. Copy it from the window.", FG_RED
+                    )
+                except Exception:
+                    pass
             import hub_keys_dialog
+            # D6(b): Close any earlier unsaved key window so dead keys never stack.
+            self._hub_close_prev_own_key_once_dlg()
             # N3(c): Always parent to self.root so closing FC keys keeps it open.
             self._hub_own_key_once_dlg = hub_keys_dialog.KeyOnceDialog(
                 self.root,
@@ -2868,10 +2917,14 @@ class HubWiringMixin:
                 hub_url=url,
                 group_name=group_name,
                 save_failed=True,
-                copy_text=(getattr(dialog, "_copy_text_cb", None) if dialog is not None else None),
+                copy_text=(getattr(active_dlg or dialog, "_copy_text_cb", None)),
             )
-        elif dlg_alive:
-            dialog._set_status("New key saved to your Hub Setup.", FG_GREEN)
+        elif active_dlg is not None:
+            try:
+                active_dlg._set_busy(False)
+                active_dlg._set_status("New key saved to your Hub Setup.", FG_GREEN)
+            except Exception:
+                pass
 
         # K1: Zero network when hub is switched off; pending key stays ready on the hub.
         if not self._hub_is_enabled():
@@ -2890,7 +2943,7 @@ class HubWiringMixin:
                 log.debug("[hub] pending own key activation call failed: %s", type(exc).__name__)
             if cur_rid:
                 self._post_ui(self._hub_restart_stream_after_own_key, cur_rid, raw_key, dialog)
-            elif dialog is not None:
+            else:
                 self._post_ui(self._hub_refresh_keys_dlg_if_open, dialog)
 
             target_rids: list[str] = []
@@ -2936,12 +2989,18 @@ class HubWiringMixin:
                 self._hub_start_room_stream(rid, raw_key)
         self._hub_refresh_keys_dlg_if_open(dialog)
 
-    @staticmethod
-    def _hub_refresh_keys_dlg_if_open(dialog: Any) -> None:
-        if dialog is not None:
+    def _hub_refresh_keys_dlg_if_open(self, dialog: Any = None) -> None:
+        # D6(a): Always reload the currently open FC keys window if any.
+        target = self._hub_active_keys_dlg(dialog)
+        if target is not None:
             try:
-                if dialog.exists():
-                    dialog._load_keys(preserve_status=True)
+                if getattr(target, "_hub_admin", False):
+                    target._load_groups(
+                        select_org_id=getattr(target, "_selected_org_id", ""),
+                        preserve_status=True,
+                    )
+                else:
+                    target._load_keys(preserve_status=True)
             except Exception:
                 pass
 
@@ -3439,93 +3498,99 @@ class HubWiringMixin:
             self._hub_role_cmd_gen = getattr(self, "_hub_role_cmd_gen", 0) + 1
             self._hub_awaiting_role_adopt = False
             self._hub_set_role_cofc_activity("")
-            entering_cofc = not bool(meta.get("can_manage_roles", False))
-            wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
-            if wl is not None:
-                export_fn = getattr(self, "_export_role_slots_for_save", None)
-                live_slots = export_fn() if callable(export_fn) else []
-                saved_slots = getattr(wl, "saved_slots", None) or []
-                own_slots = getattr(wl, "own_slots", None) or []
-                has_hub_rs = isinstance(initial_snap, dict) and isinstance(initial_snap.get("role_state"), dict)
-                tr = role_signup.plan_role_list_transition(
-                    origin=getattr(wl, "origin", "own"),
-                    origin_room_id=getattr(wl, "origin_room_id", ""),
-                    saved_room_id=getattr(wl, "room_id", ""),
-                    has_live_slots=bool(live_slots),
-                    has_saved_slots=bool(saved_slots),
-                    has_own_slots=bool(own_slots),
-                    event=("enter_unmanaged_room" if entering_cofc else "manage_room"),
-                    room_id=rid,
-                    is_owner=bool(meta.get("is_owner", False)),
-                    has_hub_state=has_hub_rs,
-                )
-                if tr["stash"] == "live" and live_slots:
-                    wl.set_own_slots(live_slots)
-                elif tr["stash"] == "saved" and saved_slots:
-                    wl.set_own_slots(saved_slots)
 
-                persisted_rid = getattr(wl, "room_id", "")
-                switching_room = bool(
-                    (old_rid and old_rid != rid)
-                    or (not old_rid and persisted_rid and persisted_rid != rid and not wl.has_session_signups)
-                )
-                if switching_room:
-                    wl.reset_all()
-                if tr["clear_live"]:
-                    clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
-                    if callable(clear_fn):
-                        clear_fn()
-                if tr["restore_own"]:
-                    own_now = wl.own_slots
-                    if own_now:
-                        restore_fn = getattr(self, "_restore_role_slots_from_save", None)
-                        if callable(restore_fn):
-                            try:
-                                restore_fn(own_now)
-                            except Exception:
-                                log.debug("[hub] failed to restore own role slots", exc_info=True)
-                if tr["clear_own_slots"]:
-                    wl.set_own_slots([])
-                if tr["restore_saved_if_live_empty"]:
-                    s_now = getattr(wl, "saved_slots", None)
-                    if s_now and not getattr(self, "_role_slots", None):
-                        restore_fn = getattr(self, "_restore_role_slots_from_save", None)
-                        if callable(restore_fn):
-                            try:
-                                restore_fn(s_now)
-                            except Exception:
-                                log.debug("[hub] failed to restore role slots", exc_info=True)
-                if tr["adopt_hub"] and has_hub_rs:
-                    adopt_fn = getattr(self, "_adopt_hub_role_state", None)
-                    if callable(adopt_fn):
-                        adopt_fn(
-                            initial_snap.get("role_state"),
-                            initial_snap.get("role_signups") if isinstance(initial_snap.get("role_signups"), list) else None,
-                            initial_snap.get("role_leaves") if isinstance(initial_snap.get("role_leaves"), list) else None,
-                        )
-                self._hub_awaiting_role_adopt = bool(tr["await_adopt"])
-                if hasattr(wl, "set_origin"):
-                    wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
-                set_rid = getattr(wl, "set_room_id", None)
-                if callable(set_rid):
-                    set_rid(rid)
-                self._hub_role_slots_restored = True
-                self._hub_save_role_waiting_state()
-                if tr["show_cofc_view"]:
-                    self._hub_enter_cofc_role_view()
-                else:
-                    self._hub_exit_cofc_role_view()
+        # D1: Run the 3-rule origin transition on BOTH rid != old_rid AND rid == old_rid
+        # (Start/Join for the SAME room at hand-over must never empty the fleet's roles).
+        entering_cofc = not bool(meta.get("can_manage_roles", False))
+        wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
+        if wl is not None:
+            export_fn = getattr(self, "_export_role_slots_for_save", None)
+            live_slots = export_fn() if callable(export_fn) else []
+            saved_slots = getattr(wl, "saved_slots", None) or []
+            own_slots = getattr(wl, "own_slots", None) or []
+            has_hub_rs = isinstance(initial_snap, dict) and isinstance(initial_snap.get("role_state"), dict)
+            tr = role_signup.plan_role_list_transition(
+                origin=getattr(wl, "origin", "own"),
+                origin_room_id=getattr(wl, "origin_room_id", ""),
+                saved_room_id=getattr(wl, "room_id", ""),
+                fleet_room_id=getattr(wl, "fleet_room_id", ""),
+                has_live_slots=bool(live_slots),
+                has_saved_slots=bool(saved_slots),
+                has_own_slots=bool(own_slots),
+                event=("enter_unmanaged_room" if entering_cofc else "manage_room"),
+                room_id=rid,
+                is_owner=bool(meta.get("is_owner", False)),
+                has_hub_state=has_hub_rs,
+            )
+            if tr["stash"] == "live" and live_slots:
+                wl.set_own_slots(live_slots)
+
+            persisted_rid = getattr(wl, "room_id", "")
+            switching_room = bool(
+                (old_rid and old_rid != rid)
+                or (not old_rid and persisted_rid and persisted_rid != rid and not wl.has_session_signups)
+            )
+            if switching_room and rid != old_rid:
+                wl.reset_all()
+            if tr["clear_saved_slots"]:
+                wl.set_saved_slots([])
+            if tr["clear_live"]:
+                clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
+                if callable(clear_fn):
+                    clear_fn()
+            if tr["restore_own"]:
+                own_now = wl.own_slots
+                if own_now:
+                    restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                    if callable(restore_fn):
+                        try:
+                            restore_fn(own_now)
+                        except Exception:
+                            log.debug("[hub] failed to restore own role slots", exc_info=True)
+            if tr["clear_own_slots"]:
+                wl.set_own_slots([])
+            if tr["restore_saved_if_live_empty"]:
+                s_now = getattr(wl, "saved_slots", None)
+                if s_now and not getattr(self, "_role_slots", None):
+                    restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                    if callable(restore_fn):
+                        try:
+                            restore_fn(s_now)
+                        except Exception:
+                            log.debug("[hub] failed to restore role slots", exc_info=True)
+            if tr["adopt_hub"] and has_hub_rs:
+                adopt_fn = getattr(self, "_adopt_hub_role_state", None)
+                if callable(adopt_fn):
+                    adopt_fn(
+                        initial_snap.get("role_state"),
+                        initial_snap.get("role_signups") if isinstance(initial_snap.get("role_signups"), list) else None,
+                        initial_snap.get("role_leaves") if isinstance(initial_snap.get("role_leaves"), list) else None,
+                    )
+            self._hub_awaiting_role_adopt = bool(tr["await_adopt"])
+            if hasattr(wl, "set_origin"):
+                wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
+            if hasattr(wl, "set_fleet_room_id"):
+                wl.set_fleet_room_id(tr["new_fleet_room_id"])
+            set_rid = getattr(wl, "set_room_id", None)
+            if callable(set_rid):
+                set_rid(rid)
+            self._hub_role_slots_restored = True
+            self._hub_save_role_waiting_state()
+            if tr["show_cofc_view"]:
+                self._hub_enter_cofc_role_view()
             else:
-                if entering_cofc:
-                    self._hub_enter_cofc_role_view()
-                else:
-                    self._hub_exit_cofc_role_view()
-            ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
-            if callable(ref_fn):
-                try:
-                    ref_fn()
-                except Exception:
-                    pass
+                self._hub_exit_cofc_role_view()
+        else:
+            if entering_cofc:
+                self._hub_enter_cofc_role_view()
+            else:
+                self._hub_exit_cofc_role_view()
+        ref_fn = getattr(self, "_refresh_role_waiting_ui", None)
+        if callable(ref_fn):
+            try:
+                ref_fn()
+            except Exception:
+                pass
         self._hub_room_token_override = token if is_cofc else ""
         self._hub_auto_fleet_id = meta.get("eve_fleet_id")
         self._hub_pending_bind_fleet_id = None
@@ -3953,12 +4018,15 @@ class HubWiringMixin:
                 origin=getattr(wl, "origin", "own"),
                 origin_room_id=getattr(wl, "origin_room_id", ""),
                 saved_room_id=getattr(wl, "room_id", ""),
+                fleet_room_id=getattr(wl, "fleet_room_id", ""),
                 has_live_slots=bool(getattr(self, "_role_slots", None)),
                 has_saved_slots=bool(getattr(wl, "saved_slots", None)),
                 has_own_slots=bool(getattr(wl, "own_slots", None)),
                 event="leave_or_close_room",
             )
             wl.reset_all()
+            if tr["clear_saved_slots"]:
+                wl.set_saved_slots([])
             if tr["clear_live"]:
                 clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
                 if callable(clear_fn):
@@ -3976,6 +4044,8 @@ class HubWiringMixin:
                 wl.set_own_slots([])
             if hasattr(wl, "set_origin"):
                 wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
+            if hasattr(wl, "set_fleet_room_id"):
+                wl.set_fleet_room_id(tr["new_fleet_room_id"])
             try:
                 wl.save_to_file(self._hub_role_state_path())
             except Exception:
@@ -4454,23 +4524,55 @@ class HubWiringMixin:
             origin=getattr(wl, "origin", "own"),
             origin_room_id=getattr(wl, "origin_room_id", ""),
             saved_room_id=getattr(wl, "room_id", ""),
+            fleet_room_id=getattr(wl, "fleet_room_id", ""),
             has_live_slots=bool(getattr(self, "_role_slots", None)),
             has_saved_slots=bool(getattr(wl, "saved_slots", None)),
             has_own_slots=bool(wl.own_slots),
             event="startup_without_room",
         )
-        if not tr["restore_own"]:
+        prev_orig = getattr(wl, "origin", "own")
+        prev_fl_rid = getattr(wl, "fleet_room_id", "")
+        changed = bool(
+            tr["clear_live"]
+            or tr["clear_saved_slots"]
+            or tr["restore_own"]
+            or tr["restore_saved_if_live_empty"]
+            or tr["clear_own_slots"]
+            or tr["new_origin"] != prev_orig
+            or tr["new_fleet_room_id"] != prev_fl_rid
+        )
+        if not changed:
             return
-        own = wl.own_slots
-        if own and not getattr(self, "_role_slots", None):
-            restore_fn = getattr(self, "_restore_role_slots_from_save", None)
-            if callable(restore_fn):
-                try:
-                    restore_fn(own)
-                except Exception:
-                    log.debug("[hub] failed to restore own role slots", exc_info=True)
+        if tr["clear_saved_slots"]:
+            wl.set_saved_slots([])
+        if tr["clear_live"]:
+            clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
+            if callable(clear_fn):
+                clear_fn()
+        if tr["restore_own"]:
+            own = wl.own_slots
+            if own and not getattr(self, "_role_slots", None):
+                restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                if callable(restore_fn):
+                    try:
+                        restore_fn(own)
+                    except Exception:
+                        log.debug("[hub] failed to restore own role slots", exc_info=True)
+        if tr["restore_saved_if_live_empty"]:
+            s_now = getattr(wl, "saved_slots", None)
+            if s_now and not getattr(self, "_role_slots", None):
+                restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                if callable(restore_fn):
+                    try:
+                        restore_fn(s_now)
+                    except Exception:
+                        log.debug("[hub] failed to restore role slots", exc_info=True)
         if tr["clear_own_slots"]:
             wl.set_own_slots([])
+        if hasattr(wl, "set_origin"):
+            wl.set_origin(tr["new_origin"], tr["new_origin_room_id"])
+        if hasattr(wl, "set_fleet_room_id"):
+            wl.set_fleet_room_id(tr["new_fleet_room_id"])
         self._hub_save_role_waiting_state()
 
     def _hub_enter_cofc_role_view(self) -> None:
@@ -6132,6 +6234,8 @@ class HubWiringMixin:
                             rs_adopt = snap.get("role_state")
                         hub_signups = snap.get("role_signups") if isinstance(snap.get("role_signups"), list) else None
                         hub_leaves = snap.get("role_leaves") if isinstance(snap.get("role_leaves"), list) else None
+                        tr_adopt = True
+                        tr_publish = True
                         if wl_snap is not None:
                             export_fn = getattr(self, "_export_role_slots_for_save", None)
                             live_slots = export_fn() if callable(export_fn) else []
@@ -6141,6 +6245,7 @@ class HubWiringMixin:
                                 origin=getattr(wl_snap, "origin", "own"),
                                 origin_room_id=getattr(wl_snap, "origin_room_id", ""),
                                 saved_room_id=getattr(wl_snap, "room_id", ""),
+                                fleet_room_id=getattr(wl_snap, "fleet_room_id", ""),
                                 has_live_slots=bool(live_slots),
                                 has_saved_slots=bool(saved_slots),
                                 has_own_slots=bool(own_slots),
@@ -6149,24 +6254,45 @@ class HubWiringMixin:
                                 is_owner=bool(cur_room.get("is_owner", False)),
                                 has_hub_state=True,
                             )
+                            tr_adopt = bool(tr["adopt_hub"])
+                            tr_publish = bool(tr["publish"])
                             if tr["stash"] == "live" and live_slots:
                                 wl_snap.set_own_slots(live_slots)
-                            elif tr["stash"] == "saved" and saved_slots:
-                                wl_snap.set_own_slots(saved_slots)
+                            if tr["clear_saved_slots"]:
+                                wl_snap.set_saved_slots([])
+                            if tr["clear_live"]:
+                                clear_fn = getattr(self, "_clear_live_role_slots_widgets", None)
+                                if callable(clear_fn):
+                                    clear_fn()
+                            if tr["restore_own"]:
+                                own_now = wl_snap.own_slots
+                                if own_now:
+                                    restore_fn = getattr(self, "_restore_role_slots_from_save", None)
+                                    if callable(restore_fn):
+                                        try:
+                                            restore_fn(own_now)
+                                        except Exception:
+                                            log.debug("[hub] failed to restore own role slots", exc_info=True)
+                            if tr["clear_own_slots"]:
+                                wl_snap.set_own_slots([])
                             if hasattr(wl_snap, "set_origin"):
                                 wl_snap.set_origin(tr["new_origin"], tr["new_origin_room_id"])
+                            if hasattr(wl_snap, "set_fleet_room_id"):
+                                wl_snap.set_fleet_room_id(tr["new_fleet_room_id"])
                         self._hub_awaiting_role_adopt = False
                         self._hub_exit_cofc_role_view()
-                        adopt_fn = getattr(self, "_adopt_hub_role_state", None)
-                        if callable(adopt_fn):
-                            try:
-                                adopt_fn(rs_adopt, hub_signups, hub_leaves)
-                            except TypeError:
-                                adopt_fn(rs_adopt, hub_signups)
+                        if tr_adopt:
+                            adopt_fn = getattr(self, "_adopt_hub_role_state", None)
+                            if callable(adopt_fn):
+                                try:
+                                    adopt_fn(rs_adopt, hub_signups, hub_leaves)
+                                except TypeError:
+                                    adopt_fn(rs_adopt, hub_signups)
                         self._hub_cofc_role_state = None
                         self._hub_save_role_waiting_state()
                         self._hub_push_doctrine_fits()
-                        self._hub_schedule_role_state_publish(immediate=True)
+                        if tr_publish:
+                            self._hub_schedule_role_state_publish(immediate=True)
                     elif prev_can and not snap["can_manage_roles"]:
                         if wl_snap is not None:
                             export_fn = getattr(self, "_export_role_slots_for_save", None)
@@ -6177,6 +6303,7 @@ class HubWiringMixin:
                                 origin=getattr(wl_snap, "origin", "own"),
                                 origin_room_id=getattr(wl_snap, "origin_room_id", ""),
                                 saved_room_id=getattr(wl_snap, "room_id", ""),
+                                fleet_room_id=getattr(wl_snap, "fleet_room_id", ""),
                                 has_live_slots=bool(live_slots),
                                 has_saved_slots=bool(saved_slots),
                                 has_own_slots=bool(own_slots),
@@ -6187,10 +6314,10 @@ class HubWiringMixin:
                             )
                             if tr["stash"] == "live" and live_slots:
                                 wl_snap.set_own_slots(live_slots)
-                            elif tr["stash"] == "saved" and saved_slots:
-                                wl_snap.set_own_slots(saved_slots)
                             if hasattr(wl_snap, "set_origin"):
                                 wl_snap.set_origin(tr["new_origin"], tr["new_origin_room_id"])
+                            if hasattr(wl_snap, "set_fleet_room_id"):
+                                wl_snap.set_fleet_room_id(tr["new_fleet_room_id"])
                             self._hub_save_role_waiting_state()
                         self._hub_awaiting_role_adopt = False
                         self._hub_cofc_role_state = (

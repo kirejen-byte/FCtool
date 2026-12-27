@@ -29336,13 +29336,30 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     real_nm = fleet_names.get(nm.casefold(), nm)
                     self._add_person_to_slot(slot, real_nm, now_dt)
         wl = self._get_role_waiting()
+        pub_ts = rs.get("published_ts")
         if hasattr(wl, "adopt_from_published"):
-            wl.adopt_from_published(
-                rs.get("statuses_by_pilot"),
-                hub_signups,
-                hub_leaves=hub_leaves,
-                fleet_names=fleet_names,
-            )
+            try:
+                wl.adopt_from_published(
+                    rs.get("statuses_by_pilot"),
+                    hub_signups,
+                    hub_leaves=hub_leaves,
+                    fleet_names=fleet_names,
+                    published_ts=pub_ts,
+                )
+            except TypeError:
+                wl.adopt_from_published(
+                    rs.get("statuses_by_pilot"),
+                    hub_signups,
+                    hub_leaves=hub_leaves,
+                    fleet_names=fleet_names,
+                )
+        # D3: Apply any leaves newer than published_ts immediately after adopting.
+        if hub_leaves and pub_ts is not None and hasattr(wl, "sync_hub_leaves"):
+            left_pairs = wl.sync_hub_leaves(hub_leaves)
+            if left_pairs:
+                leave_fn = getattr(self, "_remove_pilots_from_role_slots_for_leave", None)
+                if callable(leave_fn):
+                    leave_fn(left_pairs)
         self._sync_role_area_height()
 
     def _role_slots_data(self) -> list[dict]:

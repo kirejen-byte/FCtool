@@ -242,6 +242,7 @@ def plan_role_list_transition(
     origin: str,
     origin_room_id: str,
     saved_room_id: str,
+    fleet_room_id: str = "",
     has_live_slots: bool,
     has_saved_slots: bool,
     has_own_slots: bool,
@@ -250,20 +251,24 @@ def plan_role_list_transition(
     is_owner: bool = False,
     has_hub_state: bool = False,
 ) -> dict[str, Any]:
-    """Pure decision table for C2 role-list ownership across room transitions.
+    """Pure 3-rule state machine for D1 role-list ownership across room transitions.
 
     ``origin`` is either ``"own"`` (the FC's own local/room list) or
     ``"fleet"`` (a list belonging to ``origin_room_id``).
+    ``fleet_room_id`` remembers which room a persisted fleet list belonged to
+    across restarts so re-entering that room adopts the hub's list instead of
+    overwriting it.
     """
     orig = "fleet" if str(origin or "").strip().lower() == "fleet" else "own"
     orig_rid = str(origin_room_id or "").strip() if orig == "fleet" else ""
+    fl_rid = str(fleet_room_id or "").strip() or orig_rid
     s_rid = str(saved_room_id or "").strip()
     rid = str(room_id or "").strip()
-    stash_source = "live" if has_live_slots else ("saved" if has_saved_slots else "")
 
     out: dict[str, Any] = {
         "stash": "",
         "clear_live": False,
+        "clear_saved_slots": False,
         "restore_saved_if_live_empty": False,
         "restore_own": False,
         "clear_own_slots": False,
@@ -273,55 +278,91 @@ def plan_role_list_transition(
         "publish": False,
         "new_origin": orig,
         "new_origin_room_id": orig_rid,
+        "new_fleet_room_id": fl_rid,
     }
 
-    if event == "enter_unmanaged_room":
-        if orig == "own" and stash_source and not has_own_slots:
-            out["stash"] = stash_source
-        out["clear_live"] = True
-        out["show_cofc_view"] = True
-        out["new_origin"] = "fleet"
-        out["new_origin_room_id"] = rid
-        return out
-
-    if event == "manage_room":
-        if is_owner and orig == "own" and (not s_rid or s_rid == rid):
-            out["restore_saved_if_live_empty"] = True
-            out["new_origin"] = "own"
-            out["new_origin_room_id"] = ""
-            out["publish"] = True
-            return out
-        if is_owner and orig == "fleet" and orig_rid != rid:
+    if event == "startup_without_room":
+        # Rule 1: No room open -> screen always shows own list.
+        if orig == "fleet":
             out["clear_live"] = True
+            out["clear_saved_slots"] = True
             out["restore_own"] = bool(has_own_slots)
             out["clear_own_slots"] = True
             out["new_origin"] = "own"
             out["new_origin_room_id"] = ""
-            out["publish"] = True
-            return out
-        if orig == "own" and stash_source and not has_own_slots:
-            out["stash"] = stash_source
+            out["new_fleet_room_id"] = orig_rid or fl_rid or s_rid
+        else:
+            if has_own_slots:
+                out["restore_own"] = True
+                out["clear_own_slots"] = True
+            elif has_saved_slots and not s_rid:
+                out["restore_saved_if_live_empty"] = True
+            out["new_origin"] = "own"
+            out["new_origin_room_id"] = ""
+            out["new_fleet_room_id"] = fl_rid
+        return out
+
+    if event == "leave_or_close_room":
+        # Rule 1 + Rule 3: No room open -> discard fleet list, clear fleet_room_id, show own.
+        if orig == "fleet":
+            out["clear_live"] = True
+            out["clear_saved_slots"] = True
+            out["restore_own"] = bool(has_own_slots)
+            out["clear_own_slots"] = True
+        else:
+            if has_own_slots and not has_live_slots:
+                out["restore_own"] = True
+                out["clear_own_slots"] = True
+        out["new_origin"] = "own"
+        out["new_origin_room_id"] = ""
+        out["new_fleet_room_id"] = ""
+        return out
+
+    # Rule 3: Entering another room clears fleet_room_id.
+    eff_fl_rid = "" if (fl_rid and rid and rid != fl_rid) else fl_rid
+
+    if event == "enter_unmanaged_room":
+        # Rule 2 (not managing roles): put own list aside (only when origin is own), co-FC view.
+        if orig == "own" and has_live_slots:
+            out["stash"] = "live"
+        out["clear_live"] = True
+        out["show_cofc_view"] = True
         out["new_origin"] = "fleet"
         out["new_origin_room_id"] = rid
+        out["new_fleet_room_id"] = rid
+        return out
+
+    if event == "manage_room":
+        # Rule 2 (managing roles): own list iff is_owner AND room is not fleet_room_id.
+        is_own_list = bool(is_owner and rid != eff_fl_rid)
+        if is_own_list:
+            if orig == "fleet":
+                out["clear_live"] = True
+                out["clear_saved_slots"] = True
+                out["restore_own"] = bool(has_own_slots)
+                out["clear_own_slots"] = True
+            else:
+                out["restore_saved_if_live_empty"] = bool(s_rid and s_rid == rid)
+            out["new_origin"] = "own"
+            out["new_origin_room_id"] = ""
+            out["new_fleet_room_id"] = ""
+            out["publish"] = True
+            return out
+        # Not own list: put own aside (only when origin is own), adopt hub state before publish.
+        if orig == "own" and has_live_slots:
+            out["stash"] = "live"
+        out["new_origin"] = "fleet"
+        out["new_origin_room_id"] = rid
+        out["new_fleet_room_id"] = rid
         if has_hub_state:
             out["adopt_hub"] = True
             out["publish"] = True
         else:
             out["await_adopt"] = True
-        return out
-
-    if event == "leave_or_close_room":
-        out["clear_live"] = (orig == "fleet")
-        out["restore_own"] = bool(has_own_slots)
-        out["clear_own_slots"] = True
-        out["new_origin"] = "own"
-        out["new_origin_room_id"] = ""
-        return out
-
-    if event == "startup_without_room":
-        if orig == "own" and has_own_slots:
-            out["restore_own"] = True
-            out["clear_own_slots"] = True
+            out["clear_live"] = (
+                orig == "own"
+                or (orig == "fleet" and bool(orig_rid) and orig_rid != rid)
+            )
         return out
 
     raise ValueError(f"unknown role list transition event: {event!r}")
@@ -352,9 +393,11 @@ class RoleWaitingList:
         self._saved_slots: list[dict[str, Any]] = []
         # Own slots stashed while viewing a co-FC role view (never cleared by reset_all).
         self._own_slots: list[dict[str, Any]] = []
-        # C2: Authoritative origin of the live/saved role list ("own" | "fleet").
+        # D1: Authoritative origin of the live/saved role list ("own" | "fleet").
         self._origin: str = "own"
         self._origin_room_id: str = ""
+        # D1: Remembers which room a persisted fleet list belonged to across restarts.
+        self._fleet_room_id: str = ""
         # AW6/FCHUB-10: True when sign-ups arrived during this session (before first room open).
         self._has_session_signups: bool = False
         self._rev: int = 0
@@ -423,6 +466,16 @@ class RoleWaitingList:
             self._origin = clean_orig
             self._origin_room_id = clean_rid
 
+    @property
+    def fleet_room_id(self) -> str:
+        with self._lock:
+            return self._fleet_room_id
+
+    def set_fleet_room_id(self, room_id: str) -> None:
+        clean = str(room_id or "").strip()
+        with self._lock:
+            self._fleet_room_id = clean
+
     def has_waiting(self, role_key: str, pilot: str, *, now_wall: float | None = None) -> bool:
         clean_role = _norm_role_key(role_key)
         pilot_cf = str(pilot or "").strip().casefold()
@@ -440,6 +493,7 @@ class RoleWaitingList:
         *,
         hub_leaves: list[dict[str, Any]] | None = None,
         fleet_names: dict[str, str] | None = None,
+        published_ts: float | None = None,
         now_wall: float | None = None,
     ) -> int:
         """Adopt the FC's last published waiting order on role hand-over."""
@@ -519,7 +573,9 @@ class RoleWaitingList:
                         "pilot": real_names.get(pcf, disp),
                         "pilot_cf": pcf,
                         "ts": syn_ts,
-                        "chat_ts": syn_ts if has_chat else None,
+                        # D2: Keep order via front_ts only; set chat_ts to hand-over time
+                        # so chat pilots do not immediately expire after 30 minutes.
+                        "chat_ts": now if has_chat else None,
                         "app_ts": syn_ts if has_app else None,
                         "front_ts": syn_ts,
                         "has_chat": has_chat,
@@ -568,8 +624,11 @@ class RoleWaitingList:
                         "left_fleet_ts": None,
                         "source": "app",
                     }
-            # C5(b): Mark leaves already in the takeover snapshot as done so they
-            # are never re-applied to kick already-placed pilots.
+            # D3: Only mark leaves from BEFORE the FC's last published state as done.
+            # Newer leaves (received_ts > published_ts) remain unapplied so they kick
+            # pilots who left while the FC was away. Older hubs without published_ts
+            # keep the prior behavior (mark all snapshot leaves as done).
+            pub_ts = _finite_float(published_ts, 0.0) if published_ts is not None else 0.0
             for raw_lv in hub_leaves or ():
                 if not isinstance(raw_lv, dict):
                     continue
@@ -578,6 +637,8 @@ class RoleWaitingList:
                 op_id = _pos_int(raw_lv.get("op_id"), 0)
                 recv_ts = _finite_float(raw_lv.get("received_ts"), 0.0)
                 if not rk or not pilot or op_id < 1:
+                    continue
+                if pub_ts > 0.0 and recv_ts > pub_ts:
                     continue
                 lk = (rk, pilot.casefold())
                 self._applied_leave_ops[lk] = max(self._applied_leave_ops.get(lk, 0), op_id)
@@ -1474,6 +1535,7 @@ class RoleWaitingList:
                 "room_id": self._room_id,
                 "origin": self._origin,
                 "origin_room_id": self._origin_room_id,
+                "fleet_room_id": self._fleet_room_id,
                 "slots": [
                     {
                         **s,
@@ -1639,6 +1701,7 @@ class RoleWaitingList:
         raw_orig = str(data.get("origin") or "own").strip().lower()
         origin = "fleet" if raw_orig == "fleet" else "own"
         origin_room_id = str(data.get("origin_room_id") or "").strip() if origin == "fleet" else ""
+        fleet_room_id = str(data.get("fleet_room_id") or "").strip()
         saved_slots = _sanitize_saved_slots(data.get("slots"))
         own_slots = _sanitize_saved_slots(data.get("own_slots"))
 
@@ -1652,6 +1715,7 @@ class RoleWaitingList:
             self._room_id = room_id
             self._origin = origin
             self._origin_room_id = origin_room_id
+            self._fleet_room_id = fleet_room_id
             self._saved_slots = saved_slots
             self._own_slots = own_slots
             self._bump_rev_locked()
