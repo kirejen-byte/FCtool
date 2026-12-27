@@ -134,6 +134,7 @@ pilot_chat_state_cmd.json
 pilot_beacon_tokens.json
 pilot_eve_sso.json
 hub_episodes.json
+hub_episodes.json.corrupt*
 pilot.log*
 *.tmp
 .fctool_write_test.*
