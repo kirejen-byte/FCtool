@@ -1656,7 +1656,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     except Exception:
                         pass
                 if any_changed:
-                    self._post_ui(lambda: (self._rebuild_esi_char_list(), self._update_esi_status()))
+                    self._post_ui(self._on_startup_esi_refresh_done)
 
             threading.Thread(
                 target=_startup_refresh_worker,
@@ -11516,31 +11516,100 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         for widget in (header, arrow_label, name_label, loc_label):
             widget.bind("<Button-1>", lambda e, p=panel: toggle(p))
 
-        # Re-auth notice for characters whose token predates the esi-fittings
-        # scopes — without re-authorizing they can't import/push in-game fits.
-        # The Re-authorize button reuses the SSO login flow (re-logging in as
-        # the same character refreshes its tokens with the full current SCOPES).
-        # Same rule as Settings (_acct_missing_scopes): an account whose scopes
-        # are not known yet (start-up refresh failed) is not flagged.
-        if (acct.is_authenticated
-                and SCOPE_FITTINGS_READ in self._acct_missing_scopes(acct)):
-            reauth_row = tk.Frame(panel, bg=BG_PANEL)
-            reauth_row.pack(fill=tk.X, padx=20, pady=(0, 5))
-            tk.Label(
-                reauth_row,
-                text="⚠ Re-authorize to enable in-game fittings import/push",
-                font=("Consolas", 9), fg=FG_ORANGE, bg=BG_PANEL, anchor=tk.W,
-            ).pack(side=tk.LEFT, padx=(0, 8))
-            ttk.Button(
-                reauth_row, text="Re-authorize", style="Dark.TButton",
-                command=self._esi_login,
-            ).pack(side=tk.LEFT)
-            panel._reauth_row = reauth_row
-
+        # Re-auth notice for characters whose token was cancelled or predates the
+        # esi-fittings scopes — without re-authorizing they can't reconnect or
+        # import/push in-game fits. Extracted so startup refresh updates existing
+        # cards in place without losing expanded state or scroll position.
         panel._acct = acct
         panel._loc_label = loc_label
         panel._cap_frame = cap_frame
+        self._sync_character_panel_reauth(panel)
         self._char_panels.append(panel)
+
+    def _on_startup_esi_refresh_done(self):
+        """Main-thread callback after deferred startup token refresh finishes."""
+        self._rebuild_esi_char_list()
+        self._update_esi_status()
+        self._refresh_char_cards_after_startup()
+
+    def _sync_character_panel_reauth(self, panel):
+        """Create, update, or remove the Re-authorize row on one character card."""
+        if not self._panel_alive(panel):
+            return
+        acct = getattr(panel, "_acct", None)
+        if acct is None:
+            return
+        if bool(getattr(acct, "_reauth_required", False)):
+            reauth_text = "⚠ EVE login cancelled — Re-authorize to reconnect"
+        elif (acct.is_authenticated
+                and SCOPE_FITTINGS_READ in self._acct_missing_scopes(acct)):
+            reauth_text = "⚠ Re-authorize to enable in-game fittings import/push"
+        else:
+            reauth_text = ""
+
+        old_row = getattr(panel, "_reauth_row", None)
+        old_alive = False
+        if old_row is not None:
+            try:
+                old_alive = bool(old_row.winfo_exists())
+            except Exception:
+                old_alive = False
+
+        if not reauth_text:
+            if old_alive:
+                try:
+                    old_row.destroy()
+                except Exception:
+                    pass
+            panel._reauth_row = None
+            return
+
+        if old_alive and getattr(old_row, "_reauth_text", None) == reauth_text:
+            return
+
+        if old_alive:
+            try:
+                old_row.destroy()
+            except Exception:
+                pass
+        reauth_row = tk.Frame(panel, bg=BG_PANEL)
+        reauth_row.pack(fill=tk.X, padx=20, pady=(0, 5))
+        tk.Label(
+            reauth_row,
+            text=reauth_text,
+            font=("Consolas", 9), fg=FG_ORANGE, bg=BG_PANEL, anchor=tk.W,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            reauth_row, text="Re-authorize", style="Dark.TButton",
+            command=self._esi_login,
+        ).pack(side=tk.LEFT)
+        reauth_row._reauth_text = reauth_text
+        panel._reauth_row = reauth_row
+
+    def _refresh_char_cards_after_startup(self):
+        """Sync Re-authorize notices on existing character cards, keeping state and scroll."""
+        if not hasattr(self, "_char_tab_content"):
+            return
+        canvas = getattr(self, "_char_canvas", None)
+        y0 = None
+        if canvas is not None:
+            try:
+                yv = canvas.yview()
+                if yv:
+                    y0 = yv[0]
+            except Exception:
+                y0 = None
+        for panel in list(getattr(self, "_char_panels", ()) or ()):
+            self._sync_character_panel_reauth(panel)
+        if canvas is not None:
+            try:
+                bbox = canvas.bbox("all")
+                if bbox is not None:
+                    canvas.configure(scrollregion=bbox)
+                if y0 is not None:
+                    canvas.yview_moveto(y0)
+            except Exception:
+                pass
 
     # ── Account column (character grouping) ─────────────────────────────────
     # Storage, normalization and the 3-per-account cap belong to the
