@@ -908,16 +908,25 @@ class _HubAddressItem(Item):
                 set_path(target, (_HUB_KEY, _HUB_FC_KEY), "")
                 result.updated.append(_HUB_FC_KEY)
                 result.notes.append(_HUB_KEY_CLEARED_MSG)
-                result.attention.append(Attention("Hub", self.id, _HUB_KEY_CLEARED_MSG))
+                result.attention.append(Attention(self.sections[0], self.id, _HUB_KEY_CLEARED_MSG))
             return result.settle()
 
-        # Empty or same hub address: keep any existing FC key untouched.
+        # Same hub address keeps any existing FC key; an empty/missing/blank/non-string
+        # address being replaced by a group address MUST clear a saved FC key so it is
+        # never sent to someone else's hub.
         changed = False
         if not cur_url:
-            set_path(_writable(state), (_HUB_KEY, _HUB_URL_KEY), new_url)
+            target = _writable(state)
+            set_path(target, (_HUB_KEY, _HUB_URL_KEY), new_url)
             result.updated.append(_HUB_URL_KEY)
             result.notes.append(f"Hub address: {new_url}")
             changed = True
+            if cur_key:
+                # SECURITY: never send a saved FC key to a newly imported hub address.
+                set_path(target, (_HUB_KEY, _HUB_FC_KEY), "")
+                result.updated.append(_HUB_FC_KEY)
+                result.notes.append(_HUB_KEY_CLEARED_MSG)
+                result.attention.append(Attention(self.sections[0], self.id, _HUB_KEY_CLEARED_MSG))
         else:
             result.unchanged.append(_HUB_URL_KEY)
         if cur_prefix != new_prefix:
