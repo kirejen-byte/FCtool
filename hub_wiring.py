@@ -749,10 +749,16 @@ class HubWiringMixin:
 
     def _member_hub_explicitly_off(self) -> bool:
         """True iff config['hub']['enabled'] is explicitly False (missing stays ON)."""
-        if not isinstance(getattr(self, "config", None), dict):
+        cfg_root = getattr(self, "config", None)
+        if not isinstance(cfg_root, dict):
             return False
         try:
-            return self._hub_cfg(create=False, side_effects=False).get("enabled") is False
+            getter = getattr(self, "_hub_cfg", None)
+            if callable(getter):
+                hub_cfg = getter(create=False, side_effects=False)
+            else:
+                hub_cfg = cfg_root.get("hub")
+            return isinstance(hub_cfg, dict) and hub_cfg.get("enabled") is False
         except Exception:
             return False
 
@@ -1109,7 +1115,7 @@ class HubWiringMixin:
                     btn.bind("<MouseWheel>", on_wheel)
 
     def _member_show_role_placed_toast(self, pilot_name: str, status_item: dict[str, Any]) -> None:
-        if self._member_hub_explicitly_off():
+        if HubWiringMixin._member_hub_explicitly_off(self):
             return
         root = getattr(self, "root", None)
         if root is None or not isinstance(status_item, dict):
@@ -1165,7 +1171,7 @@ class HubWiringMixin:
         return fc_toast_helper.find_toast_target(pilot_name, getattr(self, "root", None))
 
     def _member_show_fc_toast(self, pilot_key: str, pilot_name: str, msg: dict[str, Any]) -> None:
-        if self._member_hub_explicitly_off():
+        if HubWiringMixin._member_hub_explicitly_off(self):
             return
         root = getattr(self, "root", None)
         if root is None or not isinstance(msg, dict):
