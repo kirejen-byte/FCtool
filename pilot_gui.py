@@ -6267,8 +6267,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             parts.append("events")
         if payload.get("fit_check") is not None:
             parts.append("fit check")
-        if payload.get("skill_check") is not None:
-            parts.append("skill check")
         who = pilot_nm or str(payload.get("pilot_name") or payload.get("character_name") or "pilot")
         detail = ", ".join(parts) if parts else "status heartbeat"
         return f"Sent for {who}: {detail}."
@@ -6296,9 +6294,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         also_lbl = tk.Label(
             win,
             text=(
-                "Also sent while linked: pass/fail fit and skill check results "
-                "(when checked) and any scout intel reports you send. "
-                "Raw skills, implants, and EVE logins stay on this PC."
+                "Also sent while linked: fit check results (hull, matching fit, and missing module names, "
+                "when checked) and any scout intel reports you send. "
+                "With an EVE login, a short-lived sign-in token that can only read your online status "
+                "is sent to the hub to prove who the pilot is; your full EVE login, implants, and assets "
+                "stay on this PC."
             ),
             font=("Consolas", 9), fg=FG_DIM, bg=BG_DARK,
             anchor="w", justify=tk.LEFT, wraplength=720,
