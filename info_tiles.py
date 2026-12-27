@@ -356,11 +356,11 @@ REFERENCE_UNSET = "No reference system - set staging or override"
 PRIORITY_SPAN_KINDS = frozenset({"cyno", "camp", "spike"})
 
 #: The `intel_stream.annotate` span kind that means "this system is EMPTY" --
-#: emitted from `intel_monitor.CLEAR_PATTERN`, i.e. `clr` / `clear` / `nv` /
-#: `nvi`, the same match that makes `parse_intel_message` classify a line as
-#: report_type "clear". Named here so the tile reads the signal off the
-#: annotation it already has: the render path stays OFFLINE and imports no
-#: monitor (see the AST guard).
+#: emitted when `intel_monitor.is_clear_text` matches (`clr` / `clear`, never
+#: `nv` / `nvi`, negations, or questions), the same check that makes
+#: `parse_intel_message` classify a line as report_type "clear". Named here so
+#: the tile reads the signal off the annotation it already has: the render path
+#: stays OFFLINE and imports no monitor (see the AST guard).
 CLEAR_SPAN_KIND = "clear"
 
 #: Gate-jump radius inside which an intel line stops being merely traffic and
@@ -1639,10 +1639,10 @@ def intel_row_colour_key(row) -> str:
     PRECEDENCE, top to bottom -- the first line that matches answers:
 
     1. ``FG_TEXT``   -- an ALL-CLEAR that contradicts NOTHING: ``is_clear``
-       (a `clr` / `clear` / `nv` / `nvi` span, see ``CLEAR_SPAN_KIND``) AND NO
-       ``priority`` span. At any distance. This is the report that the system
-       is EMPTY, and painting it red at two jumps would invert its meaning
-       exactly where the FC reads fastest.
+       (an un-negated, non-question `clr` / `clear` span, see
+       ``CLEAR_SPAN_KIND``) AND NO ``priority`` span. At any distance. This is
+       the report that the system is EMPTY, and painting it red at two jumps
+       would invert its meaning exactly where the FC reads fastest.
     2. ``FG_RED``    -- a KNOWN distance of ``INTEL_DANGER_JUMPS`` gate jumps
        or fewer. Close is close, whatever words the reporter used.
     3. ``FG_YELLOW`` -- worth the eye but not confirmed close: an UNRESOLVED
@@ -1668,26 +1668,19 @@ def intel_row_colour_key(row) -> str:
     colour stops meaning anything. Nothing is hidden in either direction; only
     the loudness differs.
 
-    KNOWN LIMITS OF `is_clear` -- recorded, deliberately unfixed. All three are
-    the price of reading the SAME match that drives ``report_type == "clear"``
-    (`intel_monitor.CLEAR_PATTERN`) instead of a second, tile-only matcher, and
-    all three were EQUALLY silent under the old allowlist, so none is a
-    regression -- but the denylist makes silence the LOUD-path exception, which
-    is why they are written down here rather than left to be rediscovered:
+    KNOWN LIMIT OF `is_clear` -- recorded, deliberately unfixed. It is the
+    price of reading the SAME match that drives ``report_type == "clear"``
+    (`intel_monitor.is_clear_text`, which handles `clr` / `clear` without
+    `nv` / `nvi`, negations, or questions) instead of a second, tile-only
+    matcher:
 
-    (a) ``nv`` IS AMBIGUOUS IN REAL INTEL. It means "no visual" -- a NEGATIVE
-        report, often filed alongside a positive one -- as well as "clear". So
-        `20 reds EC-P8R, nv on the gate` carries a clear span and, with no
-        keyword beside it, suppresses.
-    (b) NEGATION IS UNMODELLED. `EC-P8R not clear` and `no longer clear` both
-        match the pattern and both suppress; nothing reads the word before it.
-    (c) ``is_clear`` IS PER-LINE WHILE A ROW IS PER-SYSTEM. `10 reds EC-P8R,
-        X-7OMU clr` paints the EC-P8R row clear, and order-independently so --
-        the flag is one bool for the whole line, not one per system span. The
-        fix shape is known and NOT taken: ``annotate`` returns span OFFSETS, so
-        push time could bind the clear to its NEAREST system span instead of to
-        the line. Left alone pending the owner's ruling, because narrowing it
-        wrongly would re-introduce silence somewhere new.
+    - ``is_clear`` IS PER-LINE WHILE A ROW IS PER-SYSTEM. `10 reds EC-P8R,
+      X-7OMU clr` paints the EC-P8R row clear, and order-independently so --
+      the flag is one bool for the whole line, not one per system span. The
+      fix shape is known and NOT taken: ``annotate`` returns span OFFSETS, so
+      push time could bind the clear to its NEAREST system span instead of to
+      the line. Left alone pending the owner's ruling, because narrowing it
+      wrongly would re-introduce silence somewhere new.
 
     Defensive like its neighbours (this runs inside the 1 Hz repaint): a
     duck-typed or junk row degrades to a key the palette really carries rather

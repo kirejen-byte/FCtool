@@ -16626,8 +16626,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         canvas load, no push (the baseline holds no doctrine: clean stays clean).
 
         Saved MOTD templates linked to ``old`` are re-linked only while their
-        owner is certain - no other doctrine carries ``old`` or ``new`` (rename
-        and new allow twins); otherwise none moves, and renaming back restores
+        owner is certain - no other doctrine carries ``old`` or ``new``
+        (``FittingsStore`` deduplicates new and renamed names via
+        ``_unique_name``, so twins only occur in pre-existing legacy
+        libraries); otherwise none moves, and renaming back restores
         every link by itself (renaming on to a THIRD name does not: they stay on
         the dead old name). And never onto a (doctrine, template name) identity
         a saved template already has - a deleted doctrine leaves its templates on
@@ -27179,13 +27181,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # scan's result — that worker reads its path from the UNSAVED
         # _logs_path_var and can therefore describe a different directory. Safe
         # to call unconditionally: it no-ops on an invalid path and on an
-        # in-flight scan, and self.config was reloaded from disk just above.
+        # in-flight scan, and self.config already holds the updated settings
+        # saved above via _save_config().
         self._motd_scan_channels()
         # Re-sync the MOTD composer's staging pill against the JUST-SAVED value.
-        # self.config was reloaded from disk above (line ~30243), and that
-        # reload carries the new staging_system because _save_config() wrote it
-        # to disk before the reload ran — so this reads the current value, not
-        # a stale in-memory one. No-ops when the pill is user/template-owned.
+        # self.config was updated in memory above and written by _save_config(),
+        # so this reads the current value rather than a stale one. No-ops when
+        # the pill is user/template-owned.
         self._motd_sync_staging_default()
 
     def _autosave_staging_system(self, *args):
@@ -30227,8 +30229,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         from this slot and wrapping round (`role_cap.find_overflow_slot`, with
         the chat routing's own room test). The pilot keeps their original
         timestamp, a real note (never the placeholder) and the last known
-        location. With no identical group free they leave the tracker. Every
-        move / removal is logged to the x-up log, stamped in EVE time (UTC)
+        location. With no identical group free they are returned to the front
+        of that role's waiting list (``return_to_front``, logged as "back to
+        waiting"). Every move / removal is logged to the x-up log, stamped in
+        EVE time (UTC)
         like the chat-routed lines around it. Raising the cap, unticking Cap,
         or a blank / 0 / non-numeric cap moves nobody — the pass then only
         repaints the counter.

@@ -1,6 +1,7 @@
 """Named overview-pack repository. Pattern: fittings_store.py (schema-versioned
-atomic JSON in app_dir; a file from a newer FCTool is backed up aside and the
-store degrades to empty rather than raising out of the constructor)."""
+atomic JSON in app_dir; a file from a newer FCTool is left untouched on disk
+with saves blocked, while only a corrupt file is backed up aside as .corrupt
+and the store degrades to empty rather than raising out of the constructor)."""
 from __future__ import annotations
 
 import os
