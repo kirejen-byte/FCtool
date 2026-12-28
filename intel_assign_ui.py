@@ -7,7 +7,7 @@ window per episode. Layout, top to bottom:
   with the doctrine fit behind each member's hull), the DOCTRINE those fits
   come from and why (this window's own choice), "Refresh fleet", and, when that
   doctrine does not fit the ships flown, a warning with doctrines that do;
-* when the capture has pilots EVE did not identify: a tick box (on) that puts
+* when the capture has pilots not identified yet: a tick box (on) that puts
   them among the targets;
 * one tab per LIST. "+ EWAR list" / "+ Tackle list" stack more lists; each
   list sends its own mail(s). In a list:
@@ -123,6 +123,9 @@ class _PlanTab:
         self.kind_keys: list[str] = []
         self._kind_chosen = ""           # the kind the FC picked: kept on refresh
         self.result: ia.Result | None = None
+        self.pairs: dict[str, str] = {}  # pilot -> target: kept while the target is one
+        self.respread = False            # the FC changed this list: spread it anew
+        self._extras: tuple[str, ...] = ()
         self._rows: list[tuple[str, str, str]] = []     # as shown in ``results``
         nb = owner.notebook
         self.frame = tk.Frame(nb, bg=BG_DARK)
@@ -199,8 +202,16 @@ class _PlanTab:
                               anchor="w", justify=tk.LEFT, wraplength=400)
         self.notes.pack(side=tk.BOTTOM, fill=tk.X)
         _wrap_to_width(self.notes)
-        tk.Label(right, text="Assignments", font=FONT_B, fg=FG_ACCENT, bg=BG_DARK,
-                 anchor="w").pack(fill=tk.X, pady=(6, 0))
+        arow = tk.Frame(right, bg=BG_DARK)
+        arow.pack(fill=tk.X, pady=(6, 0))
+        tk.Label(arow, text="Assignments", font=FONT_B, fg=FG_ACCENT, bg=BG_DARK,
+                 anchor="w").pack(side=tk.LEFT)
+        # Only while pilots who keep their targets leave others uncovered.
+        self.spread_btn = tk.Button(arow, text="Spread again", font=FONT, fg=FG_TEXT,
+                                    bg=BG_ENTRY, activebackground=BG_PANEL,
+                                    activeforeground=FG_TEXT, relief=tk.FLAT, bd=0,
+                                    padx=8, pady=0, cursor="hand2",
+                                    command=self._changed_by_fc)
         rf = tk.Frame(right, bg=BG_DARK)
         rf.pack(fill=tk.BOTH, expand=True)
         self.results = ttk.Treeview(rf, columns=("friendly", "target", "ship"),
@@ -277,6 +288,12 @@ class _PlanTab:
                 self.tree.item(iid, values=(n,))
             self.tree.item(iid, text=CHECK[state] + name)
 
+    def _changed_by_fc(self):
+        """His own change (ticks, module, extra pilots) spreads the list anew;
+        what EVE answers later moves only the pilots who lost their target."""
+        self.respread = True
+        self.owner.recompute()
+
     def _toggle(self, iid):
         types = self._types_under(iid)
         if types and types <= self.selected:
@@ -284,7 +301,7 @@ class _PlanTab:
         else:
             self.selected |= types
         self.refresh_checks()
-        self.owner.recompute()
+        self._changed_by_fc()
 
     def _on_tree_click(self, e):
         iid = self.tree.identify_row(e.y)
@@ -305,7 +322,7 @@ class _PlanTab:
     def _set_all(self, on: bool):
         self.selected = set(self.owner.type_counts) if on else set()
         self.refresh_checks()
-        self.owner.recompute()
+        self._changed_by_fc()
 
     # -- module choice ------------------------------------------------------
     def fill_kinds(self):
@@ -327,7 +344,7 @@ class _PlanTab:
 
     def _on_kind_selected(self, _e=None):
         self._kind_chosen = self.kind_key()
-        self.owner.recompute()
+        self._changed_by_fc()
 
     def kind_key(self) -> str:
         try:
@@ -345,6 +362,9 @@ class _PlanTab:
         if not self.extra.edit_modified():
             return
         self.extra.edit_modified(False)
+        names = self.extra_names()
+        self.respread |= names != self._extras
+        self._extras = names
         self.owner.names_changed()
 
     # -- results ------------------------------------------------------------
@@ -352,8 +372,25 @@ class _PlanTab:
         return ia.Plan(self.mode, self.kind_key(), frozenset(self.selected),
                        self.extra_names())
 
+    def assign(self, roster, hostiles, record: ia.SendRecord) -> ia.Result:
+        """This list now. A new window starts from what was mailed already."""
+        plan = self.plan()
+        roster = roster + ia.manual_friendlies(plan.extra_pilots, plan.kind, self.owner.ids)
+        earlier = self.pairs or record.pairs.get(plan.title) or {}
+        keep = {} if self.respread else {f: record.key_now(t) for f, t in earlier.items()}
+        result = ia.assign(plan, roster, hostiles, keep=keep)
+        if roster:                       # else nobody yet, or EVE gave no names
+            self.respread = False
+            self.pairs = {**keep, **{a.friendly.key: a.target.key
+                                     for a in result.assignments}}
+        return result
+
     def show_result(self, result: ia.Result):
         self.result = result
+        if not result.stuck:
+            self.spread_btn.pack_forget()
+        elif not self.spread_btn.winfo_manager():
+            self.spread_btn.pack(side=tk.RIGHT)
         r = self.results
         rows = [(a.friendly.name, a.target.name, a.target.ship) for a in result.assignments]
         if rows != self._rows:           # else keep the FC's place in the list
@@ -366,8 +403,8 @@ class _PlanTab:
             notes.append(f"{len(result.unassigned)} pilot(s) left over: no targets.")
         owner = self.owner
         if not owner.hostiles:
-            notes.append("No targets: tick the box above to include the pilots EVE "
-                         "did not identify." if owner.unknown_left else
+            notes.append("No targets: tick the box above to include the pilots not "
+                         "identified yet." if owner.unknown_left else
                          "Nobody left to assign: everyone in this capture is friendly "
                          "or in your fleet.")
         elif not result.targets:
@@ -393,7 +430,7 @@ class AssignWindow:
                  fleet_ids: Iterable[int] = (), record: ia.SendRecord | None = None):
         self.actions = actions
         self.confirmed = list(hostiles)
-        self.unknown = list(unknown)             # pilots EVE did not identify
+        self.unknown = list(unknown)             # pilots not identified yet
         self.own_names = set(own_names)
         self.own_ids = set(own_ids)
         self.roster = list(roster)
@@ -415,6 +452,7 @@ class AssignWindow:
         self.unknown_left: list[ia.Hostile] = []
         self.type_counts: dict[str, int] = {}
         self._type_group: dict[str, str] = {}
+        self._row_order: dict[tuple[str, str], int] = {}    # picker rows as first shown
         self.ids: dict[str, int] = {}
         self.tabs: list[_PlanTab] = []
         self.mails: list[ia.Mail] = []
@@ -430,6 +468,9 @@ class AssignWindow:
             self.record.unknown
         self._in_flight_mails: list[ia.Mail] = []
         self._run_recorded_progress: bool = False
+        self._begun = 0                          # mails the running queue has begun
+        self._stop_for = ""                      # why FCTool stopped it
+        self._spread_due = False                 # a picked doctrine: spread anew with it
 
         win = self.win = tk.Toplevel(parent)
         self.include_unknown = tk.BooleanVar(win, value=True)
@@ -456,12 +497,17 @@ class AssignWindow:
             self._watch_after = win.after(DOCTRINE_POLL_MS, self._watch_doctrine)
 
     # -- who the targets are --------------------------------------------------
+    def _friends(self) -> tuple[set[str], set[int]]:
+        """``(names, character ids)`` nobody is ever sent against: the fleet,
+        the user's characters and the blues, whatever EVE says about them (most
+        fleet mates are "neutral" to it)."""
+        return (self.own_names | self._fleet_names | {b.name for b in self.blue},
+                self.own_ids | self._fleet_ids | {b.char_id for b in self.blue})
+
     def _build_targets(self):
-        """Confirmed hostiles, plus the unidentified pilots when ticked. Neither
-        ever includes the fleet's members, the user's characters or a blue,
-        whatever EVE says about them: most fleet mates are "neutral" to it."""
-        names = self.own_names | self._fleet_names | {b.name for b in self.blue}
-        ids = self.own_ids | self._fleet_ids
+        """Confirmed hostiles, plus the unidentified pilots when ticked, without
+        the FC's friends (:meth:`_friends`)."""
+        names, ids = self._friends()
         confirmed = ia.without_pilots(self.confirmed, names, ids)
         self.unknown_left = ia.without_pilots(
             ia._dedupe(self.unknown), names | {h.name for h in confirmed}, ids)
@@ -472,9 +518,15 @@ class AssignWindow:
             self.type_counts[h.ship] = self.type_counts.get(h.ship, 0) + 1
             self._type_group.setdefault(h.ship, h.group)
 
+    def _on_include_unknown(self):
+        for tab in self.tabs:
+            tab.respread = True
+        self._targets_changed()
+
     def _targets_changed(self):
         before = (self.type_counts, self._type_group)
         self._build_targets()
+        self._stop_for_friends()
         self._sync_unknown_box()
         if (self.type_counts, self._type_group) != before:
             for tab in self.tabs:
@@ -487,8 +539,8 @@ class AssignWindow:
             self.unknown_box.pack_forget()
             return
         self.unknown_box.config(text=(
-            f"Include {n} pilots EVE did not identify (blues could be among them)"
-            if n != 1 else "Include 1 pilot EVE did not identify (could be a blue)"))
+            f"Include {n} pilots not identified yet (blues could be among them)"
+            if n != 1 else "Include 1 pilot not identified yet (could be a blue)"))
         if not self.unknown_box.winfo_manager():
             self.unknown_box.pack(fill=tk.X, padx=4, pady=(0, 3))
 
@@ -506,17 +558,29 @@ class AssignWindow:
 
     # -- hostile picker data ------------------------------------------------
     def picker_tree(self):
-        """``[(role, [(group, [(ship, n)])])]`` in role order."""
+        """``[(role, [(group, [(ship, n)])])]``: roles in role order, groups A-Z,
+        most flown ships first. That is the order when the window opened: a row
+        keeps its place whatever the counts do (it must not move under the
+        mouse), and a new one goes to the end."""
         roles: dict[str, dict[str, list]] = {}
         for ship, n in self.type_counts.items():
             group = self._type_group.get(ship) or "Other"
             role = ia.role_of(group)
             roles.setdefault(role, {}).setdefault(group, []).append((ship, n))
         order = {r: i for i, r in enumerate(ia.ROLE_ORDER)}
+
+        def placed(level, names):
+            for name in names:
+                self._row_order.setdefault((level, name), len(self._row_order))
+            return sorted(names, key=lambda name: self._row_order[level, name])
+
         out = []
-        for role in sorted(roles, key=lambda r: (order.get(r, 99), r)):
-            groups = [(g, sorted(s, key=lambda sn: (-sn[1], sn[0])))
-                      for g, s in sorted(roles[role].items())]
+        for role in placed("role", sorted(roles, key=lambda r: (order.get(r, 99), r))):
+            groups = []
+            for group in placed("group", sorted(roles[role])):
+                count = dict(roles[role][group])
+                ships = placed("type", sorted(count, key=lambda s: (-count[s], s)))
+                groups.append((group, [(s, count[s]) for s in ships]))
             out.append((role, groups))
         return out
 
@@ -566,7 +630,7 @@ class AssignWindow:
         self.choice_row = tk.Frame(self.warning_box, bg=BG_PANEL)
         self.choice_btns: list[ttk.Button] = []
         self.unknown_box = tk.Checkbutton(
-            head, variable=self.include_unknown, command=self._targets_changed,
+            head, variable=self.include_unknown, command=self._on_include_unknown,
             font=FONT, fg=FG_ORANGE, bg=BG_PANEL, activebackground=BG_PANEL,
             activeforeground=FG_ORANGE, selectcolor=BG_ENTRY, anchor="w", bd=0,
             highlightthickness=0)
@@ -708,6 +772,10 @@ class AssignWindow:
             if self.doctrine_choice not in (None, cover.doctrine_id):
                 self.doctrine_choice = None
                 note = "That doctrine was deleted; using the active one. " + note
+            if self._spread_due:
+                self._spread_due = False
+                for tab in self.tabs:
+                    tab.respread = True
         self._sync_doctrines()
         self._sync_warning()
         self.fleet_label.config(
@@ -738,6 +806,7 @@ class AssignWindow:
     def pick_doctrine(self, doctrine_id: str):
         """The FC's pick, for this window only (drop-down or warning button)."""
         self.doctrine_choice = doctrine_id
+        self._spread_due = True
         self._sync_doctrines()
         self.reason_label.config(text="(your pick)")
         self.evaluate()
@@ -813,10 +882,7 @@ class AssignWindow:
         sender = self.actions.sender_name() or ""
         results, mails, pairs = [], [], []
         for i, tab in enumerate(self.tabs, 1):
-            plan = tab.plan()
-            roster = self.roster + ia.manual_friendlies(plan.extra_pilots, plan.kind,
-                                                        self.ids)
-            res = ia.assign(plan, roster, self.hostiles)
+            res = tab.assign(self.roster, self.hostiles, self.record)
             tab.show_result(res)
             results.append(res)
             built = ia.build_mails(res, sender, self.stamp)
@@ -978,6 +1044,11 @@ class AssignWindow:
                     + ", ".join(unk_subjects)
                     + "\nThese may already have arrived. Check your sent mail in EVE first."
                 )
+        open_keys = {h.key for h in self.unknown_left}
+        targets = {a.target.key for m in to_send for a in m.assignments}
+        if targets & open_keys:
+            msg += (f"\n\nWARNING: {len(targets & open_keys)} of {len(targets)} targets are "
+                    "not identified yet: blues could be among them.")
         again = ia.second_mail_text(to_send, self.record)
         if again:
             msg += "\n\n" + again
@@ -998,6 +1069,7 @@ class AssignWindow:
             return
         self._in_flight_mails = [m for m in to_send if getattr(m, "recipients", None)]
         self._run_recorded_progress = False
+        self._begun, self._stop_for = 0, ""
         self.record.busy = True
         q = self.actions.send(list(to_send), self._on_progress, self._on_done)
         if q is None:
@@ -1013,7 +1085,23 @@ class AssignWindow:
             self._queue.cancel()
             self.set_status("Stopping after the current mail…", FG_ORANGE)
 
+    def _stop_for_friends(self):
+        """Stop the running queue before its next mail when one that has not gone
+        out names a friend as target. What to do with the rest is up to the FC."""
+        if self._queue is None or self._stop_for:
+            return
+        waiting = [a.target for m in self._in_flight_mails[self._begun:]
+                   for a in m.assignments]
+        friends = self.record.now_among(*self._friends(), waiting)
+        if friends:
+            self._stop_for = f"{ia.names_text(friends)} turned out blue or in your fleet"
+            self._queue.cancel()
+            self.set_status(f"Stopping: {self._stop_for}.", FG_RED)
+
     def _on_progress(self, index, total, outcome, message):
+        # A mail that waits for a retry has not gone out: a stop still holds it.
+        self._begun = index if outcome is not None or str(message).startswith(
+            "Sending ") else index - 1
         if outcome is not None and 1 <= index <= len(self._in_flight_mails):
             self._run_recorded_progress = True
             m = self._in_flight_mails[index - 1]
@@ -1029,6 +1117,8 @@ class AssignWindow:
                 self._unknown_mail_keys.pop(k, None)
         if not self.exists():
             return
+        if self._stop_for:
+            return               # the reason stays until the final report
         if outcome is None:
             self.set_status(message, FG_DIM)
         elif outcome.ok:
@@ -1059,25 +1149,30 @@ class AssignWindow:
                     self._sent_mail_keys.add(k)
                     self.record.add(m, certain=True)
                     marked += 1
+        total = len(self._in_flight_mails)
         self._in_flight_mails = []
         self._queue = None
         self.record.busy = False
+        halted, self._stop_for = self._stop_for if stopped else "", ""
         if not self.exists():
             return
         self.cancel_btn.pack_forget()
         self._render_send()
         bits = [f"{sent} evemail(s) sent"]
+        if halted:
+            bits = [f"Stopped, {halted}: {sent} of {total} evemail(s) went out. Check the "
+                    "lists, then send the rest if you want to"]
         if failed:
             bits.append(f"{len(failed)} failed (" + "; ".join(
                 f"{m.subject}: {o.status} {o.detail}"[:120] for m, o in failed[:3]) + ")")
         if self._unknown_mail_keys:
             unk_names = ", ".join(self._unknown_mail_keys.values())
             bits.append(f"unknown result (not retried automatically): {unk_names}")
-        if stopped:
+        if stopped and not halted:
             bits.append("stopped before the rest")
         if isinstance(paid, int) and paid > 0:
             bits.append(f"{paid:,} ISK CSPA paid")
-        self.set_status(". ".join(bits) + ".",
+        self.set_status(". ".join(bits) + ".", FG_RED if halted else
                         FG_GREEN if not failed and not stopped else FG_ORANGE)
         if self._doctrine_due:
             self._doctrine_due = False
