@@ -133,6 +133,11 @@ def _raw_ts_key(item: dict[str, Any]) -> Any:
 
 
 HUB_SOURCE = "[HUB] "
+#: Written after a "-" at the end of a word inside a part of a source, so only
+#: the dividers read " - ". Invisible, and never in text that came from the hub
+#: (``hub_protocol.sanitize_text`` drops it).
+_NOT_A_DIVIDER = "\u200e"
+_WORD_END_DASH = re.compile(r"-(?=\s|$)")
 
 
 def _known_system(name: str) -> bool:
@@ -147,19 +152,44 @@ def _known_system(name: str) -> bool:
 def split_source(source: Any) -> tuple[str, str, str]:
     """``(scout, where it was taken, system)`` of an ``Episode.source``. A hub
     capture's is ``"[HUB] Scout - where - system"``, the last two only when
-    known (``hub_wiring._hub_episode_from_wire``); any other one is the FC's
-    own capture: no scout, no system."""
+    known (:func:`join_source`); any other one is the FC's own capture: no
+    scout, no system. An older source, from before the parts were marked,
+    reads as well as it can."""
     text = str(source or "")
     if not text.startswith(HUB_SOURCE):
         return "", text, ""
-    scout, *rest = text[len(HUB_SOURCE):].split(" - ")
+    scout, *rest = (part.replace(_NOT_A_DIVIDER, "")
+                    for part in text[len(HUB_SOURCE):].split(" - "))
     if len(rest) > 1 or (rest and _known_system(rest[0])):
         return scout, " - ".join(rest[:-1]), rest[-1]
     return scout, "".join(rest), ""
 
 
 def join_source(scout: str, where: str, system: str) -> str:
-    return HUB_SOURCE + " - ".join(p for p in (scout, where, system) if p)
+    """The ``Episode.source`` that :func:`split_source` reads back, whatever
+    text the parts are."""
+    parts = [_WORD_END_DASH.sub("-" + _NOT_A_DIVIDER, p) for p in (scout, where, system)]
+    # an empty place is kept when the system would be taken for the place
+    return HUB_SOURCE + " - ".join(
+        p for i, p in enumerate(parts)
+        if p or (i == 1 and system and not _known_system(system)))
+
+
+def same_scout(ep: Any, scout: str) -> bool:
+    """Whether ``scout`` made this capture. A capture id is chosen by its
+    sender, so another scout can use the same one. The FC's own captures name
+    no scout: any."""
+    by = sanitize_single_line(split_source(getattr(ep, "source", ""))[0], 80)
+    return not by or by.casefold() == str(scout or "").casefold()
+
+
+def local_cf(rec: Any) -> frozenset[str]:
+    """The casefolded names of a report's Local (kept with the report)."""
+    got = rec.extra.get("local_cf")
+    if got is None:
+        got = rec.extra["local_cf"] = frozenset(
+            n.casefold() for n in rec.extra.get("local_names") or ())
+    return got
 
 
 def dismiss_id(key: tuple[Any, ...]) -> str:
@@ -201,7 +231,7 @@ class FleetIntelReportStore:
         self._rev: int = 0
         self._aff_rev: int = 0
         self._sys_cache: dict[tuple[str, float | None], tuple[tuple[Any, ...], dict[str, Any]]] = {}
-        self._sys_local_names_cf: dict[str, set[str]] = {}
+        self._sys_local_names_cf: dict[str, frozenset[str]] = {}
         self._chat_by_sys: dict[str, dict[str, Any]] = {}
         self._save_lock = threading.Lock()
         self._save_timer: threading.Timer | None = None
@@ -540,7 +570,7 @@ class FleetIntelReportStore:
                 if self._sys_cache and changed_cfs:
                     drop_keys = [
                         ck for ck in self._sys_cache
-                        if self._sys_local_names_cf.get(ck[0], set()) & changed_cfs
+                        if self._sys_local_names_cf.get(ck[0], frozenset()) & changed_cfs
                     ]
                     for ck in drop_keys:
                         del self._sys_cache[ck]
@@ -599,7 +629,6 @@ class FleetIntelReportStore:
         fleet_ships_cf = tuple(sorted(
             (str(k).strip().casefold(), max(0, int(v))) for k, v in (fleet_ship_counts or {}).items()
         ))
-        cache_key = (f_ids, own_alliance_id, fleet_cf, fleet_sys_cf, entered_ts_val, fleet_ships_cf, id(catalog))
 
         with self._lock:
             self._prune_locked(now_ts)
@@ -615,7 +644,7 @@ class FleetIntelReportStore:
 
         # Report key -> (the wire copy, the name-checked capture or None).
         caps: dict[tuple[Any, ...], tuple[dict[str, Any], Any]] = {}
-        in_report: set[str] = set()
+        in_report: set[tuple[str, str]] = set()
         for rec in structured:
             if rec.kind == "episode":
                 cap_id = str(rec.extra.get("episode_id") or "")
@@ -625,22 +654,23 @@ class FleetIntelReportStore:
                        if cap_ep is not None else raw["size"] > 0)
             else:
                 raw = rec.extra.get("capture")
-                has = _has_capture(raw)
+                has = _has_capture(raw) and not raw.get("deleted")
                 cap_ep = self.episode(_capture_id(raw)) if has else None
-                if has and rec.system:
-                    in_report.add(_capture_id(raw))
+                if cap_ep is not None and not same_scout(cap_ep, rec.scout):
+                    cap_ep = None
+                if has and rec.system and _capture_id(raw):
+                    in_report.add((rec.scout.casefold(), _capture_id(raw)))
             if has and rec.scout.casefold() not in muted_scouts:
                 caps[rec.key] = (raw, cap_ep)
-
-        in_report.discard("")
 
         by_sys: dict[str, list[FleetIntelReport]] = defaultdict(list)
         for rec in structured:
             if rec.kind == "episode":
-                if rec.key not in caps or rec.extra.get("episode_id") in in_report:
+                if rec.key not in caps or (
+                        rec.scout.casefold(), rec.extra.get("episode_id")) in in_report:
                     continue
             elif rec.key not in caps and _only_capture(rec.extra):
-                continue        # a muted scout's
+                continue        # a muted scout's, or the user deleted the capture
             sys_key = rec.system.casefold() if rec.system else f"_nosys:{rec.key[1]}"
             by_sys[sys_key].append(rec)
 
@@ -660,12 +690,28 @@ class FleetIntelReportStore:
             cap_sig: tuple[Any, ...] = ()
             if newest_cap is not None:
                 cap_sig = (newest_cap.key, cap_raw.get("size")) + _episode_sig(cap_ep)
-            # AN4/AO5: Per-system cache keyed by in-window report tuple + context.
+            # Newest Local and newest D-scan independently.
+            local_reps = [r for r in reps if r.extra.get("local_names")]
+            dscan_reps = [r for r in reps if isinstance(r.extra.get("dscan"), dict)]
+            newest_local = local_reps[0] if local_reps else None
+            newest_dscan = dscan_reps[0] if dscan_reps else None
+            ours = (
+                newest_dscan is not None
+                and bool(fleet_sys_cf)
+                and newest.system.casefold() == fleet_sys_cf
+                and entered_ts_val is not None
+                and newest_dscan.ts >= entered_ts_val
+            )
+            # AN4/AO5: Per-system cache keyed by in-window report tuple + the part of
+            # the context that counts here: a fleet change leaves most systems alone.
             # Affiliation edits selectively evict ONLY affected systems in update_affiliations().
             sig = (
                 tuple((r.key, r.ts, r.scout, bool(r.extra.get("incomplete", False)))
                       for r in reps),
-                cache_key,
+                (f_ids, own_alliance_id, fleet_cf & local_cf(newest_local))
+                if newest_local is not None else None,
+                (fleet_ships_cf if ours else None, id(catalog))
+                if newest_dscan is not None else None,
                 cap_sig,
             )
             with self._lock:
@@ -687,12 +733,6 @@ class FleetIntelReportStore:
                         seen_sc.add(sc_cf)
                         confirmed_scouts.append(r.scout)
 
-            # Newest Local and newest D-scan independently.
-            local_reps = [r for r in reps if r.extra.get("local_names")]
-            dscan_reps = [r for r in reps if isinstance(r.extra.get("dscan"), dict)]
-            newest_local = local_reps[0] if local_reps else None
-            newest_dscan = dscan_reps[0] if dscan_reps else None
-
             local_breakdown: dict[str, Any] | None = None
             prev_local_count: int | None = None
             prev_local_age_s: float | None = None
@@ -712,19 +752,9 @@ class FleetIntelReportStore:
 
             dscan_breakdown: dict[str, Any] | None = None
             if newest_dscan is not None:
-                sub = (
-                    dict(fleet_ships_cf)
-                    if (
-                        fleet_sys_cf
-                        and newest.system.casefold() == fleet_sys_cf
-                        and entered_ts_val is not None
-                        and newest_dscan.ts >= entered_ts_val
-                    )
-                    else {}
-                )
                 dscan_breakdown = _summarize_dscan(
                     newest_dscan.extra["dscan"],
-                    subtract_ships_cf=sub,
+                    subtract_ships_cf=dict(fleet_ships_cf) if ours else {},
                     catalog=catalog,
                 )
 
@@ -761,9 +791,7 @@ class FleetIntelReportStore:
             }
             with self._lock:
                 if newest_local is not None:
-                    self._sys_local_names_cf[sys_key] = {
-                        nm.casefold() for nm in newest_local.extra["local_names"]
-                    }
+                    self._sys_local_names_cf[sys_key] = local_cf(newest_local)
                 else:
                     self._sys_local_names_cf.pop(sys_key, None)
                 if self._rev == rev_snapshot:
@@ -1340,6 +1368,30 @@ def _summarize_capture(raw: dict[str, Any], ep: Any = None) -> dict[str, Any]:
     }
 
 
+def _fleet_on_scan(rec: FleetIntelReport, fleet_system: str,
+                   entered_ts: float | None) -> bool:
+    """Our own fleet is on a scan made after it entered that system."""
+    return bool(fleet_system) and entered_ts is not None and (
+        rec.system.casefold() == fleet_system.strip().casefold()
+        and rec.ts >= float(entered_ts))
+
+
+def report_context_sig(rec: FleetIntelReport, aff_rev: int, ctx: dict[str, Any]) -> tuple:
+    """What of the affiliations and of ``ctx`` changes this report's
+    :func:`summarize_report`: equal means the same result. ``ctx`` has frozen
+    sets, the fleet's names casefolded."""
+    local = ships = None
+    if rec.extra.get("local_names"):
+        local = (aff_rev, ctx.get("friendly_ids"), ctx.get("own_alliance_id"),
+                 local_cf(rec) & ctx.get("fleet_pilot_names", frozenset()))
+    if isinstance(rec.extra.get("dscan"), dict):
+        ours = _fleet_on_scan(rec, str(ctx.get("fleet_system") or ""),
+                              ctx.get("fleet_system_entered_ts"))
+        ships = (id(ctx.get("catalog")),
+                 tuple(sorted((ctx.get("fleet_ship_counts") or {}).items())) if ours else None)
+    return local, ships
+
+
 def summarize_report(
     rec: FleetIntelReport | None,
     affiliations: dict[str, dict[str, Any]],
@@ -1364,13 +1416,10 @@ def summarize_report(
     ) if names else None
     ships = None
     if isinstance(dscan, dict):
-        # our own fleet is on a scan made after it entered that system
-        ours = (fleet_system and fleet_system_entered_ts is not None
-                and rec.system.casefold() == fleet_system.strip().casefold()
-                and rec.ts >= float(fleet_system_entered_ts))
         ships = _summarize_dscan(dscan, catalog=catalog, subtract_ships_cf={
             str(k).strip().casefold(): max(0, int(v))
-            for k, v in (fleet_ship_counts or {}).items()} if ours else {})
+            for k, v in (fleet_ship_counts or {}).items()}
+            if _fleet_on_scan(rec, fleet_system, fleet_system_entered_ts) else {})
     return {
         "local": local, "dscan": ships, "capture": capture,
         "note": str(extra.get("note") or ""),

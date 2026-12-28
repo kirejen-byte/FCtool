@@ -123,6 +123,7 @@ class _PlanTab:
         self.kind_keys: list[str] = []
         self._kind_chosen = ""           # the kind the FC picked: kept on refresh
         self.result: ia.Result | None = None
+        self._rows: list[tuple[str, str, str]] = []     # as shown in ``results``
         nb = owner.notebook
         self.frame = tk.Frame(nb, bg=BG_DARK)
         self._build()
@@ -354,10 +355,12 @@ class _PlanTab:
     def show_result(self, result: ia.Result):
         self.result = result
         r = self.results
-        r.delete(*r.get_children())
-        for a in result.assignments:
-            r.insert("", tk.END, values=(a.friendly.name, a.target.name,
-                                         a.target.ship))
+        rows = [(a.friendly.name, a.target.name, a.target.ship) for a in result.assignments]
+        if rows != self._rows:           # else keep the FC's place in the list
+            self._rows = rows
+            r.delete(*r.get_children())
+            for row in rows:
+                r.insert("", tk.END, values=row)
         notes = list(result.notes)
         if result.unassigned:
             notes.append(f"{len(result.unassigned)} pilot(s) left over: no targets.")
@@ -385,14 +388,20 @@ class AssignWindow:
                  hostiles: Sequence[ia.Hostile], roster: Sequence[ia.Friendly],
                  fleet_note: str, actions: AssignActions, stamp: str = "",
                  unknown: Sequence[ia.Hostile] = (), own_names: Iterable[str] = (),
-                 own_ids: Iterable[int] = (), doctrine_id: str = ""):
+                 own_ids: Iterable[int] = (), doctrine_id: str = "",
+                 blue: Sequence[ia.Hostile] = (), fleet_names: Iterable[str] = (),
+                 fleet_ids: Iterable[int] = (), record: ia.SendRecord | None = None):
         self.actions = actions
         self.confirmed = list(hostiles)
         self.unknown = list(unknown)             # pilots EVE did not identify
         self.own_names = set(own_names)
         self.own_ids = set(own_ids)
         self.roster = list(roster)
-        self._fleet = list(roster)               # the last roster with anybody in it
+        self.blue = list(blue)
+        # Who is in the fleet, as far as known; a pull that EVE gave no names for
+        # adds its ids and forgets no name.
+        self._fleet_names = set(fleet_names) | {f.name for f in self.roster}
+        self._fleet_ids = set(fleet_ids) | {f.char_id for f in self.roster}
         self.cover = ia.FitCover(doctrine_id=str(doctrine_id or ""))
         #: The FC's own pick in this window: a doctrine id or "" for none;
         #: None = nothing picked, follow the app's doctrine (the automatic one).
@@ -414,9 +423,11 @@ class AssignWindow:
         self._queue = None
         self._recompute_after = None
         self._names_after = None
-        self._plan_sig: tuple[tuple[str, str, tuple[int, ...]], ...] = ()
-        self._sent_mail_keys: set[tuple[str, str, tuple[int, ...]]] = set()
-        self._unknown_mail_keys: dict[tuple[str, str, tuple[int, ...]], str] = {}
+        #: What was mailed for this capture: shared with its earlier windows.
+        self.record = record if record is not None else ia.SendRecord()
+        self._sent_mail_keys: set[tuple[str, str, tuple[int, ...]]] = self.record.sent
+        self._unknown_mail_keys: dict[tuple[str, str, tuple[int, ...]], str] = \
+            self.record.unknown
         self._in_flight_mails: list[ia.Mail] = []
         self._run_recorded_progress: bool = False
 
@@ -446,14 +457,15 @@ class AssignWindow:
 
     # -- who the targets are --------------------------------------------------
     def _build_targets(self):
-        """Confirmed hostiles, plus the unidentified pilots when ticked. Those
-        never include the fleet's members, the user's characters, or a name
-        that already stands among the confirmed ones."""
-        names = self.own_names | {f.name for f in self._fleet} | {
-            h.name for h in self.confirmed}
-        ids = self.own_ids | {f.char_id for f in self._fleet}
-        self.unknown_left = ia.without_pilots(ia._dedupe(self.unknown), names, ids)
-        self.hostiles = self.confirmed + (
+        """Confirmed hostiles, plus the unidentified pilots when ticked. Neither
+        ever includes the fleet's members, the user's characters or a blue,
+        whatever EVE says about them: most fleet mates are "neutral" to it."""
+        names = self.own_names | self._fleet_names | {b.name for b in self.blue}
+        ids = self.own_ids | self._fleet_ids
+        confirmed = ia.without_pilots(self.confirmed, names, ids)
+        self.unknown_left = ia.without_pilots(
+            ia._dedupe(self.unknown), names | {h.name for h in confirmed}, ids)
+        self.hostiles = confirmed + (
             self.unknown_left if self.include_unknown.get() else [])
         self.type_counts, self._type_group = {}, {}
         for h in self.hostiles:
@@ -480,13 +492,13 @@ class AssignWindow:
         if not self.unknown_box.winfo_manager():
             self.unknown_box.pack(fill=tk.X, padx=4, pady=(0, 3))
 
-    def set_hostiles(self, confirmed, unknown=(), *, title=""):
+    def set_hostiles(self, confirmed, unknown=(), *, title="", blue=()):
         """The capture's pilots changed (a name check finished). Ticks, module,
         extra pilots, doctrine and the tick box stay; so do a running send and
         the record of what was sent (``_mail_key``)."""
         if not self.exists():
             return
-        self.confirmed, self.unknown = list(confirmed), list(unknown)
+        self.confirmed, self.unknown, self.blue = list(confirmed), list(unknown), list(blue)
         if title:
             self.win.title(title)
             self.title_label.config(text="■ " + title)
@@ -594,7 +606,11 @@ class AssignWindow:
         self.auth_btn.pack(side=tk.LEFT, padx=6)
         self.sender_label = tk.Label(brow, text="", font=FONT, fg=FG_DIM, bg=BG_DARK)
         self.sender_label.pack(side=tk.LEFT, padx=6)
-        pv = tk.Frame(bottom, bg=BG_DARK)
+        # Someone already mailed as target who is a friend after all.
+        self.mailed_label = tk.Label(bottom, text="", font=FONT_B, fg=FG_RED, bg=BG_DARK,
+                                     anchor="w", justify=tk.LEFT)
+        _wrap_to_width(self.mailed_label)
+        pv = self.preview_box = tk.Frame(bottom, bg=BG_DARK)
         pv.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 4))
         tk.Label(pv, text="Mail preview", font=FONT_B, fg=FG_ACCENT, bg=BG_DARK,
                  anchor="w").pack(fill=tk.X)
@@ -682,8 +698,11 @@ class AssignWindow:
         if not self.exists():
             return
         self.roster = list(roster or ())
-        if self.roster:      # a pull EVE gave no names for must not free the fleet as targets
-            self._fleet = self.roster
+        members = {f.char_id for f in self.roster} | set(cover.member_ids if cover else ())
+        if self.roster:
+            self._fleet_names, self._fleet_ids = {f.name for f in self.roster}, members
+        else:                # EVE gave no names: the fleet is still the fleet
+            self._fleet_ids |= members
         if cover is not None:
             self.cover = cover
             if self.doctrine_choice not in (None, cover.doctrine_id):
@@ -691,7 +710,8 @@ class AssignWindow:
                 note = "That doctrine was deleted; using the active one. " + note
         self._sync_doctrines()
         self._sync_warning()
-        self.fleet_label.config(text=note, fg=FG_TEXT if roster else FG_ORANGE)
+        self.fleet_label.config(
+            text=note, fg=FG_TEXT if roster and not self.cover.nameless else FG_ORANGE)
         for tab in self.tabs:
             tab.fill_kinds()
         self._targets_changed()          # fleet members are never targets
@@ -807,7 +827,7 @@ class AssignWindow:
             except tk.TclError:
                 pass
         self.results, self.mails, self.mail_results = results, mails, pairs
-        # AT2: Never clear _sent_mail_keys / _unknown_mail_keys while window is open.
+        # AT2: Never clear _sent_mail_keys / _unknown_mail_keys: they outlive the window.
         self._render_preview(sender)
         self._render_send()
 
@@ -839,6 +859,8 @@ class AssignWindow:
             parts.append(text + extra)
         body = ("\n\n" + "=" * 60 + "\n\n").join(parts) or \
             "(No mails: tick targets, pick a module the fleet carries.)"
+        if body == self.preview.get("1.0", "end-1c"):
+            return           # name checks come in all the time: keep the reading place
         self.preview.config(state=tk.NORMAL)
         self.preview.delete("1.0", tk.END)
         self.preview.insert("1.0", body)
@@ -877,6 +899,14 @@ class AssignWindow:
             self.auth_btn.pack_forget()
         elif not self.auth_btn.winfo_ismapped():
             self.auth_btn.pack(side=tk.LEFT, padx=6, before=self.sender_label)
+        text = self.record.friends_text(
+            {b.name for b in self.blue}, {b.char_id for b in self.blue},
+            self.own_names | self._fleet_names, self.own_ids | self._fleet_ids)
+        self.mailed_label.config(text=text)
+        if not text:
+            self.mailed_label.pack_forget()
+        elif not self.mailed_label.winfo_manager():
+            self.mailed_label.pack(side=tk.BOTTOM, fill=tk.X, before=self.preview_box)
 
     # -- actions --------------------------------------------------------------
     def set_status(self, text, color=FG_DIM):
@@ -915,6 +945,10 @@ class AssignWindow:
         to_send = rem if rem else unk
         if not to_send or self._queue is not None:
             return
+        if self.record.busy:
+            self.set_status("The window you closed is still finishing an evemail for this "
+                            "capture. Try again in a moment.", FG_ORANGE)
+            return
         ok, reason = self.actions.mail_ready()
         if not ok:
             if messagebox.askyesno("Can't send yet", f"{reason}\n\nAuthorize now?",
@@ -935,9 +969,6 @@ class AssignWindow:
         elif sent_n == 0 and not unk_subjects:
             msg = (f"Send {summary.mails} evemail(s) from {sender} "
                    f"to {summary.pilots} pilot(s)? Projected cover {summary.cover_pct}%.")
-            if self._sent_mail_keys:
-                msg += ("\n\nThe lists changed since you last sent from this window: "
-                        "some pilots will get a second evemail.")
         else:
             already = f" ({sent_n} already sent)" if sent_n else ""
             msg = f"Send remaining {len(to_send)} evemail(s) from {sender}?{already}"
@@ -947,11 +978,18 @@ class AssignWindow:
                     + ", ".join(unk_subjects)
                     + "\nThese may already have arrived. Check your sent mail in EVE first."
                 )
+        again = ia.second_mail_text(to_send, self.record)
+        if again:
+            msg += "\n\n" + again
+        if self.cover.nameless:
+            msg += (f"\n\nEVE gave no name for {self.cover.nameless} of your fleet: they "
+                    "could be among the targets.")
         missing = sorted({n for m in to_send for n in m.missing_ids})
         if missing:
             msg += f"\n\nNot reachable (no character id): {', '.join(missing)}"
         if not messagebox.askyesno("Send evemails", msg, parent=self.win):
             return
+        self.recompute_now()     # with what came in while the question was open
         now = {_mail_key(m) for m in self.mails}
         if any(_mail_key(m) not in now for m in to_send):
             # a name check finished while the question was open
@@ -960,8 +998,10 @@ class AssignWindow:
             return
         self._in_flight_mails = [m for m in to_send if getattr(m, "recipients", None)]
         self._run_recorded_progress = False
+        self.record.busy = True
         q = self.actions.send(list(to_send), self._on_progress, self._on_done)
         if q is None:
+            self.record.busy = False
             self._in_flight_mails = []
             return
         self._queue = q
@@ -981,8 +1021,10 @@ class AssignWindow:
             if outcome.ok:
                 self._sent_mail_keys.add(k)
                 self._unknown_mail_keys.pop(k, None)
+                self.record.add(m, certain=True)
             elif _is_ambiguous_outcome(outcome):
                 self._unknown_mail_keys[k] = str(m.subject)
+                self.record.add(m, certain=False)
             else:
                 self._unknown_mail_keys.pop(k, None)
         if not self.exists():
@@ -998,11 +1040,13 @@ class AssignWindow:
     def _on_done(self, sent, failed, stopped):
         paid = getattr(self._queue, "cspa_paid_isk", 0)
         failed_keys = set()
+        ours = {_mail_key(m): m for m in self._in_flight_mails}    # the queue has copies
         for m, o in (failed or ()):
             k = _mail_key(m)
             failed_keys.add(k)
             if _is_ambiguous_outcome(o):
                 self._unknown_mail_keys[k] = str(getattr(m, "subject", "") or "")
+                self.record.add(ours.get(k, m), certain=False)
             else:
                 self._unknown_mail_keys.pop(k, None)
         if sent > 0 and not self._run_recorded_progress:
@@ -1013,9 +1057,11 @@ class AssignWindow:
                 k = _mail_key(m)
                 if k not in failed_keys:
                     self._sent_mail_keys.add(k)
+                    self.record.add(m, certain=True)
                     marked += 1
         self._in_flight_mails = []
         self._queue = None
+        self.record.busy = False
         if not self.exists():
             return
         self.cancel_btn.pack_forget()
@@ -1060,8 +1106,9 @@ class AssignWindow:
                 return
             self._queue.cancel()
         try:
-            if self._watch_after is not None:
-                self.win.after_cancel(self._watch_after)
+            for timer in (self._watch_after, self._names_after, self._recompute_after):
+                if timer is not None:
+                    self.win.after_cancel(timer)
             self.win.destroy()
         except tk.TclError:
             pass

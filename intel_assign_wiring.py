@@ -18,6 +18,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import hub_intel_reports as hir
 import intel_assign as ia
 import intel_episodes as ie
 from app_log import exc_where
@@ -30,8 +31,14 @@ TEMP_FIT_TAG = " (temporary)"     # suffix on a fit-map name taken from a live t
 
 
 _ACTIVE = object()                # "whatever doctrine the app uses now"
-NO_ROSTER_NOTE = ("No fleet roster: you must be fleet boss for ESI to list members. "
-                  "Press Refresh fleet, or type pilot names into a list's 'Also assign'.")
+NO_ROSTER_HINT = "Press Refresh fleet, or type pilot names into a list's 'Also assign'."
+
+
+def _no_roster_note(box) -> str:
+    """Why this window has no fleet members at all."""
+    why = box.error or ("EVE listed nobody in it" if box.read
+                        else "the fleet was not read yet")
+    return f"No fleet roster: {why}. {NO_ROSTER_HINT}"
 
 
 def _target(p: ie.EpisodePilot) -> ia.Hostile:
@@ -54,6 +61,10 @@ def unknown_of(ep: ie.Episode) -> list[ia.Hostile]:
             and p.name.casefold() not in blue]
 
 
+def blues_of(ep: ie.Episode) -> list[ia.Hostile]:
+    return [_target(p) for p in ep.pilots if p.standing == "friendly" and p.name]
+
+
 class _FleetPull:
     """One fleet pull, with the names read for it: a doctrine change evaluates
     the same pull again and must not ask EVE for anything twice."""
@@ -62,12 +73,16 @@ class _FleetPull:
         self.members = [m for m in (members or ()) if isinstance(m, dict)]
         self.at = at
         self.lock = threading.Lock()      # held by the worker that reads the names
-        self.names: dict[int, str] | None = None
+        self.ids = frozenset(int(m.get("character_id") or 0) for m in self.members) - {0}
+        self.names: dict[int, str] = {}   # what EVE did not name is asked again
         self.ship_names: dict[int, str] = {}
 
 
 def _title(ep: ie.Episode) -> str:
-    return f"Assign - {ep.summary()}"
+    """The counts in the words the Fleet Intel list uses."""
+    shots = f"{ep.captures} shot" + ("" if ep.captures == 1 else "s")
+    return "Assign - " + " · ".join(
+        b for b in (ep.stamp(), ep.source, hir.episode_counts_text(ep), shots) if b)
 
 
 class IntelAssignMixin(FleetIntelMixin):
@@ -76,6 +91,7 @@ class IntelAssignMixin(FleetIntelMixin):
     def _intelflow_init(self):
         super()._intelflow_init()
         self._intelflow_assign = {}
+        self._intelflow_sent = {}
 
     def _intelflow_start(self):
         """Re-apply the saved mail-scope opt-in BEFORE the first token refresh
@@ -291,20 +307,24 @@ class IntelAssignMixin(FleetIntelMixin):
         catalog = getattr(self, "type_catalog", None)
 
         def read_names():
-            names, ship_names = {}, {}
+            """The names this pull still lacks."""
+            names, ship_names = dict(pull.names), dict(pull.ship_names)
             try:
                 from esi_auth import ESIAuth
                 from zkill_monitor import resolve_name
-                ESIAuth._prime_character_names(pull.members)
-                for m in pull.members:
-                    cid = int(m.get("character_id") or 0)
-                    if cid:
+                if pull.ids - names.keys():
+                    ESIAuth._prime_character_names(
+                        [m for m in pull.members if m.get("character_id") not in names])
+                for cid in pull.ids:
+                    if cid not in names:
                         n = resolve_name(cid, "character")
                         if n and not str(n).isdecimal():   # an unresolved id comes back as its digits
                             names[cid] = n
             except Exception as exc:
                 log.warning("[intel] fleet names failed: %s", _where(exc))
             for hull in hulls:
+                if ship_names.get(hull):
+                    continue
                 nm = ""
                 try:
                     nm = catalog.resolve_name(hull) if catalog is not None else ""
@@ -315,9 +335,9 @@ class IntelAssignMixin(FleetIntelMixin):
 
         def work():
             with pull.lock:
-                if pull.names is None:
-                    read_names()
+                read_names()
             pulled_at = pull.at
+            nameless = len(pull.ids - pull.names.keys())
             roster = ia.roster_from_fleet(pull.members, pull.names, pull.ship_names, fit_map)
             warning, choices = "", ()
             if misfit is not None and roster:
@@ -329,17 +349,23 @@ class IntelAssignMixin(FleetIntelMixin):
             cover = ia.FitCover(str(getattr(doctrine, "id", "") or ""),
                                 str(getattr(doctrine, "name", "") or ""),
                                 ia.uncovered_hulls(roster, fit_map), unflown,
-                                reason, warning, choices)
+                                reason, warning, choices, pull.ids, nameless)
             with_kit = sum(1 for f in roster if f.kinds)
             doc = f"doctrine {doctrine.name}" if doctrine is not None else "no doctrine active"
             if n_temp:
                 doc += f", incl. {n_temp} temporary fit{'s' if n_temp != 1 else ''}"
             when = (time.strftime(" at %H:%M", time.localtime(pulled_at))
                     if pulled_at else "")
-            note = (f"Fleet: {len(roster)} pilots from the fleet ESI pull{when}; "
+            of = f" of {len(pull.ids)}" if nameless else ""
+            note = (f"Fleet: {len(roster)}{of} pilots from the fleet ESI pull{when}; "
                     f"{with_kit} carry EWAR / tackle per their fit ({doc}).")
             if not roster:
-                note = NO_ROSTER_NOTE
+                note = (f"EVE gave no name for any of the {len(pull.ids)} pilots in your "
+                        "fleet yet. Press Refresh fleet in a few minutes, or type pilot "
+                        "names into a list's 'Also assign'.")
+            elif nameless:
+                note += (f" EVE gave no name for {nameless}, who could be among the "
+                         "targets: press Refresh fleet in a few minutes.")
             self._post_ui(done, roster, note, cover)
 
         threading.Thread(target=work, daemon=True, name="intel-roster").start()
@@ -380,12 +406,12 @@ class IntelAssignMixin(FleetIntelMixin):
                 doctrine = self.fittings.get_doctrine(choice)
             except Exception as exc:
                 log.warning("[intel] doctrine lookup failed: %s", _where(exc))
-        if not box.pull.members:
+        if not box.pull.members and not box.read:
             box.pull = _FleetPull(*self._intelflow_fleet_members())
         if choice is None or (choice and doctrine is None):
             doctrine, reason, misfit = self._intelflow_auto_doctrine(box.pull.members)
         if not box.pull.members:
-            done([], NO_ROSTER_NOTE, ia.FitCover(str(getattr(doctrine, "id", "") or ""),
+            done([], _no_roster_note(box), ia.FitCover(str(getattr(doctrine, "id", "") or ""),
                                                  str(getattr(doctrine, "name", "") or ""),
                                                  reason=reason))
             return
@@ -396,12 +422,17 @@ class IntelAssignMixin(FleetIntelMixin):
         ("" = the pull worked and can be evaluated)."""
         auth = self._active_auth_for_intel()
         if auth is None:
+            box.error = "no EVE character is logged in"
             done("No SSO character to pull the fleet with.")
             return
 
         def pulled(members):
-            box.pull = _FleetPull(members, time.time())
+            box.pull, box.error, box.read = _FleetPull(members, time.time()), "", True
             done("")
+
+        def failed(why):
+            box.error = why
+            done(f"Fleet pull failed: {why}.")
 
         def work():
             try:
@@ -412,7 +443,7 @@ class IntelAssignMixin(FleetIntelMixin):
             if members is None:
                 why = {403: "ESI refused: you are not the fleet boss",
                        404: "not in a fleet"}.get(status, f"ESI error {status}")
-                self._post_ui(done, f"Fleet pull failed: {why}.")
+                self._post_ui(failed, why)
                 return
             self._post_ui(pulled, members)
 
@@ -514,15 +545,16 @@ class IntelAssignMixin(FleetIntelMixin):
         if self._intelflow_ready(ep):
             self._intelflow_assign_show(ep)
 
-    def _intelflow_assign_for(self, ep_id) -> bool:
-        """Open Assign for one capture by id. False: the capture is not on this
-        PC. When it is but there is nothing to open, the status line says why."""
-        ep = self._intelflow_assign_episode(ep_id)
-        if ep is None:
-            return False
-        if self._intelflow_ready(ep):
-            self._intelflow_assign_show(ep)
-        return True
+    def _intelflow_known_fleet(self, members):
+        """Tk thread: ``(names, character ids)`` of the last fleet pull, with the
+        names FCTool already has: nothing is asked of EVE."""
+        ids = _FleetPull(members).ids
+        try:
+            from zkill_monitor import _name_cache
+            names = {_name_cache.get(("character", i)) for i in ids}
+        except Exception:
+            names = set()
+        return {n for n in names if n and not str(n).isdecimal()}, ids
 
     def _intelflow_episode_updated(self, ep_id):
         """Tk thread: a re-check or a name fix changed this capture's pilots.
@@ -532,7 +564,8 @@ class IntelAssignMixin(FleetIntelMixin):
         if win is not None and win.exists():
             ep = self._intelflow_assign_episode(ep_id)
             if ep is not None:
-                win.set_hostiles(hostiles_of(ep), unknown_of(ep), title=_title(ep))
+                win.set_hostiles(hostiles_of(ep), unknown_of(ep), title=_title(ep),
+                                 blue=blues_of(ep))
         refresh = getattr(self, "_hub_schedule_intel_refresh", None)
         if callable(refresh):
             refresh()
@@ -542,21 +575,30 @@ class IntelAssignMixin(FleetIntelMixin):
         from intel_assign_ui import AssignActions, AssignWindow
         if getattr(self, "_intelflow_assign", None) is None:
             self._intelflow_assign = {}
-        hostiles, unknown = hostiles_of(ep), unknown_of(ep)
+        if getattr(self, "_intelflow_sent", None) is None:
+            self._intelflow_sent = {}
+        hostiles, unknown, blue = hostiles_of(ep), unknown_of(ep), blues_of(ep)
         win = self._intelflow_assign.get(ep.id)
         if win is not None and win.exists():
-            win.set_hostiles(hostiles, unknown, title=_title(ep))
+            win.set_hostiles(hostiles, unknown, title=_title(ep), blue=blue)
             win.show()
             return
         own_names, own_ids = self._intelflow_own_pilots()
-        if not hostiles and not ia.without_pilots(unknown, own_names, own_ids):
-            msg = ("Nobody to assign: everyone in that capture is friendly."
+        members, pulled_at = self._intelflow_fleet_members()
+        fleet_names, fleet_ids = self._intelflow_known_fleet(members)
+        record = self._intelflow_sent.setdefault(ep.id, ia.SendRecord())
+        if not ia.without_pilots(hostiles + unknown, own_names | fleet_names,
+                                 own_ids | fleet_ids):
+            msg = ("Nobody to assign: everyone in that capture is friendly or in your fleet."
                    if any(p.name for p in ep.pilots)
                    else "Nobody to assign: no pilot name was read in that capture.")
-            self._intelflow_set_status(msg, "#ff8c00")
+            mailed = record.friends_text([b.name for b in blue], [b.char_id for b in blue],
+                                         own_names | fleet_names, own_ids | fleet_ids)
+            self._intelflow_set_status(". ".join([msg.rstrip("."), *mailed.splitlines()])
+                                       + ".", "#ff8c00")
             return
-        members, pulled_at = self._intelflow_fleet_members()
-        box = SimpleNamespace(pull=_FleetPull(members, pulled_at))   # this window's last pull
+        # this window's last pull; read = it asked EVE itself and got an answer
+        box = SimpleNamespace(pull=_FleetPull(members, pulled_at), error="", read=False)
         actions = AssignActions(
             pull_fleet=lambda done: self._intelflow_refresh_fleet(box, done),
             evaluate=lambda choice, done: self._intelflow_evaluate(box, choice, done),
@@ -573,7 +615,9 @@ class IntelAssignMixin(FleetIntelMixin):
                            hostiles=hostiles, roster=[],
                            fleet_note="Reading the latest fleet pull…",
                            actions=actions, stamp=ep.eve_stamp(),
-                           unknown=unknown, own_names=own_names, own_ids=own_ids,
+                           unknown=unknown, blue=blue, own_names=own_names,
+                           own_ids=own_ids, fleet_names=fleet_names,
+                           fleet_ids=fleet_ids, record=record,
                            doctrine_id=str(getattr(self._intelflow_doctrine(), "id", "") or ""))
         self._intelflow_assign[ep.id] = win
         if box.pull.members:

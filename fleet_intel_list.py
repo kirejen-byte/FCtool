@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable
 
 import hub_intel_reports as hir
 from app_log import exc_where
-from intel_flow_wiring import _row_key, _visible_rows, is_open
+from intel_flow_wiring import _row_ep, _row_key, _visible_rows, is_open
 from ui_theme import (BG_ENTRY, BG_PANEL, BORDER_COLOR, FG_ACCENT, FG_DIM, FG_GREEN,
                       FG_ORANGE, FG_RED, FG_TEXT, FG_YELLOW)
 
@@ -36,7 +36,6 @@ ROWS = 6                        # height of the list: the live feeds below need 
 DETAIL_MAX_LINES = 8
 REFRESH_COALESCE_MS = 80
 AGE_REFRESH_MS = 15_000
-CAPTURE_SETTLE_S = 30.0         # a capture this fresh may still be having its names checked
 OWN = "You"
 
 
@@ -65,14 +64,16 @@ def _n(count: int, word: str) -> str:
     return f"{count} {word}" + ("" if count == 1 else "s")
 
 
-def capture_text(ep: Any) -> str:
-    """One capture's Summary cell."""
+def capture_text(ep: Any, checking: bool = False) -> str:
+    """One capture's Summary cell. ``checking``: EVE is being asked now."""
     if ep.status == "processing":
         return f"reading {_n(ep.captures, 'image')}…"
     if ep.status == "failed":
         return "could not be read" + (f": {ep.note}" if ep.note else "")
     if not ep.pilots:
         return f"{_n(len(ep.unnamed), 'ship')}, no names" if ep.unnamed else "no pilots read"
+    if checking and not any(p.standing for p in ep.pilots):
+        return f"{_n(len(ep.pilots), 'pilot')}, checking names…"
     return hir.episode_counts_text(ep) + (
         f", {len(ep.unnamed)} without a name" if ep.unnamed else "")
 
@@ -86,10 +87,10 @@ def _pilot_rows(ep: Any, blues: bool) -> tuple:
             continue
         tag = ("friendly" if p.standing == "friendly"
                else "unresolved" if p.uncertain else "pilot")
-        out.append((f"p:{ep.id}:{i}:{p.name}", p.name + ("?" if p.uncertain else ""),
+        out.append((f"p:{_row_ep(ep.id)}:{i}:{p.name}", p.name + ("?" if p.uncertain else ""),
                     (p.ship, p.group, hir.standing_word(p.standing), ""), (tag,)))
     for j, hull in enumerate(ep.unnamed):
-        out.append((f"u:{ep.id}:{j}", "(no readable name)", (hull, "", "?", ""),
+        out.append((f"u:{_row_ep(ep.id)}:{j}", "(no readable name)", (hull, "", "?", ""),
                     ("unresolved",)))
     return tuple(out)
 
@@ -114,9 +115,11 @@ def _report_text(rep: Any, parts: dict[str, Any] | None) -> tuple[tuple[str, ...
 
 def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
                parts_of: Callable[[Any], dict[str, Any]],
-               on_bad: Callable[[str, BaseException], None]) -> list[IntelRow]:
+               on_bad: Callable[[str, BaseException], None],
+               checking: Iterable[str] = ()) -> list[IntelRow]:
     """Every report and capture as rows, newest first. ``parts_of(report)``:
-    its Local / D-scan summary. One that cannot be shown is left out and
+    its Local / D-scan summary; ``checking``: the captures whose names are
+    being looked up. One that cannot be shown is left out and
     reported to ``on_bad(row id, error)``: it must not take the list with it."""
     eps: dict[str, Any] = {}
     for ep in episodes:
@@ -127,7 +130,8 @@ def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
     rows: dict[str, IntelRow] = {}
 
     def add_capture(ep, scout, system):
-        row = IntelRow(f"ep:{ep.id}", 0.0, system, scout, ("Capture",), capture_text(ep),
+        row = IntelRow(f"ep:{ep.id}", 0.0, system, scout, ("Capture",),
+                       capture_text(ep, ep.id in checking),
                        ep.status if ep.status in ("processing", "failed") else "episode",
                        ep.id, ep, pilots=_pilot_rows(ep, blues))
         ts = float(ep.created or 0.0)
@@ -146,9 +150,13 @@ def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
             ep_id = hir._capture_id(raw) if raw else str(rep.extra.get("episode_id") or "")
             kinds, texts = ((), []) if own else _report_text(rep, parts)
             note = parts["note"] if parts else ""
-            if raw and raw.get("deleted") and ep_id not in eps:
-                ep_id = ""                      # deleted here: only the report is left
-                raw = None if kinds or note else raw
+            if raw and (raw.get("deleted") or (
+                    ep_id in eps and not hir.same_scout(eps[ep_id], rep.scout))):
+                # Deleted here: only the report is left (the scout may have sent
+                # the capture again since: that one is new). Or another scout's
+                # capture has this id: this one never came in on its own.
+                ep_id = ""
+                raw = None if raw.get("deleted") and (kinds or note) else raw
             shown = rows.get(f"ep:{ep_id}") if ep_id else None
             if shown is not None:
                 if not kinds and not note:
@@ -223,8 +231,8 @@ class FleetIntelList:
         self.store = host._hub_get_intel_reports_store()
         self.rows: dict[str, IntelRow] = {}
         self._drawn: dict[str, tuple] = {}      # row id -> what the tree shows of it
-        self._parts: dict[tuple, tuple] = {}    # report key -> (report, rev, parts)
-        self._ctx: dict[str, Any] | None = None
+        self._parts: dict[tuple, tuple] = {}    # report key -> (report, signature, parts)
+        self._ctx: dict[str, Any] | None = None     # sets frozen, names casefolded
         self._bad: set[str] = set()
         self._detail_for: tuple[str, str] = ("", "")
         self._said = ""                         # a status about the selected row
@@ -334,6 +342,12 @@ class FleetIntelList:
     def schedule_refresh(self) -> None:
         self._later("refresh", REFRESH_COALESCE_MS)
 
+    def flush(self) -> None:
+        """Draw now what waits for the next refresh: an action that takes the
+        newest capture must know the one that just came in."""
+        if self._after["refresh"] not in (None, "gone"):
+            self.refresh()
+
     def _on_destroy(self, event: Any) -> None:
         if event.widget is self.frame:
             for aid in filter(None, self._after.values()):
@@ -346,9 +360,10 @@ class FleetIntelList:
     # -- rows ------------------------------------------------------------------
     def _parts_of(self, rep: Any) -> dict[str, Any]:
         rev, affs = self.store.affiliations()
+        sig = hir.report_context_sig(rep, rev, self._ctx or {})
         was = self._parts.get(rep.key)
-        if was is None or was[0] is not rep or was[1] != (rev, rep.system):
-            was = self._parts[rep.key] = (rep, (rev, rep.system), hir.summarize_report(
+        if was is None or was[0] is not rep or was[1] != sig:
+            was = self._parts[rep.key] = (rep, sig, hir.summarize_report(
                 rep, affs, **(self._ctx or {})))
         return dict(was[2])
 
@@ -359,17 +374,19 @@ class FleetIntelList:
 
     def _read(self, now: float) -> list[IntelRow]:
         try:
-            ctx = self.host._hub_intel_merge_context()
+            ctx = dict(self.host._hub_intel_merge_context())
+            ctx["friendly_ids"] = frozenset(ctx.get("friendly_ids") or ())
+            ctx["fleet_pilot_names"] = frozenset(
+                str(n).strip().casefold() for n in ctx.get("fleet_pilot_names") or ())
         except Exception as exc:
             if self._ctx is None:
                 log.warning("[intel] fleet intel standings not read: %s", exc_where(exc))
             ctx = {}
-        if ctx != self._ctx:        # standings, fleet or place changed: count again
-            self._ctx = ctx
-            self._parts.clear()
+        self._ctx = ctx         # _parts_of counts again what a change in it touches
         rows = build_rows(self.store, self.host._intelflow_all_episodes(), now,
                           blues=self.host._intelflow_include_blues(),
-                          parts_of=self._parts_of, on_bad=self._on_bad)
+                          parts_of=self._parts_of, on_bad=self._on_bad,
+                          checking=getattr(self.host, "_intelflow_recheck_busy", ()))
         live = {k for r in rows for k in r.keys}
         self._parts = {k: v for k, v in self._parts.items() if k in live}
         return rows
@@ -610,6 +627,7 @@ class FleetIntelList:
         one: then the status line names it, with ``done`` when the action
         itself says nothing."""
         host = self.host
+        self.flush()
         row = None if self.selected() or getattr(host, "_intelflow_lost_sel", False) \
             else self.newest()
         if row is not None:
@@ -799,6 +817,8 @@ class FleetIntelMixin:
     def _intelflow_selected(self):
         """As the shared one; a selected report without a capture is never
         swapped for the newest capture."""
+        if self._fleet_intel is not None:
+            self._fleet_intel.flush()
         row = self._fleet_intel.selected() if self._fleet_intel is not None else None
         if row is not None and not row.ep_id:
             return None
@@ -810,11 +830,13 @@ class FleetIntelMixin:
             return super()._intelflow_ready(ep)
         if not row.ep_id:
             text = "This report has no capture. Select one that does."
-        elif time.time() - row.ts < CAPTURE_SETTLE_S:
-            text = "This capture is still being checked. Try again in a moment."
         else:
-            text = ("This capture is not on this PC any more. Ask "
-                    f"{hir.sanitize_single_line(row.scout, 40) or 'the scout'} to send a new one.")
+            extra = row.report.extra if row.report is not None else {}
+            who = hir.sanitize_single_line(row.scout, 40) or "the scout"
+            if extra.get("episode") is not None or extra.get("capture"):
+                text = f"This capture is not on this PC any more. Ask {who} to send a new one."
+            else:       # the hub only listed it
+                text = f"This capture has not arrived here. Ask {who} to send it again."
         self._fleet_intel.say(text)
         return False
 
