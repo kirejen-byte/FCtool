@@ -479,6 +479,7 @@ class BeaconClient:
         on_role_state: Callable[[dict[str, Any]], None] | None = None,
         on_role_ops_accepted: Callable[[list[tuple[str, int]]], None] | None = None,
         on_intel_acks: Callable[[list[dict[str, str]]], None] | None = None,
+        on_scout_delivered: Callable[[dict[str, Any]], None] | None = None,
         on_doctrine_version: Callable[[int], None] | None = None,
         accept_messages: bool = True,
         token_store_path: str | None = None,
@@ -500,6 +501,7 @@ class BeaconClient:
         self._on_role_state = on_role_state
         self._on_role_ops_accepted = on_role_ops_accepted
         self._on_intel_acks = on_intel_acks
+        self._on_scout_delivered = on_scout_delivered
         self._on_doctrine_version = on_doctrine_version
         self._hub_doctrine_version: int = 0
         self._doctrine_fits_version: int = 0  # AP4: updated ONLY after HTTP 200 download succeeds!
@@ -1809,6 +1811,18 @@ class BeaconClient:
                     self._inflight_scout_count = max(
                         0, self._inflight_scout_count - (inflight_i + inflight_e)
                     )
+
+        # The hub took this packet from a pilot on the fleet list: tell the host
+        # which reports it carried (also when the room changed meanwhile, as
+        # they are not sent again). Before _emit_status, so a host that sees an
+        # empty queue already knows what became of its reports.
+        if has_scout_in_flight and is_success and in_fleet is True:
+            cb_sd = self._on_scout_delivered
+            if cb_sd is not None:
+                try:
+                    cb_sd(_extract_scout_only(send_payload) or {})
+                except Exception:
+                    log.warning("[beacon] on_scout_delivered callback raised", exc_info=True)
 
         if new_fc_messages:
             cb_msg = self._on_fc_message
