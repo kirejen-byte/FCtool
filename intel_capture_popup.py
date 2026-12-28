@@ -1,11 +1,11 @@
-"""The capture popup opened by typing "Intel" in any EVE chat channel.
+"""The Quick Capture popup: its button, or "Intel" typed in any EVE chat channel.
 
 A small always-on-top window with a live PREVIEW of the saved overview area
 and three buttons:
 
 * **Pick area**: drag a box over the overview once; it is remembered
-  (``config["overview_scan"]["region"]``, shared with the Overview Scan
-  window), so later popups capture straight away.
+  (``config["overview_scan"]["region"]``, shared with the Advanced
+  Capture window), so later popups capture straight away.
 * **Capture**: take one screenshot of the area. Press it again after
   scrolling the overview: every capture of this popup is one EPISODE, and
   pilots seen in several captures are merged.
