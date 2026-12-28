@@ -86,7 +86,7 @@ def _edges(p) -> tuple:
 
 
 def _room(monitor, scale) -> tuple:
-    """The largest client size whose whole frame fits the monitor's work area."""
+    """The largest size to ask Tk for whose whole frame fits the monitor's work area."""
     w, h = monitor.work_size
     return (max(1, w - round(FRAME_W * scale)), max(1, h - round(FRAME_H * scale)))
 
@@ -173,6 +173,11 @@ def ask_size(root) -> tuple | None:
     """(width, height) to ask Tk for to get the window's present outer size again; None
     when unknown (not Windows). May raise.
 
+    (0, 0) while Windows has the window maximized or minimized. Asked only when Tk says
+    "normal", that means Tk has not heard of it yet, and both its size and the one Windows
+    gives are not to be trusted. ``normalize`` refuses a zero size, so the look is dropped
+    and the last good one stays, at close too. None would fall back to Tk's size.
+
     AdjustWindowRectEx, not its ForDpi sibling: it is the call Tk itself makes, so the
     frame taken off here is the one Tk puts back, right for the monitor or not.
     """
@@ -185,6 +190,8 @@ def ask_size(root) -> tuple | None:
     if not u.GetWindowRect(hwnd, byref(outer)):
         return None
     style, ex_style = u.GetWindowLongW(hwnd, -16), u.GetWindowLongW(hwnd, -20)
+    if style & 0x21000000:                  # WS_MINIMIZE | WS_MAXIMIZE
+        return 0, 0
     if not u.AdjustWindowRectEx(byref(frame), style, bool(u.GetMenu(hwnd)), ex_style):
         return None
     return (outer.right - outer.left - (frame.right - frame.left),
