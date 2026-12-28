@@ -71,20 +71,10 @@ def capture_text(ep: Any) -> str:
         return f"reading {_n(ep.captures, 'image')}…"
     if ep.status == "failed":
         return "could not be read" + (f": {ep.note}" if ep.note else "")
-    blue = len(ep.pilots) - len(ep.non_friendly())
-    unchecked = sum(p.standing == "" for p in ep.pilots)
-    hostile = len(ep.hostiles()) - unchecked            # a name EVE does not know included
-    unknown = len(ep.pilots) - blue - hostile
     if not ep.pilots:
         return f"{_n(len(ep.unnamed), 'ship')}, no names" if ep.unnamed else "no pilots read"
-    bits = [f"{hostile} hostile"]
-    if unknown:
-        bits.append(f"{unknown} unknown")
-    if blue:
-        bits.append(f"{blue} blue")
-    if ep.unnamed:
-        bits.append(f"{len(ep.unnamed)} without a name")
-    return ", ".join(bits)
+    return hir.episode_counts_text(ep) + (
+        f", {len(ep.unnamed)} without a name" if ep.unnamed else "")
 
 
 def _pilot_rows(ep: Any, blues: bool) -> tuple:
@@ -97,7 +87,7 @@ def _pilot_rows(ep: Any, blues: bool) -> tuple:
         tag = ("friendly" if p.standing == "friendly"
                else "unresolved" if p.uncertain else "pilot")
         out.append((f"p:{ep.id}:{i}:{p.name}", p.name + ("?" if p.uncertain else ""),
-                    (p.ship, p.group, p.standing or "?", ""), (tag,)))
+                    (p.ship, p.group, hir.standing_word(p.standing), ""), (tag,)))
     for j, hull in enumerate(ep.unnamed):
         out.append((f"u:{ep.id}:{j}", "(no readable name)", (hull, "", "?", ""),
                     ("unresolved",)))
@@ -500,7 +490,7 @@ class FleetIntelList:
         want = str(name or "").strip().casefold()
         self.refresh()
         hits = [r for r in self.rows.values() if want and r.system.casefold() == want]
-        hits.sort(key=lambda r: r.parts is None)        # a full report before a quick one
+        hits.sort(key=lambda r: r.parts is None and not r.ep_id)    # a quick report last
         if not hits:
             return False
         self.host._intelflow_toggle_body(expand=True)
@@ -563,7 +553,7 @@ class FleetIntelList:
     def _merged(self, row: IntelRow) -> dict[str, Any]:
         """What only the per-system view knows: who else reported the system,
         and how its Local changed."""
-        if row.parts is None or not row.system:
+        if (row.parts is None and not row.ep_id) or not row.system:
             return {}
         for m in self.store.merged_systems(**(self._ctx or {})):
             if str(m.get("system") or "").casefold() == row.system.casefold():
@@ -788,6 +778,9 @@ class FleetIntelMixin:
 
     def _intelflow_set_status(self, text, color=FG_DIM):
         super()._intelflow_set_status(self._fleet_intel_lead + str(text or ""), color)
+
+    def _intelflow_counts_text(self, ep):
+        return hir.episode_counts_text(ep)
 
     def _intelflow_recheck_done(self, ep_id, asked, res, manual):
         if manual and ep_id == self._fleet_intel_asked[0]:

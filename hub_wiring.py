@@ -6250,6 +6250,7 @@ class HubWiringMixin:
         if not self._hub_matches_room(expected_room_id):
             return
         self._hub_latest_snapshot = snap
+        self._hub_note_muted(snap)
         self._hub_snapshot_at = time.monotonic()
         # SYS-3/AW2/AW13: follow role/doctrine ownership separately from hard room owner.
         cur_room = getattr(self, "_hub_room", None)
@@ -7685,8 +7686,8 @@ class HubWiringMixin:
             render_fn()
         set_st = getattr(self, "_intelflow_set_status", None)
         if callable(set_st):
-            set_st(f"Scout capture received: {len(ep.hostiles())} hostile(s).", FG_ACCENT)
-        ev_line = f"[scout_episode] {ep.source} -> {len(ep.hostiles())} hostile(s)"
+            set_st(f"Scout capture received: {hir.episode_counts_text(ep)}.", FG_ACCENT)
+        ev_line = f"[scout_episode] {ep.source} -> {hir.episode_counts_text(ep)}"
         age_suffix = _fmt_intel_age(max(0.0, time.time() - float(ep.created)))
         if age_suffix:
             ev_line += age_suffix
@@ -7848,6 +7849,20 @@ class HubWiringMixin:
         except Exception:
             self._hub_intel_refresh_after = None
 
+    def _hub_note_muted(self, snap: Any) -> None:
+        """Tk thread. Remember who is muted in the room: his captures leave the
+        map (the hub still sends the ones it had)."""
+        beacons = snap.get("beacons") if isinstance(snap, dict) else None
+        if not isinstance(beacons, (list, tuple)):
+            return
+        muted = frozenset(
+            str(b.get("pilot") or "").strip().casefold()
+            for b in beacons if isinstance(b, dict) and b.get("muted")
+        )
+        if muted != getattr(self, "_hub_muted_scouts", frozenset()):
+            self._hub_muted_scouts = muted
+            self._hub_schedule_intel_refresh()
+
     def _hub_push_intel_markers_to_map(self) -> None:
         """Push 30-min structured intel report markers, chat lines, and 'clr' hover entries to all live maps."""
         import hub_intel_reports
@@ -7861,6 +7876,7 @@ class HubWiringMixin:
             merged = store.merged_systems(
                 now=now_ts,
                 max_age_s=1800.0,
+                muted_scouts=getattr(self, "_hub_muted_scouts", frozenset()),
                 **self._hub_intel_merge_context(),
             )
             chat_by_sys = store.active_chat_systems(now=now_ts, max_age_s=1800.0)

@@ -331,18 +331,20 @@ class FleetIntelReportStore:
             summary=headline,
             kind="episode",
             detail=detail,
-            extra={"episode_id": ep_id, "hostile_count": n_hostile},
+            extra={"episode_id": ep_id, "hostile_count": n_hostile, "episode": ep},
         )
         with self._lock:
             self._prune_locked(now_ts)
             if key in self._by_key:
                 # Upgrade stub or existing episode in place without marking unread.
                 self._by_key[key] = rec
+                self._rev += 1
                 return (rec, False)
             if key in self._seen_keys or dismiss_id(key) in self._dismissed_report_ids:
                 return (None, False)
             self._seen_keys.add(key)
             self._by_key[key] = rec
+            self._rev += 1
             self._trim_locked()
             return (rec, True)
 
@@ -363,7 +365,7 @@ class FleetIntelReportStore:
             cnt = max(0, int(item.get("pilots") or 0))
         except (TypeError, ValueError):
             cnt = 0
-        summary = f"Capture, {cnt} pilot(s)"
+        summary = f"Capture, {cnt} pilot" + ("s" if cnt != 1 else "")
         key = ("episode", ep_id) if ep_id else ("episode_ts", _raw_ts_key(item), scout.casefold())
         with self._lock:
             self._prune_locked(now_ts)
@@ -379,10 +381,11 @@ class FleetIntelReportStore:
                 summary=summary,
                 kind="episode",
                 detail=summary,
-                extra={"episode_id": ep_id, "stub": True},
+                extra={"episode_id": ep_id, "stub": True, "pilots": cnt},
             )
             self._seen_keys.add(key)
             self._by_key[key] = rec
+            self._rev += 1
             self._trim_locked()
             return (rec, True)
 
@@ -572,9 +575,14 @@ class FleetIntelReportStore:
         fleet_ship_counts: dict[str, int] | None = None,
         catalog: Any = None,
         max_age_s: float | None = None,
+        muted_scouts: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
-        """Merge structured ``intel_report`` entries per system (memoized by store rev).
+        """Merge structured ``intel_report`` entries, and captures that came on
+        their own (``episode``), per system (memoized by store rev).
 
+        - The newest capture counts, however it came; one that came both ways is
+          one report (the ``intel_report``). One on its own needs a system and
+          something in it. ``muted_scouts`` (casefolded): theirs do not count.
         - Newest Local and newest D-scan each count (NEVER sums two scouts!).
         - Distinct scouts reporting within 180 s count toward ``confirmed_scouts``.
         - Friendly pilots (own fleet / own alliance / blue standings) are separated
@@ -595,15 +603,44 @@ class FleetIntelReportStore:
 
         with self._lock:
             self._prune_locked(now_ts)
-            structured = [r for r in self._by_key.values() if r.kind == "intel_report"]
+            structured = [
+                r for r in self._by_key.values()
+                if r.kind == "intel_report" or (r.kind == "episode" and r.system)
+            ]
             if max_age_s is not None:
                 cutoff = now_ts - max(0.0, float(max_age_s))
                 structured = [r for r in structured if r.ts >= cutoff]
             aff_snapshot = dict(self._affiliations)
             rev_snapshot = self._rev
 
+        # Report key -> (the wire copy, the name-checked capture or None).
+        caps: dict[tuple[Any, ...], tuple[dict[str, Any], Any]] = {}
+        in_report: set[str] = set()
+        for rec in structured:
+            if rec.kind == "episode":
+                cap_id = str(rec.extra.get("episode_id") or "")
+                raw = {"id": cap_id, "size": rec.extra.get("pilots", 0)}
+                cap_ep = self.episode(cap_id) or rec.extra.get("episode")
+                has = (bool(getattr(cap_ep, "pilots", None) or getattr(cap_ep, "unnamed", None))
+                       if cap_ep is not None else raw["size"] > 0)
+            else:
+                raw = rec.extra.get("capture")
+                has = _has_capture(raw)
+                cap_ep = self.episode(_capture_id(raw)) if has else None
+                if has and rec.system:
+                    in_report.add(_capture_id(raw))
+            if has and rec.scout.casefold() not in muted_scouts:
+                caps[rec.key] = (raw, cap_ep)
+
+        in_report.discard("")
+
         by_sys: dict[str, list[FleetIntelReport]] = defaultdict(list)
         for rec in structured:
+            if rec.kind == "episode":
+                if rec.key not in caps or rec.extra.get("episode_id") in in_report:
+                    continue
+            elif rec.key not in caps and _only_capture(rec.extra):
+                continue        # a muted scout's
             sys_key = rec.system.casefold() if rec.system else f"_nosys:{rec.key[1]}"
             by_sys[sys_key].append(rec)
 
@@ -612,21 +649,22 @@ class FleetIntelReportStore:
         for sys_key, reps in by_sys.items():
             reps.sort(key=lambda r: r.ts, reverse=True)
             newest = reps[0]
+            newest_report = next((r for r in reps if r.kind == "intel_report"), newest)
             ck = (sys_key, max_age_s)
             live_cache_keys.add(ck)
             # Newest capture: the name-checked episode when this PC has it, else the
             # wire copy. A re-check changes the episode in place, so its pilots are
             # part of the signature.
-            newest_cap = next((r for r in reps if _has_capture(r.extra.get("capture"))), None)
-            cap_ep = None
+            newest_cap = next((r for r in reps if r.key in caps), None)
+            cap_raw, cap_ep = caps[newest_cap.key] if newest_cap is not None else ({}, None)
             cap_sig: tuple[Any, ...] = ()
             if newest_cap is not None:
-                cap_ep = self.episode(_capture_id(newest_cap.extra["capture"]))
-                cap_sig = (newest_cap.key,) + _episode_sig(cap_ep)
+                cap_sig = (newest_cap.key, cap_raw.get("size")) + _episode_sig(cap_ep)
             # AN4/AO5: Per-system cache keyed by in-window report tuple + context.
             # Affiliation edits selectively evict ONLY affected systems in update_affiliations().
             sig = (
-                tuple((r.key, r.ts, bool(r.extra.get("incomplete", False))) for r in reps),
+                tuple((r.key, r.ts, r.scout, bool(r.extra.get("incomplete", False)))
+                      for r in reps),
                 cache_key,
                 cap_sig,
             )
@@ -704,7 +742,7 @@ class FleetIntelReportStore:
                 "age_s": max(0.0, now_ts - newest.ts),
                 "scout": newest.scout,
                 "note": merged_note,
-                "incomplete": bool(newest.extra.get("incomplete", False)),
+                "incomplete": bool(newest_report.extra.get("incomplete", False)),
                 "confirmed_scouts": confirmed_scouts,
                 "report_count": len(reps),
                 "local": local_breakdown,
@@ -715,7 +753,7 @@ class FleetIntelReportStore:
                 "local_ts": newest_local.ts if newest_local is not None else None,
                 "dscan_ts": newest_dscan.ts if newest_dscan is not None else None,
                 "capture": (
-                    _summarize_capture(newest_cap.extra["capture"], cap_ep)
+                    _summarize_capture(cap_raw, cap_ep)
                     if newest_cap is not None else None
                 ),
                 "capture_ts": newest_cap.ts if newest_cap is not None else None,
@@ -1204,6 +1242,12 @@ def _has_capture(raw: Any) -> bool:
     return isinstance(raw, dict) and bool(_wire_list(raw, "pilots") or _wire_list(raw, "unnamed"))
 
 
+def _only_capture(extra: dict[str, Any]) -> bool:
+    """A report whose one part with something in it is its capture."""
+    return (_has_capture(extra.get("capture")) and not extra.get("local_names")
+            and not isinstance(extra.get("dscan"), dict))
+
+
 def _capture_id(raw: dict[str, Any]) -> str:
     return sanitize_single_line(raw.get("id") or "", 64)
 
@@ -1220,10 +1264,47 @@ def _episode_sig(ep: Any) -> tuple[Any, ...]:
     )
 
 
+def standing_counts(standings: Any) -> dict[str, int]:
+    """How many pilots of a capture are what, for every text and marker.
+    ``hostile``: EVE named his corporation and it is not blue (neutrals too);
+    ``friendly``: blue; ``unresolved``: EVE knows no such name (mostly misread);
+    ``unidentified``: EVE did not answer, or nobody asked."""
+    n = Counter(standings)
+    known = {k: n[k] for k in ("hostile", "friendly", "unresolved")}
+    return {**known, "unidentified": sum(n.values()) - sum(known.values())}
+
+
+def counts_text(counts: dict[str, Any]) -> str:
+    """:func:`standing_counts` in words, the same ones everywhere."""
+    bits = [f"{counts['hostile']} hostile"]
+    n = counts["unresolved"]
+    if n:
+        bits.append(f"{n} unreadable name" + ("s" if n != 1 else ""))
+    if counts["unidentified"]:
+        bits.append(f"{counts['unidentified']} unknown")
+    if counts["friendly"]:
+        bits.append(f"{counts['friendly']} blue")
+    return ", ".join(bits)
+
+
+def episode_counts_text(ep: Any) -> str:
+    return counts_text(standing_counts(
+        str(getattr(p, "standing", "") or "") for p in getattr(ep, "pilots", ()) or ()))
+
+
+#: One pilot's standing in the words of :func:`counts_text`.
+STANDING_WORDS = {"hostile": "hostile", "friendly": "blue", "unresolved": "unreadable name"}
+
+
+def standing_word(standing: Any) -> str:
+    return STANDING_WORDS.get(str(standing or ""), "unknown")
+
+
 def _summarize_capture(raw: dict[str, Any], ep: Any = None) -> dict[str, Any]:
     """One overview capture. ``ep`` = its name-checked episode (names, standings);
     without it the wire copy gives names and ships only: a standing that came over
-    the wire is another player's opinion and is never read."""
+    the wire is another player's opinion and is never read. ``raw["size"]``: all
+    that is known of a capture the hub only listed."""
     rows: list[tuple[str, str, str]] = []
     if ep is not None:
         for p in getattr(ep, "pilots", ()) or ():
@@ -1247,16 +1328,12 @@ def _summarize_capture(raw: dict[str, Any], ep: Any = None) -> dict[str, Any]:
     by_ship = sorted(
         ships.items(), key=lambda kv: (_is_minor_hull(kv[0], 0, None, False), -kv[1], kv[0])
     )
-    standings = Counter(r[2] for r in rows)
     order = {"friendly": 2, "unknown": 1, "": 1}
     return {
         "episode_id": _capture_id(raw),
         "resolved": ep is not None,
-        "total": len(rows),
-        "hostile": standings["hostile"],
-        "friendly": standings["friendly"],
-        "unresolved": standings["unresolved"],
-        "unidentified": standings["unknown"] + standings[""],
+        "total": len(rows) if rows or ep is not None else int(raw.get("size") or 0),
+        **standing_counts(r[2] for r in rows),
         "unnamed": len(unnamed),
         "by_ship": by_ship,
         "rows": sorted(rows, key=lambda r: order.get(r[2], 0)),   # stable: hostile first
@@ -1318,30 +1395,18 @@ def _pilot_line(name: str, ship: str) -> str:
     return f"{name} - {ship}" if ship else name
 
 
+def _pilot_text(name: str, ship: str, standing: str) -> str:
+    """One pilot of a name-checked capture."""
+    word = standing_word(standing)
+    return _pilot_line(name, ship) + ("" if word == "hostile" else f" ({word})")
+
+
 def _episode_texts(ep: Any) -> tuple[str, str, int]:
     """``(headline, detail, hostile count)`` of a plain ``episode`` row."""
-    pilots = list(getattr(ep, "pilots", ()) or ())
-    unknown: list[Any] = []
-    try:
-        hostiles = list(ep.hostiles())
-        unknown = [p for p in pilots if getattr(p, "standing", "") == "unknown"]
-    except Exception:
-        hostiles = pilots
-    headline = f"Capture, {len(hostiles)} hostile(s)"
-    if unknown:
-        headline += f", {len(unknown)} unknown"
-
-    def _rows(people: list[Any]) -> list[str]:
-        return [
-            _pilot_line(nm, sanitize_single_line(getattr(p, "ship", ""), 60))
-            for p in people
-            if (nm := sanitize_single_line(getattr(p, "name", ""), 80))
-        ]
-
-    lines = [headline] + _rows(hostiles)
-    if unknown:
-        lines += ["", "Not identified by EVE:"] + _rows(unknown)
-    return headline, sanitize_plain_text("\n".join(lines), DETAIL_MAX_LEN), len(hostiles)
+    cap = _summarize_capture({}, ep)
+    headline = f"Capture, {counts_text(cap)}"
+    lines = [headline] + [_pilot_text(*r) for r in cap["rows"] if r[0]]
+    return headline, sanitize_plain_text("\n".join(lines), DETAIL_MAX_LEN), cap["hostile"]
 
 
 def _local_ranked_items(local: dict[str, Any] | None) -> list[tuple[int, str]]:
@@ -1436,8 +1501,8 @@ def format_capture_summary_line(cap: dict[str, Any] | None, *, age_str: str = ""
     if not cap:
         return ""
     body = _capture_size(cap)
-    if cap["friendly"]:
-        body += f", {cap['friendly']} friendly"
+    if cap["resolved"] and cap["total"]:
+        body += f", {counts_text(cap)}"
     ships = cap["by_ship"]
     if ships:
         body += ": " + ", ".join(f"{n} {s}" for s, n in ships[:3])
@@ -1909,31 +1974,20 @@ def format_system_hover_entry(
 def _capture_detail_lines(cap: dict[str, Any], age_txt: str, room: int) -> list[str]:
     """The capture's part of the detail text, in at most ``room`` characters."""
     hdr = f"Capture ({_capture_size(cap)}"
-    if cap["resolved"]:
-        bits = [
-            f"{cap[key]} {word}" for key, word in (
-                ("hostile", "hostile"), ("friendly", "friendly"),
-                ("unresolved", "with a name EVE does not know"),
-                ("unidentified", "not identified by EVE"),
-            ) if cap[key]
-        ]
-        if bits:
-            hdr += ": " + ", ".join(bits)
-    elif cap["total"]:
-        hdr += ", names not checked"
-    if cap["total"] and cap["unnamed"]:
-        hdr += f", plus {cap['unnamed']} with no readable name"
+    if cap["total"]:
+        hdr += f", {counts_text(cap)}" if cap["resolved"] else ", names not checked"
+        if cap["unnamed"]:
+            hdr += f", {cap['unnamed']} without a name"
     if age_txt:
         hdr += f", {age_txt} old"
     lines = [hdr + "):"]
     if cap["by_ship"]:
         lines.append("  Ships: " + sanitize_single_line(
             ", ".join(f"{n} {s}" for s, n in cap["by_ship"]), 1200))
-    tags = {"friendly": " (friendly)", "unknown": " (not identified)",
-            "unresolved": " (name not known to EVE)"}
     room -= sum(len(ln) + 1 for ln in lines) + len("  +0000 more") + 1
     for i, (name, ship, standing) in enumerate(cap["rows"]):
-        ln = f"  {_pilot_line(name, ship)}{tags.get(standing, '')}"
+        ln = "  " + (_pilot_text(name, ship, standing) if cap["resolved"]
+                     else _pilot_line(name, ship))
         room -= len(ln) + 1
         if room < 0:
             lines.append(f"  +{len(cap['rows']) - i} more")

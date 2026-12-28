@@ -711,18 +711,20 @@ class IntelFlowMixin:
                     + ". Is the area still over the overview? "
                     "Type Intel again and use 'Pick area'.", "#ff8c00")
             else:
-                n_host = len(ep.hostiles())
                 n_unk = sum(1 for p in ep.pilots if p.standing == "unknown")
-                cnt_txt = f"{n_host} hostile(s)"
-                if n_unk:
-                    cnt_txt += f", {n_unk} unknown"
                 self._intelflow_set_status(
-                    f"{cnt_txt} read in {seconds:.1f}s"
+                    f"{self._intelflow_counts_text(ep)} read in {seconds:.1f}s"
                     + (f" ({note})" if note else "") + ".",
                     "#ff8c00" if n_unk else "#00ff88")
         self._intelflow_save()
         self._intelflow_render(select=ep_id)
         self._intelflow_recheck_schedule(ep_id)
+
+    def _intelflow_counts_text(self, ep):
+        """The pilots of a capture in words, for the status line. FCTool's
+        ``FleetIntelMixin`` has its own, the one all its texts use."""
+        unknown = sum(1 for p in ep.pilots if p.standing == "unknown")
+        return f"{len(ep.hostiles())} hostile(s)" + (f", {unknown} unknown" if unknown else "")
 
     # -- names EVE did not answer for: check again ----------------------------------
     def _intelflow_find(self, ep_id):
@@ -861,7 +863,7 @@ class IntelFlowMixin:
         # an automatic one never covers "Reading N capture(s)…"
         if manual or (changed and not self._intelflow_jobs):
             self._intelflow_set_status(
-                f"{len(ep.hostiles())} hostile(s), {unknown} unknown.",
+                f"{self._intelflow_counts_text(ep)}.",
                 "#ff8c00" if unknown else "#00ff88")
 
     def _intelflow_pilots_changed(self, ep_id, ep, in_hub, select=None):
@@ -1300,7 +1302,7 @@ class IntelFlowMixin:
     def _intelflow_extra_actions(self):
         """Extra ``(label, callback)`` actions placed before Delete.
 
-        FCPilot gets none; FCTool's ``IntelAssignMixin`` adds ``Assign…``."""
+        None today: FCTool's own list has ``Assign…`` among its buttons."""
         return ()
 
     def _intelflow_on_menu(self, event):
