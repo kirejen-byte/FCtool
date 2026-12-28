@@ -101,6 +101,84 @@ class IntelAssignMixin(FleetIntelMixin):
                     return doc
         return None
 
+    def _intelflow_doctrine_candidates(self):
+        """Tk thread: ``(the Fleet tab's doctrine, the MOTD composer's)``, None
+        where there is none. The composer's counts only when the FC chose it."""
+        motd = None
+        if getattr(self, "_motd_doctrine_explicit", False):
+            try:
+                motd = self._motd_selected_doctrine()
+            except Exception:
+                motd = None
+        active = self._intelflow_doctrine()
+        tab = getattr(self, "_fleet_doctrine_var", None)
+        if tab is not None and not tab.get() and active is motd:
+            active = None                # _active_fleet_doctrine fell back to the MOTD's
+        return active, motd
+
+    def _intelflow_auto_doctrine(self, members):
+        """Tk thread: the doctrine for a window whose FC picked none, judged by
+        the ships flown: ``(doctrine, reason, misfit)``. ``misfit``: None, or
+        ``(crew, hulls, choices)`` when it does not fit those ships. Never
+        guesses another doctrine: ``choices`` are offered to the FC."""
+        tab, motd = self._intelflow_doctrine_candidates()
+        doctrine = tab if tab is not None else motd
+        reason = ("from the Fleet tab" if tab is not None else
+                  "from the MOTD" if motd is not None else "none picked on the Fleet tab")
+        crew = self._intelflow_crew(members)
+        store = getattr(self, "fittings", None)
+        if not crew or store is None:
+            return doctrine, reason, None
+        try:
+            import fleet_stats
+            fits_by_hull = fleet_stats.index_fits(store.list_fits())
+
+            def hulls_of(doc):
+                return frozenset(fleet_stats.doctrine_fit_ids(doc, fits_by_hull))
+
+            hulls = hulls_of(doctrine)
+            if tab is not None and motd is not None and motd is not tab:
+                theirs = hulls_of(motd)
+                if ia.prefer_motd(crew, hulls, theirs):
+                    doctrine, hulls = motd, theirs
+                    reason = "from the MOTD, it fits the ships flown"
+            if ia.fits_fleet(crew, hulls):
+                return doctrine, reason, None
+            choices = ia.fitting_doctrines(crew, hulls, (
+                (str(d.id), str(d.name or ""), hulls_of(d))
+                for d in store.list_doctrines()))
+            return doctrine, reason, (crew, hulls, choices)
+        except Exception as exc:
+            log.warning("[intel] doctrine choice failed: %s", _where(exc))
+            return doctrine, reason, None
+
+    def _intelflow_crew(self, members):
+        """``{hull type id: pilots}`` of a fleet pull, without pods, shuttles
+        and the like. Bundled ship data only: nothing is asked of EVE."""
+        group_of = getattr(getattr(self, "type_catalog", None), "group_of", None)
+        crew: dict[int, int] = {}
+        for m in members:
+            hull = int(m.get("ship_type_id") or 0)
+            if hull:
+                crew[hull] = crew.get(hull, 0) + 1
+        if callable(group_of):
+            try:
+                crew = {h: n for h, n in crew.items()
+                        if group_of(h, offline=True) not in ia.NO_DOCTRINE_GROUPS}
+            except Exception as exc:
+                log.warning("[intel] ship group lookup failed: %s", _where(exc))
+        return crew
+
+    def _intelflow_doctrine_state(self):
+        """Tk thread: changes whenever the doctrine of a window that follows the
+        app can change: another pick on the Fleet tab or in the MOTD composer,
+        an edited doctrine or fit, a temporary fit. Cheap, no disk and no EVE."""
+        revision = getattr(getattr(self, "fittings", None), "revision", None)
+        return (tuple(str(getattr(d, "id", "") or "")
+                      for d in self._intelflow_doctrine_candidates()),
+                revision() if callable(revision) else 0,
+                getattr(getattr(self, "_temp_fits", None), "generation", 0))
+
     def _intelflow_fit_map(self, hull_ids, doctrine=_ACTIVE):
         """Tk thread: ``(fit map, doctrine, temp count)``. The map is hull type
         id -> (fit name, module kinds); ``temp count`` is how many LIVE
@@ -202,10 +280,11 @@ class IntelAssignMixin(FleetIntelMixin):
                 pass
         return [], None
 
-    def _intelflow_roster(self, pull, done, doctrine=_ACTIVE):
+    def _intelflow_roster(self, pull, done, doctrine=_ACTIVE, reason="", misfit=None):
         """One :class:`_FleetPull` under one doctrine -> roster on a worker
         (names need ESI, once per pull), then ``done(roster, note, cover)`` on
-        the Tk thread."""
+        the Tk thread. ``reason``, ``misfit``: why this doctrine, and the ships
+        it does not fit (:meth:`_intelflow_auto_doctrine`)."""
         hulls = {int(m.get("ship_type_id") or 0) for m in pull.members}
         fit_map, doctrine, n_temp = self._intelflow_fit_map(hulls, doctrine)
         unflown = self._intelflow_unflown_kinds(doctrine, hulls)
@@ -240,9 +319,17 @@ class IntelAssignMixin(FleetIntelMixin):
                     read_names()
             pulled_at = pull.at
             roster = ia.roster_from_fleet(pull.members, pull.names, pull.ship_names, fit_map)
+            warning, choices = "", ()
+            if misfit is not None and roster:
+                crew, doctrine_hulls, choices = misfit
+                warning = ia.misfit_text(
+                    crew, doctrine_hulls,
+                    None if doctrine is None else doctrine.name or "(no name)",
+                    pull.ship_names, choices=bool(choices))
             cover = ia.FitCover(str(getattr(doctrine, "id", "") or ""),
                                 str(getattr(doctrine, "name", "") or ""),
-                                ia.uncovered_hulls(roster, fit_map), unflown)
+                                ia.uncovered_hulls(roster, fit_map), unflown,
+                                reason, warning, choices)
             with_kit = sum(1 for f in roster if f.kinds)
             doc = f"doctrine {doctrine.name}" if doctrine is not None else "no doctrine active"
             if n_temp:
@@ -284,24 +371,25 @@ class IntelAssignMixin(FleetIntelMixin):
 
     def _intelflow_evaluate(self, box, choice, done):
         """Tk thread: evaluate the last fleet pull (no new one) for one Assign
-        window. ``choice``: a doctrine id, "" for no doctrine, None to follow
-        the active one. A deleted doctrine falls back to the active one; the
-        ``cover`` handed to ``done`` says which doctrine was used."""
-        doctrine = None
+        window. ``choice``: a doctrine id, "" for no doctrine, None for the
+        automatic one. A deleted doctrine falls back to the automatic one; the
+        ``cover`` handed to ``done`` says which doctrine was used, and why."""
+        doctrine, reason, misfit = None, "your pick", None
         if choice:
             try:
                 doctrine = self.fittings.get_doctrine(choice)
             except Exception as exc:
                 log.warning("[intel] doctrine lookup failed: %s", _where(exc))
-        if choice is None or (choice and doctrine is None):
-            doctrine = self._intelflow_doctrine()
         if not box.pull.members:
             box.pull = _FleetPull(*self._intelflow_fleet_members())
+        if choice is None or (choice and doctrine is None):
+            doctrine, reason, misfit = self._intelflow_auto_doctrine(box.pull.members)
         if not box.pull.members:
             done([], NO_ROSTER_NOTE, ia.FitCover(str(getattr(doctrine, "id", "") or ""),
-                                                 str(getattr(doctrine, "name", "") or "")))
+                                                 str(getattr(doctrine, "name", "") or ""),
+                                                 reason=reason))
             return
-        self._intelflow_roster(box.pull, done, doctrine)
+        self._intelflow_roster(box.pull, done, doctrine, reason, misfit)
 
     def _intelflow_refresh_fleet(self, box, done):
         """Pull the fleet into ``box``; ``done(error)`` on the Tk thread
@@ -473,6 +561,7 @@ class IntelAssignMixin(FleetIntelMixin):
             pull_fleet=lambda done: self._intelflow_refresh_fleet(box, done),
             evaluate=lambda choice, done: self._intelflow_evaluate(box, choice, done),
             doctrines=self._intelflow_doctrines,
+            doctrine_state=self._intelflow_doctrine_state,
             resolve_ids=self._intelflow_resolve_ids,
             send=self._intelflow_send,
             mail_ready=self._intelflow_mail_ready,

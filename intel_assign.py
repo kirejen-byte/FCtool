@@ -591,6 +591,70 @@ class FitCover:
     doctrine: str = ""                          # its name
     uncovered: tuple[tuple[str, int], ...] = ()  # flown hulls with no fit, most first
     unflown_kinds: frozenset[str] = frozenset()  # kinds only on fits nobody flies
+    reason: str = ""                            # why this doctrine: "from the Fleet tab"
+    warning: str = ""                           # it does not fit the ships flown
+    choices: tuple[tuple[str, str], ...] = ()   # (id, name) of doctrines that do
+
+
+# -- which doctrine the fleet flies ------------------------------------------
+# ``crew`` = {hull type id: pilots on it}; ``hulls`` = the hulls a doctrine has
+# a fit for.
+#: Capsules, shuttles, corvettes: no pilot in one says anything about the doctrine.
+NO_DOCTRINE_GROUPS = frozenset({29, 31, 237})
+CHOICES_SHOWN = 3
+
+
+def covered_pilots(crew: Mapping[int, int], hulls: Iterable[int]) -> int:
+    hulls = set(hulls)
+    return sum(n for hull, n in crew.items() if hull in hulls)
+
+
+def _most_flown(crew: Mapping[int, int]) -> list[int]:
+    best = max(crew.values(), default=0)
+    return sorted(h for h, n in crew.items() if n == best)
+
+
+def fits_fleet(crew: Mapping[int, int], hulls: Iterable[int]) -> bool:
+    """The doctrine has a fit for the ship flown most (for all of them in a
+    tie), or for more than half of the pilots."""
+    hulls = set(hulls)
+    return (hulls.issuperset(_most_flown(crew))
+            or 2 * covered_pilots(crew, hulls) > sum(crew.values()))
+
+
+def prefer_motd(crew: Mapping[int, int], fleet_tab: Iterable[int],
+                motd: Iterable[int]) -> bool:
+    """The MOTD's doctrine replaces the Fleet tab's only when it fits the fleet
+    and has fits for at least TWICE as many pilots. Support ships both doctrines
+    share therefore never keep the wrong one."""
+    ours, theirs = covered_pilots(crew, fleet_tab), covered_pilots(crew, motd)
+    return fits_fleet(crew, motd) and theirs > ours and theirs >= 2 * ours
+
+
+def fitting_doctrines(crew: Mapping[int, int], hulls: Iterable[int],
+                      doctrines: Iterable[tuple[str, str, Iterable[int]]]
+                      ) -> tuple[tuple[str, str], ...]:
+    """``((id, name), ...)``: the doctrines that fit the fleet and cover more
+    pilots than ``hulls`` does, best first, at most ``CHOICES_SHOWN``."""
+    now = covered_pilots(crew, hulls)
+    better = []
+    for did, name, theirs in doctrines:
+        n = covered_pilots(crew, theirs)
+        if n > now and fits_fleet(crew, theirs):
+            better.append((-n, name.casefold(), did, name))
+    return tuple((did, name) for _n, _k, did, name in sorted(better)[:CHOICES_SHOWN])
+
+
+def misfit_text(crew: Mapping[int, int], hulls: Iterable[int], doctrine: str | None,
+                ship_names: Mapping[int, str], *, choices: bool) -> str:
+    """The warning over a doctrine that does not fit. ``doctrine`` None = none."""
+    hulls = set(hulls)
+    hull = next(h for h in _most_flown(crew) if h not in hulls)
+    ship = ship_names.get(hull) or "a ship FCTool has no name for"
+    text = (f"The fleet flies mostly {ship}; " if 2 * crew[hull] > sum(crew.values())
+            else f"The ship flown most is {ship} ({crew[hull]} of {sum(crew.values())}); ")
+    text += "no doctrine is picked." if doctrine is None else f"'{doctrine}' has none."
+    return text if choices else text + " No other doctrine fits better."
 
 
 def uncovered_hulls(roster: Iterable[Friendly], fit_for_hull: Mapping
@@ -615,7 +679,10 @@ _A_MODULE = {ANY_EWAR: "an EWAR module", ANY_TACKLE: "a point or scram",
 def carry_notes(kind: str, cover: FitCover, *, has_fleet: bool, nobody: bool
                 ) -> list[str]:
     """Why a list has too few pilots. ``nobody`` = no pilot at all can serve it;
-    the hull warning also shows when only part of the fleet has no fit."""
+    the hull warning also shows when only part of the fleet has no fit. The
+    window's own doctrine warning, when it shows, says it already."""
+    if cover.warning:
+        return []
     if not has_fleet:
         return ["Nobody in the fleet carries this module (per the doctrine fits). "
                 "Pick another, or add pilots above."] if nobody else []
