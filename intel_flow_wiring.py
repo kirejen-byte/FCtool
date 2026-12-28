@@ -93,41 +93,63 @@ def elide(text: str, avail: int, measure) -> str:
     return text[:lo].rstrip() + "…"
 
 
-#: Seconds after a capture is listed at which its "unknown" names (EVE did not
+#: Seconds after a capture is listed at which its open names (EVE did not
 #: answer) are checked again on their own; after the last one only the button.
 RECHECK_AT_S = (15, 60, 180)
 _NO_ANSWER_NOTE = re.compile(r"(ESI|EVE) did not answer for \d+ pilots?")
+#: ``Episode.note`` parts of a first pass that checked no name at all.
+CHECK_FAILED_NOTE = "ESI check failed"
+NO_SSO_NOTE = "no SSO character: names not checked"
 
 
-def lookup_note(note: str, unknown: int) -> str:
-    """``Episode.note`` with its "ESI did not answer for N pilots" part set
-    to ``unknown`` (gone at 0). The other parts stay; none is added."""
-    parts = []
+def is_open(pilot: ie.EpisodePilot) -> bool:
+    """No answer from EVE yet: "unknown" (asked, no answer) or "" (never
+    checked). A row without a name has nothing to check."""
+    return bool(pilot.name) and pilot.standing in ("unknown", "")
+
+
+def lookup_note(note: str, pilots) -> str:
+    """``Episode.note`` with the part about the name check made true for
+    ``pilots`` as they are now: "did not answer for N pilots" counts the
+    "unknown" ones and is gone at 0; a "nothing was checked" part stays while
+    never-checked names are left, then becomes that count. The other parts
+    stay; none is added."""
+    unknown = sum(1 for p in pilots if p.standing == "unknown")
+    unchecked = any(is_open(p) and p.standing == "" for p in pilots)
+    parts, counted = [], False
     for part in str(note or "").split(", "):
         m = _NO_ANSWER_NOTE.fullmatch(part.strip())
-        if m and not unknown:
-            continue
-        parts.append(f"{m[1]} did not answer for {unknown} "
-                     f"pilot{'s' if unknown != 1 else ''}" if m else part)
+        if m or (part in (CHECK_FAILED_NOTE, NO_SSO_NOTE) and not unchecked):
+            if not unknown or counted:
+                continue
+            counted = True
+            part = (f"{m[1] if m else 'EVE'} did not answer for {unknown} "
+                    f"pilot{'s' if unknown != 1 else ''}")
+        parts.append(part)
     return ", ".join(parts)
 
 
-def _lookup_name(pilot: ie.EpisodePilot, in_hub: bool) -> str:
-    """The name to ask EVE for. A local capture stores a name read at the
-    cell's edge as "Name..." when it could not be confirmed: the first pass
-    asked for it without the dots, so this does too. A hub capture's names
-    are asked as they came."""
+def _lookup_name(pilot: ie.EpisodePilot, in_hub: bool) -> str | None:
+    """The name to ask EVE for. A hub capture's names are asked as they came.
+    In a local capture an "unknown" "Name..." was read at the cell's edge and
+    the first pass asked for it without the dots, so this does too. A never
+    checked "Name..." was cut off in the overview itself: the first pass does
+    not ask for those (the piece can be another pilot's whole name), so None,
+    which :func:`apply_lookup` takes as "unresolved"."""
     name = pilot.name
-    if not in_hub:
-        name = re.sub(r"(\.\.\.|…)$", "", name)
-    return name
+    if in_hub or not name.endswith(("...", "…")):
+        return name
+    if pilot.standing == "":
+        return None
+    return re.sub(r"(\.\.\.|…)$", "", name)
 
 
 def apply_lookup(ep: ie.Episode, asked, res, in_hub: bool) -> bool:
-    """Put a re-check's result on the pilots that are STILL "unknown"; True
-    when any of them changed. ``asked``: ``[(pilot, his name then, the name
-    asked)]``; ``res``: ``resolve_names``' tuple. A pilot fixed or resolved
-    meanwhile, or no longer in the episode, is left alone.
+    """Put a re-check's result on the pilots that are STILL open
+    (:func:`is_open`); True when any of them changed. ``asked``: ``[(pilot,
+    his name then, the name asked)]``; ``res``: ``resolve_names``' tuple. A
+    pilot fixed or resolved meanwhile, or no longer in the episode, is left
+    alone.
 
     Results map as in the first pass. A suspect one-word match (D4) keeps the
     read name and no character id in a local capture; a hub capture takes both
@@ -137,7 +159,7 @@ def apply_lookup(ep: ie.Episode, asked, res, in_hub: bool) -> bool:
     live = {id(p) for p in ep.pilots}
     changed = False
     for p, was, name in asked:
-        if id(p) not in live or p.standing != "unknown" or p.name != was:
+        if id(p) not in live or not is_open(p) or p.name != was:
             continue
         before = (p.name, p.char_id, p.standing, p.uncertain)
         bucket = buckets.get(name, "unresolved")
@@ -145,10 +167,8 @@ def apply_lookup(ep: ie.Episode, asked, res, in_hub: bool) -> bool:
         if bucket != "unresolved" and not (doubted and not in_hub):
             p.name = canonical.get(name, p.name)
             p.char_id = int(ids.get(name, 0) or 0) or p.char_id
-        if bucket == "unknown":
-            p.uncertain = True
-        elif bucket == "unresolved":
-            p.standing, p.uncertain = "unresolved", True
+        if bucket in ("unknown", "unresolved"):
+            p.standing, p.uncertain = bucket, True
         else:
             p.standing = "friendly" if bucket in ovs.FRIENDLY_BUCKETS else "hostile"
             # two rows of one name in one capture: one of them is a misread
@@ -622,7 +642,7 @@ class IntelFlowMixin:
                      if p.name and not p.name_truncated]
             if snap["want_esi"] and names:
                 if snap["auth"] is None:
-                    notes.append("no SSO character: names not checked")
+                    notes.append(NO_SSO_NOTE)
                 else:
                     try:
                         buckets, canonical, ids, suspect, affs = resolve_names(
@@ -647,7 +667,7 @@ class IntelFlowMixin:
                         checked = (ids_full, affs or {})
                     except Exception as exc:
                         log.warning("[intel] ESI check failed: %s", _where(exc))
-                        notes.append("ESI check failed")
+                        notes.append(CHECK_FAILED_NOTE)
             elif snap["want_esi"] and snap["auth"] is not None:
                 checked = ({}, {})     # only cut-off reads: nothing to check
             if checked is not None:    # the rescue never runs on a failed check
@@ -715,14 +735,20 @@ class IntelFlowMixin:
         return ep, ep is not None
 
     def _intelflow_recheck_schedule(self, ep_id):
-        """Tk thread, once per NEWLY listed episode: re-check its "unknown"
-        pilots at :data:`RECHECK_AT_S`. Nothing without unknown pilots or an
-        SSO character."""
+        """Tk thread, once per NEWLY listed episode, its first pass over:
+        re-check its open names at :data:`RECHECK_AT_S`. Never-checked ones
+        start it only when that pass failed: in a local capture they are
+        otherwise cut-off names, or the user switched the check off (a hub
+        capture is always checked, so there they do mean it failed). Nothing
+        without an SSO character."""
         if (getattr(self, "_intelflow_store", None) is None or self._intelflow_closed
                 or ep_id in self._intelflow_recheck_after):
             return
-        ep, _in_hub = self._intelflow_find(ep_id)
-        if (ep is None or not any(p.standing == "unknown" for p in ep.pilots)
+        ep, in_hub = self._intelflow_find(ep_id)
+        if ep is None or ep.status != "ready":
+            return
+        failed = in_hub or CHECK_FAILED_NOTE in ep.note.split(", ")
+        if (not any(is_open(p) and (failed or p.standing == "unknown") for p in ep.pilots)
                 or self._active_auth_for_intel() is None):
             return
         self._intelflow_recheck_arm(ep_id, 0)
@@ -760,9 +786,11 @@ class IntelFlowMixin:
             self._intelflow_recheck_episode(ep.id, manual=True)
 
     def _intelflow_recheck_episode(self, ep_id: str, *, manual: bool = False) -> bool:
-        """Tk thread. Ask EVE again for the episode's "unknown" pilots, on a
-        worker; True when a lookup was started. ``manual``: the user asked,
-        so the status line says what happens (or why nothing does)."""
+        """Tk thread. Ask EVE again for the episode's open names
+        (:func:`is_open`), on a worker; True when a lookup was started.
+        ``manual``: the user asked, so the status line says what happens (or
+        why nothing does). An episode still in its first pass is refused: it
+        is "processing" (local) or not in the store yet (hub)."""
         def refuse(text):
             if manual:
                 self._intelflow_set_status(text, "#ff8c00")
@@ -778,7 +806,7 @@ class IntelFlowMixin:
         if ep_id in self._intelflow_recheck_busy:
             return refuse("The names in this capture are already being checked.")
         asked = [(p, p.name, _lookup_name(p, in_hub))
-                 for p in ep.pilots if p.standing == "unknown"]
+                 for p in ep.pilots if is_open(p)]
         if not asked:
             if manual:
                 self._intelflow_set_status("All names in this capture are checked.",
@@ -789,10 +817,11 @@ class IntelFlowMixin:
             return refuse("Log in an EVE character first, then check the names again.")
         friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
         own = set(self._own_character_ids() or ())
-        names = [name for _p, _was, name in asked]
+        names = [name for _p, _was, name in asked if name]
 
         def work():
-            res = None
+            # a lookup that raises is EVE not answering: asked, so "unknown"
+            res = {n: "unknown" for n in names}, {}, {}, set(), {}
             try:
                 from standings_cache import is_friendly
                 from overview_scan_wiring import resolve_names
@@ -823,9 +852,9 @@ class IntelFlowMixin:
                 self._intelflow_set_status("That capture is gone. Select another one.",
                                            "#ff8c00")
             return
-        changed = res is not None and apply_lookup(ep, asked, res, in_hub)
+        changed = apply_lookup(ep, asked, res, in_hub)
         unknown = sum(1 for p in ep.pilots if p.standing == "unknown")
-        if not unknown:
+        if not any(is_open(p) for p in ep.pilots):
             self._intelflow_recheck_cancel(ep_id)
         if changed:
             self._intelflow_pilots_changed(ep_id, ep, in_hub)
@@ -838,8 +867,7 @@ class IntelFlowMixin:
     def _intelflow_pilots_changed(self, ep_id, ep, in_hub, select=None):
         """An episode's pilots changed by a re-check or a name fix: correct
         its note, save its store, redraw, tell the Assign window."""
-        ep.note = lookup_note(
-            ep.note, sum(1 for p in ep.pilots if p.standing == "unknown"))
+        ep.note = lookup_note(ep.note, ep.pilots)
         if in_hub:
             for hook, args in (("_hub_rename_episode", (ep_id, ep.note)),    # saves
                                ("_hub_refresh_episode_row", (ep_id,))):
@@ -1334,6 +1362,7 @@ class IntelFlowMixin:
         if not confirm:
             pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = (
                 name, 0, "", True)
+            pilot.user_named = True     # this session: a re-check trusts it too
             self._intelflow_pilots_changed(ep_id, ep, in_hub, select=ep_id)
         if auth is None:
             return
@@ -1384,7 +1413,7 @@ class IntelFlowMixin:
             pilot.name = canonical.get(name, name)
             pilot.char_id = int(ids.get(name, 0) or 0)
             pilot.standing, pilot.uncertain = "unknown", True
-            pilot.user_named = True     # this session: a re-check trusts it too
+            pilot.user_named = True     # also a name confirmed unchanged
         else:
             pilot.name = canonical.get(name, name)
             pilot.char_id = int(ids.get(name, 0) or 0)
