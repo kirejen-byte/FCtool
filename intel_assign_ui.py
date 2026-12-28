@@ -5,7 +5,8 @@ window per episode. Layout, top to bottom:
 
 * the episode and the FLEET it will assign from (the latest fleet ESI pull,
   with the doctrine fit behind each member's hull), the DOCTRINE those fits
-  come from (this window's own choice) and "Refresh fleet";
+  come from and why (this window's own choice), "Refresh fleet", and, when that
+  doctrine does not fit the ships flown, a warning with doctrines that do;
 * when the capture has pilots EVE did not identify: a tick box (on) that puts
   them among the targets;
 * one tab per LIST. "+ EWAR list" / "+ Tackle list" stack more lists; each
@@ -84,13 +85,21 @@ DEFAULT_ROLES = {"ewar": ("Logistics", "EWAR / Recon"),
 
 
 NO_DOCTRINE = "(none)"
+DOCTRINE_POLL_MS = 1000           # how often an open window looks for a doctrine change
+CHOICE_CHARS = 28                 # three doctrine buttons fit the smallest window
+
+
+def _short(name: str) -> str:
+    """Cut in the middle: doctrines often differ only in their last word."""
+    half = (CHOICE_CHARS - 1) // 2
+    return name if len(name) <= CHOICE_CHARS else f"{name[:half]}…{name[-half:]}"
 
 
 @dataclass
 class AssignActions:
     pull_fleet: Callable[[Callable], None]            # cb(error text, "" = pulled)
     # (choice, cb(roster, note, FitCover)): the last pull under one doctrine;
-    # choice = doctrine id, "" = none, None = follow the active one
+    # choice = doctrine id, "" = none, None = the automatic one
     evaluate: Callable[[object, Callable], None]
     doctrines: Callable[[], list]                     # () -> [(id, name)]
     resolve_ids: Callable[[list, Callable], None]     # cb({name: id})
@@ -99,6 +108,8 @@ class AssignActions:
     authorize_mail: Callable[[], None]
     sender_name: Callable[[], str]
     copy: Callable[[str], None]
+    # () -> a value that changes when the automatic doctrine may have changed
+    doctrine_state: Callable[[], object] | None = None
 
 
 class _PlanTab:
@@ -384,10 +395,11 @@ class AssignWindow:
         self._fleet = list(roster)               # the last roster with anybody in it
         self.cover = ia.FitCover(doctrine_id=str(doctrine_id or ""))
         #: The FC's own pick in this window: a doctrine id or "" for none;
-        #: None = nothing picked, follow the app's active doctrine.
+        #: None = nothing picked, follow the app's doctrine (the automatic one).
         self.doctrine_choice: str | None = None
         self._doctrine_ids: list[str] = []
         self._eval_seq = 0
+        self._doctrine_due = False               # it changed during a running send
         self.compact = False                     # a short window: see _on_resize
         self.stamp = stamp or time.strftime("%H:%M EVE", time.gmtime())
         self.hostiles: list[ia.Hostile] = []     # the targets now: see _build_targets
@@ -427,6 +439,10 @@ class AssignWindow:
         # Built and sized: open over the main window, not in Windows' cascade
         # corner. No grab -- a grab would deafen the FCPreview tiles.
         center_over(win, parent)
+        self._watch_after = None
+        if actions.doctrine_state is not None:
+            self._doctrine_state = actions.doctrine_state()
+            self._watch_after = win.after(DOCTRINE_POLL_MS, self._watch_doctrine)
 
     # -- who the targets are --------------------------------------------------
     def _build_targets(self):
@@ -515,17 +531,28 @@ class AssignWindow:
                                     wraplength=700)
         self.fleet_label.pack(fill=tk.X, padx=8)
         _wrap_to_width(self.fleet_label)
-        row = tk.Frame(head, bg=BG_PANEL)
+        row = self.doctrine_row = tk.Frame(head, bg=BG_PANEL)
         row.pack(fill=tk.X, padx=8, pady=(1, 4))
         tk.Label(row, text="Doctrine:", font=FONT_B, fg=FG_ACCENT,
                  bg=BG_PANEL).pack(side=tk.LEFT)
-        self.doctrine_box = ttk.Combobox(row, state="readonly", width=44, font=FONT,
+        self.doctrine_box = ttk.Combobox(row, state="readonly", width=38, font=FONT,
                                          postcommand=self._sync_doctrines)
         self.doctrine_box.pack(side=tk.LEFT, padx=6)
         self.doctrine_box.bind("<<ComboboxSelected>>", self._on_doctrine_selected)
         self.refresh_btn = ttk.Button(row, text="Refresh fleet", style="Dark.TButton",
                                       command=self.refresh_fleet)
         self.refresh_btn.pack(side=tk.RIGHT)
+        self.reason_label = tk.Label(row, text="", font=FONT, fg=FG_DIM, bg=BG_PANEL,
+                                     anchor="w", justify=tk.LEFT)
+        self.reason_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        _wrap_to_width(self.reason_label)
+        self.warning_box = tk.Frame(head, bg=BG_PANEL)      # see _sync_warning
+        self.warning_label = tk.Label(self.warning_box, text="", font=FONT, fg=FG_ORANGE,
+                                      bg=BG_PANEL, anchor="w", justify=tk.LEFT)
+        self.warning_label.pack(fill=tk.X)
+        _wrap_to_width(self.warning_label)
+        self.choice_row = tk.Frame(self.warning_box, bg=BG_PANEL)
+        self.choice_btns: list[ttk.Button] = []
         self.unknown_box = tk.Checkbutton(
             head, variable=self.include_unknown, command=self._targets_changed,
             font=FONT, fg=FG_ORANGE, bg=BG_PANEL, activebackground=BG_PANEL,
@@ -586,9 +613,13 @@ class AssignWindow:
         """A short window gives the lists the room the mail preview can spare."""
         if e.widget is self.win and self.compact != (e.height < 760):
             self.compact = not self.compact
-            self.preview.config(height=4 if self.compact else 9)
+            self._size_preview()
             for tab in self.tabs:
                 tab.set_compact(self.compact)
+
+    def _size_preview(self):
+        """The doctrine warning takes two rows: a short window gives them up here."""
+        self.preview.config(height=9 if not self.compact else 2 if self.cover.warning else 4)
 
     # -- lists --------------------------------------------------------------
     def add_list(self, mode: str):
@@ -629,15 +660,21 @@ class AssignWindow:
         else:
             self.evaluate()
 
-    def evaluate(self):
+    def evaluate(self, *, following=False):
         """The last fleet pull under this window's doctrine. Only the newest
-        evaluation counts: an earlier one that ends later is dropped."""
+        evaluation counts: an earlier one that ends later is dropped.
+        ``following``: nobody asked in this window, the app's doctrine changed;
+        that waits for the end of a running send."""
         self._eval_seq += 1
         seq = self._eval_seq
 
         def done(roster, note, cover=None):
-            if seq == self._eval_seq:
-                self.set_roster(roster, note, cover)
+            if seq != self._eval_seq:
+                return
+            if following and self._queue is not None:
+                self._doctrine_due = True
+                return
+            self.set_roster(roster, note, cover)
 
         self.actions.evaluate(self.doctrine_choice, done)
 
@@ -653,6 +690,7 @@ class AssignWindow:
                 self.doctrine_choice = None
                 note = "That doctrine was deleted; using the active one. " + note
         self._sync_doctrines()
+        self._sync_warning()
         self.fleet_label.config(text=note, fg=FG_TEXT if roster else FG_ORANGE)
         for tab in self.tabs:
             tab.fill_kinds()
@@ -675,8 +713,52 @@ class AssignWindow:
         i = self.doctrine_box.current()
         self.doctrine_box.selection_clear()
         if 0 <= i < len(self._doctrine_ids):
-            self.doctrine_choice = self._doctrine_ids[i]
-            self.evaluate()
+            self.pick_doctrine(self._doctrine_ids[i])
+
+    def pick_doctrine(self, doctrine_id: str):
+        """The FC's pick, for this window only (drop-down or warning button)."""
+        self.doctrine_choice = doctrine_id
+        self._sync_doctrines()
+        self.reason_label.config(text="(your pick)")
+        self.evaluate()
+
+    def _sync_warning(self):
+        """Why this doctrine, and the warning when it does not fit the fleet."""
+        cover = self.cover
+        self.reason_label.config(text=f"({cover.reason})" if cover.reason else "")
+        for btn in self.choice_btns:
+            btn.destroy()
+        self.choice_btns = []
+        self._size_preview()
+        if not cover.warning:
+            self.warning_box.pack_forget()
+            return
+        self.warning_label.config(text=cover.warning + (" Use:" if cover.choices else ""))
+        for doctrine_id, name in cover.choices:
+            btn = ttk.Button(self.choice_row, text=_short(name or "(no name)"),
+                             style="Dark.TButton",
+                             command=lambda d=doctrine_id: self.pick_doctrine(d))
+            btn.pack(side=tk.LEFT, padx=(0, 4))
+            self.choice_btns.append(btn)
+        if cover.choices:
+            self.choice_row.pack(fill=tk.X, pady=(1, 0))
+        else:
+            self.choice_row.pack_forget()
+        self.warning_box.pack(fill=tk.X, padx=8, pady=(0, 4), after=self.doctrine_row)
+
+    def _watch_doctrine(self):
+        """Every ``DOCTRINE_POLL_MS`` while the window is open. Looking at the
+        state catches every way a doctrine can change (Fleet tab, composer,
+        push, chat command, library edit) without a hook in each of them."""
+        self._watch_after = self.win.after(DOCTRINE_POLL_MS, self._watch_doctrine)
+        state = self.actions.doctrine_state()
+        if state == self._doctrine_state:
+            return
+        self._doctrine_state = state
+        if self._queue is not None:
+            self._doctrine_due = True            # applied by _on_done
+        else:
+            self.evaluate(following=True)
 
     def names_changed(self):
         if self._names_after is not None:
@@ -873,8 +955,8 @@ class AssignWindow:
         now = {_mail_key(m) for m in self.mails}
         if any(_mail_key(m) not in now for m in to_send):
             # a name check finished while the question was open
-            self.set_status("The targets changed just now. Check the lists, then "
-                            "press SEND again.", FG_ORANGE)
+            self.set_status("The doctrine or the targets changed just now. Check the "
+                            "lists, then press SEND again.", FG_ORANGE)
             return
         self._in_flight_mails = [m for m in to_send if getattr(m, "recipients", None)]
         self._run_recorded_progress = False
@@ -951,6 +1033,9 @@ class AssignWindow:
             bits.append(f"{paid:,} ISK CSPA paid")
         self.set_status(". ".join(bits) + ".",
                         FG_GREEN if not failed and not stopped else FG_ORANGE)
+        if self._doctrine_due:
+            self._doctrine_due = False
+            self.evaluate(following=True)
 
     # -- lifecycle ----------------------------------------------------------
     def exists(self) -> bool:
@@ -975,6 +1060,8 @@ class AssignWindow:
                 return
             self._queue.cancel()
         try:
+            if self._watch_after is not None:
+                self.win.after_cancel(self._watch_after)
             self.win.destroy()
         except tk.TclError:
             pass
