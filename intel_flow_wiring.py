@@ -190,6 +190,16 @@ def _visible_rows(tree) -> list[str]:
     return out
 
 
+def _row_ep(ep_id: str) -> str:
+    """A capture id inside a ``p:`` / ``u:`` row id, whose parts ":" divides:
+    a hub capture's id is whatever its sender chose."""
+    return ep_id.replace("%", "%25").replace(":", "%3A")
+
+
+def _ep_of_row(part: str) -> str:
+    return part.replace("%3A", ":").replace("%25", "%")
+
+
 def _row_key(iid: str) -> str:
     """A row id without the pilot's name, which a re-check can respell."""
     return ":".join(iid.split(":", 3)[:3]) if iid.startswith("p:") else iid
@@ -349,6 +359,8 @@ class IntelFlowMixin:
         self._intelflow_jobs = 0
         self._intelflow_recheck_busy = set()    # episode ids being looked up
         self._intelflow_recheck_after = {}      # episode id -> its pending after-id
+        self._intelflow_first_checks = set()    # ids whose first lookup waits or runs
+        self._intelflow_first_done = set()      # ids that had one this session
         self._intelflow_closed = False
         self._intelflow_lost_sel = False        # the selected row went away by itself
         self._intelflow_sel_gone = False
@@ -728,7 +740,9 @@ class IntelFlowMixin:
                     + (f" ({note})" if note else "") + ".",
                     "#ff8c00" if n_unk else "#00ff88")
         self._intelflow_save()
-        self._intelflow_render(select=ep_id)
+        # the user may be on another capture by now: leave him there
+        mine = self._intelflow_selected_episode_id() == ep_id
+        self._intelflow_render(select=ep_id if mine else None)
         self._intelflow_recheck_schedule(ep_id)
 
     def _intelflow_counts_text(self, ep):
@@ -747,6 +761,19 @@ class IntelFlowMixin:
         ep = hub_get(ep_id) if ep_id and callable(hub_get) else None
         return ep, ep is not None
 
+    def _intelflow_first_check(self, ep_id) -> bool:
+        """Tk thread. The first lookup of an episode that is listed already
+        (a scout's capture); :data:`RECHECK_AT_S` starts when its answer is
+        in. False when it did not start: then the series does."""
+        self._intelflow_first_checks.add(ep_id)
+        self._intelflow_recheck_episode(ep_id)
+        if ep_id in self._intelflow_recheck_busy:
+            self._intelflow_first_done.add(ep_id)
+            return True
+        self._intelflow_first_checks.discard(ep_id)
+        self._intelflow_recheck_schedule(ep_id)
+        return False
+
     def _intelflow_recheck_schedule(self, ep_id):
         """Tk thread, once per NEWLY listed episode, its first pass over:
         re-check its open names at :data:`RECHECK_AT_S`. Never-checked ones
@@ -755,7 +782,8 @@ class IntelFlowMixin:
         capture is always checked, so there they do mean it failed). Nothing
         without an SSO character."""
         if (getattr(self, "_intelflow_store", None) is None or self._intelflow_closed
-                or ep_id in self._intelflow_recheck_after):
+                or ep_id in self._intelflow_recheck_after
+                or ep_id in self._intelflow_first_checks):
             return
         ep, in_hub = self._intelflow_find(ep_id)
         if ep is None or ep.status != "ready":
@@ -790,7 +818,10 @@ class IntelFlowMixin:
         # One already running (the button) stands in for this step.
         if (ep_id not in self._intelflow_recheck_busy
                 and not self._intelflow_recheck_episode(ep_id)):
-            self._intelflow_recheck_cancel(ep_id)
+            ep = self._intelflow_find(ep_id)[0]     # nothing to ask, or no room now?
+            if (ep is None or self._active_auth_for_intel() is None
+                    or not any(is_open(p) for p in ep.pilots)):
+                self._intelflow_recheck_cancel(ep_id)
 
     def _intelflow_recheck_selected(self):
         """The "Check names again" button and menu entry."""
@@ -802,8 +833,10 @@ class IntelFlowMixin:
         """Tk thread. Ask EVE again for the episode's open names
         (:func:`is_open`), on a worker; True when a lookup was started.
         ``manual``: the user asked, so the status line says what happens (or
-        why nothing does). An episode still in its first pass is refused: it
-        is "processing" (local) or not in the store yet (hub)."""
+        why nothing does). Only then what fails is tried twice: the series is
+        the second try of an automatic one. An episode whose lookup runs, or
+        that is still being read, is refused. A scout's captures are looked up
+        one after the other (``_hub_queue_lookup``)."""
         def refuse(text):
             if manual:
                 self._intelflow_set_status(text, "#ff8c00")
@@ -828,9 +861,8 @@ class IntelFlowMixin:
         auth = self._active_auth_for_intel()
         if auth is None:
             return refuse("Log in an EVE character first, then check the names again.")
-        friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
-        own = set(self._own_character_ids() or ())
         names = [name for _p, _was, name in asked if name]
+        again = {"second_try": True} if manual else {}
 
         def work():
             # a lookup that raises is EVE not answering: asked, so "unknown"
@@ -838,7 +870,10 @@ class IntelFlowMixin:
             try:
                 from standings_cache import is_friendly
                 from overview_scan_wiring import resolve_names
-                res = resolve_names(names, auth, friendly, own, is_friendly)
+                # read now: it may have waited behind other captures
+                friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
+                own = set(self._own_character_ids() or ())
+                res = resolve_names(names, auth, friendly, own, is_friendly, **again)
             except Exception as exc:
                 log.warning("[intel] name re-check failed: %s", _where(exc))
             self._post_ui(self._intelflow_recheck_done, ep_id, asked, res, manual)
@@ -846,8 +881,14 @@ class IntelFlowMixin:
         self._intelflow_recheck_busy.add(ep_id)
         if manual:
             self._intelflow_set_status(f"Checking {len(asked)} name(s) again…")
+        queue_it = getattr(self, "_hub_queue_lookup", None)
         try:
-            threading.Thread(target=work, daemon=True, name="intel-recheck").start()
+            if in_hub and not manual and callable(queue_it):
+                if not queue_it(work):
+                    self._intelflow_recheck_busy.discard(ep_id)
+                    return False
+            else:
+                threading.Thread(target=work, daemon=True, name="intel-recheck").start()
         except Exception as exc:
             self._intelflow_recheck_busy.discard(ep_id)
             log.warning("[intel] name re-check not started: %s", _where(exc))
@@ -856,6 +897,8 @@ class IntelFlowMixin:
 
     def _intelflow_recheck_done(self, ep_id, asked, res, manual):
         self._intelflow_recheck_busy.discard(ep_id)
+        first = ep_id in self._intelflow_first_checks
+        self._intelflow_first_checks.discard(ep_id)
         if self._intelflow_closed:
             return
         ep, in_hub = self._intelflow_find(ep_id)
@@ -864,6 +907,9 @@ class IntelFlowMixin:
             if manual:
                 self._intelflow_set_status("That capture is gone. Select another one.",
                                            "#ff8c00")
+            return
+        if first and not {id(p) for p in ep.pilots} & {id(a[0]) for a in asked}:
+            self._intelflow_first_check(ep_id)      # deleted and sent again meanwhile
             return
         changed = apply_lookup(ep, asked, res, in_hub)
         unknown = sum(1 for p in ep.pilots if p.standing == "unknown")
@@ -874,10 +920,13 @@ class IntelFlowMixin:
         # an automatic one never covers "Reading N capture(s)…"
         if manual or (changed and not self._intelflow_jobs):
             self._intelflow_set_status(
-                f"{self._intelflow_counts_text(ep)}.",
+                ("Scout capture received: " if first else "")
+                + f"{self._intelflow_counts_text(ep)}.",
                 "#ff8c00" if unknown else "#00ff88")
+        if first:
+            self._intelflow_recheck_schedule(ep_id)
 
-    def _intelflow_pilots_changed(self, ep_id, ep, in_hub, select=None):
+    def _intelflow_pilots_changed(self, ep_id, ep, in_hub):
         """An episode's pilots changed by a re-check or a name fix: correct
         its note, save its store, redraw, tell the Assign window."""
         ep.note = lookup_note(ep.note, ep.pilots)
@@ -889,7 +938,7 @@ class IntelFlowMixin:
                     fn(*args)
         else:
             self._intelflow_save()
-        self._intelflow_render(select=select)
+        self._intelflow_render()
         updated = getattr(self, "_intelflow_episode_updated", None)
         if callable(updated):
             try:
@@ -1203,12 +1252,12 @@ class IntelFlowMixin:
                 continue
             ptag = ("friendly" if p.standing == "friendly"
                     else "unresolved" if p.uncertain else "")
-            tree.insert(iid, "end", iid=f"p:{ep.id}:{i}:{p.name}",
+            tree.insert(iid, "end", iid=f"p:{_row_ep(ep.id)}:{i}:{p.name}",
                         text=p.name + ("?" if p.uncertain else ""),
                         values=(p.ship, p.group, p.standing or "?"),
                         tags=(ptag,) if ptag else ())
         for j, hull in enumerate(ep.unnamed):
-            tree.insert(iid, "end", iid=f"u:{ep.id}:{j}", text="(no readable name)",
+            tree.insert(iid, "end", iid=f"u:{_row_ep(ep.id)}:{j}", text="(no readable name)",
                         values=(hull, "", "?"), tags=("unresolved",))
 
     def _intelflow_selected_episode_id(self):
@@ -1222,7 +1271,7 @@ class IntelFlowMixin:
         if iid.startswith("ep:"):
             return iid[3:]
         parts = iid.split(":")
-        return parts[1] if len(parts) > 1 else None
+        return _ep_of_row(parts[1]) if len(parts) > 1 else None
 
     def _intelflow_selected(self):
         """The capture an action works on: the selected one, or with nothing
@@ -1354,7 +1403,8 @@ class IntelFlowMixin:
         """Fix an OCR misread: the typed name replaces the read one and is
         re-checked with ESI (standing + character id for the mail link)."""
         from tkinter import simpledialog
-        _, ep_id, idx, old = iid.split(":", 3)
+        _, part, idx, old = iid.split(":", 3)
+        ep_id = _ep_of_row(part)
         ep, in_hub = self._intelflow_find(ep_id)
         if ep is None:
             return
@@ -1380,7 +1430,7 @@ class IntelFlowMixin:
             pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = (
                 name, 0, "", True)
             pilot.user_named = True     # this session: a re-check trusts it too
-            self._intelflow_pilots_changed(ep_id, ep, in_hub, select=ep_id)
+            self._intelflow_pilots_changed(ep_id, ep, in_hub)
         if auth is None:
             return
         friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
@@ -1390,7 +1440,8 @@ class IntelFlowMixin:
             from standings_cache import is_friendly
             from overview_scan_wiring import resolve_names
             try:
-                res = resolve_names([name], auth, friendly, own, is_friendly)
+                res = resolve_names([name], auth, friendly, own, is_friendly,
+                                    second_try=True)
             except Exception as exc:
                 log.warning("[intel] recheck failed: %s", _where(exc))
                 return
@@ -1437,4 +1488,4 @@ class IntelFlowMixin:
             pilot.standing = ("friendly" if bucket in ovs.FRIENDLY_BUCKETS
                               else "hostile")
             pilot.uncertain = False
-        self._intelflow_pilots_changed(ep_id, ep, in_hub, select=ep_id)
+        self._intelflow_pilots_changed(ep_id, ep, in_hub)
