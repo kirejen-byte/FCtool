@@ -312,6 +312,8 @@ class Result:
     mandatory: list[Hostile] = field(default_factory=list)
     unassigned: list[Friendly] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    #: A fresh spread would cover more; now every pilot keeps his target.
+    stuck: bool = False
 
     @property
     def covered(self) -> set[str]:
@@ -328,35 +330,38 @@ def cover_percent(covered: set[str], targets: set[str]) -> int:
     return round(100 * len(covered & targets) / len(targets))
 
 
-def _fill(pool: list[Friendly], targets: list[Hostile], out: list[Assignment]):
-    """One friendly per target, in ``targets`` order, while any remain."""
+def _per_target(out: Iterable[Assignment]) -> dict[str, int]:
+    count: dict[str, int] = {}
+    for a in out:
+        count[a.target.key] = count.get(a.target.key, 0) + 1
+    return count
+
+
+def _fill(pool: list[Friendly], targets: list[Hostile], out: list[Assignment],
+          upto: int = 1):
+    """One friendly for each target that has fewer than ``upto``, in
+    ``targets`` order, while any remain."""
+    count = _per_target(out)
     for t in targets:
         if not pool:
             return
-        out.append(Assignment(pool.pop(0), t))
+        if count.get(t.key, 0) < upto:
+            out.append(Assignment(pool.pop(0), t))
 
 
 def _double_up(pool, targets, out, cap: Mapping[str, int] | None = None):
-    """Round-robin the spare friendlies over ``targets`` (already in priority
-    order). ``cap``: max friendlies per target key (Monitors: 3)."""
-    if not targets:
-        return
-    count = {}
-    for a in out:
-        count[a.target.key] = count.get(a.target.key, 0) + 1
+    """Each spare friendly to the target with the fewest, the first of them in
+    ``targets`` (already in priority order). ``cap``: max friendlies per target
+    key (Monitors: 3)."""
+    count = _per_target(out)
     while pool:
-        progressed = False
-        for t in targets:
-            if not pool:
-                return
-            limit = (cap or {}).get(t.key)
-            if limit is not None and count.get(t.key, 0) >= limit:
-                continue
-            out.append(Assignment(pool.pop(0), t))
-            count[t.key] = count.get(t.key, 0) + 1
-            progressed = True
-        if not progressed:
+        free = [t for t in targets
+                if count.get(t.key, 0) < (cap or {}).get(t.key, len(out) + 1)]
+        if not free:
             return
+        t = min(free, key=lambda t: count.get(t.key, 0))
+        out.append(Assignment(pool.pop(0), t))
+        count[t.key] = count.get(t.key, 0) + 1
 
 
 def _dedupe(hostiles: Iterable[Hostile]) -> list[Hostile]:
@@ -369,10 +374,15 @@ def _dedupe(hostiles: Iterable[Hostile]) -> list[Hostile]:
 
 
 def assign(plan: Plan, roster: Sequence[Friendly], hostiles: Sequence[Hostile],
-           tiers: Mapping[str, int] | None = None) -> Result:
+           tiers: Mapping[str, int] | None = None,
+           keep: Mapping[str, str] | None = None) -> Result:
     """Assign one list. ``hostiles`` = the episode's whole hostile fleet
     (deduplicated; friendlies already removed), ``roster`` = everybody the
-    fleet pull + the FC's manual names offer."""
+    fleet pull + the FC's manual names offer.
+
+    ``keep``: friendly key -> target key of an earlier spread. A pilot whose
+    target is still one stays on it, and only the others are spread: his orders
+    may be out already, and an evemail cannot be taken back."""
     tiers = dict(tiers or DEFAULT_TIERS)
     fleet = _dedupe(hostiles)
     picked = [h for h in fleet if h.ship in plan.selected]
@@ -389,20 +399,21 @@ def assign(plan: Plan, roster: Sequence[Friendly], hostiles: Sequence[Hostile],
             notes.append(f"Command ships are {len(cmds)} of {len(fleet)} hostiles "
                          "(over half): no guaranteed tackler each.")
         mandatory = monitors + (cmds if cmd_rule else [])
+        targets = _dedupe(mandatory + picked)
+        _keep(pool, targets, out, keep, cap={h.key: 3 for h in monitors})
         # Monitors: a first tackler each, then a second each (2 before 3).
         _fill(pool, monitors, out)
-        _fill(pool, monitors, out)
+        _fill(pool, monitors, out, 2)
         if cmd_rule:
             _fill(pool, cmds, out)
         done = {h.key for h in mandatory}
         rest = _az(h for h in picked if h.key not in done)
         _fill(pool, rest, out)
         # Spare: a 3rd on each Monitor, then doubling over everything.
-        _fill(pool, monitors, out)
+        _fill(pool, monitors, out, 3)
         everything = sorted(_dedupe(mandatory + picked),
                             key=lambda h: _priority(h, tiers))
         _double_up(pool, everything, out, cap={h.key: 3 for h in monitors})
-        targets = _dedupe(mandatory + picked)
         if monitors and len(pool) == 0:
             short = [m.name for m in monitors
                      if sum(1 for a in out if a.target.key == m.key) < 2]
@@ -411,16 +422,42 @@ def assign(plan: Plan, roster: Sequence[Friendly], hostiles: Sequence[Hostile],
                              + ", ".join(short))
     else:
         targets = list(picked)
-        if len(pool) >= len(picked):
-            _fill(pool, _az(picked), out)
-            _double_up(pool, sorted(picked, key=lambda h: _priority(h, tiers)), out)
-        else:
-            _fill(pool, _az(picked), out)
-            if picked:
-                notes.append(f"{len(picked) - len(out)} target(s) uncovered: only "
-                             f"{len(out)} pilot(s) for {len(picked)} targets (A-Z).")
+        _keep(pool, targets, out, keep)
+        _fill(pool, _az(picked), out)
+        _double_up(pool, sorted(picked, key=lambda h: _priority(h, tiers)), out)
+        if len(out) < len(picked):
+            notes.append(f"{len(picked) - len(out)} target(s) uncovered: only "
+                         f"{len(out)} pilot(s) for {len(picked)} targets (A-Z).")
     out.sort(key=lambda a: (a.friendly.name.casefold(), a.friendly.name))
-    return Result(plan, out, targets, mandatory, list(pool), notes)
+    result = Result(plan, out, targets, mandatory, list(pool), notes)
+    if keep and _missing(result):
+        result.stuck = _missing(assign(plan, roster, hostiles, tiers)) < _missing(result)
+        if result.stuck:
+            notes.append("A new spread would cover more, but every pilot keeps his target.")
+    return result
+
+
+def _missing(result: Result) -> int:
+    """How many pilots the targets still need: one each, two on a Monitor to
+    tackle."""
+    count = _per_target(result.assignments)
+    monitors = {h.key for h in result.mandatory if h.is_monitor}
+    return sum(max(0, (2 if t.key in monitors else 1) - count.get(t.key, 0))
+               for t in result.targets)
+
+
+def _keep(pool: list[Friendly], targets: list[Hostile], out: list[Assignment],
+          keep: Mapping[str, str] | None, cap: Mapping[str, int] | None = None):
+    """Move the pilots whose target is still one from ``pool`` to ``out``."""
+    by_key = {t.key: t for t in targets}
+    count: dict[str, int] = {}
+    for f in list(pool):
+        t = by_key.get((keep or {}).get(f.key, ""))
+        n = count.get(t.key, 0) if t else 0
+        if t and n < (cap or {}).get(t.key, n + 1):
+            count[t.key] = n + 1
+            pool.remove(f)
+            out.append(Assignment(f, t))
 
 
 def combined_cover(results: Sequence[Result]) -> int:
@@ -549,19 +586,44 @@ class SendRecord:
     unknown: dict = field(default_factory=dict)         # key -> subject: no clear answer
     pilots: dict[int, bool] = field(default_factory=dict)   # recipient -> surely mailed?
     targets: dict[str, Hostile] = field(default_factory=dict)   # everyone mailed as target
+    #: list title -> {pilot key: target key} as mailed: a new window starts from it
+    pairs: dict[str, dict[str, str]] = field(default_factory=dict)
     busy: bool = False                                  # a queue is still running
+    renamed: dict[str, Hostile] = field(default_factory=dict)   # key read first -> him now
+    _seen: list[tuple[object, str]] = field(default_factory=list)   # (pilot, his name)
 
     def add(self, mail: Mail, *, certain: bool):
         for cid in mail.recipients:
             self.pilots[cid] = certain or self.pilots.get(cid, False)
         for a in getattr(mail, "assignments", ()):
             self.targets[a.target.key] = a.target
+            self.pairs.setdefault(mail.list_title, {})[a.friendly.key] = a.target.key
 
-    def now_among(self, names: Iterable[str], ids: Iterable[int]) -> list[str]:
-        """The mailed targets who are one of these pilots after all."""
-        mailed = list(self.targets.values())
-        others = {t.key for t in without_pilots(mailed, names, ids)}
-        return [t.name for t in mailed if t.key not in others]
+    def follow(self, pilots: Iterable):
+        """The capture's pilots now. Who got another name since the last call (a
+        misread one was corrected, by EVE or by hand) is still the same target."""
+        pilots = list(pilots)
+        still = {p.name.casefold() for p in pilots}
+        here = {id(p) for p in pilots}
+        for p, old in self._seen:
+            old = old.casefold()
+            if id(p) in here and old not in still:
+                him = Hostile(p.name, p.char_id)
+                earlier = [key for key, h in self.renamed.items() if h.key == old]
+                self.renamed.update(dict.fromkeys([*earlier, old], him))
+        self._seen = [(p, p.name) for p in pilots]
+
+    def key_now(self, key: str) -> str:
+        return self.renamed[key].key if key in self.renamed else key
+
+    def now_among(self, names: Iterable[str], ids: Iterable[int],
+                  targets: Iterable[Hostile] | None = None) -> list[str]:
+        """Which of ``targets`` (everyone mailed) are one of these pilots after
+        all, under the names they have now."""
+        now = _dedupe(self.renamed.get(t.key, t) for t in (
+            self.targets.values() if targets is None else targets))
+        others = {t.key for t in without_pilots(now, names, ids)}
+        return [t.name for t in now if t.key not in others]
 
     def friends_text(self, blue_names, blue_ids, fleet_names, fleet_ids) -> str:
         """"Already mailed as target, now blue: X", or ""."""

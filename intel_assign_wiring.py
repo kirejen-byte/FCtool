@@ -52,7 +52,7 @@ def hostiles_of(ep: ie.Episode) -> list[ia.Hostile]:
 
 
 def unknown_of(ep: ie.Episode) -> list[ia.Hostile]:
-    """The pilots EVE did not identify: no answer ("unknown") or never asked
+    """The pilots not identified yet: no answer ("unknown") or never asked
     (""). A name that also stands in the list as a blue (the same pilot read
     twice) is that blue."""
     blue = {p.name.casefold() for p in ep.pilots if p.standing == "friendly"}
@@ -78,11 +78,35 @@ class _FleetPull:
         self.ship_names: dict[int, str] = {}
 
 
+#: From this age on the Assign window says that the capture is old.
+OLD_CAPTURE_S = 30 * 60
+
+
+def _captured(ep: ie.Episode) -> tuple[str, float]:
+    """``(clock time to show, when)`` the capture was taken: not when it came in,
+    for one its scout sent late (his note gives the time in EVE time)."""
+    try:
+        at = float(ep.created or 0.0)
+    except (TypeError, ValueError):
+        at = 0.0
+    old = hir.old_capture(ep.note, at)
+    return (f"{old[0]} EVE time", old[1]) if old else (ep.stamp(), at)
+
+
+def _old_note(ep: ie.Episode) -> str:
+    clock, at = _captured(ep)
+    now = time.time()
+    if not now - at > OLD_CAPTURE_S:
+        return ""
+    return (hir.captured_text((clock, at), now)
+            + ": old intel, the targets may be gone or in other ships.")
+
+
 def _title(ep: ie.Episode) -> str:
-    """The counts in the words the Fleet Intel list uses."""
+    """The counts and the source in the words the Fleet Intel list uses."""
     shots = f"{ep.captures} shot" + ("" if ep.captures == 1 else "s")
     return "Assign - " + " · ".join(
-        b for b in (ep.stamp(), ep.source, hir.episode_counts_text(ep), shots) if b)
+        b for b in (_captured(ep)[0], hir.source_text(ep.source), hir.episode_counts_text(ep), shots) if b)
 
 
 class IntelAssignMixin(FleetIntelMixin):
@@ -558,17 +582,43 @@ class IntelAssignMixin(FleetIntelMixin):
 
     def _intelflow_episode_updated(self, ep_id):
         """Tk thread: a re-check or a name fix changed this capture's pilots.
-        Its open Assign window and the Fleet Intel list follow."""
+        Its open Assign window, the status line and the Fleet Intel list follow."""
         ep_id = str(ep_id or "")
-        win = (getattr(self, "_intelflow_assign", None) or {}).get(ep_id)
-        if win is not None and win.exists():
-            ep = self._intelflow_assign_episode(ep_id)
-            if ep is not None:
+        record = (getattr(self, "_intelflow_sent", None) or {}).get(ep_id)
+        ep = self._intelflow_assign_episode(ep_id) if record is not None else None
+        if ep is not None:
+            record.follow(ep.pilots)
+            win = self._intelflow_assign.get(ep_id)
+            if win is not None and win.exists():
                 win.set_hostiles(hostiles_of(ep), unknown_of(ep), title=_title(ep),
                                  blue=blues_of(ep))
+            self._intelflow_say_mailed_friends(ep, record)
         refresh = getattr(self, "_hub_schedule_intel_refresh", None)
         if callable(refresh):
             refresh()
+
+    def _intelflow_say_mailed_friends(self, ep, record):
+        """The status line says when somebody mailed as target is a friend after
+        all: the Assign window can be closed by then."""
+        own_names, own_ids = self._intelflow_own_pilots()
+        names, ids = self._intelflow_known_fleet(self._intelflow_fleet_members()[0])
+        blue = blues_of(ep)
+        text = record.friends_text([b.name for b in blue], [b.char_id for b in blue],
+                                   own_names | names, own_ids | ids)
+        if text:
+            self._intelflow_mailed_friends = (
+                ". ".join(text.splitlines()) + f" (capture of {_captured(ep)[0]}).")
+            self._intelflow_set_status(self._intelflow_mailed_friends, "#ff4444")
+
+    def _intelflow_recheck_done(self, *args):
+        """The re-check's own status line comes after the warning of
+        :meth:`_intelflow_say_mailed_friends` and would hide it: say both."""
+        self._intelflow_mailed_friends = ""
+        super()._intelflow_recheck_done(*args)
+        warning = self._intelflow_mailed_friends
+        said = str(self._intelflow_status_base[0])
+        if warning and warning not in said:
+            self._intelflow_set_status(f"{warning} {said}".strip(), "#ff4444")
 
     def _intelflow_assign_show(self, ep) -> None:
         """Open (or bring back) the Assign window of ``ep``, or say why not."""
@@ -578,6 +628,8 @@ class IntelAssignMixin(FleetIntelMixin):
         if getattr(self, "_intelflow_sent", None) is None:
             self._intelflow_sent = {}
         hostiles, unknown, blue = hostiles_of(ep), unknown_of(ep), blues_of(ep)
+        record = self._intelflow_sent.setdefault(ep.id, ia.SendRecord())
+        record.follow(ep.pilots)
         win = self._intelflow_assign.get(ep.id)
         if win is not None and win.exists():
             win.set_hostiles(hostiles, unknown, title=_title(ep), blue=blue)
@@ -586,7 +638,6 @@ class IntelAssignMixin(FleetIntelMixin):
         own_names, own_ids = self._intelflow_own_pilots()
         members, pulled_at = self._intelflow_fleet_members()
         fleet_names, fleet_ids = self._intelflow_known_fleet(members)
-        record = self._intelflow_sent.setdefault(ep.id, ia.SendRecord())
         if not ia.without_pilots(hostiles + unknown, own_names | fleet_names,
                                  own_ids | fleet_ids):
             msg = ("Nobody to assign: everyone in that capture is friendly or in your fleet."
@@ -597,6 +648,13 @@ class IntelAssignMixin(FleetIntelMixin):
             self._intelflow_set_status(". ".join([msg.rstrip("."), *mailed.splitlines()])
                                        + ".", "#ff8c00")
             return
+        def send(mails, on_progress, on_done):
+            def done(*result):
+                on_done(*result)     # EVE can have answered while a mail was on its way
+                self._intelflow_say_mailed_friends(
+                    self._intelflow_assign_episode(ep.id) or ep, record)
+            return self._intelflow_send(mails, on_progress, done)
+
         # this window's last pull; read = it asked EVE itself and got an answer
         box = SimpleNamespace(pull=_FleetPull(members, pulled_at), error="", read=False)
         actions = AssignActions(
@@ -605,7 +663,7 @@ class IntelAssignMixin(FleetIntelMixin):
             doctrines=self._intelflow_doctrines,
             doctrine_state=self._intelflow_doctrine_state,
             resolve_ids=self._intelflow_resolve_ids,
-            send=self._intelflow_send,
+            send=send,
             mail_ready=self._intelflow_mail_ready,
             authorize_mail=self._intelflow_authorize_mail,
             sender_name=lambda: getattr(self._intelflow_mail_auth(), "character_name", "")
@@ -614,7 +672,11 @@ class IntelAssignMixin(FleetIntelMixin):
         win = AssignWindow(self.root, title=_title(ep),
                            hostiles=hostiles, roster=[],
                            fleet_note="Reading the latest fleet pull…",
-                           actions=actions, stamp=ep.eve_stamp(),
+                           actions=actions,
+                           stamp=_captured(ep)[0] if hir.old_capture(ep.note, 0.0)
+                           else ep.eve_stamp(),
+                           old_note=lambda: _old_note(
+                               self._intelflow_assign_episode(ep.id) or ep),
                            unknown=unknown, blue=blue, own_names=own_names,
                            own_ids=own_ids, fleet_names=fleet_names,
                            fleet_ids=fleet_ids, record=record,

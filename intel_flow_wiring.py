@@ -44,6 +44,7 @@ import re
 import threading
 import time
 from collections import Counter
+from dataclasses import replace
 
 import intel_episodes as ie
 import intel_name_rescue as inr
@@ -361,6 +362,7 @@ class IntelFlowMixin:
         self._intelflow_recheck_after = {}      # episode id -> its pending after-id
         self._intelflow_first_checks = set()    # ids whose first lookup waits or runs
         self._intelflow_first_done = set()      # ids that had one this session
+        self._intelflow_quiet = set()           # ids whose answers are not announced
         self._intelflow_closed = False
         self._intelflow_lost_sel = False        # the selected row went away by itself
         self._intelflow_sel_gone = False
@@ -751,6 +753,11 @@ class IntelFlowMixin:
         unknown = sum(1 for p in ep.pilots if p.standing == "unknown")
         return f"{len(ep.hostiles())} hostile(s)" + (f", {unknown} unknown" if unknown else "")
 
+    def _intelflow_source_text(self, ep):
+        """Where a capture came from, for an exported file. FCTool's
+        ``FleetIntelMixin`` has its own, for a scout's captures."""
+        return ep.source
+
     # -- names EVE did not answer for: check again ----------------------------------
     def _intelflow_find(self, ep_id):
         """``(episode, is it a hub capture)``; ``(None, False)`` when gone."""
@@ -761,10 +768,12 @@ class IntelFlowMixin:
         ep = hub_get(ep_id) if ep_id and callable(hub_get) else None
         return ep, ep is not None
 
-    def _intelflow_first_check(self, ep_id) -> bool:
+    def _intelflow_first_check(self, ep_id, *, quiet=False) -> bool:
         """Tk thread. The first lookup of an episode that is listed already
         (a scout's capture); :data:`RECHECK_AT_S` starts when its answer is
-        in. False when it did not start: then the series does."""
+        in. False when it did not start: then the series does. ``quiet``: the
+        capture is not news, so the status line says nothing of the answers."""
+        (self._intelflow_quiet.add if quiet else self._intelflow_quiet.discard)(ep_id)
         self._intelflow_first_checks.add(ep_id)
         self._intelflow_recheck_episode(ep_id)
         if ep_id in self._intelflow_recheck_busy:
@@ -836,7 +845,7 @@ class IntelFlowMixin:
         why nothing does). Only then what fails is tried twice: the series is
         the second try of an automatic one. An episode whose lookup runs, or
         that is still being read, is refused. A scout's captures are looked up
-        one after the other (``_hub_queue_lookup``)."""
+        one after the other, the newest first (``_hub_queue_lookup``)."""
         def refuse(text):
             if manual:
                 self._intelflow_set_status(text, "#ff8c00")
@@ -884,7 +893,7 @@ class IntelFlowMixin:
         queue_it = getattr(self, "_hub_queue_lookup", None)
         try:
             if in_hub and not manual and callable(queue_it):
-                if not queue_it(work):
+                if not queue_it(work, ep.created):
                     self._intelflow_recheck_busy.discard(ep_id)
                     return False
             else:
@@ -918,7 +927,8 @@ class IntelFlowMixin:
         if changed:
             self._intelflow_pilots_changed(ep_id, ep, in_hub)
         # an automatic one never covers "Reading N capture(s)…"
-        if manual or (changed and not self._intelflow_jobs):
+        if manual or (changed and not self._intelflow_jobs
+                      and ep_id not in self._intelflow_quiet):
             self._intelflow_set_status(
                 ("Scout capture received: " if first else "")
                 + f"{self._intelflow_counts_text(ep)}.",
@@ -1333,7 +1343,8 @@ class IntelFlowMixin:
         self._intelflow_write(ep, path)
 
     def _intelflow_write(self, ep, path) -> bool:
-        text = ie.export_text(ep, path, self._intelflow_include_blues())
+        text = ie.export_text(replace(ep, source=self._intelflow_source_text(ep)),
+                              path, self._intelflow_include_blues())
         enc = "utf-8-sig" if path.lower().endswith(".csv") else "utf-8"
         try:
             with open(path, "w", encoding=enc, newline="") as f:
