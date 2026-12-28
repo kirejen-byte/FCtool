@@ -729,8 +729,10 @@ class TelemetryCollector:
         summary: str,
         kind: str = "chat",
         rows: list[dict[str, Any]] | None = None,
+        age_s: float = 0.0,
     ) -> bool:
-        """Queue a scout intel item if active and not full; return True if queued."""
+        """Queue a scout intel item if active and not full; return True if queued.
+        ``age_s``: how old it is already."""
         clean_summary = _clip(summary, hp.MAX_TEXT_LEN)
         clean_system = _clip(system, hp.MAX_NAME_LEN)
         if not clean_summary and not clean_system:
@@ -744,7 +746,7 @@ class TelemetryCollector:
             if len(self._scout_intel) >= self._max_scout_intel:
                 return False
             self._scout_intel.append({
-                "_mono": now_mono,
+                "_mono": now_mono - age_s,
                 "kind": _clip(kind or "chat", 32),
                 "system": clean_system,
                 "summary": clean_summary,
@@ -771,7 +773,8 @@ class TelemetryCollector:
             return True
 
     def queue_intel_report_parts(self, parts: list[dict[str, Any]]) -> bool:
-        """Queue sanitized multi-part ``intel_report`` dicts atomically if active."""
+        """Queue sanitized multi-part ``intel_report`` dicts atomically if active.
+        Their ``age_s`` is how old they are already."""
         clean_parts = [hp.sanitize_intel_report_part(p) for p in (parts or ())]
         valid = [p for p in clean_parts if p is not None]
         if not valid:
@@ -785,7 +788,7 @@ class TelemetryCollector:
                 return False
             for part in valid:
                 entry = dict(part)
-                entry["_mono"] = now_mono
+                entry["_mono"] = now_mono - entry["age_s"]
                 self._intel_report_parts.append(entry)
             return True
 
@@ -798,11 +801,12 @@ class TelemetryCollector:
     def _entry_keys(name: str, entry: dict[str, Any]) -> set[tuple]:
         return scout_keys({name: [entry] if name == "scout_intel" else entry})
 
-    def holds_scout(self, key: tuple) -> bool:
-        """Is the report ``key`` (see :func:`scout_keys`) queued here?"""
+    def holds_scout(self, key: tuple) -> int:
+        """How many parts of the report ``key`` (see :func:`scout_keys`) are
+        queued here."""
         with self._lock:
             self._drop_stale_scout_locked()
-            return any(key in self._entry_keys(name, e)
+            return sum(key in self._entry_keys(name, e)
                        for name, q in self._scout_queues() for e in q)
 
     def withdraw_scout(self, key: tuple) -> None:

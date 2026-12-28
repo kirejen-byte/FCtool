@@ -230,9 +230,9 @@ def format_dscan_preview(dscan: dict[str, Any] | None) -> str:
         for s in ships
         if not s.get("is_capsule") and int(s.get("count", 0)) > 0
     ][:3]
-    parts = [f"{total_ships} ships"]
+    parts = [f"{total_ships} ship{'' if total_ships == 1 else 's'}"]
     if total_caps:
-        parts.append(f"{total_caps} pods")
+        parts.append(f"{total_caps} pod{'' if total_caps == 1 else 's'}")
     summary = ", ".join(parts)
     if top:
         summary += f"  ({', '.join(top)})"
@@ -251,6 +251,8 @@ class IntelReportDraft:
     system_from: str = ""  # "log" | "dscan" | "typed" | ""
     note: str = ""
     dscan_detected_system: str = ""
+    #: kind -> time.monotonic() of the Send it was taken back from.
+    made: dict[str, float] = field(default_factory=dict)
 
     def has_content(self) -> bool:
         return bool(self.local_names or self.dscan is not None or self.capture is not None)
@@ -258,6 +260,7 @@ class IntelReportDraft:
     def apply_paste(self, parsed: ParsedClipboardIntel) -> None:
         if not parsed.ok:
             return
+        self.made.pop(parsed.kind, None)
         if parsed.kind == "local":
             self.local_names = list(parsed.local_names)
         elif parsed.kind == "dscan":
@@ -265,6 +268,7 @@ class IntelReportDraft:
             self.dscan_detected_system = parsed.detected_system or ""
 
     def clear_part(self, kind: str) -> None:
+        self.made.pop(kind, None)
         if kind == "local":
             self.local_names = []
         elif kind == "dscan":
@@ -283,7 +287,18 @@ class IntelReportDraft:
             system=self.system,
             system_from=self.system_from,
             note=self.note,
+            dscan_detected_system=self.dscan_detected_system if kind == "dscan" else "",
         )
+
+    def put_back(self, kind: str, sent: IntelReportDraft, made: float) -> None:
+        """Undo :meth:`only` + :meth:`clear_part`: ``sent`` is in the form again."""
+        if kind == "local":
+            self.local_names = list(sent.local_names)
+        else:
+            self.dscan = sent.dscan
+            self.dscan_detected_system = sent.dscan_detected_system
+        self.system, self.system_from, self.note = sent.system, sent.system_from, sent.note
+        self.made[kind] = made
 
     def clear(self) -> None:
         self.local_names = []

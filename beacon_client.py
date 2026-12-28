@@ -1100,8 +1100,21 @@ class BeaconClient:
         with self._lock:
             if key in scout_keys(self._inflight_payload):
                 self._withdrawn.add(key)
-            self._retry_payload = without_scout(self._retry_payload, {key})
-            self.collector.withdraw_scout(key)
+            self._withdraw_queued_locked(key)
+
+    def take_back_scout(self, key: tuple, parts: int) -> bool:
+        """Take a report back only if nothing of it has left: all its ``parts``
+        are still queued and none is being sent now."""
+        with self._lock:
+            held = self.collector.holds_scout(key) + (key in scout_keys(self._retry_payload))
+            if held < parts or key in scout_keys(self._inflight_payload):
+                return False
+            self._withdraw_queued_locked(key)
+            return True
+
+    def _withdraw_queued_locked(self, key: tuple) -> None:
+        self._retry_payload = without_scout(self._retry_payload, {key})
+        self.collector.withdraw_scout(key)
 
     def _requeue_scout(self, payload: dict[str, Any]) -> None:
         with self._lock:
