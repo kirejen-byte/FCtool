@@ -7404,6 +7404,7 @@ class HubWiringMixin:
             if self._hub_seen_episode_ids is not None:
                 self._hub_seen_episode_ids.pop(str(ep_id), None)
             store.save()
+        self._hub_forget_report_capture(str(ep_id))
         return True
 
     def _hub_rename_episode(self, ep_id: str, note: str) -> bool:
@@ -7415,6 +7416,91 @@ class HubWiringMixin:
             ep.note = str(note or "")
             store.save()
         return True
+
+    def _hub_refresh_episode_row(self, ep_id: str) -> None:
+        """Tk thread. The episode's pilots changed: bring its Fleet intel
+        reports row up to date (never a new row, never unread again)."""
+        try:
+            store = self._hub_get_intel_reports_store()
+            ep = self._hub_get_episode(ep_id)
+            if ep is not None and self._hub_episode_row(store, ep_id) is not None:
+                store.add_episode(ep)
+            self._hub_after_intel_report(False)
+        except Exception as exc:
+            log.warning("[hub] fleet intel report refresh failed: %s", type(exc).__name__)
+
+    # A capture can arrive on its own (``scout_episode``), inside an
+    # ``intel_report``, or both, under one id. It is stored once; when a report
+    # carries it, the report's row stands for it and it gets no row of its own
+    # (a row that is already there stays).
+
+    @staticmethod
+    def _hub_episode_row(store: Any, ep_id: str) -> Any:
+        return store.get(("episode", hub_protocol.sanitize_text(ep_id, 64)))
+
+    def _hub_is_report_capture(self, store: Any, ep_id: str) -> bool:
+        if ep_id in (getattr(self, "_hub_report_capture_ids", None) or ()):
+            return True      # also when that report was removed meanwhile
+        return any(
+            isinstance(r.extra.get("capture"), dict) and r.extra["capture"].get("id") == ep_id
+            for r in store.list_reports()
+        )
+
+    def _hub_forget_report_capture(self, ep_id: str) -> None:
+        """The user deleted this capture: a later copy of the report that
+        carried it (each reconnect resends them) must not bring it back."""
+        store = getattr(self, "_hub_intel_reports_store", None)
+        if store is None:
+            return
+        try:
+            marked = False
+            for rep in store.list_reports():
+                cap = rep.extra.get("capture")
+                if isinstance(cap, dict) and cap.get("id") == ep_id:
+                    # a new dict: the store's save thread may be reading the old one
+                    rep.extra["capture"] = {**cap, "deleted": True}
+                    marked = True
+            if marked:
+                store.schedule_save(self._hub_intel_state_path())
+        except Exception as exc:
+            log.warning("[hub] capture delete mark failed: %s", type(exc).__name__)
+
+    def _hub_ingest_report_capture(
+        self, rep: Any, expected_room_id: str | None = None
+    ) -> None:
+        """Tk thread. Feed the capture inside a stored ``intel_report`` through
+        the ``scout_episode`` path: same lookup, same store, wire standings
+        never trusted. Scout, age and system are the report's. Nothing here
+        waits on EVE or a token: the lookup is queued for the worker."""
+        cap = rep.extra.get("capture") if rep is not None else None
+        if not isinstance(cap, dict) or cap.get("deleted"):
+            return
+        pilots = cap.get("pilots")
+        if not isinstance(pilots, (list, tuple)) or not pilots:
+            return
+        try:
+            ep_data = dict(cap)
+            ep_data["scout"] = rep.scout
+            ep_data["system"] = rep.system or cap.get("system")
+            ep_data["age_s"] = max(0.0, time.time() - float(rep.ts))
+            # Without an id: the one the scout_episode path derives (stable, it
+            # hashes the content).
+            ep_id = (hub_protocol.sanitize_text(cap.get("id"), 64)
+                     or _hub_episode_from_wire(ep_data).id)
+            ep_data["id"] = ep_id
+            if cap.get("id") != ep_id:
+                rep.extra["capture"] = {**cap, "id": ep_id}
+            ids = getattr(self, "_hub_report_capture_ids", None)
+            if ids is None:
+                ids = self._hub_report_capture_ids = set()
+            ids.add(ep_id)
+            with self._hub_get_ep_lock():
+                eps = self._hub_ensure_episode_store_locked().episodes
+                if len(eps) >= MAX_HUB_EPISODES and rep.ts <= min(e.created for e in eps):
+                    return      # the full list already holds only newer ones
+            self._hub_on_scout_episode(ep_data, expected_room_id)
+        except Exception as exc:
+            log.warning("[hub] capture in intel report skipped: %s", type(exc).__name__)
 
     def _hub_ensure_enrich_worker(self) -> None:
         with self._hub_enrich_lock:
@@ -7471,8 +7557,9 @@ class HubWiringMixin:
     def _hub_on_scout_episode(
         self, ep_data: dict[str, Any], expected_room_id: str | None = None
     ) -> None:
-        """Called on SSE worker thread. Offloads FC-side ESI standings
-        resolution to a single bounded daemon worker queue (R30)."""
+        """Called on the SSE worker thread, and on the Tk thread for a capture
+        inside an intel report. Offloads FC-side ESI standings resolution to a
+        single bounded daemon worker queue (R30)."""
         if not self._hub_matches_room(expected_room_id):
             return
         if not isinstance(ep_data, dict):
@@ -7528,6 +7615,8 @@ class HubWiringMixin:
             if ep.id and str(ep.id) in self._hub_known_ep_ids:
                 return
             store.add(ep)
+            # a report resent after a restart can be older than the listed ones
+            store.episodes.sort(key=lambda e: -e.created)
             if ep.id:
                 self._hub_known_ep_ids.add(str(ep.id))
             store.save()
@@ -7550,10 +7639,17 @@ class HubWiringMixin:
             store = self._hub_get_intel_reports_store()
             if expected_room_id:
                 store.set_room_id(str(expected_room_id))
-            _rep, is_new = store.add_episode(ep)
+            is_new = False
+            ep_id = str(ep.id or "")
+            if (self._hub_episode_row(store, ep_id) is not None
+                    or not self._hub_is_report_capture(store, ep_id)):
+                _rep, is_new = store.add_episode(ep)
             self._hub_after_intel_report(is_new)
         except Exception as exc:
             log.warning("[hub] fleet intel report (episode) failed: %s", exc)
+        recheck = getattr(self, "_intelflow_recheck_schedule", None)
+        if callable(recheck):
+            recheck(ep.id)
 
     def _hub_get_intel_reports_store(self):
         store = getattr(self, "_hub_intel_reports_store", None)
@@ -8042,6 +8138,7 @@ class HubWiringMixin:
                     log.debug("[hub] affiliation enqueue skipped: %s", exc)
             store.schedule_save(self._hub_intel_state_path())
             self._hub_after_intel_report(is_new)
+            self._hub_ingest_report_capture(rep, expected_room_id)
 
     def _hub_ingest_snapshot_intel(self, snap: dict[str, Any]) -> None:
         panel = getattr(self, "_hub_intel_reports_panel", None)
@@ -8067,8 +8164,17 @@ class HubWiringMixin:
                     if is_new:
                         added_any = True
         if isinstance(raw_eps, (list, tuple)):
+            in_reports = {
+                hub_protocol.sanitize_text(r["capture"].get("id"), 64)
+                for r in (raw_reports if isinstance(raw_reports, (list, tuple)) else ())
+                if isinstance(r, dict) and isinstance(r.get("capture"), dict)
+            }
             for item in raw_eps:
                 if isinstance(item, dict):
+                    sid = hub_protocol.sanitize_text(item.get("id"), 64)
+                    if (sid and self._hub_episode_row(store, sid) is None
+                            and (sid in in_reports or self._hub_is_report_capture(store, sid))):
+                        continue        # its report's row shows it
                     _rep, is_new = store.add_recent_episode_stub(item)
                     if is_new:
                         added_any = True
@@ -8078,6 +8184,7 @@ class HubWiringMixin:
                 refetch_counts = {}
                 self._hub_intel_refetch_counts = refetch_counts
             missing_rids: list[str] = []
+            with_capture: list[Any] = []
             for item in raw_reports:
                 if not isinstance(item, dict):
                     continue
@@ -8091,6 +8198,8 @@ class HubWiringMixin:
                         missing_rids.append(rid_cmp)
                     continue
                 rep, is_new = store.add_intel_report(item)
+                if rep is not None and rep.extra.get("capture"):
+                    with_capture.append(rep)
                 if is_new:
                     added_any = True
                     local_names = rep.extra.get("local_names") or [] if rep else []
@@ -8099,6 +8208,10 @@ class HubWiringMixin:
                             self._hub_ensure_intel_aff_resolver().enqueue(local_names)
                         except Exception:
                             pass
+            # oldest first, and no more than the capture list can hold
+            rid = str(room["room_id"]) if isinstance(room, dict) and room.get("room_id") else None
+            for rep in sorted(with_capture, key=lambda r: r.ts)[-MAX_HUB_EPISODES:]:
+                self._hub_ingest_report_capture(rep, rid)
             if missing_rids and isinstance(room, dict) and room.get("room_id"):
                 self._hub_refetch_full_intel_snapshot(str(room["room_id"]), missing_rids)
         if added_any:

@@ -4037,8 +4037,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         sir_btns.pack(fill=tk.X, padx=8, pady=(6, 4))
         ttk.Button(sir_btns, text="Paste from clipboard", style="Dark.TButton",
                    command=self._on_intel_paste_clipboard).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(sir_btns, text="New capture", style="Dark.TButton",
-                   command=self._start_capture_for_intel_draft).pack(side=tk.LEFT)
+        from screen_capture import FULLSCREEN_TIP
+        btn_new_cap = ttk.Button(sir_btns, text="New capture", style="Dark.TButton",
+                                 command=self._start_capture_for_intel_draft)
+        btn_new_cap.pack(side=tk.LEFT)
+        attach_tooltip(btn_new_cap, FULLSCREEN_TIP)
         self._lbl_intel_report_status = tk.Label(
             sir_btns, text="", font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL, anchor="e"
         )

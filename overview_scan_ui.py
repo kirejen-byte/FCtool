@@ -33,6 +33,7 @@ from typing import Callable
 
 import overview_scan as ovs
 from hotkey_service import capture_hint, event_to_hotkey
+from screen_capture import FULLSCREEN_TIP
 from ui_helpers import attach_tooltip, center_over
 from ui_theme import (BG_DARK, BG_ENTRY, BG_PANEL, BG_SELECT, BORDER_COLOR,
                       FG_ACCENT, FG_DIM, FG_GREEN, FG_ORANGE, FG_RED, FG_TEXT,
@@ -256,10 +257,12 @@ class OverviewScanWindow:
         row.pack(fill=tk.X, padx=8, pady=6)
         self._btn(row, "Capture", self.a.capture,
                   "Read the overview inside the saved region and merge the "
-                  "pilots into the table (duplicates are folded together).")
+                  "pilots into the table (duplicates are folded together). "
+                  + FULLSCREEN_TIP)
         self._btn(row, "Pick region…", self.a.pick_region,
                   "Drag a box around the overview. Include the header row "
-                  "(Name / Type / Distance) so the columns are read exactly.")
+                  "(Name / Type / Distance) so the columns are read exactly. "
+                  + FULLSCREEN_TIP)
         self._btn(row, "Open screenshot…", self.a.open_image,
                   "Scan a saved screenshot (PNG / JPG / WebP), e.g. one a "
                   "scout posted. Large images let you box the overview first.")

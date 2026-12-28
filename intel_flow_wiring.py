@@ -93,6 +93,88 @@ def elide(text: str, avail: int, measure) -> str:
     return text[:lo].rstrip() + "…"
 
 
+#: Seconds after a capture is listed at which its "unknown" names (EVE did not
+#: answer) are checked again on their own; after the last one only the button.
+RECHECK_AT_S = (15, 60, 180)
+_NO_ANSWER_NOTE = re.compile(r"(ESI|EVE) did not answer for \d+ pilots?")
+
+
+def lookup_note(note: str, unknown: int) -> str:
+    """``Episode.note`` with its "ESI did not answer for N pilots" part set
+    to ``unknown`` (gone at 0). The other parts stay; none is added."""
+    parts = []
+    for part in str(note or "").split(", "):
+        m = _NO_ANSWER_NOTE.fullmatch(part.strip())
+        if m and not unknown:
+            continue
+        parts.append(f"{m[1]} did not answer for {unknown} "
+                     f"pilot{'s' if unknown != 1 else ''}" if m else part)
+    return ", ".join(parts)
+
+
+def _lookup_name(pilot: ie.EpisodePilot, in_hub: bool) -> str:
+    """The name to ask EVE for. A local capture stores a name read at the
+    cell's edge as "Name..." when it could not be confirmed: the first pass
+    asked for it without the dots, so this does too. A hub capture's names
+    are asked as they came."""
+    name = pilot.name
+    if not in_hub:
+        name = re.sub(r"(\.\.\.|…)$", "", name)
+    return name
+
+
+def apply_lookup(ep: ie.Episode, asked, res, in_hub: bool) -> bool:
+    """Put a re-check's result on the pilots that are STILL "unknown"; True
+    when any of them changed. ``asked``: ``[(pilot, his name then, the name
+    asked)]``; ``res``: ``resolve_names``' tuple. A pilot fixed or resolved
+    meanwhile, or no longer in the episode, is left alone.
+
+    Results map as in the first pass. A suspect one-word match (D4) keeps the
+    read name and no character id in a local capture; a hub capture takes both
+    (its first pass ignores the flag) but stays marked uncertain. A name the
+    user typed is trusted either way."""
+    buckets, canonical, ids, suspect = res[:4]
+    live = {id(p) for p in ep.pilots}
+    changed = False
+    for p, was, name in asked:
+        if id(p) not in live or p.standing != "unknown" or p.name != was:
+            continue
+        before = (p.name, p.char_id, p.standing, p.uncertain)
+        bucket = buckets.get(name, "unresolved")
+        doubted = name in suspect and not getattr(p, "user_named", False)
+        if bucket != "unresolved" and not (doubted and not in_hub):
+            p.name = canonical.get(name, p.name)
+            p.char_id = int(ids.get(name, 0) or 0) or p.char_id
+        if bucket == "unknown":
+            p.uncertain = True
+        elif bucket == "unresolved":
+            p.standing, p.uncertain = "unresolved", True
+        else:
+            p.standing = "friendly" if bucket in ovs.FRIENDLY_BUCKETS else "hostile"
+            # two rows of one name in one capture: one of them is a misread
+            twin = not in_hub and any(
+                q is not p and q.name.casefold() == p.name.casefold() for q in ep.pilots)
+            p.uncertain = doubted or twin
+        changed |= before != (p.name, p.char_id, p.standing, p.uncertain)
+    return changed
+
+
+def _visible_rows(tree) -> list[str]:
+    """The tree's displayed row ids, top to bottom (closed captures: only
+    their own row)."""
+    out = []
+    for iid in tree.get_children(""):
+        out.append(iid)
+        if tree.item(iid, "open"):
+            out.extend(tree.get_children(iid))
+    return out
+
+
+def _row_key(iid: str) -> str:
+    """A row id without the pilot's name, which a re-check can respell."""
+    return ":".join(iid.split(":", 3)[:3]) if iid.startswith("p:") else iid
+
+
 #: ``config["overview_scan"]["save_captures"]``: the debug-save folder under
 #: ``app_dir()`` and how many episode folders it keeps (newest by mtime).
 DEBUG_DIR = "ocr_debug"
@@ -234,6 +316,11 @@ class IntelFlowMixin:
         self._intelflow_status_blocked = False
         self._intelflow_bad_eps = set()       # episode ids whose row failed (logged once)
         self._intelflow_jobs = 0
+        self._intelflow_recheck_busy = set()    # episode ids being looked up
+        self._intelflow_recheck_after = {}      # episode id -> its pending after-id
+        self._intelflow_closed = False
+        self._intelflow_lost_sel = False        # the selected row went away by itself
+        self._intelflow_sel_gone = False
         self._intelcmd_stop = threading.Event()
         self._intelcmd_thread = None
         self._intelcmd_monitor = None
@@ -250,6 +337,7 @@ class IntelFlowMixin:
     def _intelflow_start(self):
         """Once the UI exists (and the config is loaded: ``_intelflow_init``
         runs before it is): start the all-channel chat tail."""
+        self._intelflow_closed = False
         if self._intelcmd_thread is not None and self._intelcmd_thread.is_alive():
             return
         self._intelcmd_stop.clear()
@@ -259,6 +347,9 @@ class IntelFlowMixin:
         self._intelcmd_thread.start()
 
     def _intelflow_shutdown(self):
+        self._intelflow_closed = True       # a lookup still running is dropped
+        for ep_id in list(self._intelflow_recheck_after):
+            self._intelflow_recheck_cancel(ep_id)
         self._intelcmd_stop.set()
         mon = self._intelcmd_monitor
         if mon is not None:
@@ -611,6 +702,159 @@ class IntelFlowMixin:
                     "#ff8c00" if n_unk else "#00ff88")
         self._intelflow_save()
         self._intelflow_render(select=ep_id)
+        self._intelflow_recheck_schedule(ep_id)
+
+    # -- names EVE did not answer for: check again ----------------------------------
+    def _intelflow_find(self, ep_id):
+        """``(episode, is it a hub capture)``; ``(None, False)`` when gone."""
+        ep = self._intelflow_store.get(ep_id) if ep_id else None
+        if ep is not None:
+            return ep, False
+        hub_get = getattr(self, "_hub_get_episode", None)
+        ep = hub_get(ep_id) if ep_id and callable(hub_get) else None
+        return ep, ep is not None
+
+    def _intelflow_recheck_schedule(self, ep_id):
+        """Tk thread, once per NEWLY listed episode: re-check its "unknown"
+        pilots at :data:`RECHECK_AT_S`. Nothing without unknown pilots or an
+        SSO character."""
+        if (getattr(self, "_intelflow_store", None) is None or self._intelflow_closed
+                or ep_id in self._intelflow_recheck_after):
+            return
+        ep, _in_hub = self._intelflow_find(ep_id)
+        if (ep is None or not any(p.standing == "unknown" for p in ep.pilots)
+                or self._active_auth_for_intel() is None):
+            return
+        self._intelflow_recheck_arm(ep_id, 0)
+
+    def _intelflow_recheck_arm(self, ep_id, step):
+        if step >= len(RECHECK_AT_S):
+            return
+        wait_s = RECHECK_AT_S[step] - (RECHECK_AT_S[step - 1] if step else 0)
+        try:
+            self._intelflow_recheck_after[ep_id] = self.root.after(
+                int(wait_s * 1000), self._intelflow_recheck_tick, ep_id, step)
+        except Exception as exc:
+            log.warning("[intel] name re-check not scheduled: %s", _where(exc))
+
+    def _intelflow_recheck_cancel(self, ep_id):
+        after_id = self._intelflow_recheck_after.pop(ep_id, None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+
+    def _intelflow_recheck_tick(self, ep_id, step):
+        self._intelflow_recheck_after.pop(ep_id, None)
+        self._intelflow_recheck_arm(ep_id, step + 1)    # dropped when all are known
+        # One already running (the button) stands in for this step.
+        if (ep_id not in self._intelflow_recheck_busy
+                and not self._intelflow_recheck_episode(ep_id)):
+            self._intelflow_recheck_cancel(ep_id)
+
+    def _intelflow_recheck_selected(self):
+        """The "Check names again" button and menu entry."""
+        ep = self._intelflow_selected()
+        if self._intelflow_ready(ep):
+            self._intelflow_recheck_episode(ep.id, manual=True)
+
+    def _intelflow_recheck_episode(self, ep_id: str, *, manual: bool = False) -> bool:
+        """Tk thread. Ask EVE again for the episode's "unknown" pilots, on a
+        worker; True when a lookup was started. ``manual``: the user asked,
+        so the status line says what happens (or why nothing does)."""
+        def refuse(text):
+            if manual:
+                self._intelflow_set_status(text, "#ff8c00")
+            return False
+
+        if getattr(self, "_intelflow_store", None) is None or self._intelflow_closed:
+            return False
+        ep, in_hub = self._intelflow_find(ep_id)
+        if ep is None:
+            return refuse("That capture is gone. Select another one.")
+        if ep.status != "ready":
+            return refuse("That capture is still being read, or failed.")
+        if ep_id in self._intelflow_recheck_busy:
+            return refuse("The names in this capture are already being checked.")
+        asked = [(p, p.name, _lookup_name(p, in_hub))
+                 for p in ep.pilots if p.standing == "unknown"]
+        if not asked:
+            if manual:
+                self._intelflow_set_status("All names in this capture are checked.",
+                                           "#00ff88")
+            return False
+        auth = self._active_auth_for_intel()
+        if auth is None:
+            return refuse("Log in an EVE character first, then check the names again.")
+        friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
+        own = set(self._own_character_ids() or ())
+        names = [name for _p, _was, name in asked]
+
+        def work():
+            res = None
+            try:
+                from standings_cache import is_friendly
+                from overview_scan_wiring import resolve_names
+                res = resolve_names(names, auth, friendly, own, is_friendly)
+            except Exception as exc:
+                log.warning("[intel] name re-check failed: %s", _where(exc))
+            self._post_ui(self._intelflow_recheck_done, ep_id, asked, res, manual)
+
+        self._intelflow_recheck_busy.add(ep_id)
+        if manual:
+            self._intelflow_set_status(f"Checking {len(asked)} name(s) again…")
+        try:
+            threading.Thread(target=work, daemon=True, name="intel-recheck").start()
+        except Exception as exc:
+            self._intelflow_recheck_busy.discard(ep_id)
+            log.warning("[intel] name re-check not started: %s", _where(exc))
+            return refuse("The names could not be checked (see fctool.log).")
+        return True
+
+    def _intelflow_recheck_done(self, ep_id, asked, res, manual):
+        self._intelflow_recheck_busy.discard(ep_id)
+        if self._intelflow_closed:
+            return
+        ep, in_hub = self._intelflow_find(ep_id)
+        if ep is None:
+            self._intelflow_recheck_cancel(ep_id)
+            if manual:
+                self._intelflow_set_status("That capture is gone. Select another one.",
+                                           "#ff8c00")
+            return
+        changed = res is not None and apply_lookup(ep, asked, res, in_hub)
+        unknown = sum(1 for p in ep.pilots if p.standing == "unknown")
+        if not unknown:
+            self._intelflow_recheck_cancel(ep_id)
+        if changed:
+            self._intelflow_pilots_changed(ep_id, ep, in_hub)
+        # an automatic one never covers "Reading N capture(s)…"
+        if manual or (changed and not self._intelflow_jobs):
+            self._intelflow_set_status(
+                f"{len(ep.hostiles())} hostile(s), {unknown} unknown.",
+                "#ff8c00" if unknown else "#00ff88")
+
+    def _intelflow_pilots_changed(self, ep_id, ep, in_hub, select=None):
+        """An episode's pilots changed by a re-check or a name fix: correct
+        its note, save its store, redraw, tell the Assign window."""
+        ep.note = lookup_note(
+            ep.note, sum(1 for p in ep.pilots if p.standing == "unknown"))
+        if in_hub:
+            for hook, args in (("_hub_rename_episode", (ep_id, ep.note)),    # saves
+                               ("_hub_refresh_episode_row", (ep_id,))):
+                fn = getattr(self, hook, None)
+                if callable(fn):
+                    fn(*args)
+        else:
+            self._intelflow_save()
+        self._intelflow_render(select=select)
+        updated = getattr(self, "_intelflow_episode_updated", None)
+        if callable(updated):
+            try:
+                updated(ep_id)
+            except Exception as exc:
+                log.warning("[intel] capture update hook failed: %s", _where(exc))
 
     # -- the Intel tab panel --------------------------------------------------------
     def _intelflow_build_panel(self, tab):
@@ -645,15 +889,17 @@ class IntelFlowMixin:
                        ).pack(side=tk.LEFT, padx=(12, 0))
         ttk.Button(row, text="Scan window…", style="Dark.TButton",
                    command=self._ovscan_open).pack(side=tk.RIGHT)
-        ttk.Button(row, text="New capture…", style="Dark.TButton",
-                   command=lambda: self._intelflow_open_popup()).pack(
-                       side=tk.RIGHT, padx=(0, 6))
+        from screen_capture import FULLSCREEN_TIP
+        from ui_helpers import attach_tooltip
+        new_btn = ttk.Button(row, text="New capture…", style="Dark.TButton",
+                             command=lambda: self._intelflow_open_popup())
+        new_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        attach_tooltip(new_btn, FULLSCREEN_TIP)
         # Status on the HEADER, so it shows while the drawer is collapsed (the
         # first-run hint, "Reading N capture(s)…"). Packed LAST with width=1:
         # it takes only the room left between the checkbox and the buttons and
         # never widens the row; the text is elided to that room and the full
         # copy is the tooltip.
-        from ui_helpers import attach_tooltip
         lbl = self._intelflow_status_lbl = tk.Label(
             row, text="", width=1, font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
             anchor="w")
@@ -693,6 +939,7 @@ class IntelFlowMixin:
         actions = (
             ("Copy", self._intelflow_copy),
             ("Export…", self._intelflow_export),
+            ("Check names again", self._intelflow_recheck_selected),
             *self._intelflow_extra_actions(),
             ("Delete", self._intelflow_delete),
         )
@@ -819,20 +1066,8 @@ class IntelFlowMixin:
         except Exception:
             return False
 
-    def _intelflow_render(self, select=None):
-        tree = self._intelflow_tree
-        if tree is None:
-            return
-        try:
-            opened = {i for i in tree.get_children("") if tree.item(i, "open")}
-            current = select or self._intelflow_selected_episode_id()
-            tree.delete(*tree.get_children(""))
-        except Exception as exc:
-            if not getattr(self, "_intelflow_render_logged", False):
-                self._intelflow_render_logged = True
-                log.warning("[intel] capture list render failed: %s", _where(exc))
-            return
-        blues = self._intelflow_include_blues()
+    def _intelflow_all_episodes(self) -> list:
+        """The list's captures, own and hub, newest first."""
         def _ep_sort_key(ep) -> float:
             try:
                 val = float(getattr(ep, "created", 0.0) or 0.0)
@@ -840,13 +1075,34 @@ class IntelFlowMixin:
                 return 0.0
             return -val if math.isfinite(val) else 0.0
 
-        all_eps = sorted(
+        return sorted(
             list(self._intelflow_store.episodes) + list(
                 getattr(self, "_hub_extra_episodes", lambda: ())()
             ),
             key=_ep_sort_key,
         )
-        for ep in all_eps:
+
+    def _intelflow_render(self, select=None):
+        """Redraw the list. ``select``: open, select and show that episode;
+        without it the selected row, the open captures and the scroll position
+        stay as they are."""
+        tree = self._intelflow_tree
+        if tree is None:
+            return
+        try:
+            opened = {i for i in tree.get_children("") if tree.item(i, "open")}
+            current = select or self._intelflow_selected_episode_id()
+            sel_key = _row_key((tree.selection() or ("",))[0])
+            rows = [_row_key(i) for i in _visible_rows(tree)]
+            top = round(tree.yview()[0] * len(rows))
+            tree.delete(*tree.get_children(""))
+        except Exception as exc:
+            if not getattr(self, "_intelflow_render_logged", False):
+                self._intelflow_render_logged = True
+                log.warning("[intel] capture list render failed: %s", _where(exc))
+            return
+        blues = self._intelflow_include_blues()
+        for ep in self._intelflow_all_episodes():
             # One bad episode (a timestamp localtime() rejects, a malformed
             # pilot) must not take the list -- or the Intel tab build, and with
             # it FCTool's start -- down with it: skip its row, log it once.
@@ -867,9 +1123,26 @@ class IntelFlowMixin:
                 if iid not in bad:
                     bad.add(iid)
                     log.warning("[intel] capture list row skipped: %s", _where(exc))
-        if current and tree.exists(f"ep:{current}"):
-            tree.selection_set(f"ep:{current}")
-            tree.see(f"ep:{current}")
+        found = bool(current) and tree.exists(f"ep:{current}")
+        if select:
+            self._intelflow_lost_sel = False
+            if found:
+                tree.selection_set(f"ep:{current}")
+                tree.see(f"ep:{current}")
+            return
+        now = {_row_key(i): i for i in _visible_rows(tree)}
+        if found:
+            iid = now.get(sel_key, f"ep:{current}")
+            tree.selection_set(iid)
+            tree.focus(iid)
+        elif current:       # it left the list by itself: _intelflow_selected says so
+            self._intelflow_lost_sel = True
+        # The row that was on top stays on top, or the next one still there.
+        # At the very top the list stays there, so a new capture is seen.
+        keep = next((k for k in rows[top:] if k in now), None) if top else None
+        if keep is not None:
+            tree.update_idletasks()     # the scroll range must know the new rows
+            tree.yview_moveto(list(now).index(keep) / len(now))
 
     @staticmethod
     def _intelflow_render_episode(tree, ep, iid, blues, select, opened):
@@ -908,17 +1181,32 @@ class IntelFlowMixin:
         return parts[1] if len(parts) > 1 else None
 
     def _intelflow_selected(self):
+        """The capture an action works on: the selected one, or with nothing
+        selected the newest in the list, hub captures included. None when the
+        selected one is gone (never another in its place) or there is none;
+        :meth:`_intelflow_ready` says which."""
         ep_id = self._intelflow_selected_episode_id()
-        ep = self._intelflow_store.get(ep_id) if ep_id else None
-        if ep is None and ep_id:
-            ep = getattr(self, "_hub_get_episode", lambda _i: None)(ep_id)
-        if ep is None and self._intelflow_store.episodes:
-            ep = self._intelflow_store.episodes[0]     # nothing picked: the newest
-        return ep
+        lost = getattr(self, "_intelflow_lost_sel", False)
+        self._intelflow_lost_sel = False        # said once, then the newest again
+        if ep_id:
+            ep = self._intelflow_find(ep_id)[0]
+            self._intelflow_sel_gone = ep is None
+            return ep
+        self._intelflow_sel_gone = lost
+        if lost:
+            return None
+        tree = self._intelflow_tree
+        for ep in self._intelflow_all_episodes():
+            if tree is None or tree.exists(f"ep:{ep.id}"):
+                return ep
+        return None
 
     def _intelflow_ready(self, ep):
         if ep is None:
-            self._intelflow_set_status("No capture to use yet.", "#ff8c00")
+            self._intelflow_set_status(
+                "That capture is gone. Select another one."
+                if getattr(self, "_intelflow_sel_gone", False)
+                else "No capture to use yet.", "#ff8c00")
             return False
         if ep.status != "ready":
             self._intelflow_set_status("That capture is still being read, or failed.",
@@ -975,10 +1263,14 @@ class IntelFlowMixin:
             hub_del = getattr(self, "_hub_delete_episode", None)
             if callable(hub_del):
                 hub_del(ep_id)
+        self._intelflow_recheck_cancel(ep_id)
+        tree = self._intelflow_tree
+        tree.selection_remove(*tree.selection())     # deleted on purpose, not lost
+        self._intelflow_lost_sel = False
         self._intelflow_render()
 
     def _intelflow_extra_actions(self):
-        """Extra ``(label, callback)`` actions placed between Export… and Delete.
+        """Extra ``(label, callback)`` actions placed before Delete.
 
         FCPilot gets none; FCTool's ``IntelAssignMixin`` adds ``Assign…``."""
         return ()
@@ -992,6 +1284,8 @@ class IntelFlowMixin:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="Copy", command=self._intelflow_copy)
         menu.add_command(label="Export…", command=self._intelflow_export)
+        menu.add_command(label="Check names again",
+                         command=self._intelflow_recheck_selected)
         for label, cmd in self._intelflow_extra_actions():
             menu.add_command(label=label, command=cmd)
         if iid.startswith("p:"):
@@ -1016,12 +1310,7 @@ class IntelFlowMixin:
         re-checked with ESI (standing + character id for the mail link)."""
         from tkinter import simpledialog
         _, ep_id, idx, old = iid.split(":", 3)
-        ep = self._intelflow_store.get(ep_id)
-        in_hub = False
-        if ep is None:
-            hub_get = getattr(self, "_hub_get_episode", None)
-            ep = hub_get(ep_id) if callable(hub_get) else None
-            in_hub = ep is not None
+        ep, in_hub = self._intelflow_find(ep_id)
         if ep is None:
             return
         pilot = self._intelflow_row_pilot(ep, idx, old)
@@ -1045,13 +1334,7 @@ class IntelFlowMixin:
         if not confirm:
             pilot.name, pilot.char_id, pilot.standing, pilot.uncertain = (
                 name, 0, "", True)
-            if in_hub:
-                hub_ren = getattr(self, "_hub_rename_episode", None)
-                if callable(hub_ren):
-                    hub_ren(ep_id, ep.note)
-            else:
-                self._intelflow_save()
-            self._intelflow_render(select=ep_id)
+            self._intelflow_pilots_changed(ep_id, ep, in_hub, select=ep_id)
         if auth is None:
             return
         friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
@@ -1087,12 +1370,7 @@ class IntelFlowMixin:
         # (``res`` = resolve_names' result; its suspect set and affiliations
         # are not needed here)
         buckets, canonical, ids = res[:3]
-        ep = self._intelflow_store.get(ep_id)
-        in_hub = False
-        if ep is None:
-            hub_get = getattr(self, "_hub_get_episode", None)
-            ep = hub_get(ep_id) if callable(hub_get) else None
-            in_hub = ep is not None
+        ep, in_hub = self._intelflow_find(ep_id)
         if ep is None:
             return
         if pilot is None or not any(p is pilot for p in ep.pilots):
@@ -1106,16 +1384,11 @@ class IntelFlowMixin:
             pilot.name = canonical.get(name, name)
             pilot.char_id = int(ids.get(name, 0) or 0)
             pilot.standing, pilot.uncertain = "unknown", True
+            pilot.user_named = True     # this session: a re-check trusts it too
         else:
             pilot.name = canonical.get(name, name)
             pilot.char_id = int(ids.get(name, 0) or 0)
             pilot.standing = ("friendly" if bucket in ovs.FRIENDLY_BUCKETS
                               else "hostile")
             pilot.uncertain = False
-        if in_hub:
-            hub_ren = getattr(self, "_hub_rename_episode", None)
-            if callable(hub_ren):
-                hub_ren(ep_id, ep.note)
-        else:
-            self._intelflow_save()
-        self._intelflow_render(select=ep_id)
+        self._intelflow_pilots_changed(ep_id, ep, in_hub, select=ep_id)

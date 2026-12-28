@@ -20,8 +20,8 @@ popup is open and is never read or kept. Only a Capture press produces
 anything that is read, so the tool still reads nothing on its own.
 
 Tk only; the host passes the screen access in as callables (see
-:class:`IntelCapturePopup`), so this module imports no capture code itself
-and is testable under Xvfb.
+:class:`IntelCapturePopup`), so this module grabs no pixels itself and is
+testable under Xvfb.
 """
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
 
+from screen_capture import FULLSCREEN_TIP
+from ui_helpers import attach_tooltip
 from ui_theme import BG_DARK, BORDER_COLOR, FG_ACCENT, FG_DIM, FG_GREEN, FG_RED, FG_TEXT
 
 FONT = ("Consolas", 9)
@@ -176,6 +178,12 @@ class IntelCapturePopup:
         self.done_btn = ttk.Button(row, text="Done", style="Dark.TButton",
                                    command=self.done)
         self.done_btn.pack(side=tk.RIGHT)
+        for btn in (self.pick_btn, self.capture_btn):
+            attach_tooltip(btn, FULLSCREEN_TIP, topmost=True)
+        self.mode_hint = tk.Label(win, text=FULLSCREEN_TIP, font=FONT, fg=FG_DIM,
+                                  bg=BG_DARK, anchor="w", justify=tk.LEFT,
+                                  wraplength=self.SIZE[0] - 20)
+        self.mode_hint.pack(fill=tk.X, padx=10, pady=(0, 4))
         self.status = tk.Label(win, text="", font=FONT, fg=FG_DIM, bg=BG_DARK,
                                anchor="w", justify=tk.LEFT,
                                wraplength=self.SIZE[0] - 20)
