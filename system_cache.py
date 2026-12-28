@@ -309,7 +309,8 @@ def get_region_map() -> dict[str, str]:
             return _region_map
         names = _bundled_region_names()
         built = {str(sid): names[rid]
-                 for sid, rid in _bundled_system_regions().items() if rid in names}
+                 for sid, rid in _bundled_system_regions().items()
+                 if isinstance(rid, int) and rid in names}
         if built:
             _region_map = built
         return built
