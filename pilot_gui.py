@@ -34,10 +34,12 @@ import json
 import logging
 import math
 import queue
+import secrets
 import textwrap
 import threading
 import time
 import tkinter as tk
+import zlib
 from collections import OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -1017,21 +1019,48 @@ _SECTION_STATUS_LABELS = {
     "local": "_lbl_intel_report_status",
 }
 _LD_NAMES = {"local": "Local", "dscan": "D-scan"}
+#: A capture that could not auto-send without a link still goes by itself when
+#: the link is back within this time.
+_AUTO_RETRY_S = 300.0
+#: ``Episode.source`` of an Advanced Capture list that holds a screenshot file
+#: or a shared table: not (only) what the pilot sees now.
+_NOT_LIVE_SOURCE = "Screenshot or table"
+#: A second click this soon after a Send (or its "Sent") is a double click.
+_DOUBLE_CLICK_S = 2.0
+#: Lines of sent reports shown under a section, and how long "Sent" stays there.
+_MAX_LINES = 4
+_SENT_SHOWN_S = 5.0
+#: How long the hub's answer to a report may take after it left.
+_ANSWER_S = 15.0
 
 
 def _plural(n: int, one: str) -> str:
     return f"{n} {one}" + ("" if n == 1 else "s")
 
 
-@dataclass
-class _LocalDscanPart:
-    """The Local or the D-scan report of the "Send Local/Dscan" section."""
-    rid: str = ""                             # id of the last report queued
-    sig: tuple[Any, ...] | None = None        # what it held; None = never reuse the id
-    in_flight: dict[str, Any] | None = None   # what it held, until acked or replaced
-    pending: bool = False                     # waiting for the hub's answer
-    after: str | None = None                  # the answer's timeout
-    result: str = ""    # "sending" | "hub" | "fc" | "timeout" | "rate_limited" | "unlinked"
+@dataclass(eq=False)
+class _SentLine:
+    """A manual line, a Local or a D-scan after its Send: out of the form, as it
+    was then, with a line of its own under the section (Tk thread only)."""
+    section: str                    # "manual" | "local"
+    kind: str                       # "chat" | "paste" (old hub) | "local" | "dscan"
+    what: str                       # "Local, 5 names"
+    content: Any                    # the text, or an IntelReportDraft with this kind only
+    system: str
+    typed: bool = False             # the user typed that system
+    note: str = ""
+    made: float = field(default_factory=lambda: time.monotonic())   # it is as old as this
+    rid: str = field(default_factory=lambda: secrets.token_hex(8))      # the hub's id for it
+    parts: int = 1                  # packets it needs (a Local over 500 names)
+    item: dict[str, Any] = field(default_factory=dict)      # how to find it (_scout_item)
+    state: str = "waiting"          # "waiting" | "sent" | "failed"
+    at: float = 0.0                 # when it was queued, then when it was sent
+    taken: set[int] = field(default_factory=set)            # the parts that have left
+    first: float = 0.0              # when the first and the last of them left
+    last: float = 0.0
+    answer: str = ""                # the hub's: "hub" (has it) | "fc" (its tool, too) | "refused"
+    why: str = ""                   # the text of a failed one
+    partly: bool = False            # the FC may have a part: goes again as a new report
 
 
 @dataclass
@@ -1039,24 +1068,28 @@ class _IntelTabState:
     """What the Intel tab's three sections remember (Tk thread only)."""
     # System fields, by section
     sys_auto: dict[str, str] = field(default_factory=dict)     # text FCPilot put there
-    sys_warned: dict[str, str] = field(default_factory=dict)   # unknown name already told
+    sys_warned: dict[str, tuple] = field(default_factory=dict)  # doubts already told
+    said: str = ""             # what the 1 s refresh said of the captures
     log_systems: set[str] = field(default_factory=set)         # names read from EVE's logs
     # "From a capture"
     cap_ready: str = ""        # the capture the summary names and Send sends
     cap_fresh: str = ""        # the newest capture, until it is sent
-    cap_detecting: set[str] = field(default_factory=set)  # their system is being looked up
+    cap_looking: dict[str, object] = field(default_factory=dict)  # their running system lookup
     cap_wait: str = ""         # the capture Send holds back for that lookup
     cap_wait_after: str | None = None
     cap_systems: dict[str, str] = field(default_factory=dict)  # capture id -> system
-    cap_sent: set[str] = field(default_factory=set)            # ids given to the queue
+    cap_typed: set[str] = field(default_factory=set)           # ids whose system was typed
+    cap_sent: set[str] = field(default_factory=set)  # ids queued or sent, unchanged since
+    cap_sent_at: float | None = None                 # when the shown one was last confirmed
+    cap_retry: dict[str, float] = field(default_factory=dict)  # auto-send had no link: id, when
     adv_ep: str = ""           # the Advanced Capture window's list, as a capture
-    # Queued captures and chat-kind reports the hub has not confirmed yet
-    tracked: list[dict[str, Any]] = field(default_factory=list)
-    # "Send Local/Dscan"
-    ld_parts: dict[str, _LocalDscanPart] = field(
-        default_factory=lambda: {"local": _LocalDscanPart(), "dscan": _LocalDscanPart()}
-    )
-    ld_batch: list[str] = field(default_factory=list)          # kinds the status speaks of
+    adv_sent: bool = False     # that list was sent: the next scan starts a new one
+    adv_live: bool = True      # the scan being read is a grab of the screen
+    adv_foreign: bool = False  # the list holds a screenshot file or a table
+    tracked: list[dict[str, Any]] = field(default_factory=list)  # captures not confirmed yet
+    # Manual lines, Locals and D-scans after their Send, oldest first
+    lines: list[_SentLine] = field(default_factory=list)
+    lines_shown: dict[str, list] = field(default_factory=dict)   # what the sections show
     legacy: bool = False       # an old hub: plain text instead of reports
     legacy_looked: bool = False
 
@@ -2326,7 +2359,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._intelflow_set_status(
                 f"{_plural(len(pilots), 'pilot')} read in {seconds:.1f}s"
                 + (f" ({note})" if note else "") + ".", FG_GREEN)
-        if ep_id == self._its().cap_fresh:
+        if self._its().cap_ready in ("", ep_id):    # else he picked another meanwhile
             self._cap_show(ep_id, fresh=True)
         self._cap_auto_send(ep)
 
@@ -2345,8 +2378,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     # The Advanced Capture window merges its scans into one list. That list is
     # kept as ONE capture (updated by every scan and edit), so it is sent and
-    # listed like any other. Once sent it is closed: the hub and the FC know a
-    # capture by its id, so later changes become a new one.
+    # listed like any other. The first scan after it was sent starts a new one.
 
     def _ovscan_get_window(self):
         win = super()._ovscan_get_window()
@@ -2354,14 +2386,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         win.a.settings_changed = self._on_capture_settings_changed
         return win
 
+    def _ovscan_start_job(self, kind, payload, status):
+        self._its().adv_live = kind == "pixels"     # else a file or the clipboard
+        super()._ovscan_start_job(kind, payload, status)
+
     def _ovscan_finish(self, parsed, *args, **kwargs):
+        its = self._its()
+        if parsed.rows:
+            if its.adv_sent:
+                self._ovscan_clear()
+            its.adv_foreign = its.adv_foreign or not its.adv_live
         super()._ovscan_finish(parsed, *args, **kwargs)
         if parsed.rows:
             self._adv_sync(scanned=True)
 
     def _ovscan_clear(self):
         super()._ovscan_clear()
-        self._its().adv_ep = ""
+        its = self._its()
+        its.adv_ep, its.adv_sent, its.adv_foreign = "", False, False
 
     def _ovscan_remove(self, numbers):
         super()._ovscan_remove(numbers)
@@ -2381,32 +2423,35 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         """Bring the capture of the Advanced Capture window up to date."""
         its = self._its()
         session = self._ovscan_session
-        old_id = its.adv_ep
-        ep = self._intelflow_store.get(old_id) if old_id not in its.cap_sent else None
+        ep = self._intelflow_store.get(its.adv_ep) if its.adv_ep else None
         made = ep is None
         if made:
             if not session.pilots and not session.unnamed_by_hull:
                 return
             ep = ie.new_episode("Advanced Capture", session.scans)
             its.adv_ep = ep.id
+        was = self._cap_wire_id(ep)
         ep.captures = session.scans
         ep.pilots = intel_flow_wiring.episode_pilots(session, {})
         ep.unnamed = sorted(
             hull for hull, n in session.unnamed_by_hull.items() for _ in range(n)
         )
         ep.status = "ready"
+        if its.adv_foreign:
+            ep.source = _NOT_LIVE_SOURCE
         if scanned:
             ep.created = time.time()
         if made:
             self._intelflow_store.add(ep)
         self._intelflow_save()
         self._intelflow_render()
-        if made and not scanned:        # an edited copy of one already sent
-            its.cap_systems[ep.id] = its.cap_systems.get(old_id, "")
-            self._cap_show(ep.id, fresh=True)
-        elif made:
+        if scanned:
             self._cap_new(ep.id)
-        elif scanned:
+            win = self._ovscan_window
+            if win is None or not win.is_shown():   # closed while this was read
+                self._cap_auto_send(ep)
+        elif made or (ep.id in its.cap_sent and self._cap_wire_id(ep) != was):
+            its.cap_sent.discard(ep.id)             # corrected after it was sent
             self._cap_show(ep.id, fresh=True)
         else:
             self._cap_refresh_summary()
@@ -2787,7 +2832,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                             act = actions.pop(hk_id, None)
                             bindings.pop(hk_id, None)
                             desc = self._preview_describe_hotkey_action(act)
-                            errors.append(f"{desc}: already used by Overview scan ({ov_combo})")
+                            errors.append(f"{desc}: already used by Advanced Capture ({ov_combo})")
         self._preview_hotkey_map = actions
         gated = bool(getattr(self, "_preview_hotkeys_gated", False))
         svc = self._preview_hotkeys
@@ -2876,7 +2921,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
         def _sync_scroll(_e=None):
             try:
-                canvas.configure(scrollregion=canvas.bbox("all"))
+                self._fit_scroll_region(canvas)
                 if body.winfo_reqheight() > max(1, canvas.winfo_height()):
                     if not sb.winfo_manager():
                         sb.pack(side=tk.RIGHT, fill=tk.Y, before=canvas)
@@ -3309,7 +3354,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         attach_tooltip(
             self._preview_hotkey_status_lbl,
             "Warnings about global hotkeys that could not be registered "
-            "(another app or Overview scan already uses that key).",
+            "(another app or Advanced Capture already uses that key).",
         )
 
         # Characters to show
@@ -3520,14 +3565,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
         self._chars_rows_frame = tk.Frame(chars_canvas, bg=BG_PANEL)
         chars_win_id = chars_canvas.create_window((0, 0), window=self._chars_rows_frame, anchor="nw")
-        self._chars_rows_frame.bind(
-            "<Configure>",
-            lambda _e, _c=chars_canvas: _c.configure(scrollregion=_c.bbox("all")),
-        )
-        chars_canvas.bind(
-            "<Configure>",
-            lambda e, _c=chars_canvas, _wid=chars_win_id: _c.itemconfigure(_wid, width=e.width),
-        )
+        self._bind_scroll_region(chars_canvas, self._chars_rows_frame, chars_win_id)
         self._chars_canvas = chars_canvas
         self._register_scroll_canvas(chars_canvas)
         self._char_row_cache = {}
@@ -4122,13 +4160,17 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         from screen_capture import FULLSCREEN_TIP
         old = self.__dict__.pop("_intel_tab_state", None)
         if old is not None:             # the tab was switched off and on again
-            self._its().tracked = old.tracked
+            for keep in ("tracked", "lines", "cap_sent", "cap_retry", "cap_systems",
+                         "adv_ep", "adv_sent", "adv_foreign"):
+                setattr(self._its(), keep, getattr(old, keep))
         self._cap_sys_var = tk.StringVar()
         self._scout_sys_var = tk.StringVar()
         self._scout_msg_var = tk.StringVar()
         self._intel_rep_sys_var = tk.StringVar()
         self._intel_rep_note_var = tk.StringVar()
         self._intel_draft = intel_report_builder.IntelReportDraft()
+        self._intel_sys_detect_done = None      # a lookup for the old draft
+        self._intel_send_when_sys_ready = False
 
         # Scrolls, so every Send button stays reachable in a small window or
         # with the "Past captures" drawer open.
@@ -4139,8 +4181,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         body = tk.Frame(canvas, bg=BG_DARK)
         win_id = canvas.create_window((0, 0), window=body, anchor="nw")
-        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        self._bind_scroll_region(canvas, body, win_id)
         self._intel_scroll_canvas = canvas
         self._register_scroll_canvas(canvas)
 
@@ -4173,7 +4214,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         )
         auto.pack(side=tk.LEFT)
         attach_tooltip(auto, "Sends a Quick Capture as soon as it is read, and an "
-                             "Advanced Capture when you close its window.")
+                             "Advanced Capture when you close its window. A list with a "
+                             "screenshot file or a pasted table is never sent by itself.")
         row = self._intel_row(box)
         self._cap_sys_entry, self._lbl_cap_sys_src = self._intel_system_field(
             row, self._cap_sys_var, self._on_cap_sys_edited)
@@ -4198,6 +4240,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._scout_msg_entry.bind("<Return>", self._on_scout_msg_return)
         self._lbl_manual_status, self._btn_send_manual = self._intel_send_row(
             box, self._send_quick_intel)
+        self._manual_lines = tk.Frame(box, bg=BG_PANEL)
 
         # 3. Send Local/Dscan
         box, _hint = self._intel_section(
@@ -4229,6 +4272,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             font=("Consolas", 9), fg=FG_YELLOW, bg=BG_PANEL, anchor="w")
         self._lbl_intel_report_status, self._btn_send_local = self._intel_send_row(
             box, self._send_local_dscan)
+        self._local_lines = tk.Frame(box, bg=BG_PANEL)
+        self._show_lines()
         self._refresh_intel_draft_ui()
         self._refresh_intel_send_box_visibility()
         self._sync_name_check_ui()
@@ -4935,6 +4980,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._set_eve_login_status(extra_msg, FG_ORANGE)
         self._refresh_eve_login_button()
 
+    @staticmethod
+    def _fit_scroll_region(canvas: tk.Canvas) -> None:
+        """All of the content, and at least the canvas: Tk lets a shorter
+        region slide down when the wheel turns."""
+        box = canvas.bbox("all") or (0, 0, 0, 0)
+        canvas.configure(scrollregion=(0, 0, box[2], max(box[3], canvas.winfo_height())))
+
+    @staticmethod
+    def _bind_scroll_region(canvas: tk.Canvas, body: tk.Widget, win_id: int) -> None:
+        def _on_canvas(e) -> None:
+            canvas.itemconfigure(win_id, width=e.width)
+            FCToolPilotGUI._fit_scroll_region(canvas)
+        body.bind("<Configure>", lambda _e: FCToolPilotGUI._fit_scroll_region(canvas))
+        canvas.bind("<Configure>", _on_canvas)
+
     def _register_scroll_canvas(self, canvas: tk.Canvas) -> None:
         canvases = getattr(self, "_scroll_canvases", None)
         if canvases is None:
@@ -5023,14 +5083,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         body = tk.Frame(canvas, bg=BG_DARK)
         win_id = canvas.create_window((0, 0), window=body, anchor="nw")
-        body.bind(
-            "<Configure>",
-            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda e: canvas.itemconfigure(win_id, width=e.width),
-        )
+        self._bind_scroll_region(canvas, body, win_id)
         self._register_scroll_canvas(canvas)
 
         # 1. Paths & Character
@@ -5857,27 +5910,46 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         """Why a queued report has not reached the hub yet."""
         state = str(st.get("state") or "")
         if state == "closed":
-            text = "Room closed. It goes out when you are in a new room."
+            text = "Room closed. It goes out only if this fleet gets a new room."
         elif state == "conflict":
             text = "Another client already sends for this pilot. Waiting for your FC."
-        elif st.get("in_fleet") is not True:
-            text = "Will send once you are on the fleet list."
         elif st.get("last_http_status") not in (None, 204, 200) or st.get("last_error"):
             text = "Cannot reach the Hub. Trying again…"
+        elif st.get("in_fleet") is not True:
+            text = "Will send once you are on the fleet list."
         else:
             return ("Sending…" if count < 2 else f"Sending {count}…", FG_YELLOW)
         return (text + (f" ({count} waiting)" if count > 1 else ""), FG_ORANGE)
 
-    def _track_scout(self, section: str, key: tuple, slot: _PilotSlot | None, **extra) -> None:
-        """Follow a report just queued until the hub confirms it."""
+    # Every report queued is followed by one dict: "key" names it for the beacon
+    # (telemetry_collector.scout_keys).
+
+    @staticmethod
+    def _scout_state(item: dict[str, Any]) -> str:
+        """"queued", "in_flight", or "" when it is gone (sent or lost)."""
+        fn = getattr(item["beacon"], "scout_state", None)
+        return str(fn(item["key"])) if callable(fn) else ""
+
+    @staticmethod
+    def _scout_on_its_way(item: dict[str, Any], key: tuple, slot: _PilotSlot | None) -> bool:
+        """Is exactly this on its way already, with the same pilot's packets?
+        If not, the older copy is taken back: the caller queues the new one."""
+        if item["key"] == key and item["slot"] is slot:
+            return True
+        fn = getattr(item["beacon"], "withdraw_scout", None)
+        if callable(fn):
+            fn(item["key"])
+        return False
+
+    def _scout_item(self, key: tuple, slot: _PilotSlot | None, **extra) -> dict[str, Any]:
         bcn = slot.beacon if slot is not None else getattr(self, "beacon", None)
         st = FCToolPilotGUI._beacon_snapshot(bcn)
-        FCToolPilotGUI._its(self).tracked.append({
-            "section": section, "key": key, "slot": slot, "beacon": bcn,
+        return {
+            "key": key, "slot": slot, "beacon": bcn,
             "dropped": int(st.get("scout_dropped_seq", 0) or 0),
             "expired": int(st.get("scout_expired_count", 0) or 0),
             "gone_at": None, **extra,
-        })
+        }
 
     def _scout_lost_reason(self, item: dict[str, Any], st: dict[str, Any]) -> str:
         """Why a report that is no longer queued was not sent; "" while it is
@@ -5886,9 +5958,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         slot = item["slot"]
         if slot is not None and isinstance(slots, dict) and slot not in slots.values():
             return "that pilot is no longer tracked."
-        pending = st.get("scout_pending_episodes" if item["key"][0] == "episode"
-                         else "scout_pending_intel")
-        if pending is None or int(pending) > 0:
+        if FCToolPilotGUI._scout_state(item):
             item["gone_at"] = None
             return ""
         now = time.monotonic()
@@ -5901,59 +5971,322 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 return "the Hub did not accept it."
             return "you left that fleet room."
         if int(st.get("scout_expired_count", 0) or 0) > item["expired"]:
-            return "it waited longer than 30 minutes."
+            return "it is more than 30 minutes old."
         if str(st.get("state") or "") != "linked":
             return "not linked to a Hub room."
         return "the Hub did not confirm it."
 
     def _refresh_scout_send_status(self, st: dict[str, Any] | None = None, *, slot: _PilotSlot | None = None) -> None:
-        """Show each section what became of the reports it queued (U13).
+        """What became of the reports sent (U13); runs after a Send and every
+        second. The capture section's status line speaks of its captures; the
+        other two sections have a line for each report.
 
-        Follows captures, manual lines and an old hub's text pastes; Local and
-        D-scan reports have their own answers (:meth:`_on_intel_acks_received`).
         ``st``: the main pilot's snapshot, used for the "Not linked" text only."""
         its = FCToolPilotGUI._its(self)
-        waiting: dict[str, list[dict[str, Any]]] = {}
+        waiting: list[dict[str, Any]] = []
+        lost: list[str] = []
         for item in list(its.tracked):
             snap = FCToolPilotGUI._beacon_snapshot(item["beacon"])
             reason = FCToolPilotGUI._scout_lost_reason(self, item, snap)
             if reason:
                 its.tracked.remove(item)
-                again = " Press Send again." if item["section"] != "manual" else ""
-                FCToolPilotGUI._set_section_status(
-                    self, item["section"], f"Not sent: {reason}{again}", FG_ORANGE)
+                lost.append(self._cap_lost(item["ep"], reason))
             else:
-                waiting.setdefault(item["section"], []).append({**item, "snap": snap})
-        for section, items in waiting.items():
-            FCToolPilotGUI._set_section_status(
-                self, section,
-                *FCToolPilotGUI._scout_waiting_text(items[-1]["snap"], len(items)))
+                waiting.append({**item, "snap": snap})
+        if waiting:
+            last = next((i for i in waiting if i["ep"].id == its.cap_ready), waiting[-1])
+            text, color = FCToolPilotGUI._scout_waiting_text(last["snap"], len(waiting))
+            if last["ep"].id != its.cap_ready:
+                text = f"The {self._cap_other(last['ep'])}: {text[0].lower()}{text[1:]}"
+            # never over a text that says something else ("Not sent: ...")
+            if FCToolPilotGUI._section_text(self, "capture") in ("", its.said):
+                its.said = text
+                FCToolPilotGUI._set_section_status(self, "capture", text, color)
+        if lost:
+            self._set_section_status("capture", " ".join(lost), FG_ORANGE)
+        if its.lines:
+            self._follow_lines()
+        if its.cap_retry:
+            self._cap_retry_auto()
         if isinstance(st, dict) and st.get("state") == "linked":
-            for section, attr in _SECTION_STATUS_LABELS.items():
-                lbl = getattr(self, attr, None)
-                try:
-                    if (lbl is not None and section not in waiting
-                            and str(lbl.cget("text")) == "Not linked to a Hub room"):
-                        lbl.configure(text="", fg=FG_DIM)
-                except tk.TclError:
-                    pass
+            for section in _SECTION_STATUS_LABELS:
+                if FCToolPilotGUI._section_text(self, section) == "Not linked to a Hub room":
+                    FCToolPilotGUI._set_section_status(self, section, "")
+
+    def _section_text(self, section: str) -> str:
+        lbl = getattr(self, _SECTION_STATUS_LABELS[section], None)
+        try:
+            return str(lbl.cget("text")) if lbl is not None else ""
+        except tk.TclError:
+            return ""
+
+    def _cap_other(self, ep: ie.Episode) -> str:
+        """Words for a capture that is not the one the summary names."""
+        shown = self._intelflow_store.get(self._its().cap_ready)
+        word = "newer" if shown is not None and ep.created > shown.created else "earlier"
+        return f"{word} capture ({_plural(len(self._cap_wire_episode(ep).pilots), 'pilot')})"
+
+    def _cap_lost(self, ep: ie.Episode, reason: str) -> str:
+        """A capture was not sent."""
+        its = self._its()
+        its.cap_sent.discard(ep.id)
+        if ep.id == its.adv_ep:
+            its.adv_sent = False
+        if ep.id != its.cap_ready:
+            return (f"The {self._cap_other(ep)} was not sent: {reason} Pick it under "
+                    "Past captures to send it again.")
+        return f"Not sent: {reason} Press Send again."
 
     def _on_scout_delivered(self, sent: dict[str, Any]) -> None:
         """The hub took a packet: ``sent`` is the intel it carried."""
-        keys = set()
-        ep = sent.get("scout_episode")
-        if isinstance(ep, dict):
-            keys.add(("episode", ep.get("id"), ep.get("system")))
-        for it in sent.get("scout_intel") or ():
-            keys.add(("intel", it.get("kind"), it.get("system"), it.get("summary")))
+        keys = telemetry_collector.scout_keys(sent)
         its = self._its()
+        for line in its.lines:
+            if line.item["key"] in keys and line.state != "sent":
+                line.last = time.monotonic()
+                line.first = line.first or line.last
+                line.taken.add(int((sent.get("intel_report") or {}).get("local_part") or 1)
+                               if line.kind in _LD_NAMES else 1)
+                if line.answer != "refused":
+                    line.state = "waiting"      # also one already given up
+        self._follow_lines()
         for item in [i for i in its.tracked if i["key"] in keys]:
             its.tracked.remove(item)
-            section = item["section"]
-            if section == "capture":
-                self._cap_sent(item)
-            elif not any(i["section"] == section for i in its.tracked):
-                self._set_section_status(section, item.get("done", "Sent"), FG_GREEN)
+            self._cap_sent(item)
+
+    # A report of "Manual Intel" or "Send Local/Dscan" leaves the form when it
+    # is sent. From then on it has a line of its own, which follows only it.
+
+    def _send_line(self, line: _SentLine) -> str:
+        """Queue ``line`` (again) and show it. Returns why not, "" if queued."""
+        its = self._its()
+        slot = FCToolPilotGUI._primary_scout_slot(self)
+        col = slot.collector if slot is not None else self.collector
+        bcn = slot.beacon if slot is not None else self.beacon
+        age = time.monotonic() - line.made
+        if age > hub_protocol.MAX_SCOUT_AGE_S:
+            return "Not sent: it is more than 30 minutes old."
+        if line.kind in _LD_NAMES:
+            # AM4/AN1: BeaconClient.hub_features is a property returning frozenset[str].
+            feats = getattr(bcn, "hub_features", frozenset()) or frozenset()
+            if "intel_reports" not in feats:
+                return ("Hub does not support intel reports yet" if feats
+                        else "Waiting for the Hub connection. Try again in a moment."
+                        if self._beacon_snapshot(bcn).get("state") == "linked"
+                        else "Not linked to a Hub room")
+            # AN3: again under the same id, so that a late arrival is no second
+            # report. But the hub keeps an id for the pilot it came from, and
+            # takes no missing parts later.
+            if line.partly or line.item and line.item["slot"] is not slot:
+                line.rid = secrets.token_hex(8)
+            parts = line.content.build_wire_parts(report_id=line.rid)
+            for part in parts:
+                part["age_s"] = age
+            line.parts = len(parts)
+            key: tuple = ("report", line.rid)
+            queued, is_full = col.queue_intel_report_parts(parts), getattr(col, "is_active", None)
+        else:
+            text = line.content if line.kind == "chat" else self._paste_summary(line.content)[0]
+            clean = hub_protocol.sanitize_text
+            key = ("intel", line.kind, clean(line.system, hub_protocol.MAX_NAME_LEN),
+                   clean(text, hub_protocol.MAX_TEXT_LEN))
+            if any(o is not line and o.state == "waiting" and o.item["key"] == key
+                   for o in its.lines):
+                return "Exactly this is on its way already."
+            old = {"age_s": age} if line.item else {}
+            queued = col.queue_scout_intel(line.system, text, kind=line.kind, **old)
+            is_full = getattr(col, "is_scout_intel_full", None)
+        if not queued:
+            return FCToolPilotGUI._why_not_queued(is_full)
+        line.item = self._scout_item(key, slot)
+        line.state, line.at = "waiting", time.monotonic()
+        line.taken, line.first, line.last, line.answer = set(), 0.0, 0.0, ""
+        line.partly = False
+        if line not in its.lines:
+            its.lines.append(line)
+        bcn.trigger_flush()
+        self._follow_lines()
+        self._scroll_to_lines(line.section)
+        return ""
+
+    def _just_sent(self, section: str) -> bool:
+        """Is a click with nothing in the form the second of a double click?
+        Not if a system was typed meanwhile."""
+        now = time.monotonic()
+        system = self._canonicalize_system_name(self._section_system(section))
+        return any(ln.section == section and now - ln.at < _DOUBLE_CLICK_S
+                   and system == (ln.system if section == "manual" else "")
+                   for ln in self._its().lines)
+
+    def _follow_lines(self) -> None:
+        its = self._its()
+        now = time.monotonic()
+        for line in its.lines:
+            if line.state == "waiting":
+                self._follow_line(line, now)
+        its.lines = [ln for ln in its.lines
+                     if ln.state != "sent" or now - ln.at < _SENT_SHOWN_S]
+        self._show_lines()
+
+    def _follow_line(self, line: _SentLine, now: float) -> None:
+        """Has it arrived, or is it lost? A Local in several parts has arrived
+        when all of them left within the time the hub waits for them."""
+        one = line.parts == 1
+        if len(line.taken) < line.parts and not (one and line.answer):
+            why = self._scout_lost_reason(line.item, self._beacon_snapshot(line.item["beacon"]))
+            if why:
+                self._line_failed(line, why)
+        elif not one and line.last - line.first >= hub_protocol.INTEL_REPORT_PART_TIMEOUT_S - 2:
+            self._line_failed(line, "the link was gone for too long.")
+        elif line.answer or line.kind not in _LD_NAMES:
+            line.state, line.at = "sent", now
+        elif now - line.last > _ANSWER_S:
+            line.state, line.why = "failed", (
+                "The Hub did not confirm it, so your FC may not have it.")
+
+    @staticmethod
+    def _line_failed(line: _SentLine, why: str) -> None:
+        line.state, line.partly = "failed", line.parts > 1 and bool(line.taken)
+        line.why = (f"Only a part of it may have arrived: {why}" if line.partly
+                    else f"Not sent: {why}")
+
+    def _line_text(self, line: _SentLine) -> tuple[str, str]:
+        note = f' "{textwrap.shorten(line.note, 40, placeholder="…")}"' if line.note else ""
+        head = f"{line.what}, {line.system or 'no system'}{note}"
+        if line.state == "failed":
+            return f"{head}. {line.why}", FG_ORANGE
+        if line.state == "sent":
+            return (f"{head}: Sent" if line.answer != "fc" else f"{head}: The FC has it"), FG_GREEN
+        left = len(line.taken)
+        if left >= line.parts:
+            return f"{head}: waiting for the Hub's answer…", FG_YELLOW
+        text, color = self._scout_waiting_text(self._beacon_snapshot(line.item["beacon"]), 1)
+        slots = getattr(self, "_pilot_slots", None)
+        if isinstance(slots, dict) and len(slots) > 1:      # it stays with this one
+            text = text.replace("you are", f"{getattr(line.item['slot'], 'name', '')} is")
+        text = f"{text[0].lower()}{text[1:]}"
+        return (f"{head}: {f'{left} of {line.parts} parts have left, ' if left else ''}{text}",
+                color)
+
+    def _show_lines(self) -> None:
+        """Draw the sections' lines, if they changed."""
+        its = self._its()
+        now = time.monotonic()
+        rank = {"failed": 0, "waiting": 1, "sent": 2}
+        for section, attr in (("manual", "_manual_lines"), ("local", "_local_lines")):
+            box = getattr(self, attr, None)
+            if box is None or not box.winfo_exists():       # the tab is switched off
+                continue
+            lines = [ln for ln in its.lines if ln.section == section]
+            top = sorted(reversed(lines),       # the newest first, also in one clock tick
+                         key=lambda ln: (rank[ln.state], -ln.at))[:_MAX_LINES]
+            rows = []
+            for line in top:
+                buttons = []
+                if line.state == "failed":
+                    if now - line.made <= hub_protocol.MAX_SCOUT_AGE_S:
+                        buttons.append(("Send again", self._line_send_again))
+                    buttons.append(("x", self._line_drop))
+                elif line.state == "waiting" and not line.taken and now - line.at >= 1.0:
+                    # (not under the second click of a double click on Send)
+                    buttons.append(("Take back", self._line_take_back))
+                rows.append((line, *self._line_text(line), tuple(buttons)))
+            rest = [ln.state for ln in lines if ln not in top]
+            more = [f"+{rest.count(state)} more {word}" for state, word in
+                    (("failed", "not sent"), ("waiting", "waiting")) if state in rest]
+            if more:
+                rows.append((None, ", ".join(more), FG_DIM, ()))
+            if rows == its.lines_shown.get(section, []):
+                continue
+            its.lines_shown[section] = rows
+            for child in box.winfo_children():
+                child.destroy()
+            for line, text, color, buttons in rows:
+                row = tk.Frame(box, bg=BG_PANEL)
+                row.pack(fill=tk.X, pady=1)
+                for label, command in reversed(buttons):
+                    tk.Button(
+                        row, text=label, font=("Consolas", 8), bg=BG_ENTRY, fg=FG_TEXT,
+                        relief=tk.RIDGE, bd=1, padx=4, pady=0,
+                        command=lambda _c=command, _l=line: _c(_l),
+                    ).pack(side=tk.RIGHT, padx=(4, 0))
+                lbl = tk.Label(row, text=text, font=("Consolas", 9), fg=color, bg=BG_PANEL,
+                               anchor="w", justify=tk.LEFT)
+                self._wrap_to_width(lbl)
+                lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            if not rows:
+                box.pack_forget()
+            elif not box.winfo_manager():
+                box.pack(fill=tk.X, padx=8, pady=(0, 4))
+
+    def _scroll_to_lines(self, section: str) -> None:
+        """In a small window the new line may lie below the edge."""
+        canvas = getattr(self, "_intel_scroll_canvas", None)
+        box = getattr(self, f"_{section}_lines", None)
+        try:
+            if canvas is None or box is None or not canvas.winfo_ismapped():
+                return
+            self.root.update_idletasks()
+            self._fit_scroll_region(canvas)
+            below = (box.winfo_rooty() + box.winfo_height()
+                     - canvas.winfo_rooty() - canvas.winfo_height())
+            if 0 < below and box.winfo_height() < canvas.winfo_height():
+                total = float(str(canvas.cget("scrollregion")).split()[3])
+                canvas.yview_moveto((canvas.canvasy(0) + below + 4) / total)
+        except tk.TclError:
+            pass
+
+    def _line_send_again(self, line: _SentLine) -> None:
+        why = self._send_line(line)
+        self._set_section_status(line.section, why, FG_ORANGE)
+
+    def _line_drop(self, line: _SentLine) -> None:
+        its = self._its()
+        its.lines = [ln for ln in its.lines if ln is not line]
+        self._show_lines()
+
+    def _line_take_back(self, line: _SentLine) -> None:
+        """Into the form again, with its system and note, if it is still here."""
+        its = self._its()
+        draft = self._intel_draft
+        why = ""
+        if line.kind == "chat":
+            if self._scout_msg_var.get().strip():
+                why = "The Intel field is in use. Send or clear it first."
+        elif (line.kind == "paste") != its.legacy:
+            why = "This Hub takes it in another form."
+        elif line.kind == "paste":
+            if self._txt_paste.get("1.0", tk.END).strip():
+                why = "The text box is in use. Send or clear it first."
+        elif self._ld_content(line.kind) is not None:
+            why = f"Another {_LD_NAMES[line.kind]} is attached. Send or remove it first."
+        elif draft.has_content() and (line.system, line.note) != (
+                self._canonicalize_system_name(self._section_system("local")), self._ld_note()):
+            other = _LD_NAMES["dscan" if line.kind == "local" else "local"]
+            why = f"The {other} attached has another system or note. Send or remove it first."
+        if not why and not line.item["beacon"].take_back_scout(line.item["key"], line.parts):
+            why = "It is being sent just now."
+        if why:
+            self._set_section_status(line.section, f"Not taken back. {why}", FG_ORANGE)
+            return
+        if line.kind == "chat":
+            self._scout_msg_var.set(line.content)
+            self._scout_sys_var.set(line.system)
+        else:
+            if not draft.has_content():     # a removed paste's lookup may still run
+                self._intel_sys_detect_done = None
+            self._fill_section_system("local", line.system)
+            if line.typed:
+                its.sys_auto["local"] = ""
+            if line.kind == "paste":
+                self._txt_paste.insert("1.0", line.content)
+                its.legacy_looked = True
+            else:
+                draft.put_back(line.kind, line.content, line.made)
+                self._intel_rep_note_var.set(line.note)
+                self._refresh_intel_draft_ui()
+        self._set_section_status(line.section, "Taken back. It is not sent.")
+        self._line_drop(line)
 
     def _confirm_open_room_for_backfill_links(self, st: dict[str, Any], slot: _PilotSlot | None = None) -> None:
         bf_ch = str(getattr(self, "_links_from_backfill_only_ch", "") or "").strip()
@@ -6560,19 +6893,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 or name.casefold() in self._its().log_systems
                 or bool(_WORMHOLE_SYSTEM_RE.fullmatch(name)))
 
-    def _system_to_send(self, section: str) -> str | None:
+    def _system_to_send(self, section: str, old: str = "") -> str | None:
         """The section's system in EVE's spelling ("" = none given). None: an
-        unknown name, which goes out only when Send is pressed again."""
+        unknown name, or an ``old`` capture (the text saying so): it goes out
+        only when Send is pressed again."""
         name = self._canonicalize_system_name(self._section_system(section))
         warned = self._its().sys_warned
-        if not name or self._is_known_system(name):
+        unknown = bool(name) and not self._is_known_system(name)
+        doubt = (name if unknown else "", bool(old))
+        if doubt == ("", False):
             warned.pop(section, None)
             return name
-        if warned.get(section) == name:
+        if warned.get(section) == doubt:
             return name
-        warned[section] = name
+        warned[section] = doubt
+        texts = ([f"Unknown system '{name}'"] if unknown else []) + ([old] if old else [])
         self._set_section_status(
-            section, f"Unknown system '{name}'. Press Send again to send it anyway.",
+            section, f"{'. '.join(texts)}. Press Send again to send it anyway.",
             FG_ORANGE)
         return None
 
@@ -6623,6 +6960,39 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             note=ep.note,
         )
 
+    def _cap_payload(self, ep: ie.Episode, system: str = "") -> dict[str, Any]:
+        """The capture as it goes out now.
+
+        Its id also stands for its pilots and unnamed ships: the FC's tool
+        knows a capture by its id and only corrects the system of one it has,
+        so a changed list has to be a new capture there."""
+        payload = hub_protocol.serialize_episode(
+            FCToolPilotGUI._cap_wire_episode(self, ep), system=system)
+        seen = json.dumps([sorted([p["name"], p["ship"]] for p in payload["pilots"]),
+                           sorted(payload["unnamed"])])
+        payload["id"] = f"{payload['id'][:55]}-{zlib.crc32(seen.encode()):08x}"
+        old = FCToolPilotGUI._cap_age_text(ep)
+        if old:         # the hub drops older ones: it goes as new, saying so
+            payload["note"] = ", ".join(x for x in (old, payload["note"]) if x)[:500]
+        else:
+            payload["age_s"] = round(max(0.0, time.time() - ep.created), 1)
+        return payload
+
+    def _cap_wire_id(self, ep: ie.Episode) -> str:
+        return self._cap_payload(ep)["id"]
+
+    @staticmethod
+    def _cap_age_text(ep: ie.Episode) -> str:
+        """"Captured 12:07 EVE time, 2 h ago" for one older than the hub takes,
+        else "". The FC may live in another time zone."""
+        age = time.time() - ep.created
+        if age <= hub_protocol.MAX_SCOUT_AGE_S:
+            return ""
+        ago = (f"{int(age // 86400)} d" if age >= 172_800 else
+               f"{int(age // 3600)} h" if age >= 7_200 else f"{int(age // 60)} min")
+        when = datetime.fromtimestamp(ep.created, tz=timezone.utc)
+        return f"Captured {when:%H:%M} EVE time, {ago} ago"
+
     def _cap_describe(self, ep: ie.Episode, fresh: bool) -> tuple[str, str, bool]:
         """``(summary, colour, can it be sent)``."""
         images = _plural(ep.captures, "image")
@@ -6640,7 +7010,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         cap = hub_protocol.MAX_LIST_ITEMS
         pilots = (f"the first {cap} of {len(wire.pilots)} pilots" if len(wire.pilots) > cap
                   else _plural(len(wire.pilots), "pilot"))
-        bits = [f"Ready to send: {images}" if fresh else f"Past capture {ep.stamp()}", pilots]
+        bits = [self._cap_age_text(ep)
+                or (f"Ready to send: {images}" if fresh else f"Past capture {ep.stamp()}"),
+                pilots]
         if wire.unnamed:
             bits.append(f"{_plural(min(cap, len(wire.unnamed)), 'ship')} without a readable name")
         if blues:
@@ -6653,6 +7025,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         ep = store.get(its.cap_ready) if store is not None and its.cap_ready else None
         text, color = "", FG_DIM
         if ep is None:
+            if its.cap_ready:           # it was deleted: its system goes with it
+                self._fill_section_system("capture", "")
             its.cap_ready = ""
         else:
             text, color, _ok = self._cap_describe(ep, ep.id == its.cap_fresh)
@@ -6666,31 +7040,47 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _cap_show(self, ep_id: str, *, fresh: bool) -> None:
         """Make this the capture the summary names and Send sends."""
         its = self._its()
-        if its.cap_ready != ep_id:
-            if its.cap_ready:
-                its.cap_systems[its.cap_ready] = self._section_system("capture")
-            # A name typed for a new capture stays; a past one brings its own.
-            if not self._sys_is_typed("capture") or (its.cap_ready and not fresh):
-                self._fill_section_system("capture", its.cap_systems.get(ep_id, ""))
+        was = its.cap_ready
+        if was != ep_id:
+            typed = self._sys_is_typed("capture")
+            if was:
+                its.cap_systems[was] = self._section_system("capture")
+                (its.cap_typed.add if typed else its.cap_typed.discard)(was)
+            # (a name typed for the capture before was meant for that one only)
+            self._fill_section_system("capture", its.cap_systems.get(ep_id, ""))
+            if ep_id in its.cap_typed:
+                its.sys_auto["capture"] = ""
             its.cap_ready = ep_id
+            its.sys_warned.pop("capture", None)
             self._set_section_status("capture", "")
         if fresh:
             its.cap_fresh = ep_id
         self._cap_refresh_summary()
 
     def _cap_new(self, ep_id: str, source: str = "") -> None:
-        """A new capture: show it and look up its system."""
+        """A new capture, or a new scan of the Advanced Capture list: show it
+        and look up its system."""
         its = self._its()
+        ep = self._intelflow_store.get(ep_id)
+        foreign = ep is not None and ep.source == _NOT_LIVE_SOURCE
         self._cap_show(ep_id, fresh=True)
-        its.cap_detecting.add(ep_id)
+        if not self._sys_is_typed("capture"):
+            its.cap_systems.pop(ep_id, None)
+            self._fill_section_system("capture", "")
+        if foreign:
+            its.cap_looking.pop(ep_id, None)
+            return                      # nobody can tell where that was
+        look = its.cap_looking[ep_id] = object()
         who = next((n for n in self._configured_pilots()
                     if source.casefold().startswith(f"{n.casefold()} in ")), "")
         self._find_system_async(
-            lambda name, src: self._cap_system_found(ep_id, name, src), who)
+            lambda name, src: self._cap_system_found(ep_id, look, name, src), who)
 
-    def _cap_system_found(self, ep_id: str, name: str, src: str) -> None:
+    def _cap_system_found(self, ep_id: str, look: object, name: str, src: str) -> None:
         its = self._its()
-        its.cap_detecting.discard(ep_id)
+        if its.cap_looking.get(ep_id) is not look:
+            return                      # a later scan's lookup is running
+        del its.cap_looking[ep_id]
         if name and not its.cap_systems.get(ep_id):
             its.cap_systems[ep_id] = name
         if name and ep_id == its.cap_ready and not self._section_system("capture"):
@@ -6716,8 +7106,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._cap_refresh_summary()
         ep = self._intelflow_store.get(its.cap_ready) if its.cap_ready else None
         if ep is None:
+            sent_at = its.cap_sent_at
+            if (sent_at is not None and time.monotonic() - sent_at < _DOUBLE_CLICK_S
+                    and not self._section_system("capture")):
+                return                  # a second click on what just went out
             self._set_section_status(
                 "capture", "Nothing to send yet. Press Quick Capture, or pick one under "
+                           "Past captures." if sent_at is None else
+                           "Nothing new to send. To correct the last capture, pick it under "
                            "Past captures.", FG_ORANGE)
         elif ep.status == "processing":
             self._set_section_status(
@@ -6728,31 +7124,68 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._cap_send(ep)
 
     def _cap_auto_send(self, ep: ie.Episode) -> None:
-        if (self.config.get("hub", {}).get("auto_send_episodes", False)
-                and self._cap_describe(ep, True)[2]):
-            # Not a click: an unknown name is told every time, never sent.
-            self._its().sys_warned.pop("capture", None)
-            self._cap_send(ep)
+        if (not self.config.get("hub", {}).get("auto_send_episodes", False)
+                or not self._cap_describe(ep, True)[2]):
+            return
+        if ep.source == _NOT_LIVE_SOURCE:
+            self._set_section_status(
+                "capture", "Not sent by itself: the list holds a screenshot or a table. "
+                           "Fill in its System, then press Send.", FG_ORANGE)
+            return
+        # Not a click: an unknown name is told every time, never sent.
+        self._its().sys_warned.pop("capture", None)
+        self._cap_send(ep)
+
+    def _cap_retry_auto(self) -> None:
+        """Auto-send had no link: send those captures once the link is back."""
+        its = self._its()
+        slot = FCToolPilotGUI._primary_scout_slot(self)
+        bcn = slot.beacon if slot is not None else self.beacon
+        linked = self._beacon_snapshot(bcn).get("state") == "linked"
+        auto = self.config.get("hub", {}).get("auto_send_episodes", False)
+        given_up = []
+        pending, its.cap_retry = its.cap_retry, {}
+        for ep_id, since in pending.items():
+            ep = self._intelflow_store.get(ep_id)
+            late = time.monotonic() - since > _AUTO_RETRY_S
+            if ep is None or late or not auto:
+                if ep is not None:
+                    why = "there was no link to a Hub room." if late else "auto-send is off."
+                    given_up.append(self._cap_lost(ep, why))
+            elif not linked:
+                its.cap_retry[ep_id] = since
+            else:
+                its.sys_warned.pop("capture", None)     # not a click: see _cap_auto_send
+                self._cap_send(ep, waited=True)
+                if ep_id in its.cap_retry:              # still not taken
+                    its.cap_retry[ep_id] = since
+        if given_up:
+            self._set_section_status("capture", " ".join(given_up), FG_ORANGE)
 
     def _cap_send(self, ep: ie.Episode, *, waited: bool = False) -> None:
         its = self._its()
         shown = ep.id == its.cap_ready
-        if (not waited and ep.id in its.cap_detecting
+        if (not waited and ep.id in its.cap_looking
                 and not (shown and self._section_system("capture"))):
             # The system is still being looked up: hold the send for 1 s at most.
             if its.cap_wait != ep.id:
                 self._cap_send_waiting()        # an earlier one still held back
             its.cap_wait = ep.id
-            self._set_section_status("capture", "Sending…")
+            if shown:
+                self._set_section_status("capture", "Sending…")
             if its.cap_wait_after is None:
                 its.cap_wait_after = self.root.after(1000, self._cap_send_waiting)
             return
         if shown:
-            system = self._system_to_send("capture")
+            system = self._system_to_send("capture", self._cap_age_text(ep))
             if system is None:
                 return
-        else:       # replaced on screen by a newer one meanwhile
+        else:       # another one is on the screen meanwhile
             system = self._canonicalize_system_name(its.cap_systems.get(ep.id, ""))
+            if system and not self._is_known_system(system):
+                self._set_section_status(
+                    "capture", self._cap_lost(ep, f"unknown system '{system}'."), FG_ORANGE)
+                return
         self._send_episode_to_fc(ep, system)
 
     def _cap_send_waiting(self) -> None:
@@ -6769,89 +7202,103 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._cap_send(ep, waited=True)
 
     def _send_episode_to_fc(self, ep: ie.Episode, system: str = "") -> None:
-        """Queue a capture. The same one can be sent again with another system:
-        the FC's tool then corrects the one it has."""
+        """Queue a capture as it is shown; an older copy still waiting is
+        replaced. See :meth:`_cap_payload` for sending one again."""
         its = FCToolPilotGUI._its(self)
-        payload = hub_protocol.serialize_episode(
-            FCToolPilotGUI._cap_wire_episode(self, ep), system=system)
+        payload = FCToolPilotGUI._cap_payload(self, ep, system)
         key = ("episode", payload["id"], payload["system"])
         slot = FCToolPilotGUI._primary_scout_slot(self)
         col = slot.collector if slot is not None else self.collector
         bcn = slot.beacon if slot is not None else self.beacon
-        if not any(i["key"] == key for i in its.tracked):    # else already on its way
+        its.cap_retry.pop(ep.id, None)
+        FCToolPilotGUI._set_section_status(self, "capture", "")
+        old = next((i for i in its.tracked if i["ep"].id == ep.id), None)
+        if old is None or not FCToolPilotGUI._scout_on_its_way(old, key, slot):
+            if old is not None:
+                its.tracked.remove(old)
             if not col.queue_scout_episode(payload):
-                FCToolPilotGUI._scout_not_queued(
-                    self, "capture", getattr(col, "is_scout_episode_full", None), bcn)
+                its.cap_sent.discard(ep.id)
+                text = FCToolPilotGUI._why_not_queued(
+                    getattr(col, "is_scout_episode_full", None))
+                if (text == "Not linked to a Hub room"
+                        and self.config.get("hub", {}).get("auto_send_episodes", False)):
+                    its.cap_retry[ep.id] = time.monotonic()
+                    n = len(its.cap_retry)
+                    text += (". It goes out by itself if the link is back soon." if n == 1 else
+                             f". {n} captures go out by themselves if the link is back soon.")
+                FCToolPilotGUI._set_section_status(self, "capture", text, FG_ORANGE)
                 return
             its.cap_sent.add(ep.id)
+            its.adv_sent = its.adv_sent or ep.id == its.adv_ep
             its.cap_systems[ep.id] = payload["system"]
-            FCToolPilotGUI._track_scout(self, "capture", key, slot, ep=ep)
+            its.tracked.append(FCToolPilotGUI._scout_item(self, key, slot, ep=ep))
             bcn.trigger_flush()
         FCToolPilotGUI._refresh_scout_send_status(self, slot=slot)
 
-    def _scout_not_queued(self, section: str, is_full, bcn) -> None:
+    @staticmethod
+    def _why_not_queued(is_full) -> str:
         if callable(is_full) and is_full():
-            why = FCToolPilotGUI._scout_waiting_text(
-                FCToolPilotGUI._beacon_snapshot(bcn), 1)[0]
-            text = f"Not sent: too many are waiting already. {why}"
-        else:
-            text = "Not linked to a Hub room"
-        FCToolPilotGUI._set_section_status(self, section, text, FG_ORANGE)
+            return "Not sent: too many are waiting already. Try again once some have gone."
+        return "Not linked to a Hub room"
 
     def _cap_sent(self, item: dict[str, Any]) -> None:
         """The hub has this capture: its summary goes, unless the user changed
-        the system meanwhile and still has to send that."""
+        it or the system meanwhile and still has to send that."""
         its = self._its()
-        ep, system = item["ep"], item["key"][2]
-        if any(i["section"] == "capture" and i["key"][1] == ep.id for i in its.tracked):
-            return                              # its corrected copy is on the way
-        if ep.id == its.cap_fresh:
-            its.cap_fresh = ""
+        ep, key = item["ep"], item["key"]
+        no_system = "" if key[2] else " without a system"
         if ep.id != its.cap_ready:
-            self._set_section_status("capture", f"Sent the {ep.stamp()} capture", FG_GREEN)
+            if ep.id == its.cap_fresh:
+                its.cap_fresh = ""
+            unsent = its.cap_ready and its.cap_ready not in its.cap_sent
+            its.said = (f"Sent the {self._cap_other(ep)}{no_system}."
+                        + (" This one is not sent yet." if unsent else ""))
+            # (as "said", so that a waiting capture's text may replace it)
+            self._set_section_status("capture", its.said, FG_ORANGE if unsent else FG_GREEN)
             return
-        if self._canonicalize_system_name(self._section_system("capture")) == system:
+        system = self._canonicalize_system_name(self._section_system("capture"))
+        same_list = self._cap_wire_id(ep) == key[1]
+        if same_list and system in ("", key[2]):
             its.cap_ready = ""
+            its.cap_sent_at = time.monotonic()
+            if ep.id == its.cap_fresh:
+                its.cap_fresh = ""
             self._fill_section_system("capture", "")
+            self._set_section_status("capture", f"Sent{no_system}", FG_GREEN)
+        else:
+            its.cap_sent.discard(ep.id)
+            self._set_section_status(
+                "capture",
+                f"Sent{no_system or f' with {key[2]}'}. Press Send again to change it to "
+                f"{system}." if same_list else
+                "Sent, but not your later changes. Press Send for those.", FG_ORANGE)
         self._cap_refresh_summary()
-        self._set_section_status("capture", "Sent", FG_GREEN)
 
     # 2. Manual Intel
 
     def _send_quick_intel(self) -> None:
         summary = self._scout_msg_var.get().strip()
         if not summary:
-            self._set_section_status(
-                "manual", "Type what you see first. A system alone is not enough."
-                if self._section_system("manual") else "Type what you see first.", FG_ORANGE)
+            if not self._just_sent("manual"):
+                self._set_section_status(
+                    "manual", "Type what you see first. A system alone is not enough."
+                    if self._section_system("manual") else "Type what you see first.", FG_ORANGE)
             return
         system = self._system_to_send("manual")
         if system is None:
             return
-        if self._queue_scout_text("manual", system, summary, "chat"):
+        why = self._send_line(_SentLine(
+            "manual", "chat", f'"{textwrap.shorten(summary, 60, placeholder="…")}"',
+            summary, system))
+        self._set_section_status("manual", why, FG_ORANGE)
+        if not why:
             self._scout_msg_var.set("")
-
-    def _queue_scout_text(self, section: str, system: str, summary: str, kind: str,
-                          **extra) -> bool:
-        slot = FCToolPilotGUI._primary_scout_slot(self)
-        col = slot.collector if slot is not None else self.collector
-        bcn = slot.beacon if slot is not None else self.beacon
-        if not col.queue_scout_intel(system, summary, kind=kind):
-            self._scout_not_queued(section, getattr(col, "is_scout_intel_full", None), bcn)
-            return False
-        clean = hub_protocol.sanitize_text
-        self._track_scout(section, (
-            "intel", kind, clean(system, hub_protocol.MAX_NAME_LEN),
-            clean(summary, hub_protocol.MAX_TEXT_LEN)), slot, **extra)
-        bcn.trigger_flush()
-        self._refresh_scout_send_status(slot=slot)
-        return True
 
     # 3. Send Local/Dscan: structured reports, one per kind (Step 4)
 
     def _refresh_intel_draft_ui(self) -> None:
         container = getattr(self, "_intel_draft_rows", None)
-        if container is None:
+        if container is None or not container.winfo_exists():   # the tab is switched off
             return
         for child in list(container.winfo_children()):
             try:
@@ -6963,6 +7410,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._its().legacy_looked = True
         if self._sys_is_typed("local"):
             return
+        was = self._section_system("local")
         self._fill_section_system("local", "")
         done = threading.Event()        # set on the Tk thread, once the field is filled
         self._intel_sys_detect_done = done
@@ -6976,6 +7424,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 draft = self._intel_draft
                 draft.system, draft.system_from = name, "log"
                 self._refresh_intel_draft_ui()
+                if was and was != name and draft.local_names and draft.dscan is not None:
+                    self._set_section_status(
+                        "local", f"The system is now {name} for both, not {was}. Remove "
+                                 f"what is not from {name}.", FG_ORANGE)
             if getattr(self, "_intel_send_when_sys_ready", False):
                 self._flush_pending_intel_send()
 
@@ -7000,16 +7452,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if draft is None:
             draft = intel_report_builder.IntelReportDraft()
             self._intel_draft = draft
-        was_empty = not draft.has_content()
+        if not draft.has_content():     # a system typed for no report is not for this one
+            self._fill_section_system("local", "")
         said: dict[str, list[str]] = {"Added": [], "Replaced": []}
         for part in parsed:
             had = draft.local_names if part.kind == "local" else draft.dscan
             said["Replaced" if had else "Added"].append(_LD_NAMES[part.kind])
             draft.apply_paste(part)
-        if was_empty:
-            self._ld_find_system()
+        self._ld_find_system()          # a jump may lie between two pastes
         left_out = parsed[0].left_out
-        self._its().ld_batch = []
         self._set_section_status("local", ". ".join(
             f"{verb} {' and '.join(kinds)}" for verb, kinds in said.items() if kinds
         ) + (f". {_plural(left_out, 'other line')} left out" if left_out else ""))
@@ -7053,13 +7504,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         return (isinstance(done, threading.Event) and not done.is_set()
                 and not self._section_system("local"))
 
+    @staticmethod
+    def _paste_summary(text: str) -> tuple[str, int, int]:
+        """An old hub's text box as one line, and how much of it fits."""
+        return format_paste_intel_summary(text, hub_protocol.MAX_TEXT_LEN)
+
     def _send_paste_intel(self, *, _skip_sys_wait: bool = False) -> None:
         """An old hub: the pasted text goes out as one line."""
-        summary, sent_n, total_n = format_paste_intel_summary(
-            self._txt_paste.get("1.0", tk.END), hub_protocol.MAX_TEXT_LEN
-        )
+        text = self._txt_paste.get("1.0", tk.END).strip()
+        summary, sent_n, total_n = self._paste_summary(text)
         if not summary:
-            self._set_section_status("local", "Paste a Local or D-scan first", FG_ORANGE)
+            if not self._just_sent("local"):
+                self._set_section_status("local", "Paste a Local or D-scan first", FG_ORANGE)
             return
         if not _skip_sys_wait:
             if not self._its().legacy_looked:       # typed or Ctrl+V in the box
@@ -7070,8 +7526,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         system = self._system_to_send("local")
         if system is None:
             return
-        done = f"Sent the first {sent_n} of {total_n} lines." if sent_n < total_n else "Sent"
-        if self._queue_scout_text("local", system, summary, "paste", done=done):
+        size = f"the first {sent_n} of {total_n}" if sent_n < total_n else str(total_n)
+        why = self._send_line(_SentLine(
+            "local", "paste", f"Pasted text, {size} line{'' if total_n == 1 else 's'}",
+            text, system, self._sys_is_typed("local")))
+        self._set_section_status("local", why, FG_ORANGE)
+        if not why:
+            self._txt_paste.delete("1.0", tk.END)
+            self._fill_section_system("local", "")
             self._its().legacy_looked = False
 
     def _ld_content(self, kind: str) -> Any:
@@ -7080,94 +7542,30 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return None
         return (list(draft.local_names) or None) if kind == "local" else draft.dscan
 
+    def _ld_note(self) -> str:
+        return str(self._intel_rep_note_var.get() or "").strip()[
+            : hub_protocol.MAX_INTEL_REPORT_NOTE_LEN]
+
     def _ld_remove(self, kind: str) -> None:
-        its = self._its()
+        """The "x" of an attached row."""
         self._intel_draft.clear_part(kind)
-        part = its.ld_parts[kind]
-        part.sig = None
-        if not part.pending:
-            part.in_flight = None
-            if kind in its.ld_batch:
-                its.ld_batch.remove(kind)
-                self._refresh_ld_status()
         self._refresh_intel_draft_ui()
 
-    def _cancel_ld_timeout(self, part: _LocalDscanPart) -> None:
-        after_id, part.after = part.after, None
-        if after_id is not None and getattr(self, "root", None) is not None:
-            try:
-                self.root.after_cancel(after_id)
-            except Exception:
-                pass
-
-    def _cancel_intel_send_timeout(self) -> None:
-        for part in self._its().ld_parts.values():
-            self._cancel_ld_timeout(part)
-
-    def _on_intel_send_timeout(self, kind: str, report_id: str) -> None:
-        part = self._its().ld_parts[kind]
-        if part.rid != report_id or not part.pending:
-            return
-        part.after = None
-        part.pending = False
-        part.result = "timeout"
-        self._refresh_ld_status()
-
-    def _refresh_ld_status(self) -> None:
-        """What became of the reports of the last Send, in one line."""
-        its = self._its()
-        results = [(k, its.ld_parts[k].result) for k in ("local", "dscan") if k in its.ld_batch]
-        if not results:
-            self._set_section_status("local", "")
-            return
-        kinds = {r for _k, r in results}
-        whole = {
-            "sending": "Sending…", "hub": "Sent", "fc": "The FC has it",
-            "timeout": "Not sent. Press Send again.",
-            "rate_limited": "Wait a moment, then press Send again.",
-            "unlinked": "Not linked to a Hub room",
-        }
-        if len(results) == 2:
-            whole.update(sending="Sending 2 reports…", hub="Both sent", fc="The FC has both")
-        if len(kinds) == 1:
-            text = whole[results[0][1]]
-        elif kinds == {"hub", "fc"}:
-            text = "Both sent"
-        else:
-            each = {
-                "sending": "{}: sending…", "hub": "{} sent.", "fc": "{} sent.",
-                "timeout": "{}: not sent, press Send again.",
-                "rate_limited": "{}: wait a moment, then press Send again.",
-                "unlinked": "{}: not linked to a Hub room.",
-            }
-            text = " ".join(each[r].format(_LD_NAMES[k]) for k, r in results)
-        self._set_section_status(
-            "local", text,
-            FG_ORANGE if kinds & {"timeout", "rate_limited", "unlinked"}
-            else FG_DIM if "sending" in kinds else FG_GREEN)
-
     def _send_intel_report(self, *, _skip_sys_wait: bool = False) -> None:
-        """Queue what is attached, Local and D-scan each as a report of its own
-        (own id, own answer), with the section's system and note."""
-        import secrets as _secrets
-
+        """Move what is attached out of the form: Local and D-scan each as a
+        report of its own, with the section's system and note. What could not
+        be queued stays."""
         draft = getattr(self, "_intel_draft", None)
         if draft is None or not draft.has_content():
-            self._set_section_status("local", "Paste a Local or D-scan first", FG_ORANGE)
+            if not self._just_sent("local"):
+                hint = (". To change a waiting one, take it back."
+                        if any(ln.section == "local" and ln.state == "waiting"
+                               for ln in self._its().lines) else "")
+                self._set_section_status("local", f"Paste a Local or D-scan first{hint}",
+                                         FG_ORANGE)
             return
         if not _skip_sys_wait and self._ld_lookup_running():
             self._hold_ld_send()
-            return
-        slot = FCToolPilotGUI._primary_scout_slot(self)
-        col = slot.collector if slot is not None else self.collector
-        bcn = slot.beacon if slot is not None else self.beacon
-        # AM4/AN1: BeaconClient.hub_features is a property returning frozenset[str].
-        feats = getattr(bcn, "hub_features", frozenset()) or frozenset()
-        if "intel_reports" not in feats:
-            self._set_section_status(
-                "local",
-                "Hub does not support intel reports yet" if feats
-                else "Waiting for the Hub connection. Try again in a moment.", FG_ORANGE)
             return
         system = self._system_to_send("local")
         if system is None:
@@ -7175,39 +7573,27 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if system != draft.system:
             draft.system = system
             draft.system_from = "typed" if system else ""
-        draft.note = str(self._intel_rep_note_var.get() or "").strip()[: hub_protocol.MAX_INTEL_REPORT_NOTE_LEN]
-        its = self._its()
-        its.ld_batch = []
-        queued = False
-        for kind in ("local", "dscan"):
+        draft.note = self._ld_note()
+        why = ""
+        for kind in _LD_NAMES:
             content = self._ld_content(kind)
-            part = its.ld_parts[kind]
-            if part.pending:            # AN2: one at a time per kind, no double sends
-                its.ld_batch.append(kind)
-                continue
             if content is None:
                 continue
-            its.ld_batch.append(kind)
-            # AN3: unchanged since a timeout / rate limit -> the same report id,
-            # so a retry and a late arrival are one report for the hub.
-            sig = (json.dumps(content, sort_keys=True), draft.system, draft.note)
-            rid = part.rid if part.rid and sig == part.sig else _secrets.token_hex(8)
-            if not col.queue_intel_report_parts(draft.only(kind).build_wire_parts(report_id=rid)):
-                part.result = ("rate_limited" if col.is_active()
-                               else "unlinked")      # active: its queue is full
-                continue
-            # AN2/AM8: keep EXACTLY what was sent, so its ack clears only that.
-            part.rid, part.sig = rid, sig
-            part.in_flight = {"content": json.loads(sig[0]), "system": draft.system,
-                              "note": draft.note}
-            part.pending, part.result = True, "sending"
-            self._cancel_ld_timeout(part)
-            part.after = self.root.after(
-                15_000, lambda _k=kind, _r=rid: self._on_intel_send_timeout(_k, _r))
-            queued = True
-        self._refresh_ld_status()
-        if queued:
-            bcn.trigger_flush()
+            size = (_plural(len(content), "name") if kind == "local" else
+                    intel_report_builder.format_dscan_preview(content).split("  ")[0])
+            line = _SentLine("local", kind, f"{_LD_NAMES[kind]}, {size}", draft.only(kind),
+                             system, self._sys_is_typed("local"), draft.note)
+            line.made = draft.made.get(kind, line.made)
+            not_queued = self._send_line(line)
+            why = not_queued or why
+            if not not_queued:
+                draft.clear_part(kind)
+        self._set_section_status("local", why, FG_ORANGE)
+        if not draft.has_content():         # AM3: the next paste looks up its own system
+            draft.system = draft.system_from = draft.note = ""
+            self._intel_rep_note_var.set("")
+            self._fill_section_system("local", "")
+        self._refresh_intel_draft_ui()
 
     def _set_my_fit_status(self, text: str, color: str = FG_DIM) -> None:
         lbl = getattr(self, "_lbl_my_fit_status", None)
@@ -7295,46 +7681,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         for ack in acks or ():
             rid = str(ack.get("report_id") or "")
             st = str(ack.get("status") or "")
-            kind = next((k for k, p in its.ld_parts.items() if rid and p.rid == rid), None)
-            if kind is None:
+            line = next((ln for ln in its.lines
+                         if rid and ln.rid == rid and ln.kind in _LD_NAMES), None)
+            if line is None:
                 continue
-            part = its.ld_parts[kind]
             if st in ("hub", "fc"):
-                if part.result != "fc":
-                    part.result = st
-                if part.in_flight is not None:      # AN3: also after a timeout
-                    self._ld_delivered(kind, part)
-            elif st == "rate_limited" and part.in_flight is not None:
-                part.result = st
-                part.pending = False
-                self._cancel_ld_timeout(part)
-            else:
-                continue
-            if kind not in its.ld_batch:
-                its.ld_batch = [kind]
-            self._refresh_ld_status()
-
-    def _ld_delivered(self, kind: str, part: _LocalDscanPart) -> None:
-        """AN2: clear ONLY what was sent. The note and the system stay while the
-        other report still needs them."""
-        sent, part.in_flight, part.sig = part.in_flight, None, None
-        part.pending = False
-        self._cancel_ld_timeout(part)
-        draft = self._intel_draft
-        if self._ld_content(kind) == sent["content"]:
-            draft.clear_part(kind)
-        other = "dscan" if kind == "local" else "local"
-        waiting = self._its().ld_parts[other].in_flight
-        if waiting is None or waiting["content"] != self._ld_content(other):
-            if str(self._intel_rep_note_var.get() or "").strip() == sent["note"]:
-                self._intel_rep_note_var.set("")
-                draft.note = ""
-            # AM3: the next report looks up its own system.
-            if (not draft.has_content() and sent["system"]
-                    == self._canonicalize_system_name(self._section_system("local"))):
-                draft.system = draft.system_from = ""
-                self._fill_section_system("local", "")
-        self._refresh_intel_draft_ui()
+                if line.answer != "fc":
+                    line.answer = st
+                if line.state == "failed" and line.parts == 1:
+                    line.state = "waiting"          # AN3: a late answer
+                elif line.state == "sent":
+                    line.at = time.monotonic()      # leave it time to be read
+            elif st == "rate_limited" and line.state == "waiting":
+                # The rest of a long Local would arrive as a fragment.
+                line.item["beacon"].withdraw_scout(line.item["key"])
+                line.answer = "refused"
+                self._line_failed(line, "the Hub takes only a few reports at a time. "
+                                        "Wait 10 seconds, then send it again.")
+        self._follow_lines()
 
     # -- monitors & event handlers ------------------------------------------
 
@@ -9937,7 +10301,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 amap.save()
         except Exception:
             pass
-        self._cancel_intel_send_timeout()
         self._close_autocomplete_dropdowns()
         cc = getattr(self, "_char_checks", None)
         if cc is not None:
