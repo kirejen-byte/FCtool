@@ -116,7 +116,7 @@ MAX_LOSS_PAGES = 10  # safety bound: 10 * 200 = 2000 losses max
 
 # Shape of the cached analysis result. Bump it whenever a field changes meaning:
 # a cached result with any other version is stale and never rendered.
-RESULT_VERSION = 2
+RESULT_VERSION = 3
 
 LOOKBACK_DAYS = 182  # ~6 months
 
@@ -916,11 +916,12 @@ class CynoChecker:
         Returns ``(rows, killmails, partial, read)``: the qualifying display rows
         (newest first), their full killmails by id (in memory only: the group
         rules need the victim and attackers), True if a loss since the cutoff may
-        be missing (a failed request, or MAX_LOSS_PAGES reached), and the number
-        of losses looked at. Never raises.
+        be missing (a failed request, an unreadable entry, or MAX_LOSS_PAGES
+        reached), and the number of losses looked at. Never raises.
         """
         rows: list[dict] = []
         killmails: dict[int, dict] = {}
+        seen: set[int] = set()
         partial = False
         read = 0
         try:
@@ -933,14 +934,19 @@ class CynoChecker:
                 for entry in entries:
                     entry = entry if isinstance(entry, dict) else {}
                     km_id = _valid_id(entry.get("killmail_id"))
-                    if not km_id or km_id in killmails:
-                        continue  # unusable, or shifted here from the last page
+                    if km_id in seen:
+                        continue  # shifted here from the last page
+                    if not km_id:
+                        partial = True  # unreadable: may be a loss we missed
+                        continue
+                    seen.add(km_id)
                     zkb = entry.get("zkb")
                     km_hash = zkb.get("hash") if isinstance(zkb, dict) else None
                     killmail = entry
                     if not isinstance(entry.get("victim"), dict):
                         # Not a full killmail: fetch it from ESI instead.
                         if not km_hash:
+                            partial = True
                             continue
                         killmail = self._get_killmail(km_id, km_hash)
                         if killmail is None:
