@@ -243,7 +243,7 @@ pyinstaller --clean --noconfirm FCTool.spec
 - **Doctrine import limits** — a `.fctdoc` file with a broken fit imports the rest and lists warnings. Tags can have 40 characters and a slot 12 tags; notes over 20,000 characters are left out.
 - Every dialog — settings prompts, pickers, confirmations, file choosers — now opens **centred over the FCTool window** on whichever monitor it is on, instead of wherever Windows last felt like putting it, and the keyboard focus lands in the first field as before. That now covers the windows built outside the main one too — the **FC HUD settings** popup, the **Fleet Templates** dialogs, the **Overview Manager** prompts and the **MOTD pill canvas** prompts.
 - **Sharing the app:** sign-in uses PKCE, so you can hand someone `FCTool.exe` + a `config.json` containing only your **`client_id`** (with `client_secret` left blank) — there's no secret to leak. Each person signs in with their own EVE character.
-- Runtime caches (`esi_cache.json`, `systems_cache.json`, `regions_cache.json`, …) plus your `config.json` and ESI tokens are gitignored and regenerate locally on first run. The static EVE stargate graph (`stargate_jumps.json`) **is** committed so the project builds from a clean clone.
+- Runtime caches (`esi_cache.json`, `systems_cache.json`, …) plus your `config.json` and ESI tokens are gitignored and regenerate locally on first run. The static EVE tables (`stargate_jumps.json`, `system_coords.json`, `map_layout.json`) **are** committed, so the project builds from a clean clone and region names need no download.
 - Built with `requests`, `pygame` (audio), and `edge-tts` (text-to-speech).
 
 ### EVE logs on Linux (Wine / Proton / Lutris)

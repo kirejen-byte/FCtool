@@ -248,18 +248,38 @@ NON_KSPACE_REGIONS: tuple[tuple[int, str], ...] = (
 
 _region_lock = threading.Lock()
 _region_map: dict[str, str] | None = None
+_region_names_failure_logged = False
 
 
 def _bundled_region_names() -> dict[int, str]:
-    """{region_id: name} of the K-space regions from the bundled map_layout.json;
-    {} on any failure."""
+    """{region_id: name} of the K-space regions from the bundled map_layout.json.
+
+    A bad record is skipped on its own. {} if the file is missing or unreadable:
+    that is logged once, but every call tries the file again."""
+    global _region_names_failure_logged
     try:
-        with open(resolve_data_file("map_layout.json"), "r", encoding="utf-8") as f:
+        path = resolve_data_file("map_layout.json")
+        if path is None:
+            if not _region_names_failure_logged:
+                _region_names_failure_logged = True
+                log.warning("map_layout.json not found; no K-space region names")
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
             regions = json.load(f)["regions"]
-        return {int(rid): rec["name"] for rid, rec in regions.items()
-                if rec["name"] and isinstance(rec["name"], str)}
+        names = {}
+        for rid, rec in regions.items():
+            name = rec.get("name") if isinstance(rec, dict) else None
+            if not name or not isinstance(name, str):
+                continue
+            try:
+                names[int(rid)] = name
+            except ValueError:
+                continue
+        return names
     except Exception:
-        log.exception("Failed to read the region names from map_layout.json")
+        if not _region_names_failure_logged:
+            _region_names_failure_logged = True
+            log.exception("Failed to read the region names from map_layout.json")
         return {}
 
 
@@ -280,7 +300,9 @@ def get_region_map() -> dict[str, str]:
 
     Local tables only: no network, never raises. Built once and shared, so do
     not modify the result. The lock makes startup threads that ask together
-    share one build. An empty build is not kept, so a later call tries again."""
+    share one build. An empty build is not kept, so a later call reads
+    map_layout.json again; system_coords reads its own file only once per
+    process, so a failure there lasts until the app restarts."""
     global _region_map
     with _region_lock:
         if _region_map is not None:
@@ -302,10 +324,12 @@ def get_region_names() -> list[str]:
 
 
 def _reset_region_memo_for_tests() -> None:
-    """Forget the built region map. Tests only - never called by the app."""
-    global _region_map
+    """Forget the built region map and the logged failure. Tests only - never
+    called by the app."""
+    global _region_map, _region_names_failure_logged
     with _region_lock:
         _region_map = None
+        _region_names_failure_logged = False
 
 
 import re
