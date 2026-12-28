@@ -1,26 +1,31 @@
 """
-CynoCheck — find a character's recent cyno-ship LOSSES.
+CynoCheck — a character's recent cyno LOSSES, and the group they fly with.
 
-Given an EVE ``character_id``, look at the character's killboard LOSSES over the
-past 6 months and report the ones where the victim hull was a cyno-capable ship
-(HIC / Force Recon / Strategic Cruiser / Stealth Bomber / Covert Ops) AND a
-Cynosural Field Generator (normal or covert) was fitted in a high slot. These
-are "lightswitch" / cyno-alt losses — useful intel on who a hostile uses to
-bridge capitals into your space.
+Given an EVE ``character_id``, look at the character's killboard over the past
+6 months and report:
 
-The feature is *losses only* and works WITHOUT login: zKillboard's REST API and
-ESI killmail GETs are public. All HTTP goes through a small injectable fetcher
+* every loss, in ANY hull, that had a Cynosural Field Generator (standard,
+  covert or industrial) fitted in a high slot, counted per cyno type and per
+  ship class;
+* the group the pilot belongs to, or most likely flies with, with a label that
+  says how good the evidence is.
+
+It works WITHOUT login: zKillboard's REST API and the ESI calls used here are
+public. All HTTP goes through a small injectable fetcher
 (:class:`_HttpFetcher`) so tests can run fully offline.
 
 Data sources
 ------------
-* zKillboard losses list (per cyno group):
-  ``https://zkillboard.com/api/characterID/{cid}/losses/groupID/{gid}/page/{n}/``
-  (TRAILING SLASH REQUIRED). Each entry is ``{"killmail_id", "zkb": {...}}``;
-  ``killmail_time`` is taken from the ESI killmail, not this list.
-* ESI killmail (public, immutable):
-  ``{ESI_BASE}/killmails/{killmail_id}/{hash}/`` — gives ``victim.ship_type_id``,
-  ``victim.items[]`` and ``killmail_time``. Cached forever.
+* zKillboard losses: ``https://zkillboard.com/api/losses/characterID/{cid}/``
+  and ``.../page/{n}/`` for n > 1 (TRAILING SLASH REQUIRED). Newest first, 200
+  per page. Each entry is a FULL killmail in ESI's snake_case shape
+  (``killmail_id``, ``killmail_time``, ``solar_system_id``, ``victim`` with
+  ``items[]``, ``attackers``) plus ``zkb``, so no ESI killmail request is made.
+  Only an entry without a ``victim`` falls back to
+  ``{ESI_BASE}/killmails/{id}/{hash}/`` (immutable, cached forever).
+* zKillboard kills: ``https://zkillboard.com/api/kills/characterID/{cid}/``,
+  the newest 200 kills in the same shape, with the pilot among the
+  ``attackers``.
 * zKillboard "related" battle: ``https://zkillboard.com/api/related/{system_id}/{YYYYMMDDHH00}/``
   — the cluster of killmails around a fight (the ~1h battle report for a system
   at a given HOUR). zKill's related endpoint only accepts an HOUR-ALIGNED
@@ -32,39 +37,48 @@ Data sources
   an ``involved`` list (ALL participants, the victim included with
   ``isVictim: true``) INLINE — camelCase fields (``characterID``,
   ``corporationID``, ``allianceID``, ``shipTypeID``) plus ``allianceName`` /
-  ``corporationName``. This is the PRIMARY association signal: for each recent
-  cyno LOSS we read who killed the pilot (the loss's attackers = the "enemy")
-  and then scan the surrounding battle to find who fought ON THE PILOT'S SIDE
-  (i.e. the pilot's blues — the bridge's friends), all from the inline data — no
-  per-killmail ESI re-fetch. Cached FOREVER (immutable history), keyed by
+  ``corporationName``. Cached FOREVER (immutable history), keyed by
   ``(system_id, YYYYMMDDHH00)``.
 * zKillboard character stats: ``https://zkillboard.com/api/stats/characterID/{cid}/``
-  — the FALLBACK association signal (an all-time aggregate of who the character
-  most flies with). zKill's ``topLists`` is frequently empty in practice, so we
-  fall back to the populated ``topAllTime`` section (confirmed via live API
-  inspection).
+  — an all-time aggregate of who the character most flies with. zKill's
+  ``topLists`` is frequently empty in practice, so we fall back to the populated
+  ``topAllTime`` section (confirmed via live API inspection).
 * Public ESI affiliation: ``POST {ESI_BASE}/characters/affiliation/`` with
-  ``[character_id]`` — to learn the character's OWN corp/alliance so we can
-  exclude them from the association.
+  ``[character_id]`` — the character's current corp/alliance.
 
-Association
+Which group
 -----------
-The reported ``association`` carries a ``basis`` field:
-  * ``"battles"`` — inferred from the battle around recent cyno losses (primary),
-    read entirely from the related endpoint's inline team-summary data.
-  * ``"stats"``   — the all-time zKill stats aggregate (hybrid fallback, used
-    when the battle scan yields no usable friendly entity or is unavailable).
-A degraded/unavailable battle scan never crashes the run: it marks the result
-partial and falls back to stats; if that too is empty, ``{"kind": "unknown"}``.
+The first rule that answers wins. ``association`` carries its ``label`` and
+``basis``:
+
+  0. ``member`` / ``membership`` — in an alliance now, or else at the latest
+     cyno loss. No kills, battle or stats request is made.
+  1. ``likely`` / ``kills`` — one group is at least half of the company on the
+     pilot's own kills, over 2 or more fights' worth of votes.
+  2. ``possible`` / ``kills`` — the same count with lower thresholds.
+  3. ``possible`` / ``battles`` — who fought the pilot's killers in the battles
+     around recent cyno losses.
+  4. ``possible`` / ``stats`` — the all-time zKill stats aggregate.
+  5. ``unknown``.
+
+Rules 1 and 2 are :func:`company_from_kills`; the thresholds were measured on a
+year of killmails, so do not tune them by feel. Killmails show who a pilot
+FLIES WITH, not who they work for, and :func:`format_result_lines` says so.
+
+A failed request never crashes the run: it marks the result partial and the
+next rule gets its turn. Once zKillboard blocks us (403/429) the run makes no
+further zKillboard request.
 
 Caching
 -------
 ``cyno_cache.json`` (in :func:`app_path.app_dir`, cloned from the StandingsCache
-atomic-write pattern) stores the per-character analysis result + a timestamp and
-exposes ``is_stale(max_age_hours)``. Individual killmails (immutable) are cached
-forever in the same file under ``"killmails"``; "related" battle clusters
-(immutable history) are cached forever under ``"related"``, keyed by
-``<system_id>:<YYYYMMDDHH00>`` (the hour-floored battle key).
+atomic-write pattern) stores the per-character analysis result + a timestamp +
+:data:`RESULT_VERSION` (any other version reads as stale) and exposes
+``is_stale(max_age_hours)``. Partial results are not cached. Killmails fetched
+from ESI (immutable) are cached forever in the same file under ``"killmails"``;
+inline killmails are not stored. "related" battle clusters (immutable history)
+are cached forever under ``"related"``, keyed by ``<system_id>:<YYYYMMDDHH00>``
+(the hour-floored battle key).
 """
 
 from __future__ import annotations
@@ -74,6 +88,7 @@ import os
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 
 import requests
 
@@ -83,8 +98,7 @@ from app_path import app_dir
 from esi_constants import ESI_BASE, ESI_HEADERS_JSON as HEADERS
 from rate_limiter import rate_limit
 from ship_classes import (
-    CYNO_LOSS_GROUPS,
-    CYNO_MODULE_IDS,
+    CYNO_MODULE_TYPES,
     cyno_loss_hull_class,
 )
 
@@ -94,10 +108,14 @@ ZKILL_API = "https://zkillboard.com/api"
 
 # zKillboard REST returns up to 200 mails per page (its real page size; a short
 # page therefore means the last page).
-# We stop a group early on the first page whose mails are entirely older than
-# the cutoff, so the exact value only bounds the worst case.
+# We stop at the first mail older than the cutoff, so the page bound only limits
+# the worst case.
 ZKILL_PAGE_SIZE = 200
-MAX_PAGES_PER_GROUP = 10  # safety bound: 10 * 200 = 2000 mails/group max
+MAX_LOSS_PAGES = 10  # safety bound: 10 * 200 = 2000 losses max
+
+# Shape of the cached analysis result. Bump it whenever a field changes meaning:
+# a cached result with any other version is stale and never rendered.
+RESULT_VERSION = 2
 
 LOOKBACK_DAYS = 182  # ~6 months
 
@@ -117,6 +135,20 @@ _RETENTION_DAYS = 2 * LOOKBACK_DAYS  # ~364 days
 # response already carries every kill's victim + attackers inline, so there is no
 # per-killmail fan-out to bound — we scan all of a battle's kills in memory.
 MAX_BATTLES = 8
+
+# Own-kills rule (company_from_kills). Measured on a year of killmails
+# (Dec 2025 - Dec 2026): keep the values and the counting order together.
+FIGHT_BLOCK_S = 7200          # a fight = one system in one 2-hour block
+LIKELY_MIN_VOTES = 2.0        # one vote per fight, split between its groups
+LIKELY_MIN_SHARE = 0.50
+POSSIBLE_MIN_VOTES = 0.4
+POSSIBLE_MIN_SHARE = 0.40
+
+# NPC (starter / faction) corporations: never a group.
+NPC_CORP_IDS = range(1_000_000, 2_000_000)
+
+# Class label of a cyno loss whose hull is unlisted or could not be resolved.
+OTHER_HULL_LABEL = "Other"
 
 # High-slot inventory flags (EVE SDE). A cyno generator only counts if it is
 # actually FITTED in a high slot, not sitting in cargo/hold. HiSlot0..HiSlot7.
@@ -175,18 +207,214 @@ def _iter_items(items):
             yield from _iter_items(nested)
 
 
-def victim_has_high_slot_cyno(items) -> bool:
-    """Return True if victim.items[] contains a cyno module in a HIGH slot.
+def victim_cyno_types(items) -> list[str]:
+    """The cyno types ("Standard", "Covert", "Industrial") fitted in a HIGH slot
+    of victim.items[], sorted, each once.
 
     Recurses into nested container items. A cyno generator in cargo, a hold, or
-    a low/med slot does NOT qualify — only a fitted high-slot generator marks
-    the hull as an actual cyno ship.
+    a low/med slot does NOT count — only a fitted one makes it a cyno ship.
     """
+    found: set[str] = set()
     for it in _iter_items(items):
         type_id = it.get("item_type_id")
-        if type_id in CYNO_MODULE_IDS and _is_high_slot(it.get("flag")):
-            return True
-    return False
+        if (isinstance(type_id, int) and type_id in CYNO_MODULE_TYPES
+                and _is_high_slot(it.get("flag"))):
+            found.add(CYNO_MODULE_TYPES[type_id])
+    return sorted(found)
+
+
+# ── who a pilot flies with (pure) ────────────────────────────────────────────
+
+def _valid_id(value) -> int | None:
+    """``value`` if it is a usable EVE id (a positive int), else None."""
+    return value if type(value) is int and value > 0 else None
+
+
+def _is_npc_corp(entity_id) -> bool:
+    return entity_id in NPC_CORP_IDS
+
+
+def _company_entity(party) -> tuple[int, str] | None:
+    """``(id, kind)`` of a killmail party's group, or None.
+
+    The alliance, else the PLAYER corporation. Only for real pilots
+    (``character_id`` present); an NPC corp is not a group.
+    """
+    if not isinstance(party, dict) or not _valid_id(party.get("character_id")):
+        return None
+    alliance = _valid_id(party.get("alliance_id"))
+    if alliance:
+        return alliance, "alliance"
+    corp = _valid_id(party.get("corporation_id"))
+    if corp and not _is_npc_corp(corp):
+        return corp, "corporation"
+    return None
+
+
+def _pilots_per_entity(attackers, kinds: dict[int, str],
+                       skip_character=None) -> dict[int, int]:
+    """Count the pilots of each group in one ``attackers`` list. Fills ``kinds``
+    ({entity id: "alliance" | "corporation"}) on the way."""
+    pilots: dict[int, set] = {}
+    for party in attackers if isinstance(attackers, list) else ():
+        entity = _company_entity(party)
+        if entity is None or party["character_id"] == skip_character:
+            continue
+        pilots.setdefault(entity[0], set()).add(party["character_id"])
+        kinds[entity[0]] = entity[1]
+    return {eid: len(chars) for eid, chars in pilots.items()}
+
+
+def _add_vote(votes: dict[int, Fraction], counts: dict[int, int]) -> None:
+    """Add one vote to ``votes``, split in proportion to ``counts``. Fractions,
+    so the sums and the threshold tests do not depend on order or rounding."""
+    total = sum(counts.values())
+    for eid, count in counts.items():
+        votes[eid] = votes.get(eid, Fraction(0)) + Fraction(count, total)
+
+
+def killer_votes(loss_killmails) -> dict[int, float]:
+    """{entity id: votes} of the groups that killed the pilot: one vote per loss,
+    split by the number of attackers per group."""
+    votes: dict[int, Fraction] = {}
+    for km in loss_killmails:
+        if isinstance(km, dict):
+            _add_vote(votes, _pilots_per_entity(km.get("attackers"), {}))
+    return {eid: float(v) for eid, v in votes.items()}
+
+
+def company_from_kills(kills, character_id: int, own_corps, cutoff: datetime,
+                       killers: dict[int, float] | None = None) -> dict:
+    """Count who ``character_id`` flies with on their own kills. Pure.
+
+    ``kills`` are full killmails with the pilot among the ``attackers``. Only
+    kills since ``cutoff`` made while the pilot was in no alliance count.
+
+    1. A fight is one system in one :data:`FIGHT_BLOCK_S` block. Per kill, count
+       the other pilots of each group; per fight, keep each group's MAXIMUM.
+    2. A fight has one vote, split in proportion to those numbers.
+    3. Only then drop the pilot's own corps: ``own_corps`` plus every corp on the
+       pilot's own rows in ``kills``. Share = votes / the votes that remain.
+
+    The top group (ties: an alliance first, then the lowest id) is ``"likely"``
+    or ``"possible"`` by the module thresholds, but never when it has at least as
+    many ``killers`` votes (:func:`killer_votes`) as company votes.
+
+    Returns ``{"label": "likely" | "possible" | None, "id", "kind", "votes",
+    "share", "fights", "all_votes"}``. ``fights`` is the number of distinct
+    fights behind the share: those with a pilot of any group but the pilot's own
+    corps. ``id`` and ``kind`` are None when there is no such fight.
+    """
+    own = {c for c in own_corps if c}
+    kinds: dict[int, str] = {}
+    fights: dict[tuple[int, int], dict[int, int]] = {}
+    for kill in kills if isinstance(kills, list) else ():
+        attackers = kill.get("attackers") if isinstance(kill, dict) else None
+        if not isinstance(attackers, list):
+            continue
+        me = next((a for a in attackers if isinstance(a, dict)
+                   and a.get("character_id") == character_id), None)
+        if me is None:
+            continue
+        own_corp = _valid_id(me.get("corporation_id"))
+        if own_corp:
+            own.add(own_corp)
+        when = _parse_km_time(kill.get("killmail_time"))
+        system_id = _valid_id(kill.get("solar_system_id"))
+        if (me.get("alliance_id") or when is None or when < cutoff
+                or system_id is None):
+            continue
+        fight = fights.setdefault(
+            (system_id, int(when.timestamp()) // FIGHT_BLOCK_S), {})
+        for eid, n in _pilots_per_entity(attackers, kinds, character_id).items():
+            fight[eid] = max(fight.get(eid, 0), n)
+
+    votes: dict[int, Fraction] = {}
+    for counts in fights.values():
+        _add_vote(votes, counts)
+    votes = {eid: v for eid, v in votes.items() if eid not in own}
+    out = {"label": None, "id": None, "kind": None, "votes": 0.0, "share": 0.0,
+           "fights": sum(1 for counts in fights.values() if counts.keys() - own),
+           "all_votes": {eid: float(v) for eid, v in votes.items()}}
+    if not votes:
+        return out
+
+    top = min(votes, key=lambda e: (-votes[e], kinds[e] != "alliance", e))
+    top_votes = float(votes[top])
+    share = float(votes[top] / sum(votes.values()))
+    out.update(id=top, kind=kinds[top], votes=top_votes, share=share)
+    if (killers or {}).get(top, 0.0) >= top_votes:
+        return out
+    if top_votes >= LIKELY_MIN_VOTES and share >= LIKELY_MIN_SHARE:
+        out["label"] = "likely"
+    elif top_votes >= POSSIBLE_MIN_VOTES and share >= POSSIBLE_MIN_SHARE:
+        out["label"] = "possible"
+    return out
+
+
+# ── result text (pure) ───────────────────────────────────────────────────────
+
+def _plural(n, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def _losses_text(total: int) -> str:
+    if not total:
+        return "No cyno losses in the last 6 months"
+    return f"{_plural(total, 'cyno loss', 'cyno losses')} in the last 6 months"
+
+
+def _counts_text(counts: dict[str, int]) -> str:
+    """``"Covert 8 · Industrial 4"``: highest count first, then by name."""
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return " · ".join(f"{name} {n}" for name, n in ranked)
+
+
+def _group_lines(assoc: dict, partial: bool) -> list[str]:
+    label, basis = assoc.get("label"), assoc.get("basis")
+    if label not in ("member", "likely", "possible") or not assoc.get("name"):
+        # A partial run may have missed the evidence: don't call it lacking.
+        return ["Group: unknown" if partial
+                else "Group: unknown, not enough evidence"]
+    group = f"{assoc['name']} ({assoc.get('kind')})"
+    if label == "member":
+        if assoc.get("current"):
+            return [f"Member of {group}"]
+        now = ", in no alliance now" if assoc.get("current") is False else ""
+        return [f"Was in {group} at the latest cyno loss{now}"]
+
+    also = ""
+    if basis == "kills":
+        why = (f"{assoc['share']:.0%} of company over "
+               f"{_plural(assoc['fights'], 'fight', 'fights')}")
+    elif basis == "battles":
+        why = (f"on the same side in {assoc['battle_count']} of "
+               f"{_plural(assoc['sample_total'], 'battle', 'battles')}")
+        also = " · ".join(f"{r['name']} {r['battle_count']}"
+                          for r in assoc.get("runners_up") or [])
+    else:
+        why = "from zKillboard all-time stats"
+    adverb = "Likely" if label == "likely" else "Possibly"
+    lines = [f"{adverb} flies with {group}: {why}"]
+    if also:
+        lines.append(f"  also: {also}")
+    lines.append("  Shows who they fly with, not who they work for.")
+    return lines
+
+
+def format_result_lines(name: str, result: dict) -> list[str]:
+    """The text lines the GUI shows for an ``analyze_character`` result. Pure."""
+    total = result.get("total") or 0
+    partial = bool(result.get("partial"))
+    lines = [name, "", _losses_text(total) + ("" if total else ".")]
+    if result.get("cyno_types"):
+        lines.append(f"  Cyno: {_counts_text(result['cyno_types'])}")
+    if result.get("breakdown"):
+        lines.append(f"  Ships: {_counts_text(result['breakdown'])}")
+    lines += _group_lines(result.get("association") or {}, partial)
+    if partial:
+        lines.append(f"Note: {result.get('status')}")
+    return lines
 
 
 class _HttpFetcher:
@@ -252,28 +480,35 @@ class _HttpFetcher:
             return None
 
     # -- zKillboard -------------------------------------------------------
-    def zkill_losses_page(self, character_id: int, group_id: int, page: int):
-        """GET one page of a character's losses for a single hull group.
-
-        Returns a list of mail entries ({"killmail_id", "zkb": {...}}), or None
-        on failure. TRAILING SLASH is required by zKill's REST router.
-        """
-        url = (f"{ZKILL_API}/characterID/{character_id}"
-               f"/losses/groupID/{group_id}/page/{page}/")
+    def _zkill_mails(self, url: str):
+        """GET a zKill killmail list: a list, or None on failure (an answer that
+        is not a list, such as an error object, is a failure too)."""
         # Accept gzip — zKill encourages compressed responses for the REST API.
+        data = self._get(url, "zkill_api", extra_headers={"Accept-Encoding": "gzip"})
+        return data if isinstance(data, list) else None
+
+    def zkill_losses_page(self, character_id: int, page: int):
+        """GET one page of a character's losses, newest first (full killmails),
+        or None on failure. TRAILING SLASH is required by zKill's REST router."""
+        url = f"{ZKILL_API}/losses/characterID/{character_id}/"
+        if page > 1:
+            url += f"page/{page}/"
+        return self._zkill_mails(url)
+
+    def zkill_kills(self, character_id: int):
+        """GET a character's newest 200 kills (full killmails) or None on
+        failure."""
+        return self._zkill_mails(f"{ZKILL_API}/kills/characterID/{character_id}/")
+
+    def zkill_stats(self, character_id: int):
+        """GET zKillboard stats for a character: a dict, or None on failure.
+
+        An answer that is not a dict means zKill holds nothing usable: ``{}``."""
+        url = f"{ZKILL_API}/stats/characterID/{character_id}/"
         data = self._get(url, "zkill_api", extra_headers={"Accept-Encoding": "gzip"})
         if data is None:
             return None
-        # zKill returns a JSON list; an error object would be a dict.
-        if isinstance(data, list):
-            return data
-        return []
-
-    def zkill_stats(self, character_id: int):
-        """GET zKillboard stats for a character (dict) or None."""
-        url = f"{ZKILL_API}/stats/characterID/{character_id}/"
-        data = self._get(url, "zkill_api", extra_headers={"Accept-Encoding": "gzip"})
-        return data if isinstance(data, dict) else None
+        return data if isinstance(data, dict) else {}
 
     def zkill_related(self, solar_system_id: int, ts_hour: str):
         """GET the zKillboard "related" battle for a system at a given HOUR.
@@ -364,8 +599,10 @@ class CynoCache:
 
     Clones the StandingsCache atomic-write (tmp + os.replace) and is_stale()
     pattern. Stores:
-      * ``results``  : {str(character_id): {"result": <analysis>, "fetched_at": iso}}
-      * ``killmails``: {str(killmail_id): <esi killmail dict>}  (immutable, forever)
+      * ``results``  : {str(character_id): {"result": <analysis>, "fetched_at": iso,
+                       "version": RESULT_VERSION}}
+      * ``killmails``: {str(killmail_id): <esi killmail dict>}  (immutable, forever;
+                       only losses zKill did not send inline)
       * ``related``  : {"<system_id>:<YYYYMMDDHH00>": <team-summary dict>}
                        (immutable battle history, forever; keyed by the
                        hour-floored battle timestamp)
@@ -472,8 +709,8 @@ class CynoCache:
 
     def is_stale(self, character_id: int, max_age_hours: float = 2.0) -> bool:
         entry = self.get_result(character_id)
-        if not entry:
-            return True
+        if not isinstance(entry, dict) or entry.get("version") != RESULT_VERSION:
+            return True  # missing, or written in another result shape
         ts = entry.get("fetched_at")
         fetched_at = _parse_km_time(ts) if isinstance(ts, str) else None
         if fetched_at is None:
@@ -485,6 +722,7 @@ class CynoCache:
             self.load()
         self.results[str(character_id)] = {
             "result": result,
+            "version": RESULT_VERSION,
             "fetched_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -534,7 +772,7 @@ def default_cache_path() -> str:
 
 
 class CynoChecker:
-    """Analyze a character's recent cyno-ship losses.
+    """Analyze a character's recent cyno losses and who they fly with.
 
     Construct with optional ``fetcher`` (HTTP layer) and ``cache`` overrides for
     testing; both default to live implementations. The public entry point is
@@ -552,24 +790,29 @@ class CynoChecker:
     def analyze_character(self, character_id: int, progress=None,
                           use_cache: bool = True,
                           max_age_hours: float = 2.0) -> dict:
-        """Analyze ``character_id``'s cyno-ship losses over the past ~6 months.
+        """Analyze ``character_id``'s cyno losses over the past ~6 months.
 
         Returns a result dict with fields:
-          * ``total``       : int — number of qualifying cyno losses
-          * ``breakdown``   : dict[str, int] — count per hull class
+          * ``total``       : int — number of cyno losses (any hull)
+          * ``breakdown``   : dict[str, int] — losses per ship class
+          * ``cyno_types``  : dict[str, int] — losses per cyno type ("Standard",
+                              "Covert", "Industrial"); a loss with two types
+                              counts once under each
           * ``latest``      : {"killmail_id", "url", "time"} | None — most recent
-          * ``association`` : dict — {name, id, kind, count, sample_total, basis,
-                              battle_count, confident, runners_up} where basis is
-                              "battles" (primary) or "stats" (fallback); or
-                              {"kind": "unknown"}. For basis "battles", count ==
-                              battle_count (the top entity's distinct-battle
-                              presence), confident is True when the top entity is
-                              present in a strict majority of scanned battles, and
-                              runners_up lists up to the next 2 entities
-                              ({name, id, kind, battle_count}). For basis "stats"
-                              battle_count is None, confident is True, runners_up
-                              is []
+          * ``association`` : dict — the pilot's group. ``label`` is "member",
+                              "likely", "possible" or "unknown"; the last is
+                              exactly {"kind": "unknown", "label": "unknown"}.
+                              The others carry name, id, kind ("alliance" /
+                              "corporation") and ``basis``:
+              - "membership": current — True (in it now), False (left it since
+                the latest cyno loss) or None (could not be checked);
+              - "kills": share (0..1), votes, fights (see company_from_kills);
+              - "battles": battle_count of sample_total battles (count is the
+                same number), runners_up — up to 2 of
+                {name, id, kind, battle_count};
+              - "stats": count, sample_total, battle_count None, runners_up []
           * ``losses``      : list[dict] — per-loss display rows (newest first)
+          * ``partial``     : bool — some data was unavailable
           * ``status``      : str — human-readable status / partial-result note
 
         ``progress`` is an optional ``callable(str)`` for streaming status lines
@@ -604,77 +847,36 @@ class CynoChecker:
         # this shared checker (the flag used to latch for the whole session).
         self.fetcher.zkill_blocked = False
         _emit(f"Scanning losses for character {character_id} ...")
-        qualifying: list[dict] = []
-        partial = False
+        losses, loss_kms, partial = self._scan_losses(character_id, cutoff)
+        if self.fetcher.zkill_blocked:
+            _emit("zKillboard rate-limited; returning partial results")
 
-        for gid, label in CYNO_LOSS_GROUPS.items():
-            _emit(f"Checking {label} losses ...")
-            try:
-                group_quals, group_partial = self._scan_group(
-                    character_id, gid, label, cutoff, _emit
-                )
-            except Exception as exc:  # defensive: a group failure can't sink the run
-                print(f"[cyno_check] group {gid} scan crashed: {exc}", file=sys.stderr)
-                group_quals, group_partial = [], True
-            qualifying.extend(group_quals)
-            partial = partial or group_partial
-            if self.fetcher.zkill_blocked:
-                _emit("zKillboard rate-limited; returning partial results")
-                partial = True
-                break
-
-        # Aggregate
         breakdown: dict[str, int] = {}
-        for row in qualifying:
+        cyno_types: dict[str, int] = {}
+        for row in losses:
             breakdown[row["hull_class"]] = breakdown.get(row["hull_class"], 0) + 1
+            for cyno in row["cyno_types"]:
+                cyno_types[cyno] = cyno_types.get(cyno, 0) + 1
 
-        qualifying.sort(key=lambda r: r.get("time") or "", reverse=True)
         latest = None
-        if qualifying:
-            top = qualifying[0]
-            latest = {
-                "killmail_id": top["killmail_id"],
-                "url": top["url"],
-                "time": top["time"],
-            }
+        if losses:
+            latest = {k: losses[0][k] for k in ("killmail_id", "url", "time")}
 
-        _emit("Resolving association ...")
-        association = {"kind": "unknown"}
-        # PRIMARY: infer the pilot's blues from the battle around recent losses.
-        try:
-            own_corp_id, own_alliance_id = self._own_affiliation(character_id)
-            battle_assoc, battle_partial = self._associate_from_battles(
-                qualifying, own_corp_id, own_alliance_id, _emit
-            )
-            partial = partial or battle_partial
-        except Exception as exc:
-            print(f"[cyno_check] battle association failed: {exc}", file=sys.stderr)
-            battle_assoc, own_corp_id, own_alliance_id = None, None, None
-            partial = True
-
-        if battle_assoc is not None:
-            association = battle_assoc
-        else:
-            # HYBRID FALLBACK: the all-time zKill stats aggregate.
-            try:
-                stats_assoc = self._compute_association(
-                    character_id, own_corp_id, own_alliance_id, _emit
-                )
-            except Exception as exc:
-                print(f"[cyno_check] stats association failed: {exc}", file=sys.stderr)
-                stats_assoc = {"kind": "unknown"}
-            association = stats_assoc
-
-        status = self._build_status(len(qualifying), partial,
-                                    association.get("kind") == "unknown")
+        _emit("Resolving group ...")
+        association, group_partial = self._find_group(
+            character_id, losses, loss_kms, cutoff, _emit)
+        partial = partial or group_partial
 
         result = {
-            "total": len(qualifying),
+            "total": len(losses),
             "breakdown": breakdown,
+            "cyno_types": cyno_types,
             "latest": latest,
             "association": association,
-            "losses": qualifying,
-            "status": status,
+            "losses": losses,
+            "partial": partial,
+            "status": self._build_status(len(losses), partial,
+                                         association["label"] == "unknown"),
         }
 
         # Persist (best-effort; never fatal). Don't cache obviously-partial runs
@@ -689,73 +891,168 @@ class CynoChecker:
         _emit("Done")
         return result
 
-    # -- internals --------------------------------------------------------
-    def _scan_group(self, character_id, group_id, label, cutoff, emit):
-        """Scan one hull group's loss pages newest-first until older than cutoff.
+    # -- losses -----------------------------------------------------------
+    def _scan_losses(self, character_id, cutoff):
+        """Scan the character's loss pages newest-first until older than cutoff.
 
-        Returns (qualifying_rows, partial_flag). ``partial_flag`` is True if a
-        page fetch failed (so the count may be incomplete).
+        Returns ``(rows, killmails, partial)``: the qualifying display rows
+        (newest first), their full killmails by id (in memory only: the group
+        rules need the victim and attackers), and True if anything could not be
+        fetched, so the count may be incomplete. Never raises.
         """
-        quals: list[dict] = []
+        rows: list[dict] = []
+        killmails: dict[int, dict] = {}
         partial = False
-        for page in range(1, MAX_PAGES_PER_GROUP + 1):
-            entries = self.fetcher.zkill_losses_page(character_id, group_id, page)
-            if entries is None:
-                partial = True
-                break  # network/HTTP failure for this group page
-            if not entries:
-                break  # no more mails in this group
-            stop = False
-            for entry in entries:
-                km_id = entry.get("killmail_id")
-                zkb = entry.get("zkb") or {}
-                km_hash = zkb.get("hash")
-                if not km_id or not km_hash:
-                    continue
-                killmail = self._get_killmail(km_id, km_hash)
-                if killmail is None:
+        try:
+            for page in range(1, MAX_LOSS_PAGES + 1):
+                entries = self.fetcher.zkill_losses_page(character_id, page)
+                if entries is None:
                     partial = True
-                    continue
-                kt = _parse_km_time(killmail.get("killmail_time"))
-                if kt is not None and kt < cutoff:
-                    # Mails are newest-first; once we cross the cutoff we can
-                    # stop scanning this group entirely.
-                    stop = True
-                    break
-                row = self._qualify(km_id, killmail, kt)
-                if row is not None:
-                    row["killmail_hash"] = km_hash
-                    quals.append(row)
-            if stop:
-                break
-            if len(entries) < ZKILL_PAGE_SIZE:
-                break  # last page (short page) — no need to request another
-        return quals, partial
+                    break  # network/HTTP failure
+                stop = False
+                for entry in entries:
+                    entry = entry if isinstance(entry, dict) else {}
+                    km_id = _valid_id(entry.get("killmail_id"))
+                    if not km_id or km_id in killmails:
+                        continue  # unusable, or shifted here from the last page
+                    zkb = entry.get("zkb")
+                    km_hash = zkb.get("hash") if isinstance(zkb, dict) else None
+                    killmail = entry
+                    if not isinstance(entry.get("victim"), dict):
+                        # Not a full killmail: fetch it from ESI instead.
+                        if not km_hash:
+                            continue
+                        killmail = self._get_killmail(km_id, km_hash)
+                        if killmail is None:
+                            partial = True
+                            continue
+                    kt = _parse_km_time(killmail.get("killmail_time"))
+                    if kt is not None and kt < cutoff:
+                        stop = True  # newest-first: everything after is older
+                        break
+                    row = self._qualify(km_id, killmail)
+                    if row is not None:
+                        row["killmail_hash"] = km_hash
+                        rows.append(row)
+                        killmails[km_id] = killmail
+                if stop or len(entries) < ZKILL_PAGE_SIZE:
+                    break  # past the cutoff, or the last (short) page
+        except Exception as exc:  # defensive: keep what was found so far
+            print(f"[cyno_check] loss scan crashed: {exc}", file=sys.stderr)
+            partial = True
+        # Newest first; a loss without a usable time sorts last.
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        rows.sort(key=lambda r: _parse_km_time(r["time"]) or oldest, reverse=True)
+        return rows, killmails, partial
 
-    def _qualify(self, killmail_id, killmail, kt):
-        """Return a per-loss row if the killmail qualifies, else None.
-
-        Qualifies when: victim hull is a cyno-capable group AND a cyno module is
-        fitted in a high slot (including nested container contents).
-        """
+    def _qualify(self, killmail_id, killmail):
+        """Return a per-loss row if a cyno generator was fitted in a high slot
+        (including nested container contents), else None. The hull only decides
+        the class label, never whether the loss counts."""
         victim = killmail.get("victim")
         if not isinstance(victim, dict):
             return None
+        cyno_types = victim_cyno_types(victim.get("items"))
+        if not cyno_types:
+            return None
         ship_type_id = victim.get("ship_type_id")
-        hull_class = cyno_loss_hull_class(ship_type_id)
-        if hull_class is None:
-            return None
-        if not victim_has_high_slot_cyno(victim.get("items")):
-            return None
-        time_str = killmail.get("killmail_time")
         return {
             "killmail_id": killmail_id,
-            "hull_class": hull_class,
+            "hull_class": cyno_loss_hull_class(ship_type_id) or OTHER_HULL_LABEL,
+            "cyno_types": cyno_types,
             "ship_type_id": ship_type_id,
-            "time": time_str,
+            "time": killmail.get("killmail_time"),
             "url": f"https://zkillboard.com/kill/{killmail_id}/",
             "solar_system_id": killmail.get("solar_system_id"),
         }
+
+    # -- group ------------------------------------------------------------
+    def _find_group(self, character_id, losses, loss_kms, cutoff, emit):
+        """The pilot's group by the first rule that answers (see the module
+        docstring). Returns ``(association, partial)``. Never raises."""
+        # 0. Member: now, else at the latest cyno loss.
+        try:
+            affiliation = self.fetcher.esi_affiliation(character_id)
+        except Exception as exc:
+            print(f"[cyno_check] affiliation failed: {exc}", file=sys.stderr)
+            affiliation = None
+        checked = isinstance(affiliation, dict)
+        partial = not checked
+        affiliation = affiliation if checked else {}
+        alliance_id = _valid_id(affiliation.get("alliance_id"))
+        if alliance_id:
+            return self._member(alliance_id, True), partial
+        victims = [loss_kms[row["killmail_id"]]["victim"] for row in losses]
+        alliance_id = _valid_id(victims[0].get("alliance_id")) if victims else None
+        if alliance_id:
+            return self._member(alliance_id, False if checked else None), partial
+
+        own_corp = _valid_id(affiliation.get("corporation_id"))
+
+        # 1 + 2. Likely / possible: the pilot's own kills.
+        if self.fetcher.zkill_blocked:
+            return self._unknown(), True
+        emit("Reading kills ...")
+        try:
+            kills = self.fetcher.zkill_kills(character_id)
+            if kills is None:
+                partial = True
+            else:
+                own_corps = {own_corp, *(_valid_id(v.get("corporation_id"))
+                                         for v in victims)}
+                company = company_from_kills(kills, character_id, own_corps, cutoff,
+                                             killer_votes(loss_kms.values()))
+                if company["label"]:
+                    return {
+                        "name": self._resolve_name(company["id"]),
+                        **{k: company[k] for k in
+                           ("id", "kind", "label", "share", "fights", "votes")},
+                        "basis": "kills",
+                    }, partial
+        except Exception as exc:
+            print(f"[cyno_check] own-kills rule failed: {exc}", file=sys.stderr)
+            partial = True
+
+        # 3. Possible: the battles around recent cyno losses.
+        if self.fetcher.zkill_blocked:
+            return self._unknown(), True
+        try:
+            association, battle_partial = self._associate_from_battles(
+                losses, loss_kms, {own_corp} - {None}, emit)
+            partial = partial or battle_partial
+        except Exception as exc:
+            print(f"[cyno_check] battle association failed: {exc}", file=sys.stderr)
+            association, partial = None, True
+        if association is not None:
+            return association, partial
+
+        # 4. Possible: the all-time zKill stats aggregate.
+        if self.fetcher.zkill_blocked:
+            return self._unknown(), True
+        try:
+            stats = self.fetcher.zkill_stats(character_id)
+            if stats is None:
+                partial = True
+            else:
+                association = self._associate_from_stats(stats, own_corp)
+        except Exception as exc:
+            print(f"[cyno_check] stats association failed: {exc}", file=sys.stderr)
+            partial = True
+        return association or self._unknown(), partial
+
+    def _member(self, alliance_id, current) -> dict:
+        return {
+            "name": self._resolve_name(alliance_id),
+            "id": alliance_id,
+            "kind": "alliance",
+            "label": "member",
+            "basis": "membership",
+            "current": current,
+        }
+
+    @staticmethod
+    def _unknown() -> dict:
+        return {"kind": "unknown", "label": "unknown"}
 
     def _get_killmail(self, killmail_id, killmail_hash):
         """Fetch an ESI killmail with a forever-cache (immutable)."""
@@ -771,12 +1068,12 @@ class CynoChecker:
                 pass
         return km
 
-    # -- association: battle-inferred (primary) ---------------------------
+    # -- group: battle-inferred -------------------------------------------
     @staticmethod
     def _entity_of(party) -> int | None:
         """Reduce an ESI attacker/victim dict to its association entity id.
 
-        Used for the pilot's OWN loss killmail (fetched from ESI, snake_case).
+        Used for the pilot's OWN loss killmail (ESI-shaped, snake_case).
         Prefer alliance, else corporation. Returns None for NPCs (no
         ``character_id``) and faction-only / structure parties (no corp or
         alliance), so they never pollute the friendly/enemy tallies.
@@ -865,18 +1162,17 @@ class CynoChecker:
         prev = floored - timedelta(hours=1)
         return [floored.strftime("%Y%m%d%H00"), prev.strftime("%Y%m%d%H00")]
 
-    def _associate_from_battles(self, qualifying, own_corp_id, own_alliance_id,
-                                emit):
+    def _associate_from_battles(self, qualifying, loss_kms, own_ids, emit):
         """Infer the pilot's blues from the battles around recent cyno losses.
 
         Returns ``(association | None, partial)``. ``association`` is None when
         the scan found no usable friendly entity (so the caller falls back to
         stats); ``partial`` is True if any related-battle fetch failed/errored
-        (so the run is marked partial). Never raises.
+        (so the run is marked partial).
 
         For each of the MAX_BATTLES newest losses (pilot = victim):
           * enemy set E = entities of the loss's attackers (who killed us), read
-            from the ESI loss killmail (snake_case);
+            from ``loss_kms`` (the loss killmails already in memory);
           * fetch the hour-floored battle (cached forever); if that hour yields no
             usable battle, also try the PREVIOUS hour. The related response
             carries every kill's victim + attackers INLINE (camelCase), so we scan
@@ -884,7 +1180,8 @@ class CynoChecker:
             Score who fought ON OUR SIDE:
               - K.victim in E  -> K's (non-enemy) attackers are friendly;
               - K.attackers hit E (and K.victim not in E) -> K.victim is friendly.
-          * skip NPCs, and skip the pilot's own corp/alliance.
+          * skip NPCs, and skip the pilot's own corp (``own_ids``). An NPC corp is
+            never NAMED, though it is scored like any other.
 
         Counting is PER-BATTLE PRESENCE, not raw observations: each battle
         contributes a SET of friendly entities, and an entity's ``battle_count``
@@ -897,7 +1194,6 @@ class CynoChecker:
         obs as tiebreaks) is the association; its display name comes from the
         inline ``allianceName`` / ``corporationName``.
         """
-        own_ids = {i for i in (own_corp_id, own_alliance_id) if i}
         # Distinct battles each friendly entity was PRESENT in (the primary rank).
         battle_count: dict[int, int] = {}
         # Raw friendly observations summed over kills across all battles (tiebreak).
@@ -920,8 +1216,7 @@ class CynoChecker:
                 continue
             system_id = row.get("solar_system_id")
 
-            loss_km = self._get_killmail(row["killmail_id"], row.get("killmail_hash"))
-            enemies = self._enemy_set(loss_km)
+            enemies = self._enemy_set(loss_kms.get(row["killmail_id"]))
             if not enemies:
                 continue  # solo gank / unknown attackers — nothing to anchor on
 
@@ -930,11 +1225,11 @@ class CynoChecker:
             battle = None
             for ts_hour in self._hour_keys(kt):
                 fetched = self._get_related(system_id, ts_hour)
+                if self.fetcher.zkill_blocked:
+                    break  # no further zKill request, not even the other hour
                 if fetched is None:
                     partial = True
                     continue
-                if self.fetcher.zkill_blocked:
-                    break
                 if self._has_kills(fetched):
                     battle = fetched
                     break  # usable battle found — don't query the other hour
@@ -961,7 +1256,8 @@ class CynoChecker:
                 if eid not in names:
                     names[eid] = nm
 
-        ranked = self._rank_entities(battle_count, obs, kinds)
+        ranked = [e for e in self._rank_entities(battle_count, obs, kinds)
+                  if not _is_npc_corp(e)]
         if not ranked:
             return None, partial
 
@@ -969,9 +1265,6 @@ class CynoChecker:
         top_battle_count = battle_count.get(top_eid, 0)
         kind = "alliance" if kinds.get(top_eid) == "alliance" else "corporation"
         name = names.get(top_eid) or str(top_eid)
-        # Confident when the top entity is present in a STRICT majority of the
-        # scanned battles. False when no battles were scanned.
-        confident = top_battle_count * 2 > battles_scanned
         runners_up = []
         for eid in ranked[1:3]:
             runners_up.append({
@@ -988,8 +1281,8 @@ class CynoChecker:
             "count": top_battle_count,
             "battle_count": top_battle_count,
             "sample_total": battles_scanned,
-            "confident": confident,
             "runners_up": runners_up,
+            "label": "possible",
             "basis": "battles",
         }, partial
 
@@ -1018,7 +1311,7 @@ class CynoChecker:
             ``corporationName`` per entity, so the association can be labelled
             without an ESI /universe/names/ call.
 
-        The own-corp/alliance + enemy exclusion and BOTH side-inference branches
+        The own-corp + enemy exclusion and BOTH side-inference branches
         are unchanged from the previous in-place version — only the counting
         granularity (per-battle, folded by the caller) differs.
         """
@@ -1103,62 +1396,41 @@ class CynoChecker:
         ))
         return eids
 
-    # -- association: stats aggregate (fallback) --------------------------
-    def _compute_association(self, character_id, own_corp_id, own_alliance_id,
-                             emit):
-        """Propose the group the character most often flies with, from zKill's
-        all-time stats aggregate. This is the FALLBACK signal (the battle-
-        inferred path is primary). Degrades gracefully to {"kind": "unknown"}.
+    # -- group: stats aggregate -------------------------------------------
+    def _associate_from_stats(self, stats, own_corp_id):
+        """The group the character most often shares kills with in zKill's
+        all-time stats aggregate, or None.
 
-          1. ``own_corp_id``/``own_alliance_id`` (already fetched by the caller
-             via public ESI affiliation) let us exclude self.
-          2. Fetch zKill stats. Prefer ``topLists`` (per spec) but it is often
-             empty; fall back to the populated ``topAllTime`` section.
-          3. Pick the alliance with the most shared kills (excluding own
-             alliance); fall back to the top corporation (excluding own corp).
-          4. Resolve the chosen entity's name via public ESI /universe/names/.
+          1. Prefer ``topLists`` but it is often empty; fall back to the
+             populated ``topAllTime`` section.
+          2. Pick the alliance with the most shared kills; else the top
+             corporation (excluding NPC corps and the pilot's own).
+          3. Resolve the chosen entity's name via public ESI /universe/names/.
         """
-        stats = self.fetcher.zkill_stats(character_id)
-        if not isinstance(stats, dict):
-            return {"kind": "unknown"}
-
-        alliance_counts = self._extract_counts(stats, "alliance", "allianceID")
-        corp_counts = self._extract_counts(stats, "corporation", "corporationID")
-        sample_total = self._sample_total(stats)
-
-        # Prefer an alliance (excluding own), else a corporation (excluding own).
-        chosen = self._pick_top(alliance_counts, exclude=own_alliance_id)
+        chosen = self._pick_top(self._extract_counts(stats, "alliance", "allianceID"))
         kind = "alliance"
         if chosen is None:
-            chosen = self._pick_top(corp_counts, exclude=own_corp_id)
+            corps = self._extract_counts(stats, "corporation", "corporationID")
+            chosen = self._pick_top(
+                {c: n for c, n in corps.items() if not _is_npc_corp(c)},
+                exclude=own_corp_id)
             kind = "corporation"
         if chosen is None:
-            return {"kind": "unknown"}
+            return None
 
         entity_id, count = chosen
-        name = self._resolve_name(entity_id)
         return {
-            "name": name,
+            "name": self._resolve_name(entity_id),
             "id": entity_id,
             "kind": kind,
             "count": count,
-            # The stats path has no per-battle notion; expose the new fields
-            # defensively so a GUI that reads them won't break. battle_count is
-            # None (not a per-battle presence), the all-time aggregate is treated
-            # as confident, and there are no battle runners-up.
+            # The stats path has no per-battle notion.
             "battle_count": None,
-            "sample_total": sample_total,
-            "confident": True,
+            "sample_total": self._sample_total(stats),
             "runners_up": [],
+            "label": "possible",
             "basis": "stats",
         }
-
-    def _own_affiliation(self, character_id):
-        """Return (own_corp_id, own_alliance_id), each int or None."""
-        aff = self.fetcher.esi_affiliation(character_id)
-        if not isinstance(aff, dict):
-            return None, None
-        return aff.get("corporation_id"), aff.get("alliance_id")
 
     @staticmethod
     def _extract_counts(stats: dict, list_type: str, id_field: str) -> dict[int, int]:
@@ -1230,7 +1502,13 @@ class CynoChecker:
         return None
 
     def _resolve_name(self, entity_id):
-        names = self.fetcher.esi_names([entity_id])
+        """The entity's name via public ESI, or its id as text. Never raises, so
+        a failed lookup cannot lose the answer it belongs to."""
+        try:
+            names = self.fetcher.esi_names([entity_id])
+        except Exception as exc:
+            print(f"[cyno_check] name lookup failed: {exc}", file=sys.stderr)
+            names = []
         for entry in names or []:
             if isinstance(entry, dict) and entry.get("id") == entity_id:
                 nm = entry.get("name")
@@ -1240,26 +1518,24 @@ class CynoChecker:
 
     # -- helpers ----------------------------------------------------------
     @staticmethod
-    def _build_status(total: int, partial: bool, assoc_unknown: bool) -> str:
-        parts = []
-        if total == 0:
-            parts.append("No cyno-ship losses in the past 6 months")
-        else:
-            parts.append(f"{total} cyno-ship loss(es) in the past 6 months")
+    def _build_status(total: int, partial: bool, group_unknown: bool) -> str:
+        parts = [_losses_text(total)]
         if partial:
             parts.append("partial results (some data unavailable)")
-        if assoc_unknown:
-            parts.append("association unknown")
+        if group_unknown:
+            parts.append("group unknown")
         return "; ".join(parts)
 
-    @staticmethod
-    def _empty_result(status: str) -> dict:
+    @classmethod
+    def _empty_result(cls, status: str) -> dict:
         return {
             "total": 0,
             "breakdown": {},
+            "cyno_types": {},
             "latest": None,
-            "association": {"kind": "unknown"},
+            "association": cls._unknown(),
             "losses": [],
+            "partial": True,
             "status": status,
         }
 

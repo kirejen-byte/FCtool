@@ -23,31 +23,52 @@ GROUP_ASSAULT_FRIGATE = 324       # T2 assault frigates
 GROUP_INTERCEPTOR = 831           # T2 interceptors
 GROUP_ELECTRONIC_ATTACK_SHIP = 893  # T2 EAFs
 
-# Cyno-capable hull groups (used by CynoCheck). A character flying one of
-# these with a Cynosural Field Generator fitted is a cyno alt / lightswitch.
+# Cyno-capable hull groups (used by CynoCheck to label a cyno loss).
 GROUP_HIC = 894                    # Heavy Interdiction Cruiser (normal cyno)
 GROUP_FORCE_RECON = 833            # Force Recon Ship (normal OR covert cyno)
 GROUP_STRATEGIC_CRUISER = 963      # Strategic Cruiser / T3C (covert cyno)
 GROUP_STEALTH_BOMBER = 834         # Stealth Bomber (covert cyno)
 GROUP_COVERT_OPS = 830             # Covert Ops (covert cyno)
+GROUP_BLACK_OPS = 898              # Black Ops (covert cyno)
+GROUP_HAULER = 28                  # T1 hauler (industrial cyno)
+GROUP_DEEP_SPACE_TRANSPORT = 380   # Deep Space Transport (industrial cyno)
+GROUP_BLOCKADE_RUNNER = 1202       # Blockade Runner (industrial cyno)
 
-# Map of cyno-capable victim hull group_id -> short human label. A killmail
-# qualifies for CynoCheck when the victim's hull is in one of these groups AND
-# a cyno module was fitted in a high slot. See cyno_check.py.
+# Victim hull group_id -> the short class label CynoCheck counts a cyno loss
+# under. These are LABELS, not a gate: a loss qualifies on the fitted module
+# alone, whatever the hull. Whole groups only (a subset of
+# ozone_watch.CYNO_HULL_GROUPS); the hulls the SDE allows one by one are in
+# CYNO_LOSS_TYPES. See cyno_check.py.
 CYNO_LOSS_GROUPS: dict[int, str] = {
     GROUP_HIC: "HIC",
     GROUP_FORCE_RECON: "Force Recon",
     GROUP_STRATEGIC_CRUISER: "Strategic Cruiser",
     GROUP_STEALTH_BOMBER: "Stealth Bomber",
     GROUP_COVERT_OPS: "Covert Ops",
+    GROUP_BLACK_OPS: "Black Ops",
+    GROUP_HAULER: "Hauler",
+    GROUP_DEEP_SPACE_TRANSPORT: "Deep Space Transport",
+    GROUP_BLOCKADE_RUNNER: "Blockade Runner",
 }
 
-# Cynosural Field Generator type_ids. A fit containing either of these in a
-# high slot makes the hull a cyno ship for CynoCheck's purposes.
-CYNO_MODULE_IDS: set[int] = {
-    21096,  # Cynosural Field Generator I (normal cyno)
-    28646,  # Covert Cynosural Field Generator I (covert cyno)
+# Hulls that can fit a cyno although their group as a whole cannot (the same
+# types as ozone_watch.CYNO_HULL_TYPE_NAMES) -> label.
+CYNO_LOSS_TYPES: dict[int, str] = {
+    32880: "Venture",
+    89648: "Venture",       # Venture Consortium Issue
+    33697: "Prospect",
+    32790: "Logistics",     # Etana
+    42245: "Logistics",     # Rabisu
+    97904: "Combat Recon",  # Penitence
 }
+
+# Cynosural Field Generator type_ids -> the cyno type CynoCheck reports.
+CYNO_MODULE_TYPES: dict[int, str] = {
+    21096: "Standard",    # Cynosural Field Generator I
+    28646: "Covert",      # Covert Cynosural Field Generator I
+    52694: "Industrial",  # Industrial Cynosural Field Generator
+}
+CYNO_MODULE_IDS: set[int] = set(CYNO_MODULE_TYPES)
 
 # Tackle = cheap/expendable ships that should NOT trigger loss alerts in
 # a main (heavy) fleet. Used by loss_tracker to classify "minor" losses.
@@ -373,16 +394,18 @@ def classify_ship(type_id: int) -> str | None:
 
 
 def cyno_loss_hull_class(type_id: int) -> str | None:
-    """Return the CynoCheck hull-class label if `type_id` is a cyno-capable
-    hull (HIC / Force Recon / Strategic Cruiser / Stealth Bomber / Covert Ops),
-    else None.
+    """Return the CynoCheck class label of a cyno-capable hull, else None.
 
-    Resolves the hull's group via get_group_id (ESI + cache) rather than a
+    The hulls the SDE names one by one (CYNO_LOSS_TYPES) need no lookup. Any
+    other hull's group is resolved via get_group_id (ESI + cache) rather than a
     hard-coded type-id roster, so newly released hulls in these groups are
-    covered automatically. A falsy/None type_id yields None.
+    covered automatically. A falsy/None/non-int type_id yields None.
     """
-    if not type_id:
+    if not type_id or not isinstance(type_id, int):
         return None
+    label = CYNO_LOSS_TYPES.get(type_id)
+    if label is not None:
+        return label
     gid = get_group_id(type_id)
     if gid is None:
         return None
@@ -391,7 +414,7 @@ def cyno_loss_hull_class(type_id: int) -> str | None:
 
 def has_cyno_module(item_type_ids) -> bool:
     """Return True if any type_id in `item_type_ids` is a Cynosural Field
-    Generator (normal or covert).
+    Generator (standard, covert or industrial).
 
     `item_type_ids` is any iterable of type_ids (ints). Non-int / None entries
     are ignored. A None or empty iterable yields False.

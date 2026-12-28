@@ -102,7 +102,8 @@ from loss_reconciler import SOURCE_ESI as _LOSS_SOURCE_ESI, SOURCE_ZKILL as _LOS
 # the presence/roster/standings feeds and the 1 Hz Tk tick.
 import battle_ledger
 from battle_ledger_panel import BattleLedgerPanel
-from cyno_check import analyze_character as cyno_analyze_character
+from cyno_check import (analyze_character as cyno_analyze_character,
+                        format_result_lines as cyno_format_result_lines)
 from eve_paths import resolve_eve_logs_path, gamelogs_dir_for
 from default_config import DEFAULT_CONFIG
 import tts_helper
@@ -32354,8 +32355,8 @@ $bmp.Dispose()
 
         tk.Label(
             self._cyno_body,
-            text=("Find a character's cyno-ship LOSSES over the last 6 months "
-                  "(public zKillboard data; no login required)."),
+            text=("Find a character's cyno LOSSES over the last 6 months and "
+                  "their group (public zKillboard data; no login required)."),
             font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
             justify=tk.LEFT, anchor="w",
         ).pack(fill=tk.X, padx=10, pady=(2, 4))
@@ -32564,72 +32565,10 @@ $bmp.Dispose()
     def _cyno_render_result(self, name: str, result: dict):
         """Render a completed analysis into the result area (Tk thread)."""
         try:
-            total = int(result.get("total", 0) or 0)
-            breakdown = result.get("breakdown") or {}
             latest = result.get("latest")
-            association = result.get("association") or {"kind": "unknown"}
             status = result.get("status") or ""
-
-            lines = [f"{name}", ""]
-            if total == 0:
-                lines.append("No cyno-ship losses in the last 6 months.")
-            else:
-                lines.append(
-                    f"{total} cyno-ship loss"
-                    f"{'es' if total != 1 else ''} in the last 6 months")
-                if breakdown:
-                    parts = [f"{hull} {cnt}"
-                             for hull, cnt in sorted(breakdown.items())]
-                    lines.append("  " + " · ".join(parts))
-
-            # Association line. `basis` distinguishes the battle-inferred signal
-            # (who the pilot's blues were in the fights around recent losses)
-            # from the all-time stats fallback.
-            if isinstance(association, dict) and \
-                    association.get("kind") != "unknown" and \
-                    association.get("name"):
-                kind = association.get("kind", "")
-                basis = association.get("basis")
-                aname = association["name"]
-                if basis == "battles":
-                    bc = association.get("battle_count")
-                    sample = association.get("sample_total")
-                    confident = association.get("confident", True)
-                    if bc and sample:
-                        ratio = (f"{bc} of {sample} "
-                                 f"battle{'s' if sample != 1 else ''}")
-                    elif sample:
-                        ratio = (f"from {sample} "
-                                 f"battle{'s' if sample != 1 else ''}")
-                    else:
-                        ratio = "battles"
-                    if confident:
-                        lines.append(
-                            f"Flies with: {aname} ({kind} · {ratio})")
-                    else:
-                        lines.append(
-                            f"No clear bloc · top: {aname} ({kind} · {ratio})")
-                    runners = association.get("runners_up") or []
-                    extra = " · ".join(
-                        f"{r.get('name')} {r.get('battle_count')}"
-                        for r in runners
-                        if isinstance(r, dict) and r.get("name"))
-                    if extra:
-                        lines.append(f"  also: {extra}")
-                elif basis == "stats":
-                    lines.append(
-                        f"Flies with: {aname} ({kind} · all-time)")
-                else:
-                    lines.append(f"Flies with: {aname} ({kind})")
-            else:
-                lines.append("Association: unknown")
-
-            # Surface a partial/error note from the backend status if present.
-            low = status.lower()
-            if "partial" in low or "unavailable" in low:
-                lines.append(f"Note: {status}")
-
-            self._cyno_set_result("\n".join(lines) + "\n")
+            self._cyno_set_result(
+                "\n".join(cyno_format_result_lines(name, result)) + "\n")
 
             # Append the latest-loss link as a clickable tagged run.
             if isinstance(latest, dict) and latest.get("url"):
