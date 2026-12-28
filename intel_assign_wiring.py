@@ -7,8 +7,9 @@ Split out of ``intel_flow_wiring.py`` so FCPilot (which reuses
 ``FCToolGUI`` inherits :class:`IntelAssignMixin` ahead of
 ``overview_scan_wiring.OverviewScanMixin`` (which inherits
 ``intel_flow_wiring.IntelFlowMixin``), so the lifecycle hooks
-(``_intelflow_init`` / ``_intelflow_start``) and ``_intelflow_extra_actions``
-plug straight into the shared panel without changing FCTool's UI or behavior.
+(``_intelflow_init`` / ``_intelflow_start``) plug straight into the shared code.
+Its base :class:`fleet_intel_list.FleetIntelMixin` hosts the Fleet Intel list,
+whose rows open Assign.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from types import SimpleNamespace
 import intel_assign as ia
 import intel_episodes as ie
 from app_log import exc_where
+from fleet_intel_list import FleetIntelMixin
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +70,7 @@ def _title(ep: ie.Episode) -> str:
     return f"Assign - {ep.summary()}"
 
 
-class IntelAssignMixin:
+class IntelAssignMixin(FleetIntelMixin):
     """FCTool-only Assign window and EVE-mail mixin."""
 
     def _intelflow_init(self):
@@ -85,12 +87,6 @@ class IntelAssignMixin:
         except Exception as exc:
             log.warning("[intel] mail scope opt-in failed: %s", _where(exc))
         super()._intelflow_start()
-
-    def _intelflow_extra_actions(self):
-        """Insert ``Assign…`` between Export… and Delete in FCTool."""
-        return (("Assign…", self._intelflow_assign_open),) + tuple(
-            super()._intelflow_extra_actions()
-        )
 
     # -- 3. utilization: the Assign window ----------------------------------------
     def _intelflow_doctrine(self):
@@ -431,22 +427,18 @@ class IntelAssignMixin:
             self._intelflow_assign_show(ep)
 
     def _intelflow_assign_for(self, ep_id) -> bool:
-        """Open Assign for one capture (the Fleet intel reports panel). False:
-        the capture is not on this PC. When it is but there is nothing to
-        open, ``_intelflow_assign_note`` says why."""
-        self._intelflow_assign_note = ""
+        """Open Assign for one capture by id. False: the capture is not on this
+        PC. When it is but there is nothing to open, the status line says why."""
         ep = self._intelflow_assign_episode(ep_id)
         if ep is None:
             return False
         if self._intelflow_ready(ep):
-            self._intelflow_assign_note = self._intelflow_assign_show(ep)
-        else:
-            self._intelflow_assign_note = "That capture is still being read, or failed."
+            self._intelflow_assign_show(ep)
         return True
 
     def _intelflow_episode_updated(self, ep_id):
         """Tk thread: a re-check or a name fix changed this capture's pilots.
-        Its open Assign window and the Fleet intel reports follow."""
+        Its open Assign window and the Fleet Intel list follow."""
         ep_id = str(ep_id or "")
         win = (getattr(self, "_intelflow_assign", None) or {}).get(ep_id)
         if win is not None and win.exists():
@@ -457,8 +449,8 @@ class IntelAssignMixin:
         if callable(refresh):
             refresh()
 
-    def _intelflow_assign_show(self, ep) -> str:
-        """Open (or bring back) the Assign window of ``ep``; "" or why not."""
+    def _intelflow_assign_show(self, ep) -> None:
+        """Open (or bring back) the Assign window of ``ep``, or say why not."""
         from intel_assign_ui import AssignActions, AssignWindow
         if getattr(self, "_intelflow_assign", None) is None:
             self._intelflow_assign = {}
@@ -467,14 +459,14 @@ class IntelAssignMixin:
         if win is not None and win.exists():
             win.set_hostiles(hostiles, unknown, title=_title(ep))
             win.show()
-            return ""
+            return
         own_names, own_ids = self._intelflow_own_pilots()
         if not hostiles and not ia.without_pilots(unknown, own_names, own_ids):
             msg = ("Nobody to assign: everyone in that capture is friendly."
                    if any(p.name for p in ep.pilots)
                    else "Nobody to assign: no pilot name was read in that capture.")
             self._intelflow_set_status(msg, "#ff8c00")
-            return msg
+            return
         members, pulled_at = self._intelflow_fleet_members()
         box = SimpleNamespace(pull=_FleetPull(members, pulled_at))   # this window's last pull
         actions = AssignActions(
@@ -499,4 +491,3 @@ class IntelAssignMixin:
             win.evaluate()
         else:
             win.refresh_fleet()
-        return ""
