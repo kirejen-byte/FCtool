@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import html
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable, Mapping, Sequence
 
 from overview_scan import DEFAULT_TIERS, tier_of
@@ -457,6 +457,7 @@ class Mail:
     part: int = 1
     parts: int = 1
     missing_ids: list[str] = field(default_factory=list)   # friendlies with no id
+    assignments: list[Assignment] = field(default_factory=list)
 
 
 def _esc(text: str) -> str:
@@ -467,6 +468,11 @@ def hostile_link(h: Hostile) -> str:
     if h.char_id:
         return f'<a href="showinfo:{CHARACTER_TYPE_ID}//{int(h.char_id)}">{_esc(h.name)}</a>'
     return _esc(h.name)
+
+
+#: The most a character link adds to a line. Counted for every target, so a link
+#: a later name check adds never moves a line into another mail.
+_LINK_ROOM = len(f'<a href="showinfo:{CHARACTER_TYPE_ID}//{2 ** 31}"></a>')
 
 
 def mail_line(a: Assignment) -> tuple[str, str]:
@@ -500,8 +506,8 @@ def build_mails(result: Result, sender: str = "", stamp: str = "",
     size = len(head_markup)
     rcpts: set[int] = set()
     for a in result.assignments:
-        markup, _ = mail_line(a)
-        add = len(markup) + len("<br>")
+        markup, _ = mail_line(replace(a, target=replace(a.target, char_id=0)))
+        add = len(markup) + _LINK_ROOM + len("<br>")
         new_r = a.friendly.char_id and a.friendly.char_id not in rcpts
         if chunks[-1] and (size + add > body_limit
                            or (new_r and len(rcpts) >= max_recipients)):
@@ -522,8 +528,70 @@ def build_mails(result: Result, sender: str = "", stamp: str = "",
         subject = base + (f" ({i}/{n})" if n > 1 else "")
         mails.append(Mail(subject[:MAIL_SUBJECT_LIMIT],
                           head_markup + "<br>".join(lines_m),
-                          recipients, list(lines_p), base, i, n, missing))
+                          recipients, list(lines_p), base, i, n, missing, chunk))
     return mails
+
+
+NAMES_SHOWN = 5
+
+
+def names_text(names: Iterable[str]) -> str:
+    names = sorted(set(names), key=str.casefold)
+    more = len(names) - NAMES_SHOWN
+    return ", ".join(names[:NAMES_SHOWN]) + (f" +{more} more" if more > 0 else "")
+
+
+@dataclass
+class SendRecord:
+    """What was mailed for ONE capture since the app started. Every Assign window
+    of that capture shares it, so closing one forgets nothing."""
+    sent: set = field(default_factory=set)              # keys of mails that arrived
+    unknown: dict = field(default_factory=dict)         # key -> subject: no clear answer
+    pilots: dict[int, bool] = field(default_factory=dict)   # recipient -> surely mailed?
+    targets: dict[str, Hostile] = field(default_factory=dict)   # everyone mailed as target
+    busy: bool = False                                  # a queue is still running
+
+    def add(self, mail: Mail, *, certain: bool):
+        for cid in mail.recipients:
+            self.pilots[cid] = certain or self.pilots.get(cid, False)
+        for a in getattr(mail, "assignments", ()):
+            self.targets[a.target.key] = a.target
+
+    def now_among(self, names: Iterable[str], ids: Iterable[int]) -> list[str]:
+        """The mailed targets who are one of these pilots after all."""
+        mailed = list(self.targets.values())
+        others = {t.key for t in without_pilots(mailed, names, ids)}
+        return [t.name for t in mailed if t.key not in others]
+
+    def friends_text(self, blue_names, blue_ids, fleet_names, fleet_ids) -> str:
+        """"Already mailed as target, now blue: X", or ""."""
+        blue = self.now_among(blue_names, blue_ids)
+        mates = [n for n in self.now_among(fleet_names, fleet_ids) if n not in blue]
+        return "\n".join(f"Already mailed as target, now {what}: {names_text(names)}"
+                         for what, names in (("blue", blue), ("in your fleet", mates))
+                         if names)
+
+
+def second_mail_text(mails: Sequence[Mail], record: SendRecord) -> str:
+    """The warning for pilots who get more than one mail for this capture, with
+    how many and who; "" when nobody does."""
+    names = {a.friendly.char_id: a.friendly.name for m in mails for a in m.assignments}
+    count: dict[int, int] = {}
+    for m in mails:
+        for cid in set(m.recipients):
+            count[cid] = count.get(cid, 0) + 1
+    groups = (
+        ([c for c in count if record.pilots.get(c)],
+         "already got an evemail for this capture and will get another one"),
+        ([c for c in count if record.pilots.get(c) is False],
+         "may already have an evemail for this capture (its result is unknown) and can "
+         "get another one"),
+        ([c for c, n in count.items() if n > 1 and c not in record.pilots],
+         "will get more than one evemail now, from different lists"))
+    return "\n\n".join(
+        f"WARNING: {len(ids)} pilot{'s' if len(ids) != 1 else ''} {what}: "
+        f"{names_text(names.get(c) or str(c) for c in ids)}."
+        for ids, what in groups if ids)
 
 
 def mail_plain_text(mail: Mail, result: Result | None = None, sender: str = "",
@@ -594,6 +662,8 @@ class FitCover:
     reason: str = ""                            # why this doctrine: "from the Fleet tab"
     warning: str = ""                           # it does not fit the ships flown
     choices: tuple[tuple[str, str], ...] = ()   # (id, name) of doctrines that do
+    member_ids: frozenset[int] = frozenset()    # everyone in the fleet pull, named or not
+    nameless: int = 0                           # how many of them EVE gave no name for
 
 
 # -- which doctrine the fleet flies ------------------------------------------

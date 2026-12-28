@@ -16359,6 +16359,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         self._motd_doctrine_var.set(name)
         self._motd_doctrine_prev = name
+        self._motd_doctrine_explicit = bool(name)
         self._motd_on_doctrine_change()
         self._motd_mark_dirty()
         # Auto-load the new doctrine's top template (if any) so the switch never
