@@ -203,8 +203,9 @@ class OverviewScanWindow:
         self._session: ovs.ScanSession | None = None
         self._copiers: dict[str, _PartCopier] = {}
         self._capturing_hotkey = False
+        self.on_hide: Callable[[], None] | None = None    # the user closed it
         win = self.win = tk.Toplevel(parent)
-        win.title("Overview Scan")
+        win.title("Advanced Capture")
         win.configure(bg=BG_DARK)
         win.minsize(760, 520)
         win.protocol("WM_DELETE_WINDOW", self.hide)
@@ -230,6 +231,8 @@ class OverviewScanWindow:
     def hide(self):
         self._flush_ewar_text()
         self.win.withdraw()
+        if self.on_hide is not None:
+            self.on_hide()
 
     def is_shown(self) -> bool:
         return self.exists() and self.win.state() != "withdrawn"
@@ -744,7 +747,7 @@ class ImageCropDialog:
         win.bind("<Return>", lambda e: self._scan_box() if self._box else None)
         win.protocol("WM_DELETE_WINDOW", lambda: self._finish(None))
         win.transient(parent)
-        # Over the Overview Scan window that opened it (clamped on-screen).
+        # Over the Advanced Capture window that opened it (clamped on-screen).
         center_over(win, parent)
         win.lift()
         win.focus_force()

@@ -72,6 +72,40 @@ class ParsedClipboardIntel:
     local_names: list[str] = field(default_factory=list)
     dscan: dict[str, Any] | None = None
     detected_system: str = ""
+    left_out: int = 0  # lines of a mixed paste that were neither
+
+
+def split_clipboard_intel(
+    text: str,
+    *,
+    catalog: Any = None,
+    kspace_canon: dict[str, str] | None = None,
+) -> list[ParsedClipboardIntel]:
+    """Parse a paste into one result per kind.
+
+    D-scan rows are tab-separated and Local lines are not, so a paste holding
+    both gives ``[local, dscan]``. Anything else gives the single result of
+    :func:`parse_clipboard_intel`, refusals included. Lines next to a D-scan
+    that are no Local list are counted in ``left_out``.
+    """
+    lines = [ln for ln in str(text or "").splitlines() if ln.strip()]
+    tabbed = [ln for ln in lines if "\t" in ln]
+    plain = [ln for ln in lines if "\t" not in ln]
+
+    def _parse(part: list[str]) -> ParsedClipboardIntel:
+        return parse_clipboard_intel(
+            "\n".join(part), catalog=catalog, kspace_canon=kspace_canon
+        )
+
+    if tabbed and plain and not _EFT_HEADER_RE.match(lines[0].strip()):
+        dscan = _parse(tabbed)
+        if dscan.ok and dscan.kind == "dscan":
+            local = _parse(plain)
+            if local.ok and local.kind == "local":
+                return [local, dscan]
+            dscan.left_out = len(plain)
+            return [dscan]
+    return [_parse(lines)]
 
 
 def parse_clipboard_intel(
@@ -234,6 +268,18 @@ class IntelReportDraft:
             self.dscan_detected_system = ""
         elif kind == "capture":
             self.capture = None
+
+    def only(self, kind: str) -> IntelReportDraft:
+        """A draft with just the ``kind`` part ("local" | "dscan" | "capture"),
+        the system and the note: each kind goes out as its own report."""
+        return IntelReportDraft(
+            local_names=list(self.local_names) if kind == "local" else [],
+            dscan=self.dscan if kind == "dscan" else None,
+            capture=self.capture if kind == "capture" else None,
+            system=self.system,
+            system_from=self.system_from,
+            note=self.note,
+        )
 
     def clear(self) -> None:
         self.local_names = []

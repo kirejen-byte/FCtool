@@ -324,6 +324,17 @@ def rescue_names(session: ovs.ScanSession, snap: dict, ids_full: dict,
 class IntelFlowMixin:
     """See the module docstring."""
 
+    #: The capture list's heading, and whether its header carries the two
+    #: capture buttons. FCPilot hosts the list as a drawer inside its own
+    #: capture section, which has the buttons.
+    _INTELFLOW_TITLE = "Overview Scan"
+    _INTELFLOW_HEAD_BUTTONS = True
+
+    def _intelflow_can_recheck(self) -> bool:
+        """Whether the row menu offers "Check names again" (FCPilot: only
+        while its name check is switched on)."""
+        return True
+
     # -- lifecycle ------------------------------------------------------------
     def _intelflow_init(self):
         from app_path import app_dir
@@ -550,7 +561,7 @@ class IntelFlowMixin:
             popup.bring_to_front(rect)
             return
         where = " in ".join(x for x in (sender, channel) if x)
-        title = "Intel capture" + (f" - {sender}" if sender else "")
+        title = "Quick Capture" + (f" - {sender}" if sender else "")
 
         def closed():
             self._intelflow_popup = None
@@ -903,7 +914,7 @@ class IntelFlowMixin:
         # Check): expanded, its 9-row list squeezes the live feeds and pushes
         # the tab into its scrolling regime at the default window size.
         # A new capture expands it (_intelflow_process).
-        self._intelflow_toggle = tk.Label(row, text="▶ Overview Scan",
+        self._intelflow_toggle = tk.Label(row, text=f"▶ {self._INTELFLOW_TITLE}",
                                           font=("Consolas", 10, "bold"),
                                           fg=FG_ACCENT, bg=BG_PANEL, cursor="hand2")
         self._intelflow_toggle.pack(side=tk.LEFT)
@@ -917,14 +928,15 @@ class IntelFlowMixin:
                        fg=FG_DIM, bg=BG_PANEL, selectcolor="#0f3460",
                        activebackground=BG_PANEL, activeforeground="#e0e0e0"
                        ).pack(side=tk.LEFT, padx=(12, 0))
-        ttk.Button(row, text="Scan window…", style="Dark.TButton",
-                   command=self._ovscan_open).pack(side=tk.RIGHT)
         from screen_capture import FULLSCREEN_TIP
         from ui_helpers import attach_tooltip
-        new_btn = ttk.Button(row, text="New capture…", style="Dark.TButton",
-                             command=lambda: self._intelflow_open_popup())
-        new_btn.pack(side=tk.RIGHT, padx=(0, 6))
-        attach_tooltip(new_btn, FULLSCREEN_TIP)
+        if self._INTELFLOW_HEAD_BUTTONS:
+            ttk.Button(row, text="Advanced Capture", style="Dark.TButton",
+                       command=self._ovscan_open).pack(side=tk.RIGHT)
+            new_btn = ttk.Button(row, text="Quick Capture", style="Dark.TButton",
+                                 command=lambda: self._intelflow_open_popup())
+            new_btn.pack(side=tk.RIGHT, padx=(0, 6))
+            attach_tooltip(new_btn, FULLSCREEN_TIP)
         # Status on the HEADER, so it shows while the drawer is collapsed (the
         # first-run hint, "Reading N capture(s)…"). Packed LAST with width=1:
         # it takes only the room left between the checkbox and the buttons and
@@ -974,8 +986,10 @@ class IntelFlowMixin:
             ("Delete", self._intelflow_delete),
         )
         for text, cmd in actions:
-            ttk.Button(btns, text=text, style="Dark.TButton", command=cmd).pack(
-                side=tk.LEFT, padx=(0, 6))
+            btn = ttk.Button(btns, text=text, style="Dark.TButton", command=cmd)
+            btn.pack(side=tk.LEFT, padx=(0, 6))
+            if text == "Check names again":
+                self._intelflow_recheck_btn = btn
         self._intelflow_blues = tk.BooleanVar(
             value=bool(self._ovscan_cfg().get("episodes_include_friendly")))
         tk.Checkbutton(btns, text="Include blues", variable=self._intelflow_blues,
@@ -994,7 +1008,7 @@ class IntelFlowMixin:
                     if self._intelflow_save_blocked() else "No captures yet.")
             self._intelflow_set_status(
                 f"{lead} Type {kw!r} in any EVE chat channel (or press "
-                "New capture…), pick the overview area once, Capture, Done.")
+                "Quick Capture), pick the overview area once, Capture, Done.")
 
     def _intelflow_cmd_changed(self):
         self._ovscan_cfg()["intel_command"] = bool(self._intelflow_cmd_var.get())
@@ -1016,10 +1030,10 @@ class IntelFlowMixin:
             return
         if shown:
             body.pack_forget()
-            self._intelflow_toggle.config(text="▶ Overview Scan")
+            self._intelflow_toggle.config(text=f"▶ {self._INTELFLOW_TITLE}")
         else:
             body.pack(fill="x", padx=10, pady=(0, 6))
-            self._intelflow_toggle.config(text="▼ Overview Scan")
+            self._intelflow_toggle.config(text=f"▼ {self._INTELFLOW_TITLE}")
         resync = getattr(self, "_resync_scroll", None)
         if callable(resync):
             try:
@@ -1314,8 +1328,9 @@ class IntelFlowMixin:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="Copy", command=self._intelflow_copy)
         menu.add_command(label="Export…", command=self._intelflow_export)
-        menu.add_command(label="Check names again",
-                         command=self._intelflow_recheck_selected)
+        if self._intelflow_can_recheck():
+            menu.add_command(label="Check names again",
+                             command=self._intelflow_recheck_selected)
         for label, cmd in self._intelflow_extra_actions():
             menu.add_command(label=label, command=cmd)
         if iid.startswith("p:"):
