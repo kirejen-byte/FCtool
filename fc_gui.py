@@ -32399,7 +32399,7 @@ $bmp.Dispose()
         self._cyno_status.pack(fill=tk.X, padx=10, pady=(0, 2))
 
         self._cyno_result = scrolledtext.ScrolledText(
-            self._cyno_body, height=8, font=("Consolas", 10),
+            self._cyno_body, height=11, font=("Consolas", 10),
             bg=BG_ENTRY, fg=FG_TEXT, insertbackground=FG_TEXT,
             selectbackground=BG_SELECT, selectforeground=FG_WHITE,
             wrap=tk.WORD, state=tk.DISABLED,
@@ -32581,7 +32581,8 @@ $bmp.Dispose()
                 self._cyno_result.insert(tk.END, "\n")
                 self._cyno_result.config(state=tk.DISABLED)
 
-            self._cyno_set_status(status or "Done", FG_GREEN)
+            self._cyno_set_status(
+                status or "Done", FG_YELLOW if result.get("partial") else FG_GREEN)
         finally:
             self._cyno_busy = False
             self._cyno_check_btn.config(state=tk.NORMAL)

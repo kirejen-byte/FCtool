@@ -397,16 +397,16 @@ def cyno_loss_hull_class(type_id: int) -> str | None:
     """Return the CynoCheck class label of a cyno-capable hull, else None.
 
     The hulls the SDE names one by one (CYNO_LOSS_TYPES) need no lookup. Any
-    other hull's group is resolved via get_group_id (ESI + cache) rather than a
-    hard-coded type-id roster, so newly released hulls in these groups are
-    covered automatically. A falsy/None/non-int type_id yields None.
+    other hull's group comes from the bundled type table, and from ESI only when
+    the table lacks the type, rather than from a hard-coded type-id roster, so
+    newly released hulls in these groups are covered automatically. A falsy/None/non-int type_id yields None.
     """
     if not type_id or not isinstance(type_id, int):
         return None
     label = CYNO_LOSS_TYPES.get(type_id)
     if label is not None:
         return label
-    gid = get_group_id(type_id)
+    gid = _fetch_group_id_for_type(type_id)
     if gid is None:
         return None
     return CYNO_LOSS_GROUPS.get(gid)
