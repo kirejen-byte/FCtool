@@ -4,12 +4,16 @@ Saved as one block in config.json, absent until the user first moves the window:
 
     "main_window": {"x": 100, "y": 80, "width": 1200, "height": 900, "maximized": false}
 
-``x`` / ``y`` are the frame's top left corner and ``width`` / ``height`` the client
-area: exactly the four numbers of a Tk geometry string, in physical pixels. Tk sets and
-reports that same mix, so what is read at close is what is asked for at the next start
-and the window cannot creep by the size of its frame. While the window is maximized the
-four numbers stay those of the last NORMAL rectangle (Tk reports the maximized size
-then), so un-maximizing after a restart gives the old size back.
+The four numbers are the Tk geometry string to ASK for at the next start, in physical
+pixels: ``x`` / ``y`` the frame's top left corner, ``width`` / ``height`` the outer size
+less the frame Tk will add. That is not always the size Tk reports. Tk adds the frame of
+the primary monitor's scaling, Windows draws the one of the monitor the window is on, and
+on a monitor with another scaling the reported size is off by the difference: saving it
+would shrink or grow the window at every start. ``ask_size`` works the right size out;
+with one scaling everywhere it equals the reported one, which is also the fallback.
+While the window is maximized the four numbers stay those of the last NORMAL rectangle
+(Tk reports the maximized size then), so un-maximizing after a restart gives the old size
+back.
 
 Rules
 -----
@@ -29,6 +33,8 @@ config is loaded, ``flush`` when the window closes.
 """
 from __future__ import annotations
 
+import functools
+import sys
 from typing import NamedTuple
 
 import monitor_pin
@@ -146,19 +152,60 @@ def follow_monitor(normal, seen, monitors, min_size=(1, 1), scale=1.0) -> Placem
     return moved._replace(x=x, y=y)
 
 
+# -- the window's frame ---------------------------------------------------------------
+@functools.lru_cache(maxsize=None)
+def _user32():
+    """A user32 handle of our own: argtypes set on the shared one would reach others."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32")
+    rect = ctypes.POINTER(wintypes.RECT)
+    u.GetWindowRect.argtypes = [wintypes.HWND, rect]
+    u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.GetWindowLongW.restype = wintypes.DWORD
+    u.GetMenu.argtypes = [wintypes.HWND]
+    u.GetMenu.restype = wintypes.HMENU
+    u.AdjustWindowRectEx.argtypes = [rect, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    return u
+
+
+def ask_size(root) -> tuple | None:
+    """(width, height) to ask Tk for to get the window's present outer size again; None
+    when unknown (not Windows). May raise.
+
+    AdjustWindowRectEx, not its ForDpi sibling: it is the call Tk itself makes, so the
+    frame taken off here is the one Tk puts back, right for the monitor or not.
+    """
+    if sys.platform != "win32":
+        return None
+    from ctypes import byref, wintypes
+    u = _user32()
+    hwnd = int(str(root.wm_frame()), 0)     # the real top-level, not Tk's inner window
+    outer, frame = wintypes.RECT(), wintypes.RECT()
+    if not u.GetWindowRect(hwnd, byref(outer)):
+        return None
+    style, ex_style = u.GetWindowLongW(hwnd, -16), u.GetWindowLongW(hwnd, -20)
+    if not u.AdjustWindowRectEx(byref(frame), style, bool(u.GetMenu(hwnd)), ex_style):
+        return None
+    return (outer.right - outer.left - (frame.right - frame.left),
+            outer.bottom - outer.top - (frame.bottom - frame.top))
+
+
 # -- the controller -------------------------------------------------------------------
 class WindowPlacement:
     """Restores and saves one root window's placement. Use ``attach``.
 
     ``get_config`` is asked every time: Save Settings replaces the config dict.
     ``save`` writes the config and returns False when that did not land.
+    ``monitors`` and ``ask_size`` stand in for the Windows calls in tests.
     """
 
-    def __init__(self, root, get_config, save, monitors=None):
+    def __init__(self, root, get_config, save, monitors=None, ask_size=ask_size):
         self._root = root
         self._get_config = get_config
         self._save = save
         self._monitors_fn = monitors or monitor_pin.list_monitors
+        self._ask_size_fn = ask_size
         self._min_size = (1, 1)
         self._scale = 1.0
         self._normal = None         # the last normal (not maximized) Placement seen
@@ -248,12 +295,20 @@ class WindowPlacement:
             if parsed is None:
                 return
             w, h, x, y = parsed
+            w, h = self._ask_size() or (w, h)
             seen = normalize({"x": x, "y": y, "width": w, "height": h})
             if seen is not None:
                 self._normal, self._zoomed_at = seen, None
         elif state == "zoomed":
             x, y = root.winfo_rootx(), root.winfo_rooty()
             self._zoomed_at = (x, y, x + root.winfo_width(), y + root.winfo_height())
+
+    def _ask_size(self):
+        try:
+            return self._ask_size_fn(self._root)
+        except Exception:
+            log.debug("[window] no frame size", exc_info=True)
+            return None
 
     def _current(self):
         if self._normal is None or self._zoomed_at is None:
@@ -270,13 +325,13 @@ class WindowPlacement:
             return []
 
 
-def attach(root, get_config, save, monitors=None) -> WindowPlacement:
+def attach(root, get_config, save, monitors=None, ask_size=ask_size) -> WindowPlacement:
     """Place ``root`` as saved and keep the saved block up to date. Never raises.
 
     Call it after the default geometry and minsize are set and before the window is
     first shown, so that it appears in the right place at once.
     """
-    ctl = WindowPlacement(root, get_config, save, monitors)
+    ctl = WindowPlacement(root, get_config, save, monitors, ask_size)
     for step in (ctl.restore, ctl.watch):
         try:
             step()
