@@ -1,7 +1,7 @@
 """
 EVE System Name Cache
 Downloads and caches all K-space system names from ESI for autocomplete.
-Also builds a system->region mapping for display.
+Also maps systems to region names for display, from the bundled tables only.
 Excludes wormhole systems (J-space) unless they have known EVE Scout connections.
 """
 
@@ -10,9 +10,8 @@ import os
 import time
 import threading
 import requests
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from rate_limiter import rate_limit
-from app_path import app_dir
+from app_path import app_dir, resolve_data_file
 from app_io import atomic_write_json
 from app_log import get_logger
 from esi_constants import ESI_BASE, ESI_HEADERS as HEADERS
@@ -20,116 +19,19 @@ from esi_constants import ESI_BASE, ESI_HEADERS as HEADERS
 log = get_logger(__name__)
 
 CACHE_FILE = os.path.join(app_dir(), "systems_cache.json")
-REGION_CACHE_FILE = os.path.join(app_dir(), "regions_cache.json")
 CACHE_MAX_AGE = 7 * 24 * 3600  # Refresh weekly (system list rarely changes)
 
 _refresh_lock = threading.Lock()
 _refreshing = False
 
-# ── Shutdown latch ─────────────────────────────────────────────────────────
-# The region-map build fans ~67 region + ~1100 constellation ESI calls out over
-# a ThreadPoolExecutor, and it runs on EVERY boot while regions_cache.json is
-# absent (i.e. every fresh install). Executor workers are NON-daemon, and
-# CPython's threading._shutdown joins them with NO timeout after the last
-# non-daemon thread returns — draining every queued task first. With the whole
-# work list submitted up front that kept the (console-less) frozen FCTool.exe
-# alive, invisibly, for minutes after its window closed.
-#
-# So: the fan-out is bounded (at most _REGION_FETCH_WORKERS in flight, the rest
-# submitted only as slots free up) and cancellable. fc_gui._on_close calls
-# request_shutdown(); the submit loop then stops feeding, cancels what is
-# pending and releases the pool without waiting, and the individual fetches
-# short-circuit to a None sentinel instead of opening another socket.
-_REGION_FETCH_WORKERS = 10
-_shutdown = threading.Event()
-
-
-def request_shutdown() -> None:
-    """Ask any in-progress ESI fan-out to stop as soon as it can.
-
-    Idempotent and safe from any thread (including the Tk thread at close).
-    An aborted run returns empty maps, so nothing is written to the cache."""
-    _shutdown.set()
-
-
-def _reset_for_tests() -> None:
-    """Clear the shutdown latch. Tests only — never called by the app."""
-    _shutdown.clear()
-
-
-def _bounded_gather(fn, items, workers: int = _REGION_FETCH_WORKERS):
-    """Apply `fn` to every item with at most `workers` calls in flight.
-
-    Returns ``(results, aborted)``. ``results`` holds every non-None return
-    value **in input order** (so callers see exactly what ``executor.map``
-    used to hand them); ``aborted`` is True when request_shutdown() fired
-    mid-run, in which case the remaining items were never submitted, the
-    pending futures were cancelled and the pool was released without waiting.
-
-    Exceptions raised by `fn` propagate, as they did through executor.map —
-    the pool is still released on the way out, and pending work is cancelled
-    so that release cannot block."""
-    items = list(items)
-    if not items:
-        return [], False
-    if _shutdown.is_set():
-        return [], True
-
-    width = min(workers, len(items))
-    ex = ThreadPoolExecutor(max_workers=width)
-    pending = iter(enumerate(items))
-    inflight: set = set()
-    collected: list[tuple[int, object]] = []
-    aborted = False
-
-    def _submit_next() -> bool:
-        if _shutdown.is_set():
-            return False
-        nxt = next(pending, None)
-        if nxt is None:
-            return False
-        idx, item = nxt
-        fut = ex.submit(fn, item)
-        fut._sc_idx = idx           # completion order != input order
-        inflight.add(fut)
-        return True
-
-    try:
-        for _ in range(width):
-            if not _submit_next():
-                break
-        while inflight:
-            done = wait(inflight, return_when=FIRST_COMPLETED).done
-            for fut in done:
-                inflight.discard(fut)
-                res = fut.result()
-                if res is not None:
-                    collected.append((fut._sc_idx, res))
-            if _shutdown.is_set():
-                aborted = True
-                for fut in inflight:
-                    fut.cancel()
-                break
-            for _ in range(len(done)):
-                if not _submit_next():
-                    break
-    finally:
-        # Clean/exception exits wait (nothing is left queued, so it returns at
-        # once); an aborted exit must NOT — that wait is the whole bug.
-        ex.shutdown(wait=not aborted, cancel_futures=True)
-
-    collected.sort(key=lambda pair: pair[0])
-    return [value for _, value in collected], aborted
-
 # In-memory memo of parsed on-disk cache JSON, keyed by absolute file path, so
-# repeated calls to get_system_names()/get_region_map()/get_region_name_to_id()
-# (and thus search_region()) within one process don't each re-open and
-# re-parse a 100-200KB+ cache file (C4). Guarded by _refresh_lock (already
+# repeated calls to get_system_names() within one process don't each re-open
+# and re-parse a 100-200KB+ cache file (C4). Guarded by _refresh_lock (already
 # used for refresh coordination — no new lock introduced). Keyed by path
-# (not a single slot) so tests that monkeypatch CACHE_FILE/REGION_CACHE_FILE
-# to different tmp paths never see cross-test staleness. save_cache() and
-# save_region_cache() invalidate the entry for the path they just wrote so
-# the NEXT read reflects the write instead of serving a stale in-memory copy.
+# (not a single slot) so tests that monkeypatch CACHE_FILE to different tmp
+# paths never see cross-test staleness. save_cache() invalidates the entry for
+# the path it just wrote so the NEXT read reflects the write instead of serving
+# a stale in-memory copy.
 _parsed_json_memo: dict[str, dict] = {}
 
 
@@ -317,141 +219,93 @@ def get_sorted_names() -> list[str]:
 
 
 # ── Region Mapping ─────────────────────────────────────────────────────────
-# Maps system_id -> region_name, built top-down: regions -> constellations -> systems
+# Which region a system is in never changes between SDE updates, so it comes
+# from the tables shipped with the app: system_coords.json (system -> region id)
+# and map_layout.json (region id -> name). It used to be downloaded, one ESI
+# request per region and constellation (~1,200), which held a fresh install at
+# 100% CPU for minutes. Do not bring a download back here. A regions_cache.json
+# left by an older version is ignored.
 
-MIN_VALID_REGION_SYSTEMS = 8000
-_mem_partial_region_map: dict[str, str] | None = None
-_mem_partial_region_ids: dict[str, int] | None = None
-_mem_partial_retry_at: float = 0.0
+# Regions outside K-space (wormholes, Abyssal, ...). The star-map table has only
+# K-space regions, but the intel filter offers these names too.
+NON_KSPACE_REGIONS: tuple[tuple[int, str], ...] = (
+    (11000001, "A-R00001"), (11000002, "A-R00002"), (11000003, "A-R00003"),
+    (11000004, "B-R00004"), (11000005, "B-R00005"), (11000006, "B-R00006"),
+    (11000007, "B-R00007"), (11000008, "B-R00008"), (11000009, "C-R00009"),
+    (11000010, "C-R00010"), (11000011, "C-R00011"), (11000012, "C-R00012"),
+    (11000013, "C-R00013"), (11000014, "C-R00014"), (11000015, "C-R00015"),
+    (11000016, "D-R00016"), (11000017, "D-R00017"), (11000018, "D-R00018"),
+    (11000019, "D-R00019"), (11000020, "D-R00020"), (11000021, "D-R00021"),
+    (11000022, "D-R00022"), (11000023, "D-R00023"), (11000024, "E-R00024"),
+    (11000025, "E-R00025"), (11000026, "E-R00026"), (11000027, "E-R00027"),
+    (11000028, "E-R00028"), (11000029, "E-R00029"), (11000030, "F-R00030"),
+    (11000031, "G-R00031"), (11000032, "H-R00032"), (11000033, "K-R00033"),
+    (12000001, "ADR01"), (12000002, "ADR02"), (12000003, "ADR03"),
+    (12000004, "ADR04"), (12000005, "ADR05"), (14000001, "VR-01"),
+    (14000002, "VR-02"), (14000003, "VR-03"), (14000004, "VR-04"),
+    (14000005, "VR-05"), (19000001, "GPMR-01"),
+)
+
+_region_lock = threading.Lock()
+_region_map: dict[str, str] | None = None
 
 
-def _download_region_data_ex() -> tuple[dict[str, str], dict[str, int], bool]:
-    """NET-3: download region map and report whether ALL requests succeeded."""
-    if _shutdown.is_set():
-        return {}, {}, False
-
-    print("[RegionCache] Building region map from ESI...")
-    had_error = False
-
-    # Step 1: Get all region IDs
-    rate_limit("esi")
-    resp = requests.get(f"{ESI_BASE}/universe/regions/", headers=HEADERS, timeout=30)
+def _bundled_region_names() -> dict[int, str]:
+    """{region_id: name} of the K-space regions from the bundled map_layout.json;
+    {} on any failure."""
     try:
-        from rate_limiter import note_esi_response
-        note_esi_response(resp, route_group="universe")
+        with open(resolve_data_file("map_layout.json"), "r", encoding="utf-8") as f:
+            regions = json.load(f)["regions"]
+        return {int(rid): rec["name"] for rid, rec in regions.items()
+                if rec["name"] and isinstance(rec["name"], str)}
     except Exception:
-        pass
-    if not resp.ok:
-        print(f"[RegionCache] Failed to fetch region IDs: {resp.status_code}")
-        return {}, {}, False
-    region_ids = resp.json()
-
-    # Step 2: Fetch all regions (name + constellation list)
-    region_names: dict[int, str] = {}
-    constellation_to_region: dict[int, int] = {}
-
-    def fetch_region(rid):
-        if _shutdown.is_set():
-            return None
-        rate_limit("esi")
-        if _shutdown.is_set():
-            return None
-        try:
-            r = requests.get(f"{ESI_BASE}/universe/regions/{rid}/", headers=HEADERS, timeout=10)
-            try:
-                from rate_limiter import note_esi_response
-                note_esi_response(r, route_group="universe")
-            except Exception:
-                pass
-            if r.ok:
-                data = r.json()
-                return rid, data.get("name", ""), data.get("constellations", []), True
-        except Exception:
-            pass
-        return rid, "", [], False
-
-    print(f"[RegionCache] Fetching {len(region_ids)} regions...")
-    region_results, aborted = _bounded_gather(fetch_region, region_ids)
-    if aborted or _shutdown.is_set():
-        return {}, {}, False
-    for row in region_results:
-        rid, name, consts = row[0], row[1], row[2]
-        ok = row[3] if len(row) > 3 else bool(name)
-        if not ok:
-            had_error = True
-        if name:
-            region_names[rid] = name
-            for cid in consts:
-                constellation_to_region[cid] = rid
-
-    region_name_to_id: dict[str, int] = {
-        name: rid for rid, name in region_names.items()
-    }
-
-    # Step 3: Fetch all constellations to get system lists
-    system_to_region: dict[str, str] = {}
-    constellation_ids = list(constellation_to_region.keys())
-
-    def fetch_constellation(cid):
-        if _shutdown.is_set():
-            return None
-        rate_limit("esi")
-        if _shutdown.is_set():
-            return None
-        try:
-            r = requests.get(f"{ESI_BASE}/universe/constellations/{cid}/", headers=HEADERS, timeout=10)
-            try:
-                from rate_limiter import note_esi_response
-                note_esi_response(r, route_group="universe")
-            except Exception:
-                pass
-            if r.ok:
-                return cid, r.json().get("systems", []), True
-        except Exception:
-            pass
-        return cid, [], False
-
-    print(f"[RegionCache] Fetching {len(constellation_ids)} constellations...")
-    const_results, aborted = _bounded_gather(fetch_constellation, constellation_ids)
-    if aborted or _shutdown.is_set():
-        return {}, {}, False
-    for row in const_results:
-        cid, system_ids = row[0], row[1]
-        ok = row[2] if len(row) > 2 else bool(system_ids)
-        if not ok:
-            had_error = True
-        rid = constellation_to_region.get(cid)
-        if rid and rid in region_names:
-            rname = region_names[rid]
-            for sid in system_ids:
-                system_to_region[str(sid)] = rname
-
-    complete = (not had_error) and bool(system_to_region)
-    print(
-        f"[RegionCache] Done. {len(system_to_region)} systems mapped to "
-        f"{len(region_name_to_id)} regions (complete={complete})."
-    )
-    return system_to_region, region_name_to_id, complete
+        log.exception("Failed to read the region names from map_layout.json")
+        return {}
 
 
-def _download_region_data() -> tuple[dict[str, str], dict[str, int]]:
-    sys_map, id_map, _complete = _download_region_data_ex()
-    return sys_map, id_map
+def _bundled_system_regions() -> dict[int, int]:
+    """{system_id: region_id} of every K-space system in the bundled
+    system_coords.json; {} on any failure."""
+    try:
+        import system_coords
+        return {sid: system_coords.get_region_id(sid)
+                for sid in system_coords.get_kspace_name_to_id().values()}
+    except Exception:
+        log.exception("Failed to read the system regions from system_coords")
+        return {}
 
 
-def save_region_cache(region_map: dict[str, str],
-                      region_ids: dict[str, int] | None = None):
-    """Save region mapping to disk and invalidate the in-memory parse memo.
+def get_region_map() -> dict[str, str]:
+    """{str(system_id): region name} for every bundled K-space system.
 
-    Persists the system_id -> region_name map under "regions" (unchanged) and,
-    when provided, the region_name -> region_id map under "region_ids" so
-    region resolution can be served locally. The extra key is additive; readers
-    that only look at "regions" are unaffected."""
-    data = {"timestamp": time.time(), "regions": region_map}
-    if region_ids:
-        data["region_ids"] = region_ids
-    atomic_write_json(REGION_CACHE_FILE, data, indent=None)
-    _invalidate_json_memo(REGION_CACHE_FILE)
+    Local tables only: no network, never raises. Built once and shared, so do
+    not modify the result. The lock makes startup threads that ask together
+    share one build. An empty build is not kept, so a later call tries again."""
+    global _region_map
+    with _region_lock:
+        if _region_map is not None:
+            return _region_map
+        names = _bundled_region_names()
+        built = {str(sid): names[rid]
+                 for sid, rid in _bundled_system_regions().items() if rid in names}
+        if built:
+            _region_map = built
+        return built
+
+
+def get_region_names() -> list[str]:
+    """Sorted names of every region, K-space and not, as a new list.
+
+    Local tables only: no network, never raises."""
+    return sorted({*_bundled_region_names().values(),
+                   *(name for _rid, name in NON_KSPACE_REGIONS)})
+
+
+def _reset_region_memo_for_tests() -> None:
+    """Forget the built region map. Tests only - never called by the app."""
+    global _region_map
+    with _region_lock:
+        _region_map = None
 
 
 import re
@@ -507,159 +361,6 @@ def resolve_system_offline(name: str) -> int | None:
             hit = _offline_lower_cache[1].get(clean.casefold())
             if hit is not None:
                 return hit
-    except Exception:
-        pass
-    return None
-
-
-def load_region_cache() -> dict[str, str] | None:
-    """Load the system_id -> region_name map from disk (unchanged contract).
-
-    Shares the memoized parse of REGION_CACHE_FILE with load_region_ids_cache
-    below (both read the same file) — see _read_cached_json."""
-    try:
-        data = _read_cached_json(REGION_CACHE_FILE)
-    except FileNotFoundError:
-        return None
-    except Exception:
-        log.exception(
-            "Failed to load region cache %s; discarding", REGION_CACHE_FILE
-        )
-        return None
-    # NET-3: treat truncated/incomplete region caches as missing so they rebuild.
-    regions = data.get("regions", {})
-    if not isinstance(regions, dict) or len(regions) < MIN_VALID_REGION_SYSTEMS:
-        return None
-    return regions
-
-
-def load_region_ids_cache() -> dict[str, int] | None:
-    """Load the region_name -> region_id map from disk, if present.
-
-    Returns None when the cache file is missing or has no "region_ids" key
-    (e.g. an older cache written before this map was added). Shares the
-    memoized parse of REGION_CACHE_FILE with load_region_cache above."""
-    try:
-        data = _read_cached_json(REGION_CACHE_FILE)
-    except FileNotFoundError:
-        return None
-    except Exception:
-        log.exception(
-            "Failed to load region id cache %s; discarding", REGION_CACHE_FILE
-        )
-        return None
-    # AX5/NET-3: reject region_ids when the cached regions map is incomplete.
-    regions = data.get("regions", {})
-    if not isinstance(regions, dict) or len(regions) < MIN_VALID_REGION_SYSTEMS:
-        return None
-    region_ids = data.get("region_ids")
-    if isinstance(region_ids, dict) and region_ids:
-        # JSON object keys are strings; coerce values to int defensively.
-        out: dict[str, int] = {}
-        for name, rid in region_ids.items():
-            try:
-                out[name] = int(rid)
-            except (TypeError, ValueError):
-                continue
-        return out or None
-    return None
-
-
-def get_region_map() -> dict[str, str]:
-    """
-    Get system_id -> region_name mapping. Uses cache if available.
-    Keeps an incomplete map in memory for this session (AX5/NET-3) instead of
-    re-fetching all ~1,200 endpoints on every call.
-    """
-    global _mem_partial_region_map, _mem_partial_region_ids, _mem_partial_retry_at
-    cached = load_region_cache()
-    if cached:
-        return cached
-    if _mem_partial_region_map is not None and time.monotonic() < _mem_partial_retry_at:
-        return _mem_partial_region_map
-
-    system_to_region, region_name_to_id, complete = _download_region_data_ex()
-    if complete and len(system_to_region) >= MIN_VALID_REGION_SYSTEMS:
-        _mem_partial_region_map = None
-        _mem_partial_region_ids = None
-        _mem_partial_retry_at = 0.0
-        save_region_cache(system_to_region, region_name_to_id)
-    elif system_to_region:
-        _mem_partial_region_map = system_to_region
-        _mem_partial_region_ids = region_name_to_id
-        _mem_partial_retry_at = time.monotonic() + 300.0
-    return system_to_region
-
-
-def get_region_name_to_id() -> dict[str, int]:
-    """
-    Get region_name -> region_id mapping for instant/local region resolution.
-    """
-    global _mem_partial_region_map, _mem_partial_region_ids, _mem_partial_retry_at
-    cached = load_region_ids_cache()
-    if cached:
-        return cached
-    if _mem_partial_region_ids is not None and time.monotonic() < _mem_partial_retry_at:
-        return _mem_partial_region_ids
-
-    system_to_region, region_name_to_id, complete = _download_region_data_ex()
-    if complete and region_name_to_id and len(system_to_region) >= MIN_VALID_REGION_SYSTEMS:
-        _mem_partial_region_map = None
-        _mem_partial_region_ids = None
-        _mem_partial_retry_at = 0.0
-        save_region_cache(system_to_region, region_name_to_id)
-    elif region_name_to_id:
-        _mem_partial_region_map = system_to_region
-        _mem_partial_region_ids = region_name_to_id
-        _mem_partial_retry_at = time.monotonic() + 300.0
-    return region_name_to_id
-
-
-def get_all_region_names() -> list[str]:
-    """Return a sorted, de-duplicated list of all region names from the cache.
-
-    Backed by get_region_name_to_id() (local cache first, ESI fallback). The
-    map's keys are already unique region names; sorting gives a stable order
-    suitable for autocomplete dropdowns."""
-    return sorted(get_region_name_to_id().keys())
-
-
-def search_region(name: str) -> int | None:
-    """Resolve a region name to its region_id.
-
-    Tries the local name->id cache first (exact, then case-insensitive match).
-    Falls back to esi_auth's /universe/ids/ resolver when the name isn't in the
-    cache. Returns None for empty input, unknown regions, or on failure."""
-    if not name or not name.strip():
-        return None
-    query = name.strip()
-
-    name_to_id = get_region_name_to_id()
-    if name_to_id:
-        # Exact match first.
-        if query in name_to_id:
-            return name_to_id[query]
-        # Case-insensitive fallback.
-        folded = query.casefold()
-        for rname, rid in name_to_id.items():
-            if rname.casefold() == folded:
-                return rid
-
-    # Not in the local cache — fall back to ESI /universe/ids/ via esi_auth.
-    try:
-        import esi_auth
-        # resolve_region is an instance method; it only needs esi_post_public
-        # (a staticmethod) for region lookups, so a throwaway unauthenticated
-        # instance is sufficient and avoids requiring stored credentials.
-        # Point it at a non-existent token file so construction performs no
-        # token load / network refresh as a side effect.
-        resolver = esi_auth.ESIAuth(
-            client_id="", client_secret="",
-            token_file=os.path.join(app_dir(), "_region_resolver_no_tokens.json"),
-        )
-        result = resolver.resolve_region(query)
-        if result and result.get("id"):
-            return int(result["id"])
     except Exception:
         pass
     return None
