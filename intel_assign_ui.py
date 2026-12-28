@@ -427,7 +427,8 @@ class AssignWindow:
                  unknown: Sequence[ia.Hostile] = (), own_names: Iterable[str] = (),
                  own_ids: Iterable[int] = (), doctrine_id: str = "",
                  blue: Sequence[ia.Hostile] = (), fleet_names: Iterable[str] = (),
-                 fleet_ids: Iterable[int] = (), record: ia.SendRecord | None = None):
+                 fleet_ids: Iterable[int] = (), record: ia.SendRecord | None = None,
+                 old_note: Callable[[], str] = str):
         self.actions = actions
         self.confirmed = list(hostiles)
         self.unknown = list(unknown)             # pilots not identified yet
@@ -446,6 +447,7 @@ class AssignWindow:
         self._doctrine_ids: list[str] = []
         self._eval_seq = 0
         self._doctrine_due = False               # it changed during a running send
+        self._old_note = old_note                # "" or the warning that it is old
         self.compact = False                     # a short window: see _on_resize
         self.stamp = stamp or time.strftime("%H:%M EVE", time.gmtime())
         self.hostiles: list[ia.Hostile] = []     # the targets now: see _build_targets
@@ -485,6 +487,7 @@ class AssignWindow:
         win.bind("<Configure>", self._on_resize)
         self._build(title, fleet_note)
         self._sync_unknown_box()
+        self._sync_old()
         self._sync_doctrines()
         self.add_list("ewar")
         self.recompute_now()
@@ -554,6 +557,7 @@ class AssignWindow:
         if title:
             self.win.title(title)
             self.title_label.config(text="■ " + title)
+        self._sync_old()
         self._targets_changed()
 
     # -- hostile picker data ------------------------------------------------
@@ -602,6 +606,9 @@ class AssignWindow:
         self.title_label = tk.Label(head, text="■ " + title, font=FONT_B, fg=FG_ACCENT,
                                     bg=BG_PANEL, anchor="w")
         self.title_label.pack(fill=tk.X, padx=8, pady=(4, 0))
+        self.old_label = tk.Label(head, text="", font=FONT_B, fg=FG_ORANGE, bg=BG_PANEL,
+                                  anchor="w", justify=tk.LEFT)       # see _sync_old
+        _wrap_to_width(self.old_label)
         self.fleet_label = tk.Label(head, text=fleet_note, font=FONT, fg=FG_TEXT,
                                     bg=BG_PANEL, anchor="w", justify=tk.LEFT,
                                     wraplength=700)
@@ -835,11 +842,23 @@ class AssignWindow:
             self.choice_row.pack_forget()
         self.warning_box.pack(fill=tk.X, padx=8, pady=(0, 4), after=self.doctrine_row)
 
+    def _sync_old(self):
+        """The line that says the capture is old; its age grows while the window
+        is open."""
+        text = self._old_note()
+        if text != self.old_label.cget("text"):
+            self.old_label.config(text=text)
+        if not text:
+            self.old_label.pack_forget()
+        elif not self.old_label.winfo_manager():
+            self.old_label.pack(fill=tk.X, padx=8, after=self.title_label)
+
     def _watch_doctrine(self):
         """Every ``DOCTRINE_POLL_MS`` while the window is open. Looking at the
         state catches every way a doctrine can change (Fleet tab, composer,
         push, chat command, library edit) without a hook in each of them."""
         self._watch_after = self.win.after(DOCTRINE_POLL_MS, self._watch_doctrine)
+        self._sync_old()
         state = self.actions.doctrine_state()
         if state == self._doctrine_state:
             return

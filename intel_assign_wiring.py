@@ -78,11 +78,35 @@ class _FleetPull:
         self.ship_names: dict[int, str] = {}
 
 
+#: From this age on the Assign window says that the capture is old.
+OLD_CAPTURE_S = 30 * 60
+
+
+def _captured(ep: ie.Episode) -> tuple[str, float]:
+    """``(clock time to show, when)`` the capture was taken: not when it came in,
+    for one its scout sent late (his note gives the time in EVE time)."""
+    try:
+        at = float(ep.created or 0.0)
+    except (TypeError, ValueError):
+        at = 0.0
+    old = hir.old_capture(ep.note, at)
+    return (f"{old[0]} EVE time", old[1]) if old else (ep.stamp(), at)
+
+
+def _old_note(ep: ie.Episode) -> str:
+    clock, at = _captured(ep)
+    now = time.time()
+    if not now - at > OLD_CAPTURE_S:
+        return ""
+    return (hir.captured_text((clock, at), now)
+            + ": old intel, the targets may be gone or in other ships.")
+
+
 def _title(ep: ie.Episode) -> str:
-    """The counts in the words the Fleet Intel list uses."""
+    """The counts and the source in the words the Fleet Intel list uses."""
     shots = f"{ep.captures} shot" + ("" if ep.captures == 1 else "s")
     return "Assign - " + " · ".join(
-        b for b in (ep.stamp(), ep.source, hir.episode_counts_text(ep), shots) if b)
+        b for b in (_captured(ep)[0], hir.source_text(ep.source), hir.episode_counts_text(ep), shots) if b)
 
 
 class IntelAssignMixin(FleetIntelMixin):
@@ -583,7 +607,7 @@ class IntelAssignMixin(FleetIntelMixin):
                                    own_names | names, own_ids | ids)
         if text:
             self._intelflow_mailed_friends = (
-                ". ".join(text.splitlines()) + f" (capture of {ep.stamp()}).")
+                ". ".join(text.splitlines()) + f" (capture of {_captured(ep)[0]}).")
             self._intelflow_set_status(self._intelflow_mailed_friends, "#ff4444")
 
     def _intelflow_recheck_done(self, *args):
@@ -648,7 +672,11 @@ class IntelAssignMixin(FleetIntelMixin):
         win = AssignWindow(self.root, title=_title(ep),
                            hostiles=hostiles, roster=[],
                            fleet_note="Reading the latest fleet pull…",
-                           actions=actions, stamp=ep.eve_stamp(),
+                           actions=actions,
+                           stamp=_captured(ep)[0] if hir.old_capture(ep.note, 0.0)
+                           else ep.eve_stamp(),
+                           old_note=lambda: _old_note(
+                               self._intelflow_assign_episode(ep.id) or ep),
                            unknown=unknown, blue=blue, own_names=own_names,
                            own_ids=own_ids, fleet_names=fleet_names,
                            fleet_ids=fleet_ids, record=record,
