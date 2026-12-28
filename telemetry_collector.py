@@ -39,6 +39,39 @@ def _parse_age_s(raw: Any) -> float | None:
     return None
 
 
+def scout_keys(payload: dict[str, Any] | None) -> set[tuple]:
+    """What tells each report in a packet apart. The same key names the report
+    while it is queued, on its way and delivered; a capture's key holds its
+    system, because the same capture can be sent again with another one."""
+    keys: set[tuple] = set()
+    if not isinstance(payload, dict):
+        return keys
+    ep = payload.get("scout_episode")
+    if isinstance(ep, dict):
+        keys.add(("episode", ep.get("id"), ep.get("system")))
+    rep = payload.get("intel_report")
+    if isinstance(rep, dict):
+        keys.add(("report", rep.get("report_id")))
+    for it in payload.get("scout_intel") or ():
+        if isinstance(it, dict):
+            keys.add(("intel", it.get("kind"), it.get("system"), it.get("summary")))
+    return keys
+
+
+def without_scout(payload: dict[str, Any] | None, keys: set[tuple]) -> dict[str, Any] | None:
+    """``payload`` without the reports named by ``keys`` (a copy if any was in it)."""
+    if not payload or not keys & scout_keys(payload):
+        return payload
+    out = dict(payload)
+    for name in ("scout_episode", "intel_report"):
+        if scout_keys({name: out.get(name)}) & keys:
+            del out[name]
+    if out.get("scout_intel"):
+        out["scout_intel"] = [it for it in out["scout_intel"]
+                              if not scout_keys({"scout_intel": [it]}) & keys]
+    return out
+
+
 def _strip_mono(entry: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in entry.items() if k != "_mono"}
 
@@ -756,8 +789,34 @@ class TelemetryCollector:
                 self._intel_report_parts.append(entry)
             return True
 
+    def _scout_queues(self) -> tuple[tuple[str, deque], ...]:
+        return (("scout_intel", self._scout_intel),
+                ("scout_episode", self._scout_episodes),
+                ("intel_report", self._intel_report_parts))
+
+    @staticmethod
+    def _entry_keys(name: str, entry: dict[str, Any]) -> set[tuple]:
+        return scout_keys({name: [entry] if name == "scout_intel" else entry})
+
+    def holds_scout(self, key: tuple) -> bool:
+        """Is the report ``key`` (see :func:`scout_keys`) queued here?"""
+        with self._lock:
+            self._drop_stale_scout_locked()
+            return any(key in self._entry_keys(name, e)
+                       for name, q in self._scout_queues() for e in q)
+
+    def withdraw_scout(self, key: tuple) -> None:
+        """Take the report ``key`` (all its parts) off the queue."""
+        with self._lock:
+            for name, q in self._scout_queues():
+                kept = [e for e in q if key not in self._entry_keys(name, e)]
+                if len(kept) != len(q):
+                    q.clear()
+                    q.extend(kept)
+
     def queue_scout_episode(self, episode_dict: dict[str, Any]) -> bool:
-        """Queue a serialized ``ScoutEpisodePayload`` dict (FIFO) if active and not full."""
+        """Queue a serialized ``ScoutEpisodePayload`` dict (FIFO) if active and
+        not full. Its ``age_s``, if any, is how old it is already."""
         if not isinstance(episode_dict, dict):
             return False
         with self._lock:
@@ -768,7 +827,7 @@ class TelemetryCollector:
             if len(self._scout_episodes) >= self._max_scout_episodes:
                 return False
             entry = dict(episode_dict)
-            entry["_mono"] = now_mono
+            entry["_mono"] = now_mono - (_parse_age_s(entry.pop("age_s", None)) or 0.0)
             self._scout_episodes.append(entry)
             return True
 

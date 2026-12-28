@@ -208,6 +208,10 @@ def parse_clipboard_intel(
                 deduped.append(clean)
             if len(deduped) >= hp.MAX_INTEL_LOCAL_MAX_NAMES:
                 break
+        if deduped and not item_hits and len(deduped) < MIN_LOCAL_NAMES:
+            return ParsedClipboardIntel(
+                ok=False, error="This is not a D-scan, and a Local list needs at least "
+                                f"{MIN_LOCAL_NAMES} names")
         if len(deduped) < MIN_LOCAL_NAMES or (item_hits > 0 and item_hits >= len(deduped)):
             return ParsedClipboardIntel(ok=False, error="This is not a D-scan or a Local list")
         return ParsedClipboardIntel(ok=True, kind="local", local_names=deduped)
