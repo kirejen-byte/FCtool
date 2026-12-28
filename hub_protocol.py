@@ -42,11 +42,23 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store", "fleet_view")
+MAX_FC_BODY_BYTES = 262_144
 MAX_GROUPS = 20
 MAX_ACTIVE_KEYS_PER_GROUP = 100
 MAX_FC_LIST_ENTRIES = 300
 MAX_FC_LIST_BATCH = 500
+MAX_CLIENT_ID_LEN = 64
+FC_CLIENT_ID_HEADER = "X-FCT-Client-Id"
+MAX_FLEET_WINGS = 32
+MAX_FLEET_SQUADS_PER_WING = 32
+MAX_FLEET_MOTD_LEN = 4096
+MAX_FLEET_GUIDANCE_ROLES = 16
+MAX_FLEET_DOCTRINES = 100
+FLEET_CONTROLS_MODES: tuple[str, ...] = ("nobody", "keys", "all")
+FleetControlsMode = Literal["nobody", "keys", "all"]
+FleetLossLevel = Literal["dim", "green", "yellow", "orange", "red"]
+FleetGuidanceStatus = Literal["under", "in", "over", "unknown"]
 FC_ACCEPT_ROLE_COMMANDS_HEADER = "X-FCT-Accept-Role-Commands"
 MAX_ROLE_CMD_ID_LEN = 64
 MAX_ROLE_DONE_CMDS = 64
@@ -673,4 +685,49 @@ def sanitize_fit_check(item: Any) -> dict[str, Any] | None:
         "missing_modules": missing,
         "data_age_s": round(age_s, 1),
         "matched_fit_name": sanitize_text(item.get("matched_fit_name", ""), MAX_NAME_LEN, allow_newline=False),
+    }
+
+
+def sanitize_fleet_controls(raw: Any) -> dict[str, Any]:
+    """Normalize ``fleet_view.controls`` to ``{"mode": ..., "paused": bool}``."""
+    if not isinstance(raw, dict):
+        return {"mode": "nobody", "paused": False}
+    raw_mode = raw.get("mode")
+    mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+    if mode not in FLEET_CONTROLS_MODES:
+        mode = "nobody"
+    raw_paused = raw.get("paused", False)
+    paused = raw_paused if isinstance(raw_paused, bool) else False
+    return {"mode": mode, "paused": paused}
+
+
+def sanitize_fleet_view_summary(raw: Any) -> dict[str, Any] | None:
+    """Validate snapshot's compact ``fleet_view`` summary dict (zero Pydantic)."""
+    if not isinstance(raw, dict):
+        return None
+    raw_id = raw.get("id")
+    if not isinstance(raw_id, str):
+        return None
+    view_id = sanitize_text(raw_id, 64, allow_newline=False)
+    if not view_id:
+        return None
+    raw_rev = raw.get("rev")
+    if isinstance(raw_rev, bool) or not isinstance(raw_rev, int):
+        return None
+    if raw_rev < 0 or raw_rev > MAX_INT64:
+        return None
+    raw_age = raw.get("age_s")
+    age_s: float | None = None
+    if raw_age is not None and not isinstance(raw_age, bool):
+        try:
+            f_age = float(raw_age)
+            if math.isfinite(f_age) and f_age >= 0.0:
+                age_s = round(min(86_400.0, f_age), 1)
+        except (TypeError, ValueError, OverflowError):
+            age_s = None
+    return {
+        "id": view_id,
+        "rev": raw_rev,
+        "age_s": age_s,
+        "controls": sanitize_fleet_controls(raw.get("controls")),
     }
