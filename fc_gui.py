@@ -2598,7 +2598,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             print(f"[Cache] Pre-warmed {len(systems)} staging system(s)")
             try:
                 import system_cache
-                system_cache.get_region_map()  # build/load region label map off the UI thread
+                system_cache.get_region_map()  # build the region label map off the UI thread
             except Exception:
                 pass
 
@@ -6058,30 +6058,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _on_location_type_change(self):
         kind = self._loc_type_var.get()
         if kind == "Region":
-            # AX5/NET-3: NEVER fetch the region map on the Tk main thread.
+            # Bundled tables only (no network), so this is safe on the Tk thread.
             try:
-                cached = system_cache.load_region_cache() or system_cache._mem_partial_region_map
+                names = system_cache.get_region_names()
             except Exception:
-                cached = None
-            if cached:
-                names = sorted(set(cached.values()))
-            else:
                 names = []
-
-                def _load_regions_bg():
-                    try:
-                        rmap = get_region_map()
-                        rnames = sorted(set(rmap.values()))
-                    except Exception:
-                        rnames = []
-                    if rnames:
-                        self._post_ui(lambda n=rnames: (
-                            self._loc_add_entry.update_completions(n)
-                            if self._loc_type_var.get() == "Region"
-                            else None
-                        ))
-
-                threading.Thread(target=_load_regions_bg, daemon=True, name="region-map-load").start()
         else:
             names = list(self._system_names)
         self._loc_add_entry.update_completions(names)
@@ -34856,8 +34837,8 @@ $bmp.Dispose()
                 )
                 route_conns = conns if allow_ansiblex else None
                 result = checker.check_range(origin, dest, connections=route_conns)
-                # Add region names (local lookup; the region map is cached in
-                # regions_cache.json and prewarmed at startup — no per-check ESI).
+                # Add region names (local lookup in the bundled tables, prewarmed
+                # at startup; no ESI).
                 try:
                     region_map = system_cache.get_region_map()
                     result["origin_region"] = region_map.get(str(result.get("origin_id", 0)), "")
@@ -36735,18 +36716,6 @@ $bmp.Dispose()
         except Exception:
             log.debug("[hub] shutdown failed", exc_info=True)
         self._stop_monitoring()
-        # Stop the region-map prewarm's ESI fan-out. Unlike every thread we
-        # start ourselves, ThreadPoolExecutor workers are NON-daemon, and
-        # CPython joins them at interpreter shutdown with no timeout after
-        # draining the whole queue — on a fresh install (no regions_cache.json)
-        # that is ~1100 rate-limited fetches, i.e. an invisible frozen exe that
-        # outlives its window by minutes. request_shutdown() is idempotent and
-        # a no-op when nothing is running.
-        try:
-            import system_cache
-            system_cache.request_shutdown()
-        except Exception:
-            pass
         # Intel ingest runs whether or not the Fusion panel was ever shown, and
         # the checkbox no longer stops it, so shutdown is the only place that
         # retires the poll thread + monitor + resolver. Guarded like the other
