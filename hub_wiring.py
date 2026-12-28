@@ -9,6 +9,8 @@ normalized per key here.
 from __future__ import annotations
 
 import hashlib
+import heapq
+import itertools
 import json
 import logging
 import math
@@ -57,6 +59,8 @@ log = logging.getLogger(__name__)
 CONFIG_KEY = "hub"
 HUB_EPISODES_FILE = "hub_episodes.json"
 MAX_HUB_EPISODES = 15
+_HUB_EPISODES_SAVE_MS = 2000        # what happens within it is one write
+_LOOKUP_GATHER_S = 0.3              # the captures of one reconnect arrive within it
 _MAX_SAVED_FC_CODES = 25
 _NON_BOSS_ROSTER_MSG = (
     "Only the fleet boss can send the fleet list. "
@@ -212,6 +216,7 @@ def strip_hub_code_from_motd(motd: str, prefix: str = "MC") -> str:
             keep[idx + 1] = False
     return "".join(val for flag, (_kind, val) in zip(keep, tokens) if flag)
 _HUB_INIT_LOCK = threading.Lock()
+_lookup_no = itertools.count()      # two captures of one moment: first come, first served
 DEFAULT_QUICK_TEXTS: tuple[str, ...] = ()
 _MAX_QUICK_TEXTS = 12
 DEFAULTS: dict[str, Any] = {
@@ -431,6 +436,8 @@ class HubWiringMixin:
     _hub_ep_lock: threading.Lock | None = None
     _hub_known_ep_ids: set[str] | None = None
     _hub_episode_store: ie.EpisodeStore | None = None
+    _hub_episodes_unsaved: ie.EpisodeStore | None = None
+    _hub_episodes_save_after: Any = None
     _hub_seen_episode_ids: OrderedDict[str, None] | None = None
     _hub_room: dict[str, Any] | None = None
     _hub_state: str = "idle"
@@ -623,7 +630,7 @@ class HubWiringMixin:
         self._hub_roster_retry_after: float = 0.0
         self._hub_last_roster_fleet_id: int | None = None
         self._hub_last_enriched_members: list[dict[str, Any]] = []
-        self._hub_enrich_q: queue.Queue = queue.Queue(maxsize=32)
+        self._hub_enrich_q: queue.Queue = queue.PriorityQueue(maxsize=32)
         self._hub_enrich_worker_started = False
         self._hub_enrich_lock = threading.Lock()
         self._hub_recreate_after: float = 0.0
@@ -7393,6 +7400,34 @@ class HubWiringMixin:
         with self._hub_get_ep_lock():
             return self._hub_ensure_episode_store_locked()
 
+    def _hub_save_episodes_soon(self, store: ie.EpisodeStore) -> None:
+        """Tk thread. Save the scouts' captures in a moment: after a reconnect
+        many arrive, and are answered, at once, and each save writes them all.
+        ``_hub_shutdown`` writes what is still waiting."""
+        if self._hub_episodes_unsaved not in (None, store):
+            self._hub_flush_episodes()
+        self._hub_episodes_unsaved = store
+        if self._hub_episodes_save_after is None and not getattr(self, "_intelflow_closed", False):
+            try:
+                self._hub_episodes_save_after = self.root.after(
+                    _HUB_EPISODES_SAVE_MS, self._hub_flush_episodes)
+            except Exception as exc:
+                log.debug("[hub] captures saved at once: %s", type(exc).__name__)
+        if self._hub_episodes_save_after is None:       # FCTool is closing
+            self._hub_flush_episodes()
+
+    def _hub_flush_episodes(self) -> None:
+        """Tk thread. Write what :meth:`_hub_save_episodes_soon` still owes."""
+        after_id, self._hub_episodes_save_after = self._hub_episodes_save_after, None
+        store, self._hub_episodes_unsaved = self._hub_episodes_unsaved, None
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        if store is not None:
+            store.save()
+
     def _hub_extra_episodes(self) -> list[ie.Episode]:
         with self._hub_get_ep_lock():
             return list(self._hub_ensure_episode_store_locked().episodes)
@@ -7422,7 +7457,7 @@ class HubWiringMixin:
             if ep is None:
                 return False
             ep.note = str(note or "")
-            store.save()
+            self._hub_save_episodes_soon(store)
         return True
 
     def _hub_refresh_episode_row(self, ep_id: str) -> None:
@@ -7523,39 +7558,34 @@ class HubWiringMixin:
             name="hub-ep-enrich-worker",
         ).start()
 
-    def _hub_queue_lookup(self, work: Callable[[], None]) -> bool:
+    def _hub_queue_lookup(self, work: Callable[[], None], created: float) -> bool:
         """Tk thread. Have the ONE lookup worker run ``work`` when its turn
         comes: after a reconnect many captures arrive at once, and EVE must not
-        be asked for all of them in parallel (R30). False: the queue is full."""
+        be asked for all of them in parallel (R30). The newest capture
+        (``created``) goes first. False: the queue is full."""
         self._hub_ensure_enrich_worker()
         try:
-            self._hub_enrich_q.put_nowait(work)
+            self._hub_enrich_q.put_nowait((-float(created), next(_lookup_no), work))
         except queue.Full:
             log.warning("[hub] name lookup queue full; asking later")
             return False
         return True
 
     def _hub_enrich_worker_loop(self) -> None:
+        """``(-capture time, number, work)`` items, the newest capture first; a
+        ``work`` of None ends the loop."""
+        q = self._hub_enrich_q
         while True:
-            item = self._hub_enrich_q.get()
-            if item is None:
+            idle = q.empty()
+            item = q.get()
+            if idle:            # the first of a batch is often its oldest
+                time.sleep(_LOOKUP_GATHER_S)
+                with q.mutex:
+                    item = heapq.heappushpop(q.queue, item)
+            if item[2] is None:
                 return
             try:
-                if callable(item):
-                    item()
-                    continue
-                # (capture, room, auth): one that is not listed yet. FCTool lists
-                # a capture first now; kept for FCToolHub's client tests.
-                from intel_flow_wiring import apply_lookup, is_open
-                from overview_scan_wiring import resolve_names
-                from standings_cache import is_friendly
-                ep, room_id, auth = item
-                asked = [(p, p.name, p.name) for p in ep.pilots if is_open(p)]
-                friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
-                apply_lookup(ep, asked, resolve_names(
-                    [a[2] for a in asked], auth, friendly,
-                    set(self._own_character_ids() or ()), is_friendly), True)
-                self._post_ui(self._hub_commit_scout_episode, ep, room_id)
+                item[2]()
             except Exception as exc:
                 log.warning("[hub] name lookup failed: %s", type(exc).__name__)
 
@@ -7571,7 +7601,7 @@ class HubWiringMixin:
             if (ep.id not in self._intelflow_first_done
                     and any(p.name and not p.standing for p in ep.pilots)
                     and auth_fn() is not None):
-                check(ep.id)
+                check(ep.id, quiet=True)
 
     def _hub_on_scout_episode(
         self, ep_data: dict[str, Any], expected_room_id: str | None = None,
@@ -7673,7 +7703,7 @@ class HubWiringMixin:
                 if by.casefold() == scout.casefold() and was.casefold() != system.casefold():
                     ep.source = hir.join_source(by, where, system)
                     changed = True
-                    store.save()
+                    self._hub_save_episodes_soon(store)
             elif (ep_id in (self._hub_seen_episode_ids or ())
                     and ep_id not in (self._hub_known_ep_ids or ())):
                 # its commit is still waiting for the Tk thread, and applies it
@@ -7720,7 +7750,7 @@ class HubWiringMixin:
             store.episodes.sort(key=lambda e: -e.created)
             if ep.id:
                 self._hub_known_ep_ids.add(str(ep.id))
-            store.save()
+            self._hub_save_episodes_soon(store)
         start = getattr(self, "_intelflow_first_check" if any(
             p.name and not p.standing for p in ep.pilots)
             else "_intelflow_recheck_schedule", None)
@@ -7732,7 +7762,7 @@ class HubWiringMixin:
             set_st("Scout capture received: " + (
                 f"{size}. Checking names…" if checking
                 else f"{hir.episode_counts_text(ep)}."), FG_ACCENT)
-        ev_line = f"[scout_episode] {ep.source} -> {size}"
+        ev_line = f"[scout_episode] {hir.source_text(ep.source)} -> {size}"
         age_suffix = _fmt_intel_age(max(0.0, time.time() - float(ep.created)))
         if age_suffix:
             ev_line += age_suffix
@@ -8399,6 +8429,7 @@ class HubWiringMixin:
     # -- shutdown -----------------------------------------------------------
 
     def _hub_shutdown(self) -> None:
+        self._hub_flush_episodes()
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
         self._hub_cancel_role_publish()

@@ -103,6 +103,29 @@ def _format_hover_part_age(ts: float, now: float) -> str:
     return f"{int(age_s // 3600)} h ago"
 
 
+#: What FCPilot puts first in the note of a capture it sends late.
+_OLD_NOTE = re.compile(r"Captured ((?:[01][0-9]|2[0-3]):[0-5][0-9])(?: EVE time)?, "
+                       r"([1-9][0-9]{0,2}) (min|h|d) ago(?:, |\Z)")
+_UNIT_S = {"min": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def old_capture(note: Any, ts: float) -> tuple[str, float] | None:
+    """``(clock time, when it was taken)`` of a capture that was old already
+    when it came in at ``ts``, by its note; None for any other note. The note is
+    another player's text: only this exact shape counts, and it can only make
+    his capture older."""
+    m = _OLD_NOTE.match(str(note or ""))
+    return (m[1], float(ts) - int(m[2]) * _UNIT_S[m[3]]) if m else None
+
+
+def captured_text(old: tuple[str, float], now: float) -> str:
+    """``Captured 11:45, 2 h ago`` for an :func:`old_capture`."""
+    age = max(0.0, float(now) - old[1])
+    ago = (f"{int(age // 86400)} d" if age >= 172_800 else
+           f"{int(age // 3600)} h" if age >= 7_200 else f"{int(age // 60)} min")
+    return f"Captured {old[0]}, {ago} ago"
+
+
 def _parse_age_s(item: dict[str, Any]) -> float:
     """Return finite non-negative ``age_s`` (defaults to ``0.0`` when absent).
 
@@ -173,6 +196,15 @@ def join_source(scout: str, where: str, system: str) -> str:
     return HUB_SOURCE + " - ".join(
         p for i, p in enumerate(parts)
         if p or (i == 1 and system and not _known_system(system)))
+
+
+def source_text(source: Any) -> str:
+    """An ``Episode.source`` for people to read: without the marks and the
+    empty place :func:`join_source` puts in."""
+    text = str(source or "")
+    if not text.startswith(HUB_SOURCE):
+        return text
+    return HUB_SOURCE + " - ".join(p for p in split_source(text) if p)
 
 
 def same_scout(ep: Any, scout: str) -> bool:
@@ -613,6 +645,8 @@ class FleetIntelReportStore:
         - The newest capture counts, however it came; one that came both ways is
           one report (the ``intel_report``). One on its own needs a system and
           something in it. ``muted_scouts`` (casefolded): theirs do not count.
+          One sent late (:func:`old_capture`) counts from when it was taken, and
+          is dropped from when it came in.
         - Newest Local and newest D-scan each count (NEVER sums two scouts!).
         - Distinct scouts reporting within 180 s count toward ``confirmed_scouts``.
         - Friendly pilots (own fleet / own alliance / blue standings) are separated
@@ -644,6 +678,7 @@ class FleetIntelReportStore:
 
         # Report key -> (the wire copy, the name-checked capture or None).
         caps: dict[tuple[Any, ...], tuple[dict[str, Any], Any]] = {}
+        olds: dict[tuple[Any, ...], tuple[str, float]] = {}     # of those sent late
         in_report: set[tuple[str, str]] = set()
         for rec in structured:
             if rec.kind == "episode":
@@ -662,6 +697,17 @@ class FleetIntelReportStore:
                     in_report.add((rec.scout.casefold(), _capture_id(raw)))
             if has and rec.scout.casefold() not in muted_scouts:
                 caps[rec.key] = (raw, cap_ep)
+                old = old_capture(
+                    raw.get("note") if cap_ep is None else getattr(cap_ep, "note", ""), rec.ts)
+                if old is not None:
+                    olds[rec.key] = old
+
+        def cap_ts(r: FleetIntelReport) -> float:
+            return olds[r.key][1] if r.key in olds else r.ts
+
+        def seen_ts(r: FleetIntelReport) -> float:
+            """When the scout saw what the report says."""
+            return cap_ts(r) if r.kind == "episode" or _only_capture(r.extra) else r.ts
 
         by_sys: dict[str, list[FleetIntelReport]] = defaultdict(list)
         for rec in structured:
@@ -677,7 +723,7 @@ class FleetIntelReportStore:
         merged: list[dict[str, Any]] = []
         live_cache_keys: set[tuple[str, float | None]] = set()
         for sys_key, reps in by_sys.items():
-            reps.sort(key=lambda r: r.ts, reverse=True)
+            reps.sort(key=seen_ts, reverse=True)
             newest = reps[0]
             newest_report = next((r for r in reps if r.kind == "intel_report"), newest)
             ck = (sys_key, max_age_s)
@@ -685,15 +731,16 @@ class FleetIntelReportStore:
             # Newest capture: the name-checked episode when this PC has it, else the
             # wire copy. A re-check changes the episode in place, so its pilots are
             # part of the signature.
-            newest_cap = next((r for r in reps if r.key in caps), None)
+            newest_cap = max((r for r in reps if r.key in caps), key=cap_ts, default=None)
+            old_cap = olds.get(newest_cap.key) if newest_cap is not None else None
             cap_raw, cap_ep = caps[newest_cap.key] if newest_cap is not None else ({}, None)
             cap_sig: tuple[Any, ...] = ()
             if newest_cap is not None:
-                cap_sig = (newest_cap.key, cap_raw.get("size")) + _episode_sig(cap_ep)
+                cap_sig = (newest_cap.key, cap_raw.get("size"), old_cap) + _episode_sig(cap_ep)
             # Newest Local and newest D-scan independently.
             local_reps = [r for r in reps if r.extra.get("local_names")]
             dscan_reps = [r for r in reps if isinstance(r.extra.get("dscan"), dict)]
-            newest_local = local_reps[0] if local_reps else None
+            newest_local = local_reps[0] if local_reps else None    # these are never old
             newest_dscan = dscan_reps[0] if dscan_reps else None
             ours = (
                 newest_dscan is not None
@@ -706,7 +753,7 @@ class FleetIntelReportStore:
             # the context that counts here: a fleet change leaves most systems alone.
             # Affiliation edits selectively evict ONLY affected systems in update_affiliations().
             sig = (
-                tuple((r.key, r.ts, r.scout, bool(r.extra.get("incomplete", False)))
+                tuple((r.key, r.ts, seen_ts(r), r.scout, bool(r.extra.get("incomplete", False)))
                       for r in reps),
                 (f_ids, own_alliance_id, fleet_cf & local_cf(newest_local))
                 if newest_local is not None else None,
@@ -727,7 +774,7 @@ class FleetIntelReportStore:
             confirmed_scouts: list[str] = []
             seen_sc: set[str] = set()
             for r in reps:
-                if abs(newest.ts - r.ts) <= CONFIRM_WINDOW_S:
+                if abs(seen_ts(newest) - seen_ts(r)) <= CONFIRM_WINDOW_S:
                     sc_cf = r.scout.casefold()
                     if sc_cf not in seen_sc:
                         seen_sc.add(sc_cf)
@@ -760,7 +807,7 @@ class FleetIntelReportStore:
 
             merged_note = ""
             for r in reps:
-                if abs(newest.ts - r.ts) <= CONFIRM_WINDOW_S:
+                if abs(seen_ts(newest) - seen_ts(r)) <= CONFIRM_WINDOW_S:
                     n_txt = str(r.extra.get("note") or "").strip()
                     if n_txt:
                         merged_note = n_txt
@@ -788,6 +835,8 @@ class FleetIntelReportStore:
                 ),
                 "capture_ts": newest_cap.ts if newest_cap is not None else None,
                 "capture_scout": newest_cap.scout if newest_cap is not None else "",
+                "capture_old": old_cap,
+                "sent_late": seen_ts(newest) != newest.ts,
             }
             with self._lock:
                 if newest_local is not None:
@@ -1078,32 +1127,6 @@ class FleetIntelReportStore:
                 self._rev += 1
                 self._sys_cache.clear()
         return changed
-
-    def remove_system(self, system_name: str) -> int:
-        """Remove all structured ``intel_report`` entries for a system."""
-        target = str(system_name or "").strip().casefold()
-        if not target:
-            return 0
-        # FCHUB-11: UI displays "(unknown)" when stored system name is "".
-        if target == "(unknown)":
-            target = ""
-        removed = 0
-        with self._lock:
-            to_del = [
-                k for k, r in self._by_key.items()
-                if r.kind == "intel_report" and r.system.casefold() == target
-            ]
-            for k in to_del:
-                rep = self._by_key[k]
-                rid = str((getattr(rep, "extra", None) or {}).get("report_id") or "").strip()
-                if rid:
-                    self._dismissed_report_ids[rid] = True
-                del self._by_key[k]
-                removed += 1
-            if removed:
-                self._rev += 1
-                self._sys_cache.clear()
-        return removed
 
     def __len__(self) -> int:
         with self._lock:
@@ -1607,10 +1630,11 @@ def format_summary_lines(
     cap = merged_sys.get("capture")
     cts = merged_sys.get("capture_ts")
     if cap and cts is not None and (now_ts - float(cts)) <= HEADLINE_PART_MAX_AGE_S:
-        cap_age = ""
-        if show_ages:
+        cap_age, old = "", merged_sys.get("capture_old")
+        if show_ages and not old:
             cap_age = "{capture_age}" if age_token else _format_hover_part_age(float(cts), now_ts)
-        lines.append(format_capture_summary_line(cap, age_str=cap_age))
+        lines.append((f"{captured_text(old, now_ts)}: " if old else "")
+                     + format_capture_summary_line(cap, age_str=cap_age))
     return lines
 
 
@@ -1657,6 +1681,8 @@ def format_hover_lines(
 ) -> list[str]:
     now_ts = _effective_now(merged_sys, now)
     age_txt = "{age}" if age_token else _format_hover_part_age(float(merged_sys.get("ts", now_ts)), now_ts)
+    if merged_sys.get("sent_late"):
+        age_txt = f"received {age_txt}"
     lines = [f"{merged_sys.get('system', '?')} · {age_txt} · {merged_sys.get('scout', 'Scout')}"]
     lines.extend(format_summary_lines(merged_sys, now=now_ts, age_token=age_token))
     lines.append("Click for the full report")
@@ -1875,6 +1901,16 @@ class BoundedAffiliationResolver:
 _PART_TS_KEYS = ("local_ts", "dscan_ts", "capture_ts")
 
 
+def _seen_part_ts(merged_sys: dict[str, Any], cutoff: float = 0.0) -> list[float]:
+    """When each part that came in since ``cutoff`` was seen by its scout."""
+    old = merged_sys.get("capture_old")
+    return [
+        float(old[1]) if old and k == "capture_ts" else float(merged_sys[k])
+        for k in _PART_TS_KEYS
+        if merged_sys.get(k) is not None and float(merged_sys[k]) >= cutoff
+    ]
+
+
 def _marker_count(merged_sys: dict[str, Any]) -> int:
     loc = merged_sys.get("local")
     ds = merged_sys.get("dscan")
@@ -1922,10 +1958,7 @@ def format_system_hover_entry(
 
     scan_ts: float | None = None
     if isinstance(merged_sys, dict):
-        cand_ts = [
-            float(t) for t in (merged_sys.get(k) for k in _PART_TS_KEYS)
-            if t is not None and float(t) >= cutoff
-        ]
+        cand_ts = _seen_part_ts(merged_sys, cutoff)
         if cand_ts:
             scan_ts = max(cand_ts)
         elif merged_sys.get("ts") is not None and float(merged_sys["ts"]) >= cutoff:
@@ -1968,10 +2001,7 @@ def format_system_hover_entry(
     if isinstance(merged_sys, dict) and scan_ts is not None:
         cnt = _marker_count(merged_sys)
         lines = format_hover_lines(merged_sys, now=now_ts, age_token=age_token)
-        part_ts = [
-            float(t) for t in (merged_sys.get(k) for k in _PART_TS_KEYS)
-            if t is not None
-        ]
+        part_ts = _seen_part_ts(merged_sys)
         newest_scan_ts = max(part_ts) if part_ts else float(merged_sys["ts"])
         newer_chat = [ln for ln in chat_lines if float(ln["ts"]) > newest_scan_ts][:3]
         line_ts: list[float] = []

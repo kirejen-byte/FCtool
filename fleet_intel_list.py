@@ -54,6 +54,12 @@ class IntelRow:
     parts: dict[str, Any] | None = None     # hub_intel_reports.summarize_report
     keys: tuple = ()            # every stored report the row stands for
     pilots: tuple = ()          # (row id, text, values, tags) of the rows under it
+    old: tuple[str, float] | None = None    # hub_intel_reports.old_capture: sent late
+
+    @property
+    def seen(self) -> float:
+        """When what it says was seen; ``ts`` is when it came in."""
+        return self.old[1] if self.old else self.ts
 
 
 def age_text(ts: float, now: float) -> str:
@@ -129,6 +135,9 @@ def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
             eps[ep.id] = ep
     rows: dict[str, IntelRow] = {}
 
+    def lead(old):
+        return f"{hir.captured_text(old, now)}: " if old else ""
+
     def add_capture(ep, scout, system):
         row = IntelRow(f"ep:{ep.id}", 0.0, system, scout, ("Capture",),
                        capture_text(ep, ep.id in checking),
@@ -136,6 +145,8 @@ def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
                        ep.id, ep, pilots=_pilot_rows(ep, blues))
         ts = float(ep.created or 0.0)
         row.ts = ts if math.isfinite(ts) else 0.0
+        row.old = hir.old_capture(ep.note, row.ts) if ep.status == "ready" else None
+        row.summary = lead(row.old) + row.summary
         return row
 
     # Structured reports first, newest first: a capture that also has a row of
@@ -165,19 +176,21 @@ def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
                 raw, ep_id = None, ""
             ep = eps.get(ep_id)
             scout, system = rep.scout, rep.system
-            tag, pilots = "report", ()
+            tag, pilots, old = "report", (), None
             if ep is not None:
                 cap = add_capture(ep, "", "")
-                tag, pilots = cap.tag, cap.pilots
+                tag, pilots, old = cap.tag, cap.pilots, cap.old
                 system = system or hir.split_source(ep.source)[2]
                 texts.append(cap.summary)
             elif raw:
-                texts.append(hir._capture_size(hir._summarize_capture(raw))
+                old = hir.old_capture(raw.get("note"), rep.ts)
+                texts.append(lead(old) + hir._capture_size(hir._summarize_capture(raw))
                              + ", names not checked")
                 tag = "away"
             elif own:
                 texts.append(rep.summary.removeprefix("Capture, "))
                 tag = "away"
+            old = None if kinds else old        # its Local or D-scan is as new as it says
             if raw or own:
                 kinds += ("Capture",)
             if parts and parts["incomplete"]:
@@ -187,7 +200,7 @@ def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
             iid = f"ep:{ep_id}" if ep_id else iid
             rows[iid] = IntelRow(iid, rep.ts, system, scout, kinds or ("Manual",),
                                  " · ".join(t for t in texts if t) or "no details", tag,
-                                 ep_id, ep, rep, parts, (rep.key,), pilots)
+                                 ep_id, ep, rep, parts, (rep.key,), pilots, old)
             if raw and parts is not None:
                 parts["capture"] = hir._summarize_capture(raw, ep)
         except Exception as exc:
@@ -507,7 +520,8 @@ class FleetIntelList:
         want = str(name or "").strip().casefold()
         self.refresh()
         hits = [r for r in self.rows.values() if want and r.system.casefold() == want]
-        hits.sort(key=lambda r: r.parts is None and not r.ep_id)    # a quick report last
+        # the newest first, a quick report last
+        hits.sort(key=lambda r: (r.parts is None and not r.ep_id, -r.seen))
         if not hits:
             return False
         self.host._intelflow_toggle_body(expand=True)
@@ -594,13 +608,13 @@ class FleetIntelList:
             bits.append("not on map")
         elif jumps is not None:
             bits.append(_n(jumps, "jump"))
-        bits += [f"{age_text(row.ts, now)} ago",
+        bits += [("received " if row.old else "") + f"{age_text(row.ts, now)} ago",
                  "your own" if row.scout == OWN
                  else f"from {hir.sanitize_single_line(row.scout, 40)}"]
         merged = self._merged(row)
         others = [s for s in merged.get("confirmed_scouts") or ()
                   if s.casefold() != row.scout.casefold()]
-        if others and abs(float(merged["ts"]) - row.ts) <= hir.CONFIRM_WINDOW_S:
+        if others and abs(float(merged["ts"]) - row.seen) <= hir.CONFIRM_WINDOW_S:
             bits.append("also reported by " + ", ".join(
                 hir.sanitize_single_line(s, 32) for s in others))
         if row.parts and row.parts["local"] and merged.get("local_ts") == row.ts:
@@ -633,7 +647,7 @@ class FleetIntelList:
         if row is not None:
             where = f"{row.system}, " if row.system else ""
             host._fleet_intel_lead = (f"Newest capture ({where}{row.scout}, "
-                                      f"{age_text(row.ts, time.time())}): ")
+                                      f"{age_text(row.seen, time.time())}): ")
             host._fleet_intel_asked = (row.ep_id, host._fleet_intel_lead)
         else:
             host._fleet_intel_asked = ("", "")
@@ -797,8 +811,23 @@ class FleetIntelMixin:
     def _intelflow_set_status(self, text, color=FG_DIM):
         super()._intelflow_set_status(self._fleet_intel_lead + str(text or ""), color)
 
+    def _intelflow_all_episodes(self):
+        """The newest first: one sent late counts from when it was taken."""
+        def seen(ep):
+            try:
+                ts = float(ep.created or 0.0)
+            except (TypeError, ValueError):     # its row is left out (build_rows)
+                ts = 0.0
+            ts = ts if math.isfinite(ts) else 0.0
+            old = hir.old_capture(ep.note, ts)
+            return old[1] if old else ts
+        return sorted(super()._intelflow_all_episodes(), key=seen, reverse=True)
+
     def _intelflow_counts_text(self, ep):
         return hir.episode_counts_text(ep)
+
+    def _intelflow_source_text(self, ep):
+        return hir.source_text(ep.source)
 
     def _intelflow_recheck_done(self, ep_id, asked, res, manual):
         if manual and ep_id == self._fleet_intel_asked[0]:
