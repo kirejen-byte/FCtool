@@ -4,7 +4,10 @@ Opened from an episode in the Intel tab's capture list ("Assign…"). One
 window per episode. Layout, top to bottom:
 
 * the episode and the FLEET it will assign from (the latest fleet ESI pull,
-  with the doctrine fit behind each member's hull), with "Refresh fleet";
+  with the doctrine fit behind each member's hull), the DOCTRINE those fits
+  come from (this window's own choice) and "Refresh fleet";
+* when the capture has pilots EVE did not identify: a tick box (on) that puts
+  them among the targets;
 * one tab per LIST. "+ EWAR list" / "+ Tackle list" stack more lists; each
   list sends its own mail(s). In a list:
     - the target picker: the episode's hostiles as Role > Class > Ship type,
@@ -28,7 +31,7 @@ import time
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 import intel_assign as ia
 from ui_helpers import center_over
@@ -47,10 +50,21 @@ CHECK = {True: "[x] ", False: "[ ] ", None: "[-] "}
 _PART_SUFFIX_RE = re.compile(r"\s*\(\d+/\d+\)\s*$")
 
 
+_LINK_RE = re.compile(r"<a href=[^>]*>|</a>")
+
+
 def _mail_key(mail) -> tuple[str, str, tuple[int, ...]]:
+    """What makes two mails the same orders. Character links and the case of
+    names do not count: a later name check adds those to a mail already sent,
+    which must not make it look unsent."""
     subj = _PART_SUFFIX_RE.sub("", str(getattr(mail, "subject", "") or "")).strip()
     recips = tuple(sorted({int(r) for r in (getattr(mail, "recipients", ()) or ())}))
-    return (subj, str(getattr(mail, "body", "") or ""), recips)
+    return (subj, _LINK_RE.sub("", str(getattr(mail, "body", "") or "")).casefold(), recips)
+
+
+def _wrap_to_width(label):
+    """Keep a label's text wrapped to the width it really has."""
+    label.bind("<Configure>", lambda e: label.config(wraplength=max(200, e.width - 6)))
 
 
 def _is_ambiguous_outcome(outcome) -> bool:
@@ -69,9 +83,16 @@ DEFAULT_ROLES = {"ewar": ("Logistics", "EWAR / Recon"),
                  "tackle": ("Logistics", "Command / Links")}
 
 
+NO_DOCTRINE = "(none)"
+
+
 @dataclass
 class AssignActions:
-    refresh_fleet: Callable[[Callable], None]         # cb(roster, note)
+    pull_fleet: Callable[[Callable], None]            # cb(error text, "" = pulled)
+    # (choice, cb(roster, note, FitCover)): the last pull under one doctrine;
+    # choice = doctrine id, "" = none, None = follow the active one
+    evaluate: Callable[[object, Callable], None]
+    doctrines: Callable[[], list]                     # () -> [(id, name)]
     resolve_ids: Callable[[list, Callable], None]     # cb({name: id})
     send: Callable                                    # (mails, on_progress, on_done) -> queue|None
     mail_ready: Callable[[], tuple]                   # () -> (ok, reason)
@@ -87,16 +108,22 @@ class _PlanTab:
         self.owner = owner
         self.mode = mode
         self.selected: set[str] = set()
+        self._seen: set[str] = set(owner.type_counts)   # ship types ever offered here
         self.kind_keys: list[str] = []
-        self._kind_chosen = False        # the FC picked one: keep it on refresh
+        self._kind_chosen = ""           # the kind the FC picked: kept on refresh
         self.result: ia.Result | None = None
         nb = owner.notebook
         self.frame = tk.Frame(nb, bg=BG_DARK)
         self._build()
-        for role in DEFAULT_ROLES.get(mode, ()):
-            self.selected |= owner.types_in("role", role)
+        self.selected |= self._default_types()
         self.fill_targets()
         self.fill_kinds()
+
+    def _default_types(self) -> set[str]:
+        out = set()
+        for role in DEFAULT_ROLES.get(self.mode, ()):
+            out |= self.owner.types_in("role", role)
+        return out
 
     # -- widgets ----------------------------------------------------------
     def _build(self):
@@ -107,22 +134,25 @@ class _PlanTab:
             hint = ("Monitors always get 2-3 tacklers and command ships 1 each "
                     "(unless they are over half the hostiles), on top of the "
                     "ticked targets.")
-        tk.Label(f, text=hint, font=FONT, fg=FG_DIM, bg=BG_DARK, anchor="w",
-                 justify=tk.LEFT, wraplength=820).pack(fill=tk.X, padx=6, pady=(6, 2))
-        body = tk.Frame(f, bg=BG_DARK)
+        self.hint = tk.Label(f, text=hint, font=FONT, fg=FG_DIM, bg=BG_DARK,
+                             anchor="w", justify=tk.LEFT, wraplength=820)
+        _wrap_to_width(self.hint)
+        body = self.body = tk.Frame(f, bg=BG_DARK)
         body.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
 
         left = tk.Frame(body, bg=BG_DARK)
         left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         tk.Label(left, text="Targets", font=FONT_B, fg=FG_ACCENT, bg=BG_DARK,
                  anchor="w").pack(fill=tk.X)
+        btns = tk.Frame(left, bg=BG_DARK)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(3, 0))
         tf = tk.Frame(left, bg=BG_DARK)
         tf.pack(fill=tk.BOTH, expand=True)
         self.tree = ttk.Treeview(tf, columns=("n",), height=12, style="Dark.Treeview",
                                  selectmode="none")
         self.tree.heading("#0", text="Role / class / ship")
         self.tree.heading("n", text="Hostiles")
-        self.tree.column("#0", width=270, stretch=True)
+        self.tree.column("#0", width=230, stretch=True)
         self.tree.column("n", width=64, anchor="e", stretch=False)
         sb = ttk.Scrollbar(tf, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
@@ -130,8 +160,6 @@ class _PlanTab:
         sb.pack(side=tk.LEFT, fill=tk.Y)
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<space>", self._on_tree_space)
-        btns = tk.Frame(left, bg=BG_DARK)
-        btns.pack(fill=tk.X, pady=(3, 0))
         ttk.Button(btns, text="All", style="Dark.TButton",
                    command=lambda: self._set_all(True)).pack(side=tk.LEFT)
         ttk.Button(btns, text="None", style="Dark.TButton",
@@ -146,7 +174,7 @@ class _PlanTab:
         self.kind_var = tk.StringVar()
         self.kind_box = ttk.Combobox(row, textvariable=self.kind_var, state="readonly",
                                      width=34, font=FONT)
-        self.kind_box.pack(side=tk.LEFT, padx=6)
+        self.kind_box.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
         self.kind_box.bind("<<ComboboxSelected>>", self._on_kind_selected)
         tk.Label(right, text="Also assign (one pilot per line, not in the fleet pull):",
                  font=FONT, fg=FG_DIM, bg=BG_DARK, anchor="w").pack(fill=tk.X, pady=(6, 0))
@@ -154,6 +182,11 @@ class _PlanTab:
                              fg=FG_TEXT, insertbackground=FG_TEXT, relief=tk.FLAT)
         self.extra.pack(fill=tk.X)
         self.extra.bind("<<Modified>>", self._on_extra_modified)
+        # Bottom first: in a small window the results shrink, never the notes.
+        self.notes = tk.Label(right, text="", font=FONT, fg=FG_ORANGE, bg=BG_DARK,
+                              anchor="w", justify=tk.LEFT, wraplength=400)
+        self.notes.pack(side=tk.BOTTOM, fill=tk.X)
+        _wrap_to_width(self.notes)
         tk.Label(right, text="Assignments", font=FONT_B, fg=FG_ACCENT, bg=BG_DARK,
                  anchor="w").pack(fill=tk.X, pady=(6, 0))
         rf = tk.Frame(right, bg=BG_DARK)
@@ -168,23 +201,44 @@ class _PlanTab:
         self.results.configure(yscrollcommand=rsb.set)
         self.results.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         rsb.pack(side=tk.LEFT, fill=tk.Y)
-        self.notes = tk.Label(right, text="", font=FONT, fg=FG_ORANGE, bg=BG_DARK,
-                              anchor="w", justify=tk.LEFT, wraplength=400)
-        self.notes.pack(fill=tk.X)
+
+        self.set_compact(self.owner.compact)
+
+    def set_compact(self, on: bool):
+        """In a short window the hint and a line of "Also assign" make room for
+        the assignments."""
+        self.extra.config(height=2 if on else 3)
+        if on:
+            self.hint.pack_forget()
+        else:
+            self.hint.pack(fill=tk.X, padx=6, pady=(4, 2), before=self.body)
 
     # -- target picker ------------------------------------------------------
+    def targets_changed(self):
+        """The window's hostiles changed: the ticks stay, and ship types this
+        list never offered before are ticked when its default roles have them."""
+        fresh = set(self.owner.type_counts) - self._seen
+        self._seen |= fresh
+        self.selected |= fresh & self._default_types()
+        self.fill_targets()
+
     def fill_targets(self):
         t = self.tree
-        open_ids = {i for i in self._all_items() if t.item(i, "open")}
+        items = list(self._all_items())
+        open_ids = {i for i in items if t.item(i, "open")}
+        closed = set(items) - open_ids
+        top = t.yview()[0]
         t.delete(*t.get_children())
         for role, groups in self.owner.picker_tree():
-            rid = t.insert("", tk.END, iid=f"role\x1f{role}", text=role, open=True)
+            rid = t.insert("", tk.END, iid=f"role\x1f{role}", text=role,
+                           open=f"role\x1f{role}" not in closed)
             for group, ships in groups:
                 gid = t.insert(rid, tk.END, iid=f"group\x1f{group}", text=group,
                                open=f"group\x1f{group}" in open_ids)
                 for ship, n in ships:
                     t.insert(gid, tk.END, iid=f"type\x1f{ship}", text=ship, values=(n,))
         self.refresh_checks()
+        t.yview_moveto(top)
 
     def _all_items(self, parent=""):
         for i in self.tree.get_children(parent):
@@ -244,21 +298,23 @@ class _PlanTab:
     # -- module choice ------------------------------------------------------
     def fill_kinds(self):
         counts = ia.kind_counts(self.owner.roster, self.mode)
-        prev = self.kind_key()
+        chosen = self._kind_chosen
+        if chosen and chosen not in {k for k, _ in counts}:
+            counts.append((chosen, 0))      # nobody carries it now: say so, keep it
         self.kind_keys = [k for k, _ in counts]
-        labels = [f"{ia.kind_label(k)} ({n})" for k, n in counts]
+        labels = [f"{ia.kind_label(k, long=True)} ({n})" for k, n in counts]
         self.kind_box.configure(values=labels)
         # Default: the module most of the fleet carries (counts[1]); the
         # "any" entry when the fleet carries none of this mode's modules.
-        if self._kind_chosen and prev in self.kind_keys:
-            idx = self.kind_keys.index(prev)
+        if chosen:
+            idx = self.kind_keys.index(chosen)
         else:
             idx = 1 if len(counts) > 1 else 0
         if labels:
             self.kind_box.current(idx)
 
     def _on_kind_selected(self, _e=None):
-        self._kind_chosen = True
+        self._kind_chosen = self.kind_key()
         self.owner.recompute()
 
     def kind_key(self) -> str:
@@ -294,11 +350,17 @@ class _PlanTab:
         notes = list(result.notes)
         if result.unassigned:
             notes.append(f"{len(result.unassigned)} pilot(s) left over: no targets.")
-        if not result.targets:
+        owner = self.owner
+        if not owner.hostiles:
+            notes.append("No targets: tick the box above to include the pilots EVE "
+                         "did not identify." if owner.unknown_left else
+                         "Nobody left to assign: everyone in this capture is friendly "
+                         "or in your fleet.")
+        elif not result.targets:
             notes.append("No targets: tick some on the left.")
-        elif not result.assignments:
-            notes.append("Nobody in the fleet carries this module (per the "
-                         "doctrine fits). Pick another, or add pilots above.")
+        notes += ia.carry_notes(result.plan.kind, owner.cover,
+                                has_fleet=bool(owner.roster),
+                                nobody=bool(result.targets) and not result.assignments)
         self.notes.config(text="\n".join(notes))
 
     def tab_text(self, index: int) -> str:
@@ -311,17 +373,27 @@ class AssignWindow:
     def __init__(self, parent: tk.Misc, *, title: str,
                  hostiles: Sequence[ia.Hostile], roster: Sequence[ia.Friendly],
                  fleet_note: str, actions: AssignActions, stamp: str = "",
-                 unknown_count: int = 0):
+                 unknown: Sequence[ia.Hostile] = (), own_names: Iterable[str] = (),
+                 own_ids: Iterable[int] = (), doctrine_id: str = ""):
         self.actions = actions
-        self.hostiles = list(hostiles)
+        self.confirmed = list(hostiles)
+        self.unknown = list(unknown)             # pilots EVE did not identify
+        self.own_names = set(own_names)
+        self.own_ids = set(own_ids)
         self.roster = list(roster)
-        self.unknown_count = max(0, int(unknown_count or 0))
+        self._fleet = list(roster)               # the last roster with anybody in it
+        self.cover = ia.FitCover(doctrine_id=str(doctrine_id or ""))
+        #: The FC's own pick in this window: a doctrine id or "" for none;
+        #: None = nothing picked, follow the app's active doctrine.
+        self.doctrine_choice: str | None = None
+        self._doctrine_ids: list[str] = []
+        self._eval_seq = 0
+        self.compact = False                     # a short window: see _on_resize
         self.stamp = stamp or time.strftime("%H:%M EVE", time.gmtime())
+        self.hostiles: list[ia.Hostile] = []     # the targets now: see _build_targets
+        self.unknown_left: list[ia.Hostile] = []
         self.type_counts: dict[str, int] = {}
         self._type_group: dict[str, str] = {}
-        for h in self.hostiles:
-            self.type_counts[h.ship] = self.type_counts.get(h.ship, 0) + 1
-            self._type_group.setdefault(h.ship, h.group)
         self.ids: dict[str, int] = {}
         self.tabs: list[_PlanTab] = []
         self.mails: list[ia.Mail] = []
@@ -337,6 +409,8 @@ class AssignWindow:
         self._run_recorded_progress: bool = False
 
         win = self.win = tk.Toplevel(parent)
+        self.include_unknown = tk.BooleanVar(win, value=True)
+        self._build_targets()
         win.title(title)
         win.configure(bg=BG_DARK)
         win.geometry("900x820")
@@ -344,12 +418,63 @@ class AssignWindow:
         win.protocol("WM_DELETE_WINDOW", self.close)
         # Back from the browser login: re-check the mail permission.
         win.bind("<FocusIn>", lambda e: self._render_send() if e.widget is win else None)
+        win.bind("<Configure>", self._on_resize)
         self._build(title, fleet_note)
+        self._sync_unknown_box()
+        self._sync_doctrines()
         self.add_list("ewar")
         self.recompute_now()
         # Built and sized: open over the main window, not in Windows' cascade
         # corner. No grab -- a grab would deafen the FCPreview tiles.
         center_over(win, parent)
+
+    # -- who the targets are --------------------------------------------------
+    def _build_targets(self):
+        """Confirmed hostiles, plus the unidentified pilots when ticked. Those
+        never include the fleet's members, the user's characters, or a name
+        that already stands among the confirmed ones."""
+        names = self.own_names | {f.name for f in self._fleet} | {
+            h.name for h in self.confirmed}
+        ids = self.own_ids | {f.char_id for f in self._fleet}
+        self.unknown_left = ia.without_pilots(ia._dedupe(self.unknown), names, ids)
+        self.hostiles = self.confirmed + (
+            self.unknown_left if self.include_unknown.get() else [])
+        self.type_counts, self._type_group = {}, {}
+        for h in self.hostiles:
+            self.type_counts[h.ship] = self.type_counts.get(h.ship, 0) + 1
+            self._type_group.setdefault(h.ship, h.group)
+
+    def _targets_changed(self):
+        before = (self.type_counts, self._type_group)
+        self._build_targets()
+        self._sync_unknown_box()
+        if (self.type_counts, self._type_group) != before:
+            for tab in self.tabs:
+                tab.targets_changed()
+        self.recompute()
+
+    def _sync_unknown_box(self):
+        n = len(self.unknown_left)
+        if not n:
+            self.unknown_box.pack_forget()
+            return
+        self.unknown_box.config(text=(
+            f"Include {n} pilots EVE did not identify (blues could be among them)"
+            if n != 1 else "Include 1 pilot EVE did not identify (could be a blue)"))
+        if not self.unknown_box.winfo_manager():
+            self.unknown_box.pack(fill=tk.X, padx=4, pady=(0, 3))
+
+    def set_hostiles(self, confirmed, unknown=(), *, title=""):
+        """The capture's pilots changed (a name check finished). Ticks, module,
+        extra pilots, doctrine and the tick box stay; so do a running send and
+        the record of what was sent (``_mail_key``)."""
+        if not self.exists():
+            return
+        self.confirmed, self.unknown = list(confirmed), list(unknown)
+        if title:
+            self.win.title(title)
+            self.title_label.config(text="■ " + title)
+        self._targets_changed()
 
     # -- hostile picker data ------------------------------------------------
     def picker_tree(self):
@@ -382,24 +507,30 @@ class AssignWindow:
         head = tk.Frame(win, bg=BG_PANEL, highlightbackground=BORDER_COLOR,
                         highlightthickness=1)
         head.pack(fill=tk.X, padx=8, pady=(8, 4))
-        tk.Label(head, text="■ " + title, font=FONT_B, fg=FG_ACCENT, bg=BG_PANEL,
-                 anchor="w").pack(fill=tk.X, padx=8, pady=(4, 0))
-        row = tk.Frame(head, bg=BG_PANEL)
-        row.pack(fill=tk.X, padx=8, pady=(0, 4))
-        self.fleet_label = tk.Label(row, text=fleet_note, font=FONT, fg=FG_TEXT,
+        self.title_label = tk.Label(head, text="■ " + title, font=FONT_B, fg=FG_ACCENT,
+                                    bg=BG_PANEL, anchor="w")
+        self.title_label.pack(fill=tk.X, padx=8, pady=(4, 0))
+        self.fleet_label = tk.Label(head, text=fleet_note, font=FONT, fg=FG_TEXT,
                                     bg=BG_PANEL, anchor="w", justify=tk.LEFT,
                                     wraplength=700)
-        self.fleet_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.fleet_label.pack(fill=tk.X, padx=8)
+        _wrap_to_width(self.fleet_label)
+        row = tk.Frame(head, bg=BG_PANEL)
+        row.pack(fill=tk.X, padx=8, pady=(1, 4))
+        tk.Label(row, text="Doctrine:", font=FONT_B, fg=FG_ACCENT,
+                 bg=BG_PANEL).pack(side=tk.LEFT)
+        self.doctrine_box = ttk.Combobox(row, state="readonly", width=44, font=FONT,
+                                         postcommand=self._sync_doctrines)
+        self.doctrine_box.pack(side=tk.LEFT, padx=6)
+        self.doctrine_box.bind("<<ComboboxSelected>>", self._on_doctrine_selected)
         self.refresh_btn = ttk.Button(row, text="Refresh fleet", style="Dark.TButton",
                                       command=self.refresh_fleet)
         self.refresh_btn.pack(side=tk.RIGHT)
-        if self.unknown_count > 0:
-            verb = "is" if self.unknown_count == 1 else "s are"
-            tk.Label(
-                head,
-                text=f"{self.unknown_count} pilot{verb} not in this list: EVE did not say who they are.",
-                font=FONT, fg=FG_ORANGE, bg=BG_PANEL, anchor="w",
-            ).pack(fill=tk.X, padx=8, pady=(0, 4))
+        self.unknown_box = tk.Checkbutton(
+            head, variable=self.include_unknown, command=self._targets_changed,
+            font=FONT, fg=FG_ORANGE, bg=BG_PANEL, activebackground=BG_PANEL,
+            activeforeground=FG_ORANGE, selectcolor=BG_ENTRY, anchor="w", bd=0,
+            highlightthickness=0)
 
         lists = tk.Frame(win, bg=BG_DARK)
         lists.pack(fill=tk.X, padx=8)
@@ -418,6 +549,7 @@ class AssignWindow:
         self.status = tk.Label(bottom, text="", font=FONT, fg=FG_DIM, bg=BG_DARK,
                                anchor="w", justify=tk.LEFT, wraplength=860)
         self.status.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        _wrap_to_width(self.status)
         brow = tk.Frame(bottom, bg=BG_DARK)
         brow.pack(side=tk.BOTTOM, fill=tk.X)
         self.send_btn = tk.Button(brow, text="SEND", font=("Consolas", 11, "bold"),
@@ -450,6 +582,14 @@ class AssignWindow:
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
         self.notebook.bind("<<NotebookTabChanged>>", lambda e: None)
 
+    def _on_resize(self, e):
+        """A short window gives the lists the room the mail preview can spare."""
+        if e.widget is self.win and self.compact != (e.height < 760):
+            self.compact = not self.compact
+            self.preview.config(height=4 if self.compact else 9)
+            for tab in self.tabs:
+                tab.set_compact(self.compact)
+
     # -- lists --------------------------------------------------------------
     def add_list(self, mode: str):
         tab = _PlanTab(self, mode)
@@ -478,21 +618,65 @@ class AssignWindow:
     def refresh_fleet(self):
         self.refresh_btn.state(["disabled"])
         self.fleet_label.config(text="Pulling the fleet from ESI…", fg=FG_DIM)
-        self.actions.refresh_fleet(self.set_roster)
+        self.actions.pull_fleet(self._on_pulled)
 
-    def set_roster(self, roster, note):
+    def _on_pulled(self, error=""):
         if not self.exists():
             return
-        try:
-            self.refresh_btn.state(["!disabled"])
-        except tk.TclError:
-            pass
-        if roster is not None:
-            self.roster = list(roster)
+        self.refresh_btn.state(["!disabled"])
+        if error:
+            self.fleet_label.config(text=error, fg=FG_ORANGE)
+        else:
+            self.evaluate()
+
+    def evaluate(self):
+        """The last fleet pull under this window's doctrine. Only the newest
+        evaluation counts: an earlier one that ends later is dropped."""
+        self._eval_seq += 1
+        seq = self._eval_seq
+
+        def done(roster, note, cover=None):
+            if seq == self._eval_seq:
+                self.set_roster(roster, note, cover)
+
+        self.actions.evaluate(self.doctrine_choice, done)
+
+    def set_roster(self, roster, note, cover=None):
+        if not self.exists():
+            return
+        self.roster = list(roster or ())
+        if self.roster:      # a pull EVE gave no names for must not free the fleet as targets
+            self._fleet = self.roster
+        if cover is not None:
+            self.cover = cover
+            if self.doctrine_choice not in (None, cover.doctrine_id):
+                self.doctrine_choice = None
+                note = "That doctrine was deleted; using the active one. " + note
+        self._sync_doctrines()
         self.fleet_label.config(text=note, fg=FG_TEXT if roster else FG_ORANGE)
         for tab in self.tabs:
             tab.fill_kinds()
-        self.recompute()
+        self._targets_changed()          # fleet members are never targets
+
+    # -- doctrine (this window's own; the app's active one is never changed) --
+    def _sync_doctrines(self):
+        """Fill the drop-down and show the doctrine in use."""
+        docs = [("", NO_DOCTRINE)] + list(self.actions.doctrines() or ())
+        self._doctrine_ids = [d for d, _ in docs]
+        self.doctrine_box.configure(values=[name or "(no name)" for _, name in docs])
+        used = (self.cover.doctrine_id if self.doctrine_choice is None
+                else self.doctrine_choice)
+        if used in self._doctrine_ids:
+            self.doctrine_box.current(self._doctrine_ids.index(used))
+        else:
+            self.doctrine_box.set(self.cover.doctrine or NO_DOCTRINE)
+
+    def _on_doctrine_selected(self, _e=None):
+        i = self.doctrine_box.current()
+        self.doctrine_box.selection_clear()
+        if 0 <= i < len(self._doctrine_ids):
+            self.doctrine_choice = self._doctrine_ids[i]
+            self.evaluate()
 
     def names_changed(self):
         if self._names_after is not None:
@@ -669,6 +853,9 @@ class AssignWindow:
         elif sent_n == 0 and not unk_subjects:
             msg = (f"Send {summary.mails} evemail(s) from {sender} "
                    f"to {summary.pilots} pilot(s)? Projected cover {summary.cover_pct}%.")
+            if self._sent_mail_keys:
+                msg += ("\n\nThe lists changed since you last sent from this window: "
+                        "some pilots will get a second evemail.")
         else:
             already = f" ({sent_n} already sent)" if sent_n else ""
             msg = f"Send remaining {len(to_send)} evemail(s) from {sender}?{already}"
@@ -682,6 +869,12 @@ class AssignWindow:
         if missing:
             msg += f"\n\nNot reachable (no character id): {', '.join(missing)}"
         if not messagebox.askyesno("Send evemails", msg, parent=self.win):
+            return
+        now = {_mail_key(m) for m in self.mails}
+        if any(_mail_key(m) not in now for m in to_send):
+            # a name check finished while the question was open
+            self.set_status("The targets changed just now. Check the lists, then "
+                            "press SEND again.", FG_ORANGE)
             return
         self._in_flight_mails = [m for m in to_send if getattr(m, "recipients", None)]
         self._run_recorded_progress = False

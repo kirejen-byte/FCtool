@@ -96,11 +96,20 @@ MODES = ("ewar", "tackle")
 MODE_LABEL = {"ewar": "EWAR", "tackle": "Tackle"}
 
 
-def kind_label(key: str) -> str:
+#: Fuller names for the places with room for them (the "Module" drop-down, the
+#: mail's first line): one kind covers two modules the game names differently.
+_LONG_LABEL = {"disrupt": "Weapon Disruptor (tracking / guidance)"}
+
+
+def kind_label(key: str, long: bool = False) -> str:
+    """A kind's name. Short in tab titles, mail subjects (which may end in
+    their own "(1/2)") and sentences; ``long`` where kinds are listed."""
     if key == ANY_EWAR:
         return "Any EWAR"
     if key == ANY_TACKLE:
         return "Any point / scram"
+    if long and key in _LONG_LABEL:
+        return _LONG_LABEL[key]
     k = KIND_BY_KEY.get(key)
     return k.label if k else key
 
@@ -473,7 +482,8 @@ def mail_header(result: Result, sender: str = "", stamp: str = "") -> tuple[str,
     ``<MODE> ASSIGNMENTS - <kind>``. ``sender``/``stamp`` are accepted for
     caller compatibility but no longer shown."""
     plan = result.plan
-    first = f"{MODE_LABEL.get(plan.mode, plan.mode).upper()} ASSIGNMENTS - {kind_label(plan.kind)}"
+    first = (f"{MODE_LABEL.get(plan.mode, plan.mode).upper()} ASSIGNMENTS - "
+             f"{kind_label(plan.kind, long=True)}")
     return f"<b>{_esc(first)}</b><br><br>", first
 
 
@@ -572,6 +582,71 @@ def roster_from_fleet(members: Iterable[Mapping], names: Mapping[int, str],
         out.append(Friendly(name, cid, ship_names.get(ship_id, ""), ship_id,
                             frozenset(kinds), fit_name))
     return _az(out)
+
+
+@dataclass(frozen=True)
+class FitCover:
+    """What the doctrine behind a roster does and does not say about it."""
+    doctrine_id: str = ""                       # "" = no doctrine
+    doctrine: str = ""                          # its name
+    uncovered: tuple[tuple[str, int], ...] = ()  # flown hulls with no fit, most first
+    unflown_kinds: frozenset[str] = frozenset()  # kinds only on fits nobody flies
+
+
+def uncovered_hulls(roster: Iterable[Friendly], fit_for_hull: Mapping
+                    ) -> tuple[tuple[str, int], ...]:
+    """``((ship, pilots), ...)`` flown without a known fit, most flown first.
+    Pods are left out: no doctrine fits them."""
+    count: dict[str, int] = {}
+    for f in roster:
+        if f.manual or not f.ship_type_id or f.ship_type_id in fit_for_hull \
+                or f.ship.casefold().startswith("capsule"):
+            continue
+        ship = f.ship or "unknown ship"
+        count[ship] = count.get(ship, 0) + 1
+    return tuple(sorted(count.items(), key=lambda sn: (-sn[1], sn[0].casefold())))
+
+
+HULLS_SHOWN = 3
+_A_MODULE = {ANY_EWAR: "an EWAR module", ANY_TACKLE: "a point or scram",
+             "ecm": "an ECM module", "neut": "an Energy Neutralizer"}
+
+
+def carry_notes(kind: str, cover: FitCover, *, has_fleet: bool, nobody: bool
+                ) -> list[str]:
+    """Why a list has too few pilots. ``nobody`` = no pilot at all can serve it;
+    the hull warning also shows when only part of the fleet has no fit."""
+    if not has_fleet:
+        return ["Nobody in the fleet carries this module (per the doctrine fits). "
+                "Pick another, or add pilots above."] if nobody else []
+    if not cover.doctrine_id:
+        return ["No doctrine is picked, so FCTool cannot tell who carries what. "
+                "Pick a doctrine above."] if nobody else []
+    name = cover.doctrine or "(no name)"
+    if cover.uncovered:
+        hulls = ", ".join(f"{s} ({n})" for s, n in cover.uncovered[:HULLS_SHOWN])
+        more = len(cover.uncovered) - HULLS_SHOWN
+        if more > 0:
+            hulls += f", +{more} more"
+        return [f"Doctrine '{name}' has no fit for: {hulls}. "
+                "Pick another doctrine above."]
+    if not nobody:
+        return []
+    module = _A_MODULE.get(kind) or f"a {kind_label(kind)}"
+    if kind_matches(kind, cover.unflown_kinds):
+        why = f"Nobody flies a ship that has {module} in '{name}'."
+    else:
+        why = f"No fit in '{name}' has {module}."
+    return [why + " Pick another module, or type pilots into 'Also assign'."]
+
+
+def without_pilots(targets: Iterable[Hostile], names: Iterable[str],
+                   ids: Iterable[int] = ()) -> list[Hostile]:
+    """``targets`` minus the pilots named (any case) or identified here: fleet
+    members and the user's own characters are never targets."""
+    names = {" ".join(str(n or "").split()).casefold() for n in names}
+    ids = {int(i) for i in ids if i}
+    return [t for t in targets if t.key not in names and t.char_id not in ids]
 
 
 def manual_friendlies(names: Iterable[str], kind: str,

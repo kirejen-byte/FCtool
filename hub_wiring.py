@@ -7771,6 +7771,12 @@ class HubWiringMixin:
             except Exception:
                 pass
 
+        def _on_assign(ep_id: str) -> Any:
+            """True = Assign opened, False = capture not here, text = why not."""
+            fn = getattr(self, "_intelflow_assign_for", None)
+            found = bool(fn(ep_id)) if callable(fn) else False
+            return (found and getattr(self, "_intelflow_assign_note", "")) or found
+
         panel = hub_intel_reports.FleetIntelReportsPanel(
             parent,
             store,
@@ -7782,6 +7788,8 @@ class HubWiringMixin:
             system_info_fn=self._hub_intel_system_info,
             jumps_fn=self._hub_intel_jumps,
             context_fn=self._hub_intel_merge_context,
+            on_assign=_on_assign,
+            episode_fn=getattr(self, "_intelflow_assign_episode", self._hub_get_episode),
         )
         self._hub_intel_reports_panel = panel
         panel.set_has_room(bool(getattr(self, "_hub_room", None)))

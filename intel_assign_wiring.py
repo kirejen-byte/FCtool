@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from types import SimpleNamespace
 
 import intel_assign as ia
 import intel_episodes as ie
@@ -26,10 +27,45 @@ _where = exc_where
 TEMP_FIT_TAG = " (temporary)"     # suffix on a fit-map name taken from a live temp fit
 
 
+_ACTIVE = object()                # "whatever doctrine the app uses now"
+NO_ROSTER_NOTE = ("No fleet roster: you must be fleet boss for ESI to list members. "
+                  "Press Refresh fleet, or type pilot names into a list's 'Also assign'.")
+
+
+def _target(p: ie.EpisodePilot) -> ia.Hostile:
+    return ia.Hostile(p.name, p.char_id, p.ship, p.ship_type_id, p.group)
+
+
 def hostiles_of(ep: ie.Episode) -> list[ia.Hostile]:
-    """The episode's hostile side as ``intel_assign.Hostile`` (blues out)."""
-    return [ia.Hostile(p.name, p.char_id, p.ship, p.ship_type_id, p.group)
-            for p in ep.hostiles() if p.name]
+    """The episode's hostile side as ``intel_assign.Hostile``: no blues, and no
+    pilots nobody checked (:func:`unknown_of`)."""
+    return [_target(p) for p in ep.hostiles() if p.name and p.standing]
+
+
+def unknown_of(ep: ie.Episode) -> list[ia.Hostile]:
+    """The pilots EVE did not identify: no answer ("unknown") or never asked
+    (""). A name that also stands in the list as a blue (the same pilot read
+    twice) is that blue."""
+    blue = {p.name.casefold() for p in ep.pilots if p.standing == "friendly"}
+    return [_target(p) for p in ep.pilots
+            if p.standing in ("unknown", "") and p.name
+            and p.name.casefold() not in blue]
+
+
+class _FleetPull:
+    """One fleet pull, with the names read for it: a doctrine change evaluates
+    the same pull again and must not ask EVE for anything twice."""
+
+    def __init__(self, members=(), at=None):
+        self.members = [m for m in (members or ()) if isinstance(m, dict)]
+        self.at = at
+        self.lock = threading.Lock()      # held by the worker that reads the names
+        self.names: dict[int, str] | None = None
+        self.ship_names: dict[int, str] = {}
+
+
+def _title(ep: ie.Episode) -> str:
+    return f"Assign - {ep.summary()}"
 
 
 class IntelAssignMixin:
@@ -69,7 +105,7 @@ class IntelAssignMixin:
                     return doc
         return None
 
-    def _intelflow_fit_map(self, hull_ids):
+    def _intelflow_fit_map(self, hull_ids, doctrine=_ACTIVE):
         """Tk thread: ``(fit map, doctrine, temp count)``. The map is hull type
         id -> (fit name, module kinds); ``temp count`` is how many LIVE
         temporary fits contributed to those kinds.
@@ -85,7 +121,8 @@ class IntelAssignMixin:
         temp fit of that hull wins over the library's lone fit when no doctrine
         is active, and stands in when the hull has no fit at all; two or more
         live temp fits of one hull are ambiguous (none). The session is only
-        read."""
+        read. ``doctrine``: the one to use (None = none), by default the
+        active one."""
         out = {}
         n_temp = 0
         store = getattr(self, "fittings", None)
@@ -93,7 +130,8 @@ class IntelAssignMixin:
             return out, None, n_temp
         try:
             import fleet_stats
-            doctrine = self._intelflow_doctrine()
+            if doctrine is _ACTIVE:
+                doctrine = self._intelflow_doctrine()
             fits_by_hull = fleet_stats.index_fits(store.list_fits())
             doctrine_ids = fleet_stats.doctrine_fit_ids(doctrine, fits_by_hull)
         except Exception as exc:
@@ -168,20 +206,22 @@ class IntelAssignMixin:
                 pass
         return [], None
 
-    def _intelflow_roster(self, members, done, pulled_at=None):
-        """Members -> roster on a worker (names need ESI), then
-        ``done(roster, note)`` on the Tk thread."""
-        hulls = {int(m.get("ship_type_id") or 0) for m in members if isinstance(m, dict)}
-        fit_map, doctrine, n_temp = self._intelflow_fit_map(hulls)
+    def _intelflow_roster(self, pull, done, doctrine=_ACTIVE):
+        """One :class:`_FleetPull` under one doctrine -> roster on a worker
+        (names need ESI, once per pull), then ``done(roster, note, cover)`` on
+        the Tk thread."""
+        hulls = {int(m.get("ship_type_id") or 0) for m in pull.members}
+        fit_map, doctrine, n_temp = self._intelflow_fit_map(hulls, doctrine)
+        unflown = self._intelflow_unflown_kinds(doctrine, hulls)
         catalog = getattr(self, "type_catalog", None)
 
-        def work():
-            names = {}
+        def read_names():
+            names, ship_names = {}, {}
             try:
                 from esi_auth import ESIAuth
                 from zkill_monitor import resolve_name
-                ESIAuth._prime_character_names(members)
-                for m in members:
+                ESIAuth._prime_character_names(pull.members)
+                for m in pull.members:
                     cid = int(m.get("character_id") or 0)
                     if cid:
                         n = resolve_name(cid, "character")
@@ -189,7 +229,6 @@ class IntelAssignMixin:
                             names[cid] = n
             except Exception as exc:
                 log.warning("[intel] fleet names failed: %s", _where(exc))
-            ship_names = {}
             for hull in hulls:
                 nm = ""
                 try:
@@ -197,7 +236,17 @@ class IntelAssignMixin:
                 except Exception:
                     nm = ""
                 ship_names[hull] = nm or ""
-            roster = ia.roster_from_fleet(members, names, ship_names, fit_map)
+            pull.names, pull.ship_names = names, ship_names
+
+        def work():
+            with pull.lock:
+                if pull.names is None:
+                    read_names()
+            pulled_at = pull.at
+            roster = ia.roster_from_fleet(pull.members, pull.names, pull.ship_names, fit_map)
+            cover = ia.FitCover(str(getattr(doctrine, "id", "") or ""),
+                                str(getattr(doctrine, "name", "") or ""),
+                                ia.uncovered_hulls(roster, fit_map), unflown)
             with_kit = sum(1 for f in roster if f.kinds)
             doc = f"doctrine {doctrine.name}" if doctrine is not None else "no doctrine active"
             if n_temp:
@@ -207,18 +256,68 @@ class IntelAssignMixin:
             note = (f"Fleet: {len(roster)} pilots from the fleet ESI pull{when}; "
                     f"{with_kit} carry EWAR / tackle per their fit ({doc}).")
             if not roster:
-                note = ("No fleet roster: you must be fleet boss for ESI to list "
-                        "members. Press Refresh fleet, or type pilot names into "
-                        "a list's 'Also assign'.")
-            self._post_ui(done, roster, note)
+                note = NO_ROSTER_NOTE
+            self._post_ui(done, roster, note, cover)
 
         threading.Thread(target=work, daemon=True, name="intel-roster").start()
 
-    def _intelflow_refresh_fleet(self, done):
+    def _intelflow_unflown_kinds(self, doctrine, hulls):
+        """Tk thread: the module kinds of the doctrine's fits for hulls nobody
+        in the fleet flies."""
+        store = getattr(self, "fittings", None)
+        if doctrine is None or store is None:
+            return frozenset()
+        try:
+            import fleet_stats
+            fielded = set(fleet_stats.doctrine_fit_ids(
+                doctrine, fleet_stats.index_fits(store.list_fits())))
+            fit_map = self._intelflow_fit_map(fielded - set(hulls), doctrine)[0]
+            return frozenset(k for _name, kinds in fit_map.values() for k in kinds)
+        except Exception as exc:
+            log.warning("[intel] fit lookup failed: %s", _where(exc))
+            return frozenset()
+
+    def _intelflow_doctrines(self):
+        """``[(id, name)]`` of every doctrine, by name (the window's drop-down)."""
+        try:
+            docs = [(str(d.id), str(d.name or "")) for d in self.fittings.list_doctrines()]
+        except Exception as exc:
+            log.warning("[intel] doctrine list failed: %s", _where(exc))
+            return []
+        return sorted(docs, key=lambda d: (d[1].casefold(), d[0]))
+
+    def _intelflow_evaluate(self, box, choice, done):
+        """Tk thread: evaluate the last fleet pull (no new one) for one Assign
+        window. ``choice``: a doctrine id, "" for no doctrine, None to follow
+        the active one. A deleted doctrine falls back to the active one; the
+        ``cover`` handed to ``done`` says which doctrine was used."""
+        doctrine = None
+        if choice:
+            try:
+                doctrine = self.fittings.get_doctrine(choice)
+            except Exception as exc:
+                log.warning("[intel] doctrine lookup failed: %s", _where(exc))
+        if choice is None or (choice and doctrine is None):
+            doctrine = self._intelflow_doctrine()
+        if not box.pull.members:
+            box.pull = _FleetPull(*self._intelflow_fleet_members())
+        if not box.pull.members:
+            done([], NO_ROSTER_NOTE, ia.FitCover(str(getattr(doctrine, "id", "") or ""),
+                                                 str(getattr(doctrine, "name", "") or "")))
+            return
+        self._intelflow_roster(box.pull, done, doctrine)
+
+    def _intelflow_refresh_fleet(self, box, done):
+        """Pull the fleet into ``box``; ``done(error)`` on the Tk thread
+        ("" = the pull worked and can be evaluated)."""
         auth = self._active_auth_for_intel()
         if auth is None:
-            done(None, "No SSO character to pull the fleet with.")
+            done("No SSO character to pull the fleet with.")
             return
+
+        def pulled(members):
+            box.pull = _FleetPull(members, time.time())
+            done("")
 
         def work():
             try:
@@ -229,9 +328,9 @@ class IntelAssignMixin:
             if members is None:
                 why = {403: "ESI refused: you are not the fleet boss",
                        404: "not in a fleet"}.get(status, f"ESI error {status}")
-                self._post_ui(done, None, f"Fleet pull failed: {why}.")
+                self._post_ui(done, f"Fleet pull failed: {why}.")
                 return
-            self._post_ui(self._intelflow_roster, members, done, time.time())
+            self._post_ui(pulled, members)
 
         threading.Thread(target=work, daemon=True, name="intel-fleet").start()
 
@@ -295,29 +394,93 @@ class IntelAssignMixin:
         q.start()
         return q
 
+    # -- opening the window -------------------------------------------------
+    def _intelflow_assign_episode(self, ep_id):
+        """One capture by id, from this PC's list or the hub's; None if gone."""
+        ep_id = str(ep_id or "")
+        if not ep_id:
+            return None
+        store = getattr(self, "_intelflow_store", None)
+        ep = store.get(ep_id) if store is not None else None
+        if ep is None:
+            hub_get = getattr(self, "_hub_get_episode", None)
+            ep = hub_get(ep_id) if callable(hub_get) else None
+        return ep
+
+    def _intelflow_own_pilots(self):
+        """``(names, character ids)`` of the user's logged-in characters."""
+        names, ids = set(), set()
+        accounts = list(getattr(self, "esi_accounts", None) or ())
+        try:
+            accounts.append(self._active_auth_for_intel())
+            ids |= {int(i) for i in (self._own_character_ids() or ())}
+        except Exception:
+            pass
+        for acct in accounts:
+            name = getattr(acct, "character_name", None)
+            cid = getattr(acct, "character_id", None)
+            if name:
+                names.add(str(name))
+            if cid:
+                ids.add(int(cid))
+        return names, ids
+
     def _intelflow_assign_open(self):
-        from intel_assign_ui import AssignActions, AssignWindow
         ep = self._intelflow_selected()
-        if not self._intelflow_ready(ep):
-            return
+        if self._intelflow_ready(ep):
+            self._intelflow_assign_show(ep)
+
+    def _intelflow_assign_for(self, ep_id) -> bool:
+        """Open Assign for one capture (the Fleet intel reports panel). False:
+        the capture is not on this PC. When it is but there is nothing to
+        open, ``_intelflow_assign_note`` says why."""
+        self._intelflow_assign_note = ""
+        ep = self._intelflow_assign_episode(ep_id)
+        if ep is None:
+            return False
+        if self._intelflow_ready(ep):
+            self._intelflow_assign_note = self._intelflow_assign_show(ep)
+        else:
+            self._intelflow_assign_note = "That capture is still being read, or failed."
+        return True
+
+    def _intelflow_episode_updated(self, ep_id):
+        """Tk thread: a re-check or a name fix changed this capture's pilots.
+        Its open Assign window and the Fleet intel reports follow."""
+        ep_id = str(ep_id or "")
+        win = (getattr(self, "_intelflow_assign", None) or {}).get(ep_id)
+        if win is not None and win.exists():
+            ep = self._intelflow_assign_episode(ep_id)
+            if ep is not None:
+                win.set_hostiles(hostiles_of(ep), unknown_of(ep), title=_title(ep))
+        refresh = getattr(self, "_hub_schedule_intel_refresh", None)
+        if callable(refresh):
+            refresh()
+
+    def _intelflow_assign_show(self, ep) -> str:
+        """Open (or bring back) the Assign window of ``ep``; "" or why not."""
+        from intel_assign_ui import AssignActions, AssignWindow
         if getattr(self, "_intelflow_assign", None) is None:
             self._intelflow_assign = {}
+        hostiles, unknown = hostiles_of(ep), unknown_of(ep)
         win = self._intelflow_assign.get(ep.id)
         if win is not None and win.exists():
+            win.set_hostiles(hostiles, unknown, title=_title(ep))
             win.show()
-            return
-        hostiles = hostiles_of(ep)
-        unk_count = sum(1 for p in ep.pilots if p.standing == "unknown")
-        if not hostiles:
-            msg = (
-                f"No confirmed hostiles to assign ({unk_count} pilot{'s' if unk_count != 1 else ''} skipped: EVE did not say who they are)."
-                if unk_count
-                else "No hostiles in that capture."
-            )
+            return ""
+        own_names, own_ids = self._intelflow_own_pilots()
+        if not hostiles and not ia.without_pilots(unknown, own_names, own_ids):
+            msg = ("Nobody to assign: everyone in that capture is friendly."
+                   if any(p.name for p in ep.pilots)
+                   else "Nobody to assign: no pilot name was read in that capture.")
             self._intelflow_set_status(msg, "#ff8c00")
-            return
+            return msg
+        members, pulled_at = self._intelflow_fleet_members()
+        box = SimpleNamespace(pull=_FleetPull(members, pulled_at))   # this window's last pull
         actions = AssignActions(
-            refresh_fleet=self._intelflow_refresh_fleet,
+            pull_fleet=lambda done: self._intelflow_refresh_fleet(box, done),
+            evaluate=lambda choice, done: self._intelflow_evaluate(box, choice, done),
+            doctrines=self._intelflow_doctrines,
             resolve_ids=self._intelflow_resolve_ids,
             send=self._intelflow_send,
             mail_ready=self._intelflow_mail_ready,
@@ -325,14 +488,15 @@ class IntelAssignMixin:
             sender_name=lambda: getattr(self._intelflow_mail_auth(), "character_name", "")
             or "",
             copy=self._ovscan_copy)
-        members, pulled_at = self._intelflow_fleet_members()
-        win = AssignWindow(self.root, title=f"Assign - {ep.summary()}",
+        win = AssignWindow(self.root, title=_title(ep),
                            hostiles=hostiles, roster=[],
                            fleet_note="Reading the latest fleet pull…",
                            actions=actions, stamp=ep.eve_stamp(),
-                           unknown_count=unk_count)
+                           unknown=unknown, own_names=own_names, own_ids=own_ids,
+                           doctrine_id=str(getattr(self._intelflow_doctrine(), "id", "") or ""))
         self._intelflow_assign[ep.id] = win
-        if members:
-            self._intelflow_roster(members, win.set_roster, pulled_at)
+        if box.pull.members:
+            win.evaluate()
         else:
             win.refresh_fleet()
+        return ""

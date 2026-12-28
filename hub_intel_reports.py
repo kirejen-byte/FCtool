@@ -34,6 +34,7 @@ from ui_theme import (
     FG_ACCENT,
     FG_DIM,
     FG_GREEN,
+    FG_ORANGE,
     FG_TEXT,
     FG_WHITE,
 )
@@ -52,6 +53,8 @@ AFF_BATCH_SIZE = 500
 LIST_PREVIEW_MAX_LEN = 120
 REFRESH_COALESCE_MS = 80
 AGE_REFRESH_MS = 15_000
+DETAIL_MAX_LEN = 4000
+CAPTURE_SETTLE_S = 30.0      # a capture this fresh may still be having its names checked
 
 _CTRL_SINGLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
 _CTRL_MULTI_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
@@ -98,14 +101,14 @@ def _effective_now(merged_sys: dict[str, Any], now: float | None) -> float:
 
 
 def _parts_split_ages(merged_sys: dict[str, Any]) -> bool:
-    lts = merged_sys.get("local_ts")
-    dts = merged_sys.get("dscan_ts")
-    if lts is None or dts is None:
-        return False
     try:
-        return abs(float(lts) - float(dts)) > PART_AGE_SPLIT_S
+        ages = [
+            float(merged_sys[k]) for k in ("local_ts", "dscan_ts", "capture_ts")
+            if merged_sys.get(k) is not None
+        ]
     except (TypeError, ValueError):
         return False
+    return len(ages) > 1 and max(ages) - min(ages) > PART_AGE_SPLIT_S
 
 
 def _format_hover_part_age(ts: float, now: float) -> str:
@@ -183,6 +186,19 @@ class FleetIntelReportStore:
         self._save_lock = threading.Lock()
         self._save_timer: threading.Timer | None = None
         self._save_path: str = ""
+        # Injected by the panel: capture id -> intel_episodes.Episode (names checked
+        # with EVE) or None. Called without holding ``_lock``.
+        self.episode_fn: Callable[[str], Any] | None = None
+
+    def episode(self, ep_id: str) -> Any:
+        """The name-checked capture behind ``ep_id``, or None when it is not here."""
+        fn = self.episode_fn
+        if not ep_id or not callable(fn):
+            return None
+        try:
+            return fn(ep_id)
+        except Exception:
+            return None
 
     def set_room_id(self, room_id: str) -> None:
         """Reset legacy room-scoped reports on room switch, preserving 24h structured reports."""
@@ -283,18 +299,7 @@ class FleetIntelReportStore:
         ep_id = sanitize_single_line(getattr(ep, "id", ""), 64)
         scout = sanitize_single_line(getattr(ep, "source", "") or "Scout", 80) or "Scout"
         system = sanitize_single_line(getattr(ep, "system", "") or "", 80)
-        try:
-            hostiles = list(ep.hostiles())
-        except Exception:
-            hostiles = list(getattr(ep, "pilots", ()) or ())
-        headline = f"Capture, {len(hostiles)} hostile(s)"
-        lines = [headline]
-        for p in hostiles:
-            pname = sanitize_single_line(getattr(p, "name", ""), 80)
-            pship = sanitize_single_line(getattr(p, "ship", ""), 60)
-            if pname:
-                lines.append(f"{pname} - {pship}" if pship else pname)
-        detail = sanitize_plain_text("\n".join(lines), 4000)
+        headline, detail, n_hostile = _episode_texts(ep)
         key = ("episode", ep_id) if ep_id else ("episode_ts", round(ts, 3), scout.casefold())
         rec = FleetIntelReport(
             key=key,
@@ -304,7 +309,7 @@ class FleetIntelReportStore:
             summary=headline,
             kind="episode",
             detail=detail,
-            extra={"episode_id": ep_id, "hostile_count": len(hostiles)},
+            extra={"episode_id": ep_id, "hostile_count": n_hostile},
         )
         with self._lock:
             self._prune_locked(now_ts)
@@ -434,7 +439,7 @@ class FleetIntelReportStore:
             scnt = sum(int(s["count"]) for s in dscan_clean["ships"] if not s["is_capsule"])
             parts_sum.append(f"D-scan {scnt} ships")
         if raw_cap is not None:
-            pcnt = len(raw_cap.get("pilots") or ())
+            pcnt = len(_wire_list(raw_cap, "pilots"))
             parts_sum.append(f"Capture {pcnt}")
         if incomplete:
             parts_sum.append("incomplete")
@@ -583,11 +588,21 @@ class FleetIntelReportStore:
             newest = reps[0]
             ck = (sys_key, max_age_s)
             live_cache_keys.add(ck)
+            # Newest capture: the name-checked episode when this PC has it, else the
+            # wire copy. A re-check changes the episode in place, so its pilots are
+            # part of the signature.
+            newest_cap = next((r for r in reps if _has_capture(r.extra.get("capture"))), None)
+            cap_ep = None
+            cap_sig: tuple[Any, ...] = ()
+            if newest_cap is not None:
+                cap_ep = self.episode(_capture_id(newest_cap.extra["capture"]))
+                cap_sig = (newest_cap.key,) + _episode_sig(cap_ep)
             # AN4/AO5: Per-system cache keyed by in-window report tuple + context.
             # Affiliation edits selectively evict ONLY affected systems in update_affiliations().
             sig = (
                 tuple((r.key, r.ts, bool(r.extra.get("incomplete", False))) for r in reps),
                 cache_key,
+                cap_sig,
             )
             with self._lock:
                 cached = self._sys_cache.get(ck)
@@ -673,6 +688,12 @@ class FleetIntelReportStore:
                 "latest_report_key": newest.key,
                 "local_ts": newest_local.ts if newest_local is not None else None,
                 "dscan_ts": newest_dscan.ts if newest_dscan is not None else None,
+                "capture": (
+                    _summarize_capture(newest_cap.extra["capture"], cap_ep)
+                    if newest_cap is not None else None
+                ),
+                "capture_ts": newest_cap.ts if newest_cap is not None else None,
+                "capture_scout": newest_cap.scout if newest_cap is not None else "",
             }
             with self._lock:
                 if newest_local is not None:
@@ -1129,6 +1150,117 @@ def _summarize_dscan(
     }
 
 
+def _wire_list(raw: dict[str, Any], key: str) -> list[Any]:
+    val = raw.get(key)
+    return list(val) if isinstance(val, (list, tuple)) else []
+
+
+def _has_capture(raw: Any) -> bool:
+    return isinstance(raw, dict) and bool(_wire_list(raw, "pilots") or _wire_list(raw, "unnamed"))
+
+
+def _capture_id(raw: dict[str, Any]) -> str:
+    return sanitize_single_line(raw.get("id") or "", 64)
+
+
+def _episode_sig(ep: Any) -> tuple[Any, ...]:
+    if ep is None:
+        return (None,)
+    return (
+        tuple(
+            (getattr(p, "name", ""), getattr(p, "ship", ""), getattr(p, "standing", ""))
+            for p in getattr(ep, "pilots", ()) or ()
+        ),
+        tuple(getattr(ep, "unnamed", ()) or ()),
+    )
+
+
+def _summarize_capture(raw: dict[str, Any], ep: Any = None) -> dict[str, Any]:
+    """One overview capture. ``ep`` = its name-checked episode (names, standings);
+    without it the wire copy gives names and ships only: a standing that came over
+    the wire is another player's opinion and is never read."""
+    rows: list[tuple[str, str, str]] = []
+    if ep is not None:
+        for p in getattr(ep, "pilots", ()) or ():
+            rows.append((
+                sanitize_single_line(getattr(p, "name", ""), 80),
+                sanitize_single_line(getattr(p, "ship", ""), 60),
+                str(getattr(p, "standing", "") or ""),
+            ))
+        unnamed_raw = list(getattr(ep, "unnamed", ()) or ())
+    else:
+        for p in _wire_list(raw, "pilots"):
+            if isinstance(p, dict):
+                rows.append((
+                    sanitize_single_line(p.get("name") or "", 80),
+                    sanitize_single_line(p.get("ship") or "", 60),
+                    "",
+                ))
+        unnamed_raw = _wire_list(raw, "unnamed")
+    unnamed = [u for u in (sanitize_single_line(x, 60) for x in unnamed_raw) if u]
+    ships = Counter(s for s in [r[1] for r in rows] + unnamed if s)
+    by_ship = sorted(
+        ships.items(), key=lambda kv: (_is_minor_hull(kv[0], 0, None, False), -kv[1], kv[0])
+    )
+    standings = Counter(r[2] for r in rows)
+    order = {"friendly": 2, "unknown": 1, "": 1}
+    return {
+        "episode_id": _capture_id(raw),
+        "resolved": ep is not None,
+        "total": len(rows),
+        "hostile": standings["hostile"],
+        "friendly": standings["friendly"],
+        "unresolved": standings["unresolved"],
+        "unidentified": standings["unknown"] + standings[""],
+        "unnamed": len(unnamed),
+        "by_ship": by_ship,
+        "rows": sorted(rows, key=lambda r: order.get(r[2], 0)),   # stable: hostile first
+    }
+
+
+def _capture_marker_count(cap: dict[str, Any]) -> int:
+    return max(0, int(cap["total"]) + int(cap["unnamed"]) - int(cap["friendly"]))
+
+
+def _capture_size(cap: dict[str, Any]) -> str:
+    n = int(cap["total"])
+    if n:
+        return f"{n} pilot" + ("s" if n != 1 else "")
+    n = int(cap["unnamed"])
+    return f"{n} ship" + ("s" if n != 1 else "")
+
+
+def _pilot_line(name: str, ship: str) -> str:
+    name = name or "(no readable name)"
+    return f"{name} - {ship}" if ship else name
+
+
+def _episode_texts(ep: Any) -> tuple[str, str, int]:
+    """``(headline, detail, hostile count)`` of a plain ``episode`` row."""
+    pilots = list(getattr(ep, "pilots", ()) or ())
+    unknown: list[Any] = []
+    try:
+        hostiles = list(ep.hostiles())
+        unknown = [p for p in pilots if getattr(p, "standing", "") == "unknown"]
+    except Exception:
+        hostiles = pilots
+    headline = f"Capture, {len(hostiles)} hostile(s)"
+    if unknown:
+        headline += f", {len(unknown)} unknown"
+
+    def _rows(people: list[Any]) -> list[str]:
+        return [
+            _pilot_line(nm, sanitize_single_line(getattr(p, "ship", ""), 60))
+            for p in people
+            if (nm := sanitize_single_line(getattr(p, "name", ""), 80))
+        ]
+
+    lines = [headline] + _rows(hostiles)
+    if unknown:
+        lines += ["", "Not identified by EVE:"] + _rows(unknown)
+    return headline, sanitize_plain_text("\n".join(lines), DETAIL_MAX_LEN), len(hostiles)
+
+
 def _local_ranked_items(local: dict[str, Any] | None) -> list[tuple[int, str]]:
     """Hostile/neutral groups first, then largest friendly group(s) by name, then unknown."""
     if not local:
@@ -1216,6 +1348,21 @@ def format_dscan_summary_line(dscan: dict[str, Any] | None, *, age_str: str = ""
     return body + suffix
 
 
+def format_capture_summary_line(cap: dict[str, Any] | None, *, age_str: str = "") -> str:
+    """Overview capture summary line (map hover, headline and Copy)."""
+    if not cap:
+        return ""
+    body = _capture_size(cap)
+    if cap["friendly"]:
+        body += f", {cap['friendly']} friendly"
+    ships = cap["by_ship"]
+    if ships:
+        body += ": " + ", ".join(f"{n} {s}" for s, n in ships[:3])
+        if len(ships) > 3:
+            body += "..."
+    return body + (f" (Capture, {age_str})" if age_str else " (Capture)")
+
+
 def format_summary_lines(
     merged_sys: dict[str, Any],
     *,
@@ -1223,7 +1370,7 @@ def format_summary_lines(
     age_token: bool = False,
     include_ages: bool | None = None,
 ) -> list[str]:
-    """Return canonical Local and D-scan summary lines (<=30 min old) for a merged system."""
+    """Return canonical Local, D-scan and capture summary lines (<=30 min old)."""
     now_ts = _effective_now(merged_sys, now)
     show_ages = _parts_split_ages(merged_sys) if include_ages is None else bool(include_ages)
     lines: list[str] = []
@@ -1259,6 +1406,14 @@ def format_summary_lines(
         ln = format_dscan_summary_line(ds, age_str=ds_age)
         if ln:
             lines.append(ln)
+
+    cap = merged_sys.get("capture")
+    cts = merged_sys.get("capture_ts")
+    if cap and cts is not None and (now_ts - float(cts)) <= HEADLINE_PART_MAX_AGE_S:
+        cap_age = ""
+        if show_ages:
+            cap_age = "{capture_age}" if age_token else _format_hover_part_age(float(cts), now_ts)
+        lines.append(format_capture_summary_line(cap, age_str=cap_age))
     return lines
 
 
@@ -1288,13 +1443,17 @@ def format_dscan_short(dscan: dict[str, Any] | None) -> str:
     return text
 
 
+def format_capture_short(cap: dict[str, Any] | None) -> str:
+    return _capture_size(cap) if cap else "-"
+
+
 def format_headline(merged_sys: dict[str, Any], *, now: float | None = None) -> str:
     parts = format_summary_lines(merged_sys, now=now, age_token=False)
     if parts:
         return " · ".join(parts)
     loc = merged_sys.get("local")
     ds = merged_sys.get("dscan")
-    return "No recent details." if (loc or ds) else "No details."
+    return "No recent details." if (loc or ds or merged_sys.get("capture")) else "No details."
 
 
 def format_hover_lines(
@@ -1520,6 +1679,30 @@ class BoundedAffiliationResolver:
                 pass
 
 
+_PART_TS_KEYS = ("local_ts", "dscan_ts", "capture_ts")
+
+
+def _marker_count(merged_sys: dict[str, Any]) -> int:
+    loc = merged_sys.get("local")
+    ds = merged_sys.get("dscan")
+    cap = merged_sys.get("capture")
+    if loc:
+        return int(loc.get("hostile", 0) or 0)
+    if ds:
+        return int(ds.get("total_ships", 0) or 0)
+    return _capture_marker_count(cap) if cap else 0
+
+
+def _live_capture_age(entry: dict[str, Any], merged_sys: dict[str, Any]) -> None:
+    """The map keeps Local's and D-scan's ages live by name, any other line's by
+    its place in ``line_ts``: hand it the capture line's age that way."""
+    if any("{capture_age}" in ln for ln in entry["lines"]):
+        line_ts = list(entry.get("line_ts") or ())
+        token = f"{{line_age_{len(line_ts)}}}"
+        entry["lines"] = [ln.replace("{capture_age}", token) for ln in entry["lines"]]
+        entry["line_ts"] = line_ts + [float(merged_sys["capture_ts"])]
+
+
 def format_system_hover_entry(
     merged_sys: dict[str, Any] | None,
     chat_info: dict[str, Any] | None,
@@ -1547,7 +1730,7 @@ def format_system_hover_entry(
     scan_ts: float | None = None
     if isinstance(merged_sys, dict):
         cand_ts = [
-            float(t) for t in (merged_sys.get("local_ts"), merged_sys.get("dscan_ts"))
+            float(t) for t in (merged_sys.get(k) for k in _PART_TS_KEYS)
             if t is not None and float(t) >= cutoff
         ]
         if cand_ts:
@@ -1563,7 +1746,7 @@ def format_system_hover_entry(
             isinstance(merged_sys, dict)
             and any(
                 merged_sys.get(k) is not None and float(merged_sys[k]) >= cutoff
-                for k in ("local_ts", "dscan_ts")
+                for k in _PART_TS_KEYS
             )
         )
         cnt = 0
@@ -1572,12 +1755,7 @@ def format_system_hover_entry(
                 format_summary_lines(merged_sys, now=now_ts, age_token=age_token, include_ages=True)
             )
             lines.append("Click for the full report")
-            loc = merged_sys.get("local")
-            ds = merged_sys.get("dscan")
-            if loc:
-                cnt = int(loc.get("hostile", 0) or 0)
-            elif ds:
-                cnt = int(ds.get("total_ships", 0) or 0)
+            cnt = _marker_count(merged_sys)
         entry: dict[str, Any] = {
             "count": cnt,
             "ts": max(clear_ts, scan_ts or 0.0),
@@ -1590,21 +1768,15 @@ def format_system_hover_entry(
                 entry["local_ts"] = float(merged_sys["local_ts"])
             if merged_sys.get("dscan_ts") is not None:
                 entry["dscan_ts"] = float(merged_sys["dscan_ts"])
+            _live_capture_age(entry, merged_sys)
         return entry
 
     # Case 2: Active structured report (scan/capture).
     if isinstance(merged_sys, dict) and scan_ts is not None:
-        loc = merged_sys.get("local")
-        ds = merged_sys.get("dscan")
-        if loc:
-            cnt = int(loc.get("hostile", 0) or 0)
-        elif ds:
-            cnt = int(ds.get("total_ships", 0) or 0)
-        else:
-            cnt = 0
+        cnt = _marker_count(merged_sys)
         lines = format_hover_lines(merged_sys, now=now_ts, age_token=age_token)
         part_ts = [
-            float(t) for t in (merged_sys.get("local_ts"), merged_sys.get("dscan_ts"))
+            float(t) for t in (merged_sys.get(k) for k in _PART_TS_KEYS)
             if t is not None
         ]
         newest_scan_ts = max(part_ts) if part_ts else float(merged_sys["ts"])
@@ -1633,6 +1805,7 @@ def format_system_hover_entry(
             entry["local_ts"] = float(merged_sys["local_ts"])
         if merged_sys.get("dscan_ts") is not None:
             entry["dscan_ts"] = float(merged_sys["dscan_ts"])
+        _live_capture_age(entry, merged_sys)
         return entry
 
     # Case 3: Chat lines without a scan (30-min hover, no permanent circle marker).
@@ -1652,6 +1825,42 @@ def format_system_hover_entry(
             "lines": lines,
         }
     return None
+
+
+def _capture_detail_lines(cap: dict[str, Any], age_txt: str, room: int) -> list[str]:
+    """The capture's part of the detail text, in at most ``room`` characters."""
+    hdr = f"Capture ({_capture_size(cap)}"
+    if cap["resolved"]:
+        bits = [
+            f"{cap[key]} {word}" for key, word in (
+                ("hostile", "hostile"), ("friendly", "friendly"),
+                ("unresolved", "with a name EVE does not know"),
+                ("unidentified", "not identified by EVE"),
+            ) if cap[key]
+        ]
+        if bits:
+            hdr += ": " + ", ".join(bits)
+    elif cap["total"]:
+        hdr += ", names not checked"
+    if cap["total"] and cap["unnamed"]:
+        hdr += f", plus {cap['unnamed']} with no readable name"
+    if age_txt:
+        hdr += f", {age_txt} old"
+    lines = [hdr + "):"]
+    if cap["by_ship"]:
+        lines.append("  Ships: " + sanitize_single_line(
+            ", ".join(f"{n} {s}" for s, n in cap["by_ship"]), 1200))
+    tags = {"friendly": " (friendly)", "unknown": " (not identified)",
+            "unresolved": " (name not known to EVE)"}
+    room -= sum(len(ln) + 1 for ln in lines) + len("  +0000 more") + 1
+    for i, (name, ship, standing) in enumerate(cap["rows"]):
+        ln = f"  {_pilot_line(name, ship)}{tags.get(standing, '')}"
+        room -= len(ln) + 1
+        if room < 0:
+            lines.append(f"  +{len(cap['rows']) - i} more")
+            break
+        lines.append(ln)
+    return lines
 
 
 def format_full_detail_text(
@@ -1716,11 +1925,21 @@ def format_full_detail_text(
         if by_ship:
             lines.append("  Ships: " + ", ".join(f"{n} {s}" for s, n in by_ship))
     note = sanitize_single_line(merged_sys.get("note") or "", 120)
+    cap = merged_sys.get("capture")
+    if cap:
+        if lines:
+            lines.append("")
+        cts = merged_sys.get("capture_ts")
+        age_txt = ""
+        if cts is not None and (split or (now_ts - float(cts)) > HEADLINE_PART_MAX_AGE_S):
+            age_txt = format_age(float(cts), now_ts)
+        used = sum(len(ln) + 1 for ln in lines) + (len(note) + 8 if note else 0)
+        lines.extend(_capture_detail_lines(cap, age_txt, DETAIL_MAX_LEN - used))
     if note:
         if lines:
             lines.append("")
         lines.append(f"Note: {note}")
-    return sanitize_plain_text("\n".join(lines), 4000)
+    return sanitize_plain_text("\n".join(lines), DETAIL_MAX_LEN)
 
 
 class FleetIntelReportsPanel:
@@ -1740,9 +1959,17 @@ class FleetIntelReportsPanel:
         system_info_fn: Callable[[str], tuple[str, bool]] | None = None,
         jumps_fn: Callable[[str], int | None] | None = None,
         context_fn: Callable[[], dict[str, Any]] | None = None,
+        on_assign: Callable[[str], Any] | None = None,
+        episode_fn: Callable[[str], Any] | None = None,
     ) -> None:
+        """``on_assign(capture id)``: opens Assign; False = that capture is not on
+        this PC, a text = why nothing opened. ``episode_fn(capture id)``: the
+        name-checked capture or None (also used by the map markers, via the store)."""
         self._parent = parent
         self.store = store
+        if episode_fn is not None:
+            store.episode_fn = episode_fn
+        self._on_assign = on_assign
         self._copy_cb = copy_cb
         self._before = before
         self._on_show_map = on_show_map
@@ -1777,22 +2004,36 @@ class FleetIntelReportsPanel:
 
         self.toolbar_frame = tk.Frame(self.frame, bg=BG_PANEL)
         self.toolbar_frame.pack(fill=tk.X, padx=6, pady=(2, 2))
-        self._lbl_count = tk.Label(
-            self.toolbar_frame, text="No reports yet.", font=("Consolas", 8),
-            fg=FG_DIM, bg=BG_PANEL, anchor="w",
-        )
-        self._lbl_count.pack(side=tk.LEFT)
+        # Buttons first: a narrow panel cuts the count, never a button.
         self._btn_copy = ttk.Button(
             self.toolbar_frame, text="Copy summary", style="Dark.TButton",
             state=tk.DISABLED, command=self._on_copy,
         )
         self._btn_copy.pack(side=tk.RIGHT)
+        self._btn_assign = ttk.Button(
+            self.toolbar_frame, text="Assign EWAR / tackle…", style="Dark.TButton",
+            state=tk.DISABLED, command=self._on_assign_click,
+        )
+        self._btn_assign.pack(side=tk.RIGHT, padx=(0, 6))
+        self._lbl_count = tk.Label(
+            self.toolbar_frame, text="No reports yet.", font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w",
+        )
+        self._lbl_count.pack(side=tk.LEFT)
+        # Why "Assign" could not open; packed only while it has something to say.
+        self._lbl_msg = tk.Label(
+            self.frame, text="", font=("Consolas", 9), fg=FG_ORANGE, bg=BG_PANEL,
+            anchor="w", justify=tk.LEFT, wraplength=740,
+        )
+        self._lbl_msg.bind(
+            "<Configure>", lambda e: self._lbl_msg.configure(wraplength=max(260, e.width - 6)))
 
         tree_wrap = tk.Frame(self.frame, bg=BG_PANEL)
         tree_wrap.pack(fill=tk.X, padx=6, pady=(0, 4))
+        self._tree_wrap = tree_wrap
         self._tree = ttk.Treeview(
             tree_wrap,
-            columns=("age", "system", "local", "dscan", "sender"),
+            columns=("age", "system", "local", "dscan", "capture", "sender"),
             show="headings",
             height=5,
             style="Dark.Treeview",
@@ -1802,17 +2043,20 @@ class FleetIntelReportsPanel:
         self._tree.heading("system", text="System")
         self._tree.heading("local", text="Local")
         self._tree.heading("dscan", text="D-scan")
+        self._tree.heading("capture", text="Capture")
         self._tree.heading("sender", text="From")
-        self._tree.column("age", width=54, minwidth=42, stretch=False, anchor="w")
-        self._tree.column("system", width=106, minwidth=70, stretch=False, anchor="w")
-        self._tree.column("local", width=230, minwidth=110, stretch=True, anchor="w")
-        self._tree.column("dscan", width=200, minwidth=100, stretch=True, anchor="w")
-        self._tree.column("sender", width=145, minwidth=85, stretch=False, anchor="w")
+        self._tree.column("age", width=50, minwidth=42, stretch=False, anchor="w")
+        self._tree.column("system", width=100, minwidth=70, stretch=False, anchor="w")
+        self._tree.column("local", width=140, minwidth=110, stretch=True, anchor="w")
+        self._tree.column("dscan", width=125, minwidth=100, stretch=True, anchor="w")
+        self._tree.column("capture", width=180, minwidth=110, stretch=False, anchor="w")
+        self._tree.column("sender", width=120, minwidth=85, stretch=False, anchor="w")
         sb = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self._tree.yview)
         self._tree.configure(yscrollcommand=sb.set)
-        self._tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._tree.bind("<<TreeviewSelect>>", self._on_select)
+        self._tree.bind("<Double-1>", self._on_double_click)
 
         # Detail pane shown only when a report row is clicked.
         self.detail_frame = tk.Frame(self.frame, bg=BG_PANEL)
@@ -1939,6 +2183,8 @@ class FleetIntelReportsPanel:
                     self._tree.see(iid)
                 except tk.TclError:
                     pass
+                if entry_id != self._selected_id:
+                    self._show_message("")
                 self._selected_id = entry_id
                 m = self._merged_by_sys.get(target)
                 if m is not None:
@@ -1956,9 +2202,12 @@ class FleetIntelReportsPanel:
         self._merged_by_sys = {
             str(m.get("system") or "").casefold(): m for m in merged_list
         }
+        # A capture that also arrived inside a report shown above has its row there.
+        in_reports = {m["capture"]["episode_id"] for m in merged_list if m.get("capture")} - {""}
+        legacy_list = [r for r in legacy_list if r.extra.get("episode_id") not in in_reports]
         self._sync_visibility()
 
-        rows: list[tuple[str, str, Any, tuple[str, str, str, str, str]]] = []
+        rows: list[tuple[str, str, Any, tuple[str, str, str, str, str, str]]] = []
         for m in merged_list:
             sys_name = sanitize_single_line(m.get("system") or "(unknown)", 40)
             sys_cf = sys_name.casefold()
@@ -1969,6 +2218,7 @@ class FleetIntelReportsPanel:
                 sender_txt = f"{sender_txt}  ({len(scouts)} scouts)"
             loc_txt = format_local_short(m.get("local"))
             ds_txt = format_dscan_short(m.get("dscan"))
+            cap_txt = format_capture_short(m.get("capture"))
             if _parts_split_ages(m):
                 lts = m.get("local_ts")
                 dts = m.get("dscan_ts")
@@ -1976,6 +2226,8 @@ class FleetIntelReportsPanel:
                     loc_txt = f"{loc_txt} ({format_age(float(lts), now_ts)})"
                 if dts is not None and ds_txt != "-":
                     ds_txt = f"{ds_txt} ({format_age(float(dts), now_ts)})"
+                if m.get("capture_ts") is not None:
+                    cap_txt = f"{cap_txt} ({format_age(float(m['capture_ts']), now_ts)})"
             if m.get("incomplete"):
                 loc_txt = f"{loc_txt} [partial]" if loc_txt != "-" else "[partial]"
             sys_disp = sys_name
@@ -1991,16 +2243,24 @@ class FleetIntelReportsPanel:
                 sys_disp,
                 loc_txt,
                 ds_txt,
+                cap_txt,
                 sender_txt,
             )))
 
         for r in legacy_list:
             eid = f"leg:{id(r.key)}:{r.key}"
+            text = r.preview_text(LIST_PREVIEW_MAX_LEN)
+            cap_txt = "-"
+            if r.kind == "episode":
+                # The column is called "Capture" already.
+                cap_txt = self._episode_row_texts(r)[0].removeprefix("Capture, ")
+                text = "-"
             rows.append((eid, "legacy", r.key, (
                 format_age(r.ts, now_ts),
                 sanitize_single_line(r.system, 40) or "-",
-                r.preview_text(LIST_PREVIEW_MAX_LEN),
+                text,
                 "-",
+                cap_txt,
                 sanitize_single_line(r.scout, 40),
             )))
 
@@ -2013,10 +2273,11 @@ class FleetIntelReportsPanel:
                     iid = f"fir:{idx}"
                     if self._tree.exists(iid):
                         self._tree.set(iid, "age", vals[0])
+                        self._tree.set(iid, "capture", vals[4])
                         if kind == "merged":
                             self._tree.set(iid, "local", vals[2])
                             self._tree.set(iid, "dscan", vals[3])
-                            self._tree.set(iid, "sender", vals[4])
+                            self._tree.set(iid, "sender", vals[5])
                 if self._selected_id is not None:
                     self._refresh_selected_detail(now_ts)
             else:
@@ -2089,6 +2350,8 @@ class FleetIntelReportsPanel:
             return
         kind, payload = entry
         now_ts = time.time()
+        if self._entry_id(kind, payload) != self._selected_id:
+            self._show_message("")          # it was about the row selected before
         if kind == "merged":
             self._selected_id = f"sys:{payload}"
             m = self._merged_by_sys.get(str(payload))
@@ -2103,6 +2366,79 @@ class FleetIntelReportsPanel:
                 self._show_legacy_detail(rep, now_ts)
             else:
                 self._hide_detail()
+
+    @staticmethod
+    def _entry_id(kind: str, payload: Any) -> str:
+        return f"sys:{payload}" if kind == "merged" else f"leg:{id(payload)}:{payload}"
+
+    def _episode_row_texts(self, rep: FleetIntelReport) -> tuple[str, str]:
+        """``(headline, detail)`` of an ``episode`` row, from the capture as it is
+        now: a later name check changes the counts."""
+        ep = self.store.episode(str(rep.extra.get("episode_id") or ""))
+        if ep is None:
+            return rep.summary, rep.full_text()
+        headline, detail, _n = _episode_texts(ep)
+        return headline, detail
+
+    def _legacy_text(self, rep: FleetIntelReport) -> str:
+        return self._episode_row_texts(rep)[1] if rep.kind == "episode" else rep.full_text()
+
+    # -- Assign from a report ---------------------------------------------------
+    def _selected_capture(self) -> tuple[str, float, str] | None:
+        """``(capture id, epoch seconds, scout)`` of the selected row, if any."""
+        sid = self._selected_id or ""
+        if sid.startswith("sys:"):
+            m = self._merged_by_sys.get(sid[4:]) or {}
+            ep_id = str((m.get("capture") or {}).get("episode_id") or "")
+            return (ep_id, float(m["capture_ts"]), str(m["capture_scout"])) if ep_id else None
+        _sys, _scout, key = self._current_sys_and_scout()
+        rep = self.store.get(key) if key is not None else None
+        ep_id = str(rep.extra.get("episode_id") or "") if rep is not None else ""
+        return (ep_id, rep.ts, rep.scout) if ep_id else None
+
+    def _sync_assign_btn(self) -> None:
+        on = callable(self._on_assign) and self._selected_capture() is not None
+        self._btn_assign.configure(state=(tk.NORMAL if on else tk.DISABLED))
+
+    def _on_assign_click(self) -> None:
+        cap = self._selected_capture()
+        if cap is None or not callable(self._on_assign):
+            return
+        ep_id, ts, scout = cap
+        res = self._on_assign(ep_id)
+        if isinstance(res, str):
+            self._show_message(res)
+        elif res:
+            self._show_message("")
+        elif time.time() - ts < CAPTURE_SETTLE_S:
+            self._show_message("This capture is still being checked. Try again in a moment.")
+        else:
+            # An episode row's sender is its source: "[HUB] Name - where - system".
+            who = sanitize_single_line(scout.removeprefix("[HUB] ").split(" - ")[0], 40)
+            who = who or "the scout"
+            self._show_message("This capture is not on this PC any more. "
+                               f"Ask {who} to send a new one.")
+
+    def _on_double_click(self, event: Any) -> str | None:
+        iid = self._tree.identify_row(event.y)
+        if not iid or self._tree.identify_region(event.x, event.y) != "cell":
+            return None
+        if iid not in self._tree.selection():
+            self._tree.selection_set(iid)
+        self._on_select()
+        self._on_assign_click()
+        return "break"
+
+    def _show_message(self, text: str) -> None:
+        try:
+            self._lbl_msg.configure(text=text)
+            shown = bool(self._lbl_msg.winfo_manager())
+            if text and not shown:
+                self._lbl_msg.pack(fill=tk.X, padx=6, pady=(0, 3), before=self._tree_wrap)
+            elif shown and not text:
+                self._lbl_msg.pack_forget()
+        except tk.TclError:
+            pass
 
     def _show_merged_detail(self, m: dict[str, Any], now_ts: float) -> None:
         if not self.exists():
@@ -2153,6 +2489,7 @@ class FleetIntelReportsPanel:
                 self._detail_shown_id = eid
                 self._detail_shown_text = full_txt
             self._btn_copy.configure(state=tk.NORMAL)
+            self._sync_assign_btn()
             self._btn_show_map.configure(state=(tk.NORMAL if on_map else tk.DISABLED))
             self._btn_remove.configure(state=tk.NORMAL)
             self._btn_mute.configure(state=tk.NORMAL)
@@ -2177,7 +2514,7 @@ class FleetIntelReportsPanel:
             self._detail_headline.configure(text="")
             if self._detail_headline.winfo_manager():
                 self._detail_headline.pack_forget()
-            full_txt = sanitize_plain_text(rep.full_text(), 4000)
+            full_txt = sanitize_plain_text(self._legacy_text(rep), DETAIL_MAX_LEN)
             eid = f"leg:{id(rep.key)}:{rep.key}"
             if eid != self._detail_shown_id or full_txt != self._detail_shown_text:
                 self._detail_text.configure(state=tk.NORMAL)
@@ -2187,6 +2524,7 @@ class FleetIntelReportsPanel:
                 self._detail_shown_id = eid
                 self._detail_shown_text = full_txt
             self._btn_copy.configure(state=tk.NORMAL)
+            self._sync_assign_btn()
             self._btn_show_map.configure(state=(tk.NORMAL if on_map else tk.DISABLED))
             self._btn_remove.configure(state=tk.NORMAL)
             self._btn_mute.configure(state=tk.NORMAL)
@@ -2198,10 +2536,12 @@ class FleetIntelReportsPanel:
     def _hide_detail(self) -> None:
         self._detail_shown_id = None
         self._detail_shown_text = ""
+        self._show_message("")
         try:
             if self.detail_frame.winfo_manager():
                 self.detail_frame.pack_forget()
             self._btn_copy.configure(state=tk.DISABLED)
+            self._btn_assign.configure(state=tk.DISABLED)
         except tk.TclError:
             pass
 
@@ -2237,7 +2577,8 @@ class FleetIntelReportsPanel:
             header = " | ".join(
                 p for p in (sanitize_single_line(rep.system, 60), sanitize_single_line(rep.scout, 60)) if p
             )
-            text = f"{header}: {rep.full_text()}" if header else rep.full_text()
+            body = self._legacy_text(rep)
+            text = f"{header}: {body}" if header else body
         if callable(self._copy_cb):
             self._copy_cb(text)
             return
@@ -2257,7 +2598,10 @@ class FleetIntelReportsPanel:
         if key is not None:
             self.store.remove_key(key)
         elif sys_name:
+            cap = self._selected_capture()
             self.store.remove_system(sys_name)
+            if cap is not None:             # its own row, hidden while the report showed it
+                self.store.remove_key(("episode", cap[0]))
         else:
             return
         self._selected_id = None
