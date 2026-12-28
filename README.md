@@ -6,7 +6,7 @@ A desktop intel & fleet-command assistant for **EVE Online** — live zKillboard
 
 > **Fleet member or scout, not an FC?** If your group runs a fleet hub, the small companion program **FCToolPilot** may be all you need. See [FCToolPilot](#fctoolpilot-for-fleet-members).
 
-> **Windows desktop app — [⬇ Download the latest release](https://github.com/kirejen-byte/FCtool/releases/latest):** grab the `.zip`, unzip, set up `config.json`, run `FCTool.exe`. No Python required. Launching FCTool again while it is running just brings the running window forward instead of starting a second copy.
+> **Windows desktop app — [⬇ Download the latest release](https://github.com/kirejen-byte/FCtool/releases/latest):** grab the `.zip`, unzip, set up `config.json`, run `FCTool.exe`. No Python required. Launching FCTool again while it is running just brings the running window forward instead of starting a second copy. The window reopens where you closed it: same monitor, position and size, maximized or not.
 
 ---
 

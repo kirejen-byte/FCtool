@@ -444,6 +444,8 @@ import app_restart
 # One FCTool per logon session (session-wide named mutex). main() claims it after
 # the re-exec and releases it before either relaunch.
 import single_instance
+# The main window reopens where it was closed (position, size, maximized).
+import window_placement
 # Group configuration inside the main window (Settings section, first-run
 # offer, tag under the logo, attention marks, structure check): the mixin
 # FCToolGUI inherits. Everything of the feature lives there, not here.
@@ -1453,6 +1455,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         for _boot_line in group_boot.log_lines():
             log.info("%s", _boot_line)
         self.config = self._load_config()
+        # Reopen where the window was closed. Before _build_ui: the first
+        # update_idletasks() there shows the window.
+        self._window_placement = window_placement.attach(
+            self.root, lambda: self.config, self._save_config)
         self._hub_ensure_key_encrypted()
         # One-time migration of the config-driven intel filter + coalition seed
         # (synchronous part; the Triumvirate. id is resolved off-thread later,
@@ -36737,6 +36743,13 @@ $bmp.Dispose()
     @single_instance.guard_close
     def _on_close(self):
         self._running = False
+        # First of the saves: a move in the last second is still unsaved.
+        try:
+            placement = getattr(self, "_window_placement", None)
+            if placement is not None:
+                placement.flush()
+        except Exception:
+            log.exception("[window] placement save at shutdown failed")
         # Save BEFORE anything is torn down. The map's camera / layer state is
         # otherwise persisted only when the Map tab is LEFT, so closing from
         # the map lost it (MAP-3). save_state(), never on_hidden(): on_hidden
