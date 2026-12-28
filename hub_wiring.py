@@ -21,7 +21,7 @@ import time
 import tkinter as tk
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 import app_path
 import dpapi_helper
@@ -343,6 +343,7 @@ def _enrich_fleet_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 def _hub_episode_from_wire(ep_data: dict[str, Any]) -> ie.Episode:
     """Convert a wire ``scout_episode`` dict into an ``intel_episodes.Episode``."""
+    from hub_intel_reports import join_source
     scout = hub_protocol.sanitize_text(ep_data.get("scout"), 80) or "Scout"
     orig_source = hub_protocol.sanitize_text(ep_data.get("source"), 80)
     system = hub_protocol.sanitize_text(ep_data.get("system"), 80)
@@ -397,13 +398,30 @@ def _hub_episode_from_wire(ep_data: dict[str, Any]) -> ie.Episode:
     return ie.Episode(
         id=ep_id,
         created=created,
-        source=" - ".join(p for p in (f"[HUB] {scout}", orig_source, system) if p),
+        source=join_source(scout, orig_source, system),
         captures=captures,
         pilots=pilots,
         unnamed=unnamed,
         status="ready",
         note=note,
     )
+
+
+def _note_sent_system(host: Any, ep_id: str, scout: Any, system: Any) -> str | None:
+    """Remember the system a capture was last sent alone with; returns the one
+    before it (casefolded), None when there was none."""
+    clean = hub_protocol.sanitize_text(system, 80).casefold()
+    if not clean:
+        return None
+    sent = getattr(host, "_hub_capture_sent", None)
+    if sent is None:
+        sent = host._hub_capture_sent = OrderedDict()
+    key = (hub_protocol.sanitize_text(scout, 80).casefold(), ep_id)
+    before = sent.pop(key, None)
+    sent[key] = clean
+    while len(sent) > 200:
+        sent.popitem(last=False)
+    return before
 
 
 class HubWiringMixin:
@@ -7432,7 +7450,8 @@ class HubWiringMixin:
         if ep_id in (getattr(self, "_hub_report_capture_ids", None) or ()):
             return True      # also when that report was removed meanwhile
         return any(
-            isinstance(r.extra.get("capture"), dict) and r.extra["capture"].get("id") == ep_id
+            isinstance(cap := r.extra.get("capture"), dict)
+            and cap.get("id") == ep_id and not cap.get("deleted")
             for r in store.list_reports()
         )
 
@@ -7460,8 +7479,7 @@ class HubWiringMixin:
     ) -> None:
         """Tk thread. Feed the capture inside a stored ``intel_report`` through
         the ``scout_episode`` path: same lookup, same store, wire standings
-        never trusted. Scout, age and system are the report's. Nothing here
-        waits on EVE or a token: the lookup is queued for the worker.
+        never trusted. Scout, age and system are the report's.
         ``is_new``: it came in just now (``live`` below)."""
         cap = rep.extra.get("capture") if rep is not None else None
         if not isinstance(cap, dict) or cap.get("deleted"):
@@ -7489,7 +7507,8 @@ class HubWiringMixin:
                 eps = self._hub_ensure_episode_store_locked().episodes
                 if len(eps) >= MAX_HUB_EPISODES and rep.ts <= min(e.created for e in eps):
                     return      # the full list already holds only newer ones
-            self._hub_on_scout_episode(ep_data, expected_room_id, live=is_new)
+            self._hub_on_scout_episode(ep_data, expected_room_id, live=is_new,
+                                       in_report=True)
         except Exception as exc:
             log.warning("[hub] capture in intel report skipped: %s", type(exc).__name__)
 
@@ -7504,54 +7523,63 @@ class HubWiringMixin:
             name="hub-ep-enrich-worker",
         ).start()
 
+    def _hub_queue_lookup(self, work: Callable[[], None]) -> bool:
+        """Tk thread. Have the ONE lookup worker run ``work`` when its turn
+        comes: after a reconnect many captures arrive at once, and EVE must not
+        be asked for all of them in parallel (R30). False: the queue is full."""
+        self._hub_ensure_enrich_worker()
+        try:
+            self._hub_enrich_q.put_nowait(work)
+        except queue.Full:
+            log.warning("[hub] name lookup queue full; asking later")
+            return False
+        return True
+
     def _hub_enrich_worker_loop(self) -> None:
         while True:
             item = self._hub_enrich_q.get()
             if item is None:
                 return
-            ep, expected_room_id, auth = item
             try:
+                if callable(item):
+                    item()
+                    continue
+                # (capture, room, auth): one that is not listed yet. FCTool lists
+                # a capture first now; kept for FCToolHub's client tests.
+                from intel_flow_wiring import apply_lookup, is_open
                 from overview_scan_wiring import resolve_names
                 from standings_cache import is_friendly
-                friendly_ids = set(getattr(getattr(self, "_standings_cache", None),
-                                           "friendly_ids", ()) or ())
-                own_fn = getattr(self, "_own_character_ids", None)
-                own_ids = set(own_fn() or ()) if callable(own_fn) else set()
-                names = [p.name for p in ep.pilots if p.name]
-                buckets, canonical, ids, _suspect, _affs = resolve_names(
-                    names, auth, friendly_ids, own_ids, is_friendly
-                )
-                for p in ep.pilots:
-                    if not p.name:
-                        continue
-                    orig_name = p.name
-                    if orig_name in canonical:
-                        p.name = canonical[orig_name]
-                    if not p.standing and orig_name in buckets:
-                        b = buckets[orig_name]
-                        if b == "friendly":
-                            p.standing = "friendly"
-                        elif b == "enemies":
-                            p.standing = "hostile"
-                        elif b == "unknown":
-                            p.standing = "unknown"
-                            p.uncertain = True
-                        else:
-                            p.standing = "unresolved"
-                    if p.char_id <= 0 and orig_name in ids:
-                        p.char_id = int(ids[orig_name])
+                ep, room_id, auth = item
+                asked = [(p, p.name, p.name) for p in ep.pilots if is_open(p)]
+                friendly = set(getattr(self._standings_cache, "friendly_ids", ()) or ())
+                apply_lookup(ep, asked, resolve_names(
+                    [a[2] for a in asked], auth, friendly,
+                    set(self._own_character_ids() or ()), is_friendly), True)
+                self._post_ui(self._hub_commit_scout_episode, ep, room_id)
             except Exception as exc:
-                log.warning("[hub] FC-side episode enrichment skipped: %s", exc)
-            finally:
-                self._post_ui(self._hub_commit_scout_episode, ep, expected_room_id)
+                log.warning("[hub] name lookup failed: %s", type(exc).__name__)
+
+    def _hub_check_leftover_captures(self) -> None:
+        """Tk thread. Look up the listed captures nobody was asked about:
+        FCTool closed before the answer, or no character was logged in. Once a
+        session for each."""
+        check = getattr(self, "_intelflow_first_check", None)
+        auth_fn = getattr(self, "_active_auth_for_intel", None)
+        if not callable(check) or not callable(auth_fn):
+            return
+        for ep in self._hub_extra_episodes():
+            if (ep.id not in self._intelflow_first_done
+                    and any(p.name and not p.standing for p in ep.pilots)
+                    and auth_fn() is not None):
+                check(ep.id)
 
     def _hub_on_scout_episode(
         self, ep_data: dict[str, Any], expected_room_id: str | None = None,
-        *, live: bool = True,
+        *, live: bool = True, in_report: bool = False,
     ) -> None:
         """Called on the SSE worker thread, and on the Tk thread for a capture
-        inside an intel report. Offloads FC-side ESI standings resolution to a
-        single bounded daemon worker queue (R30).
+        inside an intel report (``in_report``). The capture is listed at once,
+        its names unchecked; the commit starts the lookup.
 
         ``live``: the scout sent it just now (not a copy the hub resends). A
         capture that is here already then only brings its system up to date;
@@ -7570,6 +7598,8 @@ class HubWiringMixin:
                     self._hub_known_ep_ids.discard(ep_id)
                     self._hub_seen_episode_ids.pop(ep_id, None)
                 here = ep_id in self._hub_seen_episode_ids or ep_id in self._hub_known_ep_ids
+                if not here and not in_report:
+                    _note_sent_system(self, ep_id, ep_data.get("scout"), ep_data.get("system"))
                 self._hub_seen_episode_ids[ep_id] = None
                 while len(self._hub_seen_episode_ids) > 200:
                     self._hub_seen_episode_ids.popitem(last=False)
@@ -7577,7 +7607,7 @@ class HubWiringMixin:
                 if live:
                     self._post_ui(self._hub_correct_capture_system, ep_id,
                                   ep_data.get("scout"), ep_data.get("system"),
-                                  expected_room_id)
+                                  expected_room_id, not in_report, in_report)
                 return
             reports = getattr(self, "_hub_intel_reports_store", None)
             if reports is not None and reports.is_dismissed(("episode", ep_id)):
@@ -7586,37 +7616,36 @@ class HubWiringMixin:
                         self._hub_seen_episode_ids.pop(ep_id, None)
                     return
                 reports.undismiss(("episode", ep_id))
+                if not in_report:       # it came on its own now: a row of its own
+                    (getattr(self, "_hub_report_capture_ids", None) or set()).discard(ep_id)
                 reports.schedule_save(self._hub_intel_state_path())
 
         ep = _hub_episode_from_wire(ep_data)
         needs_resolve = any(p.name for p in ep.pilots)
         auth_fn = getattr(self, "_active_auth_for_intel", None)
         auth = auth_fn() if (needs_resolve and callable(auth_fn)) else None
-        # R12/AT1: Clear scout-supplied friendly/hostile standings before FC-side
-        # enrichment; preserve "unknown" when the FC has no SSO auth to re-check.
+        # R12/AT1: a standing the scout sent is never kept: "" = not checked here.
+        # "unknown" stays when the FC has no SSO auth to check it with.
         for p in ep.pilots:
             if auth is None and p.standing == "unknown":
                 p.uncertain = True
             else:
                 p.standing = ""
-        if needs_resolve and auth is not None:
-            self._hub_ensure_enrich_worker()
-            try:
-                self._hub_enrich_q.put_nowait((ep, expected_room_id, auth))
-            except queue.Full:
-                log.warning("[hub] enrichment queue full; committing episode without ESI lookup")
-                self._post_ui(self._hub_commit_scout_episode, ep, expected_room_id)
-            return
-
         self._post_ui(self._hub_commit_scout_episode, ep, expected_room_id)
 
     def _hub_correct_capture_system(
         self, ep_id: str, scout: Any, system: Any, expected_room_id: str | None = None,
-        count_unread: bool = True,
+        count_unread: bool = True, in_report: bool = False, first: Any = None,
     ) -> None:
         """Tk thread. A capture that is here already was sent again. When the
         same scout names another system now, the capture and its row move
-        there; pilots, standings and name fixes stay."""
+        there; pilots, standings and name fixes stay.
+
+        On its own (not ``in_report``) a capture can carry the system of the
+        scout's log while his report has the one he typed, and the hub repeats
+        it every second. So only a CHANGE of the system it is sent alone with
+        counts. Without an earlier value (``first``: the oldest one the hub
+        lists) a typed report's system stands."""
         if not self._hub_matches_room(expected_room_id):
             return
         scout = hub_protocol.sanitize_text(scout, 80)
@@ -7624,6 +7653,17 @@ class HubWiringMixin:
         if not system or not scout:
             return
         import hub_intel_reports as hir
+        if not in_report:
+            before = _note_sent_system(self, ep_id, scout, system)
+            if before is None and any(
+                r.extra.get("system_from") == "typed"
+                and r.scout.casefold() == scout.casefold()
+                and isinstance(cap := r.extra.get("capture"), dict) and cap.get("id") == ep_id
+                for r in self._hub_get_intel_reports_store().list_reports()
+            ):
+                before = hub_protocol.sanitize_text(first, 80).casefold() or system.casefold()
+            if before == system.casefold():
+                return
         changed = False
         with self._hub_get_ep_lock():
             store = self._hub_ensure_episode_store_locked()
@@ -7636,7 +7676,7 @@ class HubWiringMixin:
                     store.save()
             elif (ep_id in (self._hub_seen_episode_ids or ())
                     and ep_id not in (self._hub_known_ep_ids or ())):
-                # its names are still being looked up: the commit applies it
+                # its commit is still waiting for the Tk thread, and applies it
                 pending = getattr(self, "_hub_capture_systems", None)
                 if pending is None:
                     pending = self._hub_capture_systems = {}
@@ -7659,7 +7699,7 @@ class HubWiringMixin:
                         self._hub_seen_episode_ids.pop(ep_id, None)
             return
         import hub_intel_reports as hir
-        # deleted while its names were being looked up
+        # deleted (as a row the hub only listed) while this waited for the Tk thread
         dropped = self._hub_get_intel_reports_store().is_dismissed(("episode", str(ep.id)))
         scout, system = (getattr(self, "_hub_capture_systems", None) or {}).pop(
             str(ep.id), ("", ""))
@@ -7681,13 +7721,18 @@ class HubWiringMixin:
             if ep.id:
                 self._hub_known_ep_ids.add(str(ep.id))
             store.save()
-        render_fn = getattr(self, "_intelflow_render", None)
-        if callable(render_fn):
-            render_fn()
+        start = getattr(self, "_intelflow_first_check" if any(
+            p.name and not p.standing for p in ep.pilots)
+            else "_intelflow_recheck_schedule", None)
+        checking = callable(start) and start(ep.id)
+        n = len(ep.pilots)
+        size = f"{n} pilot" + ("s" if n != 1 else "")
         set_st = getattr(self, "_intelflow_set_status", None)
         if callable(set_st):
-            set_st(f"Scout capture received: {hir.episode_counts_text(ep)}.", FG_ACCENT)
-        ev_line = f"[scout_episode] {ep.source} -> {hir.episode_counts_text(ep)}"
+            set_st("Scout capture received: " + (
+                f"{size}. Checking names…" if checking
+                else f"{hir.episode_counts_text(ep)}."), FG_ACCENT)
+        ev_line = f"[scout_episode] {ep.source} -> {size}"
         age_suffix = _fmt_intel_age(max(0.0, time.time() - float(ep.created)))
         if age_suffix:
             ev_line += age_suffix
@@ -7708,9 +7753,6 @@ class HubWiringMixin:
             self._hub_after_intel_report(is_new)
         except Exception as exc:
             log.warning("[hub] fleet intel report (episode) failed: %s", exc)
-        recheck = getattr(self, "_intelflow_recheck_schedule", None)
-        if callable(recheck):
-            recheck(ep.id)
 
     def _hub_get_intel_reports_store(self):
         store = getattr(self, "_hub_intel_reports_store", None)
@@ -8185,6 +8227,7 @@ class HubWiringMixin:
                     if is_new:
                         added_any = True
         last: dict[str, dict[str, Any]] = {}
+        first: dict[str, Any] = {}
         if isinstance(raw_eps, (list, tuple)):
             in_reports = {
                 hub_protocol.sanitize_text(r["capture"].get("id"), 64)
@@ -8196,6 +8239,7 @@ class HubWiringMixin:
             last = {hub_protocol.sanitize_text(it.get("id"), 64): it for it in stubs}
             for item in stubs:
                 sid = hub_protocol.sanitize_text(item.get("id"), 64)
+                first.setdefault(sid, item.get("system"))
                 if not sid or last[sid] is item:
                     if (sid and self._hub_episode_row(store, sid) is None
                             and (sid in in_reports or self._hub_is_report_capture(store, sid))):
@@ -8242,7 +8286,11 @@ class HubWiringMixin:
         for sid, item in last.items():
             if sid:         # a correction sent while this PC was not connected
                 self._hub_correct_capture_system(
-                    sid, item.get("scout"), item.get("system"), count_unread=False)
+                    sid, item.get("scout"), item.get("system"), count_unread=False,
+                    first=first.get(sid))
+        leftovers = getattr(self, "_hub_check_leftover_captures", None)
+        if callable(leftovers):
+            leftovers()
         if added_any:
             store.schedule_save(self._hub_intel_state_path())
             self._hub_after_intel_report(False)
