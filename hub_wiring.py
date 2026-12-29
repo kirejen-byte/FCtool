@@ -7463,6 +7463,10 @@ class HubWiringMixin:
             if not _hub_is_cofc_token_room(cur_room):
                 if isinstance(snap.get("is_owner"), bool):
                     cur_room["is_owner"] = snap["is_owner"]
+                    if snap["is_owner"] and cur_room.get("_auto_linked_with_key"):
+                        cur_room.pop("_auto_linked_with_key", None)
+                        cur_room.pop("_auto_linked", None)
+                        self._cofc_get_linker().reset_room_tracking()
                 if isinstance(snap.get("can_manage_roles"), bool):
                     prev_can = bool(cur_room.get("can_manage_roles", cur_room.get("is_owner", False)))
                     cur_room["can_manage_roles"] = snap["can_manage_roles"]
