@@ -125,6 +125,7 @@ class _PlanTab:
         self.result: ia.Result | None = None
         self.pairs: dict[str, str] = {}  # pilot -> target: kept while the target is one
         self.respread = False            # the FC changed this list: spread it anew
+        self._title = ""                 # the module the pairs are for
         self._rows: list[tuple[str, str, str]] = []     # as shown in ``results``
         nb = owner.notebook
         self.frame = tk.Frame(nb, bg=BG_DARK)
@@ -373,7 +374,11 @@ class _PlanTab:
         """This list now. A new window starts from what was mailed already."""
         plan = self.plan()
         roster = roster + ia.manual_friendlies(plan.extra_pilots, plan.kind, self.owner.ids)
-        earlier = {**(record.pairs.get(plan.title) or {}), **self.pairs}
+        mailed = record.pairs.get(plan.title) or {}
+        # Under another title (the fleet is read now) what was mailed comes first.
+        earlier = ({**mailed, **self.pairs} if plan.title == self._title
+                   else {**self.pairs, **mailed})
+        self._title = plan.title
         keep = {} if self.respread else {f: record.key_now(t) for f, t in earlier.items()}
         result = ia.assign(plan, roster, hostiles, keep=keep)
         if roster:                       # else nobody yet, or EVE gave no names
