@@ -1473,7 +1473,22 @@ class MemberLinkManager:
             if callable(setter):
                 setter(k == chosen)
         with self._lock:
+            changed = chosen != self._links_requester_key
             self._links_requester_key = chosen
+            held_fid = (
+                self._links_payload.get("fleet")
+                if isinstance(self._links_payload, dict)
+                else None
+            )
+        if chosen and changed:
+            for k, slot in slot_items:
+                kept = getattr(slot.beacon, "links_state", None) if k == chosen else None
+                if (
+                    isinstance(kept, dict)
+                    and links_ledger.parse_fleet_channel_id(kept.get("fleet")) == screen_fid
+                    and held_fid != screen_fid
+                ):
+                    self._on_links(chosen, kept)
         return chosen
 
     def reset_links_for_viewer(self) -> None:

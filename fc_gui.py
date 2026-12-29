@@ -27818,6 +27818,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             vis_changed = tracker.set_pinned_fleet(cid)
                             new_pin = tracker.pinned_fleet_key() if hasattr(tracker, "pinned_fleet_key") else cid
                             if new_pin != prev_pin:
+                                if (new_pin and self._member_fc_room_fleet_id() is None
+                                        and not self._member_has_links_for_fleet(new_pin)):
+                                    vis_changed = tracker.set_room_fleet(None) or vis_changed
                                 ml = getattr(self, "_member_link", None)
                                 if ml is not None and hasattr(ml, "sync_links_requester"):
                                     ml.sync_links_requester()
