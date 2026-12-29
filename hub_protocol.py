@@ -108,6 +108,54 @@ FleetControlsMode = Literal["nobody", "keys", "all"]
 FleetLossLevel = Literal["dim", "green", "yellow", "orange", "red"]
 FleetGuidanceStatus = Literal["under", "in", "over", "unknown"]
 FC_ACCEPT_ROLE_COMMANDS_HEADER = "X-FCT-Accept-Role-Commands"
+FC_ACCEPT_FLEET_COMMANDS_HEADER = "X-FCT-Accept-Fleet-Commands"
+MAX_FLEET_CMD_ID_LEN = 64
+MAX_FLEET_DONE_CMDS = 200
+MAX_PENDING_FLEET_CMDS_PER_ROOM = 50
+FLEET_CMD_TIMEOUT_S = 10.0
+FLEET_CMD_MAX_PER_MIN = 120
+FLEET_CMD_SINGLE_KICK_LIMIT = 5
+FLEET_CMD_SINGLE_KICK_WINDOW_S = 600.0
+FLEET_CMD_DATA_MAX_AGE_S = 180.0
+MAX_FLEET_CMD_REASON_LEN = 160
+MAX_FLEET_CMD_DATA_BYTES = 4096
+MAX_FLEET_CMD_HEADER_LEN = 64
+MAX_KICK_PODS_IDS = 256
+FLEET_CMD_RETRY_HEADERS: tuple[str, ...] = (
+    "Retry-After",
+    "X-Ratelimit-Remaining",
+    "X-ESI-Error-Limit-Reset",
+)
+FLEET_MEMBER_ROLES: tuple[str, ...] = (
+    "fleet_commander",
+    "wing_commander",
+    "squad_commander",
+    "squad_member",
+)
+FleetMemberRole = Literal[
+    "fleet_commander",
+    "wing_commander",
+    "squad_commander",
+    "squad_member",
+]
+FLEET_COMMAND_ACTIONS: tuple[str, ...] = (
+    "refresh_fleet",
+    "kick_member",
+    "kick_pods",
+    "move_member",
+    "set_free_move",
+    "set_motd",
+    "set_doctrine",
+)
+FleetCommandAction = Literal[
+    "refresh_fleet",
+    "kick_member",
+    "kick_pods",
+    "move_member",
+    "set_free_move",
+    "set_motd",
+    "set_doctrine",
+]
 MAX_ROLE_CMD_ID_LEN = 64
 MAX_ROLE_DONE_CMDS = 64
 MAX_PENDING_ROLE_CMDS_PER_ROOM = 50
@@ -780,3 +828,21 @@ def sanitize_fleet_view_summary(raw: Any) -> dict[str, Any] | None:
         "client_id": sanitize_text(raw.get("client_id"), 64, allow_newline=False),
         "controls": sanitize_fleet_controls(raw.get("controls")),
     }
+
+
+def filter_fleet_cmd_headers(raw: Any) -> dict[str, str]:
+    """Keep only allowlisted ESI rate-limit/retry headers (zero Pydantic)."""
+    if not isinstance(raw, dict):
+        return {}
+    allowed_low = {h.lower(): h for h in FLEET_CMD_RETRY_HEADERS}
+    out: dict[str, str] = {}
+    for raw_k, raw_v in raw.items():
+        if not isinstance(raw_k, str) or raw_v is None:
+            continue
+        canon = allowed_low.get(raw_k.strip().lower())
+        if canon is None:
+            continue
+        cleaned = sanitize_text(str(raw_v), MAX_FLEET_CMD_HEADER_LEN, allow_newline=False).strip()
+        if cleaned:
+            out[canon] = cleaned
+    return out
