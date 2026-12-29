@@ -1535,6 +1535,8 @@ class HubWiringMixin:
         if isinstance(room, dict) and room.get("_auto_linked_with_key"):
             return True
         if isinstance(room, dict) and room.get("room_id"):
+            if room.get("_auto_linked") or room.get("is_cofc_session"):
+                return self._cofc_get_linker().has_tracked_fleets()
             return False
         return self._cofc_get_linker().has_tracked_fleets()
 
@@ -1735,6 +1737,10 @@ class HubWiringMixin:
     def _cofc_recover_auth_lost_async(self, room_id: str, char_id: int) -> None:
         rid = str(room_id or "").strip()
         if not rid or getattr(self, "_cofc_recover_inflight_rid", "") == rid:
+            return
+        # S7: checkbox off -> quiet detach without sending any EVE sign-in token.
+        if not self._hub_cofc_auto_enabled():
+            self._cofc_quiet_detach(rid)
             return
         cfg = self._hub_cfg(create=False, side_effects=False)
         url = str(cfg.get("url") or "").strip()
@@ -2087,6 +2093,16 @@ class HubWiringMixin:
         """
         if not self._hub_auto_watch_enabled():
             return False
+        # S4: without an FC key, probe /fc/v1/health first (cached 1 h on "no") so
+        # members on the public pilot address never trigger extra alt ESI polls.
+        if not self._hub_has_fc_key():
+            cfg = self._hub_cfg(create=False, side_effects=False)
+            url = str(cfg.get("url") or "").strip()
+            if not url or not hub_client.is_https_or_loopback(url):
+                return False
+            self._hub_client.configure(url, "")
+            if not self._cofc_get_linker().check_fc_list_supported(self._hub_client, url):
+                return False
         now_mono = time.monotonic()
         with self._hub_get_fleet_log_lock():
             nudge_chars = self._hub_nudge_chars_map()
@@ -2184,12 +2200,34 @@ class HubWiringMixin:
                 continue
             if not info or not info.get("fleet_id"):
                 _clear_startup_once(acct_cf)
-                no_fl_fn = getattr(self, "_cofc_report_no_fleet", None)
-                if callable(no_fl_fn):
-                    no_fl_fn(getattr(acct, "character_id", 0))
                 if acct is active_alt:
                     active_alt_end_mark = True
+                else:
+                    # S9a: require 3 consecutive 404 misses before dropping an alt watch.
+                    try:
+                        alt_cid = int(getattr(acct, "character_id", 0) or 0)
+                    except (TypeError, ValueError):
+                        alt_cid = 0
+                    if alt_cid > 0:
+                        miss_map = getattr(self, "_cofc_alt_no_fleet_misses", None)
+                        if not isinstance(miss_map, dict):
+                            miss_map = {}
+                            self._cofc_alt_no_fleet_misses = miss_map
+                        misses = int(miss_map.get(alt_cid, 0) or 0) + 1
+                        if misses >= 3:
+                            miss_map.pop(alt_cid, None)
+                            no_fl_fn = getattr(self, "_cofc_report_no_fleet", None)
+                            if callable(no_fl_fn):
+                                no_fl_fn(alt_cid)
+                        else:
+                            miss_map[alt_cid] = misses
                 continue
+            miss_map = getattr(self, "_cofc_alt_no_fleet_misses", None)
+            if isinstance(miss_map, dict):
+                try:
+                    miss_map.pop(int(getattr(acct, "character_id", 0) or 0), None)
+                except (TypeError, ValueError):
+                    pass
             is_boss_fn = getattr(acct, "is_boss", None)
             if not callable(is_boss_fn) or not is_boss_fn(info, getattr(acct, "character_id", None)):
                 _clear_startup_once(acct_cf)
@@ -2228,12 +2266,16 @@ class HubWiringMixin:
                 continue
             has_key_fn = getattr(self, "_hub_has_fc_key", None)
             mem_fl_fn = getattr(self, "_cofc_report_member_fleet", None)
-            if callable(has_key_fn) and not has_key_fn() and callable(mem_fl_fn):
-                mem_fl_fn(
-                    getattr(acct, "character_id", 0),
-                    str(getattr(acct, "character_name", "") or ""),
-                    fleet_id,
-                )
+            if callable(has_key_fn) and not has_key_fn():
+                # S9b: without an FC key, only report to co-FC auto-linker (no roster
+                # takeover banner and keep 60 s poll cadence).
+                if callable(mem_fl_fn):
+                    mem_fl_fn(
+                        getattr(acct, "character_id", 0),
+                        str(getattr(acct, "character_name", "") or ""),
+                        fleet_id,
+                    )
+                continue
             enriched = _enrich_fleet_members(members)
             ct = getattr(self, "charge_tracker", None)
             reconcile_fn = getattr(ct, "reconcile_fleet_members", None)
@@ -7786,6 +7828,18 @@ class HubWiringMixin:
             self._hub_clear_pending_own_fleet()
 
         self._hub_boss_auth = boss_auth
+        # S5: if this open room belongs to the user's own boss fleet, drop any
+        # auto-link key watch so an alt leaving fleet never throws the boss out.
+        if room is not None and fleet_id is not None and room.get("_auto_linked_with_key"):
+            r_fid = room.get("eve_fleet_id")
+            try:
+                same_fid = r_fid is not None and int(r_fid) == int(fleet_id)
+            except (TypeError, ValueError):
+                same_fid = False
+            if same_fid and room.get("is_owner") is True:
+                room.pop("_auto_linked_with_key", None)
+                room.pop("_auto_linked", None)
+                self._cofc_get_linker().reset_room_tracking()
         # FCHUB-4/FCHUB-8: remember last valid fleet/boss and mark roster fresh.
         self._hub_roster_stale_non_boss = False
         self._hub_non_boss_nudged_fleet_id = None
