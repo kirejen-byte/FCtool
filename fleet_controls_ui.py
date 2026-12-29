@@ -368,11 +368,14 @@ def sync_mirrored_doctrine_combo(host: Any) -> None:
     pend = getattr(host, "_mirrored_pending_doctrine", None)
     if (
         isinstance(pend, tuple)
-        and len(pend) == 3
+        and len(pend) >= 3
         and (pend[0], pend[1]) == (getattr(mv, "view_id", ""), getattr(mv, "rev", 0))
         and pend[2] in names
     ):
-        display_name = pend[2]
+        if len(pend) >= 4 and (time.monotonic() - float(pend[3])) > 30.0:
+            host._mirrored_pending_doctrine = None
+        else:
+            display_name = pend[2]
     allowed, _why = may_control_fleet(host)
     try:
         combo["values"] = [""] + names
@@ -440,7 +443,7 @@ def on_mirrored_doctrine_selected(host: Any) -> None:
     exp_room = str((getattr(host, "_hub_room", None) or {}).get("room_id") or "").strip() or None
     exp_fleet = getattr(mv, "eve_fleet_id", None)
     cur_key = (getattr(mv, "view_id", ""), getattr(mv, "rev", 0))
-    host._mirrored_pending_doctrine = (cur_key[0], cur_key[1], chosen_name)
+    host._mirrored_pending_doctrine = (cur_key[0], cur_key[1], chosen_name, time.monotonic())
 
     def _done(ok: bool, _resp: dict[str, Any]) -> None:
         if not ok:
