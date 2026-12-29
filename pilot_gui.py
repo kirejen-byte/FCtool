@@ -57,6 +57,7 @@ import autocomplete
 import beacon_client
 import burst_ui
 import charge_tracker
+import links_ledger
 import chat_monitor
 import client_toast
 import command_bursts
@@ -1552,7 +1553,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             case_sensitive=bool(xup_cfg.get("case_sensitive", False)),
             on_update=lambda st: self._post_ui(self._refresh_xup_ui, st),
         )
-        self._charge_tracker = charge_tracker.ChargeTracker()
+        self._charge_tracker = links_ledger.LinksLedger(state_path=None)
+        self._hub_links_payload: dict[str, Any] | None = None
+        self._links_using_hub: bool = False
+        self._links_requester_key: str = ""
+        self._btn_clear_links: Any = None
         self._role_slots: list[dict[str, Any]] = []
 
         # Telemetry & MOTD auto-link (multi-pilot slots; default inactive until linked - P3/P4)
@@ -1868,6 +1873,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             on_intel_acks=lambda acks, _k=key: self._post_ui(self._on_intel_acks_received, _k, acks),
             on_scout_delivered=lambda sent: self._post_ui(self._on_scout_delivered, sent),
             on_doctrine_version=lambda ver, _k=key: self._on_doctrine_version_changed(_k, ver),
+            on_links=lambda p, _k=key: self._post_ui(self._on_links_received, _k, p),
             accept_messages=bool(hub_cfg.get("show_fc_messages", True)),
             token_store_path=self._token_store_path,
             token_store_lock=self._token_store_lock,
@@ -2098,6 +2104,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     rem.beacon.unlink()
                 except Exception:
                     pass
+                sync_lk = getattr(self, "_sync_links_requester", None)
+                if callable(sync_lk):
+                    sync_lk()
 
             def _stop_removed(to_stop=removed_slots) -> None:
                 for rem in to_stop:
@@ -4040,6 +4049,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                                       command=self._clear_links)
         _btn_clear_links.pack(side=tk.RIGHT)
         attach_tooltip(_btn_clear_links, "Only on this PC")
+        self._btn_clear_links = _btn_clear_links
         self._booster_strip = tk.Frame(links_box, bg=BG_PANEL)
         self._booster_strip.pack(fill=tk.X, padx=8, pady=(4, 2))
         self._links_pilots_frame = tk.Frame(links_box, bg=BG_PANEL)
@@ -5711,6 +5721,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 slot.last_linked_from_old_log = False
                 slot.beacon.unlink()
                 self._clear_pilot_role_state(slot.key)
+            FCToolPilotGUI._sync_links_requester(self)
             FCToolPilotGUI._refresh_hub_status_ui(self)
         else:
             self.motd_linker.unlink_current()
@@ -5778,6 +5789,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             log.info("[pilot] ignoring %s Fleet MOTD code %s", kind, code)
 
     def _clear_backfill_only_links_on_closed(self, closed_code: str, slot_ch: str) -> None:
+        if getattr(self, "_links_using_hub", False):
+            return
         bf_ch = str(getattr(self, "_links_from_backfill_only_ch", "") or "").strip()
         bf_code = str(getattr(self, "_links_from_backfill_only_code", "") or "").strip()
         if not bf_ch:
@@ -5837,6 +5850,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 fallback = slot.motd_linker.effective_code
                 if fallback and fallback != closed:
                     slot.beacon.link_code(fallback, from_motd=False, fleet_channel_id="")
+            FCToolPilotGUI._sync_links_requester(self)
             FCToolPilotGUI._refresh_hub_status_ui(self)
             return
         cur_ch = str(getattr(self, "_current_fleet_channel_id", "") or "").strip()
@@ -5899,6 +5913,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             elif slot.motd_linker.auto_code and (not bad or slot.motd_linker.auto_code == bad):
                 slot.motd_linker.clear_auto()
             self._clear_pilot_role_state(pilot_key)
+            FCToolPilotGUI._sync_links_requester(self)
             FCToolPilotGUI._refresh_hub_status_ui(self)
             return
         if self.motd_linker.manual_code and (not bad or self.motd_linker.manual_code == bad):
@@ -6399,6 +6414,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         slot = slots.get(pilot_key) if isinstance(slots, dict) else None
         if isinstance(_st, dict):
             FCToolPilotGUI._confirm_open_room_for_backfill_links(self, _st, slot=slot)
+        sync_lk = getattr(self, "_sync_links_requester", None)
+        if callable(sync_lk):
+            sync_lk()
         self._refresh_hub_status_ui()
         self._refresh_role_signup_ui()
         self._refresh_intel_send_box_visibility()
@@ -8285,6 +8303,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     self._links_from_backfill_only_ch = backfill_ch_id
                     if motd_code:
                         self._links_from_backfill_only_code = motd_code
+                if backfill_ch_id and hasattr(self._charge_tracker, "set_pinned_fleet"):
+                    self._charge_tracker.set_pinned_fleet(backfill_ch_id)
                 if use_prefetched:
                     try:
                         session_msgs = chat_monitor.read_full_session(fp)
@@ -8294,17 +8314,40 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     for msg in session_msgs:
                         if _stale():
                             return
-                        self._charge_tracker.record(msg.sender, msg.message)
+                        if isinstance(self._charge_tracker, links_ledger.LinksLedger):
+                            self._charge_tracker.record(
+                                msg.sender,
+                                msg.message,
+                                timestamp=getattr(msg, "timestamp", None),
+                                channel_id=(getattr(msg, "channel_id", None) or backfill_ch_id or None),
+                                live=False,
+                                is_writer=False,
+                            )
+                        else:
+                            self._charge_tracker.record(msg.sender, msg.message)
                 else:
                     chat_monitor.backfill_current_session(
                         logs_path, channel, tracked,
-                        lambda msg: None if _stale() else self._charge_tracker.record(msg.sender, msg.message),
+                        lambda msg: None if _stale() else (
+                            self._charge_tracker.record(
+                                msg.sender,
+                                msg.message,
+                                timestamp=getattr(msg, "timestamp", None),
+                                channel_id=(getattr(msg, "channel_id", None) or backfill_ch_id or None),
+                                live=False,
+                                is_writer=False,
+                            )
+                            if isinstance(self._charge_tracker, links_ledger.LinksLedger)
+                            else self._charge_tracker.record(msg.sender, msg.message)
+                        ),
                         exact_channel="Fleet",
                         channel_id_prefix="fleet_",
                         require_listener=bool(tracked),
                     )
                 if _stale():
                     return
+                if backfill_ch_id and hasattr(self._charge_tracker, "unhide"):
+                    self._charge_tracker.unhide(backfill_ch_id)
                 self._post_ui(self._refresh_links_ui)
         except Exception:
             log.warning("[pilot] links backfill failed", exc_info=True)
@@ -8647,14 +8690,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._chat_data_channel_id = ""
         self._links_from_backfill_only_ch = ""
         self._links_from_backfill_only_code = ""
+        self._hub_links_payload = None
+        self._links_using_hub = False
         xup = getattr(self, "_xup_counter", None)
         if xup is not None:
             xup.reset()
             self._post_ui(self._refresh_xup_ui, xup.state)
         ct = getattr(self, "_charge_tracker", None)
         if ct is not None:
+            if hasattr(ct, "set_room_fleet"):
+                ct.set_room_fleet(None, is_writer=False)
             ct.clear()
             self._post_ui(self._refresh_links_ui)
+        sync_lk = getattr(self, "_sync_links_requester", None)
+        if callable(sync_lk):
+            sync_lk()
         self._post_ui(self._clear_roles)
 
     def _maybe_clear_on_fleet_rollover(
@@ -8775,13 +8825,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     self._active_chat_from_backfill = False
                 self._active_chat_channel_id = slot_ch
                 self._active_chat_listener = slot.key
+                if slot_ch != cur_ch:
+                    self._apply_hub_links_if_matching(post_ui=True)
+                sync_lk = getattr(self, "_sync_links_requester", None)
+                if callable(sync_lk):
+                    sync_lk()
                 return self._active_chat_channel_id
         if trigger_slot is not None:
             trig_ch = str(getattr(trigger_slot, "current_fleet_channel_id", "") or "").strip()
             if trig_ch.lower().startswith("fleet_"):
+                prev_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
                 self._active_chat_channel_id = trig_ch
                 self._active_chat_listener = trigger_slot.key
                 self._active_chat_from_backfill = bool(from_backfill)
+                if trig_ch != prev_ch:
+                    self._apply_hub_links_if_matching(post_ui=True)
+                sync_lk = getattr(self, "_sync_links_requester", None)
+                if callable(sync_lk):
+                    sync_lk()
                 return self._active_chat_channel_id
         return str(getattr(self, "_active_chat_channel_id", "") or "")
 
@@ -8827,6 +8888,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         listener_cf = str(getattr(msg, "listener", "") or "").strip().casefold()
         if slots is not None and listener_cf and listener_cf not in slots:
             return
+        prev_active_ch = str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+        prev_active_lst = str(getattr(self, "_active_chat_listener", "") or "").strip()
         if slots is not None:
             src_slot = slots.get(listener_cf)
             if src_slot is not None:
@@ -8845,11 +8908,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                             self._active_chat_channel_id = p1_ch
                             self._active_chat_listener = p1_slot.key
                             self._active_chat_from_backfill = False
+                            if p1_ch != prev_active_ch:
+                                self._apply_hub_links_if_matching(post_ui=True)
+                            if p1_ch != prev_active_ch or p1_slot.key != prev_active_lst:
+                                sync_lk = getattr(self, "_sync_links_requester", None)
+                                if callable(sync_lk):
+                                    sync_lk()
                             return
                         if ch_id == p1_ch:
                             self._active_chat_channel_id = p1_ch
                             self._active_chat_listener = p1_slot.key
                             self._active_chat_from_backfill = False
+                            if p1_ch != prev_active_ch:
+                                self._apply_hub_links_if_matching(post_ui=True)
+                            if p1_ch != prev_active_ch or p1_slot.key != prev_active_lst:
+                                sync_lk = getattr(self, "_sync_links_requester", None)
+                                if callable(sync_lk):
+                                    sync_lk()
                             p1_handled = True
             if ch_id and not p1_handled:
                 target_ch = self._sync_active_chat_channel(
@@ -8865,6 +8940,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 self._active_chat_channel_id = ch_id
                 self._active_chat_listener = listener_cf
                 self._active_chat_from_backfill = False
+                if ch_id != prev_active_ch:
+                    self._apply_hub_links_if_matching(post_ui=True)
+                if ch_id != prev_active_ch or listener_cf != prev_active_lst:
+                    sync_lk = getattr(self, "_sync_links_requester", None)
+                    if callable(sync_lk):
+                        sync_lk()
             elif ch_id != active_ch:
                 return
         if ch_id and ch_id.lower().startswith("fleet_") and not str(getattr(self, "_chat_data_channel_id", "") or "").strip():
@@ -8874,7 +8955,21 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._links_from_backfill_only_ch = ""
             self._links_from_backfill_only_code = ""
         self._xup_counter.process_message(msg)
-        if self._charge_tracker.record(msg.sender, msg.message):
+        if isinstance(self._charge_tracker, links_ledger.LinksLedger):
+            eff_ch = ch_id or str(getattr(self, "_active_chat_channel_id", "") or "").strip()
+            if eff_ch:
+                self._charge_tracker.set_pinned_fleet(eff_ch)
+            recorded = self._charge_tracker.record(
+                msg.sender,
+                msg.message,
+                timestamp=getattr(msg, "timestamp", None),
+                channel_id=(eff_ch or None),
+                live=True,
+                is_writer=False,
+            )
+        else:
+            recorded = self._charge_tracker.record(msg.sender, msg.message)
+        if recorded:
             self._post_ui(self._refresh_links_ui)
         self._match_role_callout(msg)
 
@@ -9938,13 +10033,134 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 pass
             self._tooltip = None
 
+    def _sync_links_requester(self) -> str:
+        """Select at most one linked pilot per PC to request shared links (spec section 8)."""
+        slots = getattr(self, "_pilot_slots", None)
+        idle = getattr(self, "_idle_beacon", None)
+        if idle is not None and hasattr(idle, "set_want_links"):
+            idle.set_want_links(False)
+        if not isinstance(slots, dict) or not slots:
+            self._links_requester_key = ""
+            return ""
+        eligible: list[tuple[str, _PilotSlot, str]] = []
+        cfg_fn = getattr(self, "_configured_pilots", None)
+        ordered_keys = [str(n).strip().casefold() for n in (cfg_fn() if callable(cfg_fn) else ())]
+        seen_k: set[str] = set()
+        for k in ordered_keys + sorted(slots.keys()):
+            if k in seen_k or k not in slots:
+                continue
+            seen_k.add(k)
+            slot = slots[k]
+            st = slot.beacon.status_snapshot()
+            if not self._slot_is_linked(st):
+                continue
+            ch_canon = links_ledger.canonical_fleet_key(
+                getattr(slot, "current_fleet_channel_id", "") or ""
+            ) or ""
+            eligible.append((k, slot, ch_canon))
+
+        screen_canon = links_ledger.canonical_fleet_key(
+            getattr(self, "_active_chat_channel_id", "") or ""
+        )
+        pref_listener = str(getattr(self, "_active_chat_listener", "") or "").strip().casefold()
+        chosen = ""
+        if screen_canon:
+            in_screen = [k for k, _s, ch in eligible if ch == screen_canon]
+            if pref_listener and pref_listener in in_screen:
+                chosen = pref_listener
+            elif in_screen:
+                chosen = in_screen[0]
+        else:
+            in_any_fleet = [k for k, _s, ch in eligible if ch]
+            if in_any_fleet:
+                chosen = in_any_fleet[0]
+            elif eligible:
+                chosen = eligible[0][0]
+
+        for k, slot in slots.items():
+            setter = getattr(slot.beacon, "set_want_links", None)
+            if callable(setter):
+                setter(k == chosen)
+        self._links_requester_key = chosen
+        return chosen
+
+    def _apply_hub_links_if_matching(self, *, post_ui: bool = False) -> bool:
+        """Show cached FC links only when fleet matches screen fleet or no fleet chat exists."""
+        payload = getattr(self, "_hub_links_payload", None)
+        ct = getattr(self, "_charge_tracker", None)
+        if ct is None:
+            return False
+        if not isinstance(payload, dict):
+            was = bool(getattr(self, "_links_using_hub", False))
+            self._links_using_hub = False
+            if hasattr(ct, "set_room_fleet"):
+                ct.set_room_fleet(None, is_writer=False)
+            if was:
+                self._post_ui(self._refresh_links_ui) if post_ui else self._refresh_links_ui()
+            return False
+        payload_fid = links_ledger.parse_fleet_channel_id(payload.get("fleet"))
+        screen_fid = links_ledger.parse_fleet_channel_id(
+            getattr(self, "_active_chat_channel_id", "") or ""
+        )
+        if payload_fid is None or (screen_fid is not None and payload_fid != screen_fid):
+            was = bool(getattr(self, "_links_using_hub", False))
+            self._links_using_hub = False
+            if hasattr(ct, "set_room_fleet"):
+                ct.set_room_fleet(None, is_writer=False)
+            if was:
+                self._post_ui(self._refresh_links_ui) if post_ui else self._refresh_links_ui()
+            return False
+        if hasattr(ct, "set_room_fleet"):
+            ct.set_room_fleet(payload_fid, is_writer=False)
+        changed = False
+        if hasattr(ct, "take_over_hub_list"):
+            changed = ct.take_over_hub_list(
+                payload_fid,
+                room_id="beacon",
+                tag=str(payload.get("tag") or ""),
+                since=int(payload["since"]),
+                upto=int(payload["upto"]),
+                pilots=list(payload["pilots"]),
+                is_writer=False,
+            )
+        was = bool(getattr(self, "_links_using_hub", False))
+        self._links_using_hub = True
+        if changed or not was:
+            self._post_ui(self._refresh_links_ui) if post_ui else self._refresh_links_ui()
+        return True
+
+    def _on_links_received(self, _pilot_key: str, payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        tag = str(payload.get("tag") or "").strip()
+        canon = links_ledger.content_from_dict(payload)
+        if not tag or canon is None:
+            return
+        self._hub_links_payload = {"tag": tag, **canon}
+        self._apply_hub_links_if_matching(post_ui=False)
+
     def _clear_links(self) -> None:
         self._links_from_backfill_only_ch = ""
         self._links_from_backfill_only_code = ""
+        self._hub_links_payload = None
+        self._links_using_hub = False
+        if hasattr(self._charge_tracker, "set_room_fleet"):
+            self._charge_tracker.set_room_fleet(None, is_writer=False)
         self._charge_tracker.clear()
         self._refresh_links_ui()
 
     def _refresh_links_ui(self) -> None:
+        btn_clear = getattr(self, "_btn_clear_links", None)
+        if btn_clear is not None:
+            try:
+                if getattr(self, "_links_using_hub", False):
+                    if btn_clear.winfo_manager():
+                        btn_clear.pack_forget()
+                else:
+                    if not btn_clear.winfo_manager():
+                        btn_clear.pack(side=tk.RIGHT)
+            except tk.TclError:
+                pass
         strip = getattr(self, "_booster_strip", None)
         pilots_frame = getattr(self, "_links_pilots_frame", None)
         if strip is None or pilots_frame is None:

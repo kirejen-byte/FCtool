@@ -742,7 +742,48 @@ class HubWiringMixin:
             on_role_state_changed=lambda: self._post_ui(self._member_refresh_roles_dialog),
             on_role_placed=lambda n, it: self._post_ui(self._member_show_role_placed_toast, n, it),
             on_fit_check_changed=lambda: self._post_ui(self._member_refresh_ui),
+            on_links=lambda p: self._post_ui(self._member_on_links, p),
+            get_fc_room_fleet_id=self._member_fc_room_fleet_id,
         )
+
+    def _member_fc_room_fleet_id(self) -> int | None:
+        room = getattr(self, "_hub_room", None)
+        if not isinstance(room, dict) or not self._hub_supports_links_ledger():
+            return None
+        fid = links_ledger.parse_fleet_channel_id(room.get("eve_fleet_id"))
+        if fid is None:
+            snap = getattr(self, "_hub_latest_snapshot", None)
+            if isinstance(snap, dict):
+                fid = links_ledger.parse_fleet_channel_id(snap.get("eve_fleet_id"))
+        return fid
+
+    def _member_on_links(self, payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        tag = str(payload.get("tag") or "").strip()
+        canon = links_ledger.content_from_dict(payload)
+        if not tag or canon is None:
+            return
+        fc_fid = self._member_fc_room_fleet_id()
+        if fc_fid is not None and fc_fid == canon["fleet"]:
+            return
+        ct = getattr(self, "charge_tracker", None)
+        if not isinstance(ct, links_ledger.LinksLedger):
+            return
+        ct.set_room_fleet(canon["fleet"], is_writer=False)
+        changed = ct.take_over_hub_list(
+            canon["fleet"],
+            room_id="member_beacon",
+            tag=tag,
+            since=canon["since"],
+            upto=canon["upto"],
+            pilots=canon["pilots"],
+            is_writer=False,
+        )
+        if changed:
+            sched = getattr(self, "_schedule_booster_refresh", None)
+            if callable(sched):
+                sched()
 
     def _member_resolve_chat_logs_path(self) -> str:
         raw = ""
@@ -4173,6 +4214,10 @@ class HubWiringMixin:
         if ls is not None:
             ls.clear_room()
         self._hub_sync_links_tooltip()
+        ml = getattr(self, "_member_link", None)
+        sync_ml = getattr(ml, "sync_links_requester", None)
+        if callable(sync_ml):
+            sync_ml()
         self._hub_doc_fits_last_hash = ""
         self._hub_doc_fits_last_room = ""
         self._hub_doc_fits_last_rev = None
@@ -6611,6 +6656,10 @@ class HubWiringMixin:
                         name="hub-links-log-read",
                     ).start()
             self._hub_sync_links_tooltip()
+            ml_cur = getattr(self, "_member_link", None)
+            sync_ml = getattr(ml_cur, "sync_links_requester", None)
+            if callable(sync_ml):
+                sync_ml()
         # AF5: If we already have a pending own fleet (co-FC in ended room) and
         # the snapshot now reports fleet_ended=True, open our own room automatically.
         pending = getattr(self, "_hub_pending_own_fleet", None)
