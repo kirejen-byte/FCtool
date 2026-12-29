@@ -1076,6 +1076,7 @@ class _IntelTabState:
     sys_auto: dict[str, str] = field(default_factory=dict)     # text FCPilot put there
     sys_warned: dict[str, tuple] = field(default_factory=dict)  # doubts already told
     sys_before: dict[str, str] = field(default_factory=dict)  # typed before, lookup running
+    sys_changed: dict[str, float] = field(default_factory=dict)  # when such a one was replaced
     said: str = ""             # what the 1 s refresh said of the captures
     log_systems: set[str] = field(default_factory=set)         # names read from EVE's logs
     # "From a capture"
@@ -6206,7 +6207,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _line_failed(line: _SentLine, why: str) -> None:
         maybe = FCToolPilotGUI._scout_may_be_there(line.item)
         line.state = "failed"
-        line.partly = line.parts > 1 and (maybe or bool(line.taken))
+        line.partly = (line.parts > 1 and line.answer != "refused"
+                       and (maybe or bool(line.taken)))
         line.why = (f"Only a part of it may have arrived: {why}" if line.partly
                     else f"Not confirmed, your FC may have it already: {why}" if maybe
                     else f"Not sent: {why}")
@@ -6215,7 +6217,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _line_turn_text(line: _SentLine) -> str:
         """For one that waits because the hub takes only a few at a time."""
         fn = getattr(line.item["beacon"], "report_wait_s", None)
-        wait = fn(line.item["key"]) if callable(fn) else 0.0
+        wait = (fn(line.item["key"]) if callable(fn)
+                and FCToolPilotGUI._scout_state(line.item) == "queued" else 0.0)
         if wait < 1.0:
             return ""
         when = ("a few seconds" if wait <= 15.0 else
@@ -6334,6 +6337,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         elif line.kind == "paste":
             if self._txt_paste.get("1.0", tk.END).strip():
                 why = "The text box is in use. Send or clear it first."
+        elif not draft.has_content() and self._ld_note() not in ("", line.note):
+            why = "The Note field is in use. Clear it first."
         elif self._ld_content(line.kind) is not None:
             why = f"Another {_LD_NAMES[line.kind]} is attached. Send or remove it first."
         elif draft.has_content() and (line.system, line.note) != (
@@ -6985,7 +6990,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         before = self._canonicalize_system_name(before) if doubted else ""
         if before.casefold() in ("", name.casefold()):
             return ""
+        self._its().sys_changed[section] = time.monotonic()
         return f"The System is now {name}, not {before}, which you typed."
+
+    def _sys_just_changed(self, section: str) -> bool:
+        """Too soon after that text for a click on Send to mean the new system."""
+        at = self._its().sys_changed.get(section)
+        return at is not None and time.monotonic() - at < 1.0
 
     def _is_known_system(self, name: str) -> bool:
         _names, canon = self._pilot_system_names()
@@ -7218,6 +7229,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
     def _send_capture(self) -> None:
         """The section's Send button: the capture the summary names, no other."""
         its = self._its()
+        if self._sys_just_changed("capture"):
+            return
         self._cap_refresh_summary()
         ep = self._intelflow_store.get(its.cap_ready) if its.cap_ready else None
         if ep is None:
@@ -7296,7 +7309,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if shown:
             system = self._system_to_send("capture", self._cap_age_text(ep))
             if system is None:
-                self._cap_mark(ep, "not sent")
+                if ep.id not in its.cap_sent:       # (else a copy of it went or goes out)
+                    self._cap_mark(ep, "not sent")
                 return
         else:       # another one is on the screen meanwhile
             system = self._canonicalize_system_name(its.cap_systems.get(ep.id, ""))
@@ -7613,6 +7627,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     def _send_local_dscan(self) -> None:
         """The section's Send button."""
+        if self._sys_just_changed("local"):
+            return
         if self._its().legacy:
             self._send_paste_intel()
         else:
