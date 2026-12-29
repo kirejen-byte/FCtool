@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
+import cofc_link
 import hub_protocol
 import ui_helpers
 from ui_theme import (
@@ -86,7 +87,14 @@ def _format_conflict_text(
     )
 
 
-def _state_banner(state: str, is_cofc: bool = False) -> str:
+def _state_banner(
+    state: str,
+    is_cofc: bool = False,
+    *,
+    is_cofc_session: bool = False,
+) -> str:
+    if state == "auth_error" and is_cofc_session:
+        return "Reconnecting to Hub..."
     if state == "auth_error" and is_cofc:
         return "Ask your FC for the new code."
     return {
@@ -192,6 +200,7 @@ class HubPanelCallbacks:
     get_member_status: Callable[[], dict[str, Any]] | None = None
     probe_hub_me: Callable[[Callable[[dict[str, Any] | None], None]], None] | None = None
     open_fc_keys: Callable[[tk.Misc, dict[str, Any]], None] | None = None
+    get_own_char_names: Callable[[], set[str]] | None = None
 
 
 _MAX_CONFLICT_ROWS = 1
@@ -962,6 +971,10 @@ class HubTelemetryPanel:
             meta_row, text="Updates every --", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
         )
         self._lbl_interval.pack(side=tk.LEFT)
+        self._lbl_cofcs = tk.Label(
+            box, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL,
+            anchor="w", justify="left", wraplength=740,
+        )
 
     def _build_message_bar_contents(self, box: tk.Frame) -> None:
         from calls_panel import CallsStrip
@@ -2228,6 +2241,7 @@ class HubTelemetryPanel:
         self._pilot_count = 0
         self._lbl_fcs.configure(text="FCs: 0")
         self._lbl_interval.configure(text="Updates every --")
+        self._update_cofcs_line(None)
         self._fleet_ended = False
         self._update_conflict_bar([])
         if not clear_room_state:
@@ -2411,13 +2425,21 @@ class HubTelemetryPanel:
             if room_changed:
                 self._fleet_ended = False
                 self._clear_telemetry_rows(
-                    _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret")))
+                    _state_banner(
+                        state,
+                        is_cofc=bool(self._room_meta.get("is_cofc_secret")),
+                        is_cofc_session=bool(self._room_meta.get("is_cofc_session")),
+                    )
                     if state in _CLEAR_STATES else "Connecting to room...",
                     clear_room_state=True,
                 )
             elif state in _CLEAR_STATES:
                 self._clear_telemetry_rows(
-                    _state_banner(state, is_cofc=bool(self._room_meta.get("is_cofc_secret"))),
+                    _state_banner(
+                        state,
+                        is_cofc=bool(self._room_meta.get("is_cofc_secret")),
+                        is_cofc_session=bool(self._room_meta.get("is_cofc_session")),
+                    ),
                     clear_room_state=(state in _ROOM_RESET_STATES),
                 )
             if self._calls_strip is not None and (not new_rid or state in _ROOM_RESET_STATES):
@@ -2505,6 +2527,28 @@ class HubTelemetryPanel:
         for stale in existing - keep:
             tree.delete(stale)
 
+    def _update_cofcs_line(self, entries: Any) -> None:
+        lbl = getattr(self, "_lbl_cofcs", None)
+        if lbl is None:
+            return
+        own_names: set[str] = set()
+        cb_own = getattr(self._cb, "get_own_char_names", None)
+        if callable(cb_own):
+            try:
+                own_names = set(cb_own() or ())
+            except Exception:
+                own_names = set()
+        line = cofc_link.format_cofcs_line(entries, own_names)
+        try:
+            lbl.configure(text=line)
+            if line:
+                if not lbl.winfo_manager():
+                    lbl.pack(fill=tk.X, padx=6, pady=(0, 2), after=self._summary_meta_row)
+            elif lbl.winfo_manager():
+                lbl.pack_forget()
+        except tk.TclError:
+            pass
+
     def update_snapshot(self, snap: dict[str, Any] | None) -> None:
         if not self.exists():
             return
@@ -2534,6 +2578,7 @@ class HubTelemetryPanel:
             text=_format_pilots_label(snap.get("active_beacons", 0), snap.get("total_beacons", 0))
         )
         self._lbl_fcs.configure(text=f"FCs: {snap.get('connected_fcs', 0)}")
+        self._update_cofcs_line(snap.get("cofcs"))
         fleet_ended = bool(snap.get("fleet_ended") is True)
         prev_ended = bool(self._fleet_ended)
         self._fleet_ended = fleet_ended

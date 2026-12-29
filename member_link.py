@@ -5,8 +5,10 @@ Zero Tk, zero ``fc_gui``/``pilot_gui``/``message_targets`` imports.
 Both FCPilot and FCTool import the shared MOTD helpers and sender-mark rules from here.
 
 Security invariants:
-- NEVER passes ``eve_jwt_provider`` to ``BeaconClient`` (FCTool's read/write EVE tokens
-  must never leave this PC toward the hub).
+- NEVER passes ``eve_jwt_provider`` to ``BeaconClient`` (member links send no
+  EVE token). To link you as co-FC, FCTool sends the hub a short-lived sign-in
+  token that can only read your online status. Your full EVE login never leaves
+  this PC.
 - Only ``https://`` (or loopback ``http://``) URLs are accepted.
 - Tokens persist in ``member_beacon_tokens.json`` (separate from FCPilot's
   ``pilot_beacon_tokens.json``).

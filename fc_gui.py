@@ -30948,6 +30948,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             ls.on_local_change()
                     # Read this fleet's chat log once if unread, unhide, and log ID match.
                     self._links_backfill_current_session()
+                    if not self._hub_has_fc_key() and self._hub_cofc_auto_enabled():
+                        _primary = getattr(self, "esi_auth", None)
+                        self._cofc_report_member_fleet(
+                            getattr(_primary, "character_id", 0),
+                            str(getattr(_primary, "character_name", "") or ""),
+                            fleet_id,
+                        )
+                        self._cofc_tick_async()
                 elif verdict == FLEET_POLL_NOT_BOSS:
                     # In a fleet but not boss (can't read members → members is None).
                     # Keep chat-fed command-burst charges; only the hull roster is
@@ -30964,9 +30972,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # zKill side can still work — see _process_nonboss_losses.
                     if getattr(self, "_fleet_view_source", "") != "mirror":
                         self._post_ui(self._process_nonboss_losses, fleet_id)
+                    if self._hub_cofc_auto_enabled():
+                        _primary = getattr(self, "esi_auth", None)
+                        self._cofc_report_member_fleet(
+                            getattr(_primary, "character_id", 0),
+                            str(getattr(_primary, "character_name", "") or ""),
+                            fleet_id,
+                        )
                     alt_found = self._hub_poll_alt_boss_fleet()
                     if not alt_found:
                         self._post_ui(self._hub_on_fleet_non_boss, fleet_id)
+                    if self._hub_cofc_auto_enabled() and not (alt_found and self._hub_has_fc_key()):
+                        self._cofc_tick_async()
                     self._post_ui(self._arm_fleet_refresh, 15000 if alt_found else 60000)
                     return
                 else:
@@ -30989,6 +31006,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             self._post_ui(self._clear_fleet_snapshot)
                             self._post_ui(self._process_loss_tracking, None, [])
                             self._clear_booster_state()
+                        _primary = getattr(self, "esi_auth", None)
+                        self._cofc_report_no_fleet(getattr(_primary, "character_id", 0))
                         self._post_ui(self._hub_on_primary_no_fleet)
                     else:
                         print(f"[Fleet] No fleet data (miss {self._no_fleet_misses}/"

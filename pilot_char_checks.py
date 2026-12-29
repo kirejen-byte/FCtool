@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any
 
+import hub_identity
 import implant_reminder
 import overlay_rules
 import ozone_watch
@@ -37,9 +38,9 @@ PILOT_EVE_SCOPES: tuple[str, ...] = (
     SCOPE_ASSETS,
 )
 
-# Downscoped identity-only scope sent to the Hub (Y7).
-HUB_IDENTITY_SCOPE = SCOPE_ONLINE
-HUB_ALLOWED_SCOPES: frozenset[str] = frozenset({HUB_IDENTITY_SCOPE})
+# Downscoped identity-only scope sent to the Hub (Y7; shared via hub_identity).
+HUB_IDENTITY_SCOPE = hub_identity.HUB_IDENTITY_SCOPE
+HUB_ALLOWED_SCOPES: frozenset[str] = hub_identity.HUB_ALLOWED_SCOPES
 
 # Offline characters with no open EVE client window are probed for /online/
 # at most once per minute (Y30).
@@ -64,41 +65,8 @@ PILOT_PRIVACY_NOTE = (
 
 
 def is_allowed_hub_identity_jwt(token: Any) -> bool:
-    """Hard pre-send guard for any EVE JWT leaving FCToolPilot to a Hub.
-
-    Decodes the JWT payload locally and allows ONLY ``scp`` claims whose
-    scopes are a subset of ``HUB_ALLOWED_SCOPES`` (empty or solely
-    ``esi-location.read_online.v1``). Returns False if any extra scope is
-    present or if the JWT cannot be decoded to confirm its scopes.
-    """
-    if not isinstance(token, str):
-        return False
-    parts = token.strip().split(".")
-    if len(parts) != 3 or not all(parts):
-        return False
-    try:
-        payload_b64 = parts[1]
-        padding = (-len(payload_b64)) % 4
-        if padding:
-            payload_b64 += "=" * padding
-        raw = base64.urlsafe_b64decode(payload_b64.encode("ascii"))
-        payload = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return False
-    if not isinstance(payload, dict):
-        return False
-    scp = payload.get("scp")
-    if scp is None:
-        scopes: set[str] = set()
-    elif isinstance(scp, str):
-        scopes = {s for s in scp.split() if s}
-    elif isinstance(scp, (list, tuple)):
-        if not all(isinstance(s, str) for s in scp):
-            return False
-        scopes = {s for s in scp if s}
-    else:
-        return False
-    return scopes <= HUB_ALLOWED_SCOPES
+    """Hard pre-send guard delegated to ``hub_identity.is_allowed_hub_identity_jwt``."""
+    return hub_identity.is_allowed_hub_identity_jwt(token)
 
 
 def _default_open_char_keys() -> set[str]:

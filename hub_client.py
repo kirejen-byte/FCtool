@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import requests
 
+import hub_identity
 import hub_protocol
 
 log = logging.getLogger(__name__)
@@ -265,6 +266,7 @@ class HubClient:
         self._stream_thread: threading.Thread | None = None
         self._stream_resp: requests.Response | None = None
         self._stream_room_id: str = ""
+        self._stream_token: str = ""
 
     def _acquire_session(self) -> requests.Session:
         try:
@@ -344,11 +346,17 @@ class HubClient:
         timeout: tuple[float, float] = (5.0, 12.0),
         token_override: str = "",
         require_auth: bool = True,
+        send_auth: bool = True,
+        extra_headers: dict[str, str] | None = None,
         allow_no_content: bool = False,
     ) -> Any:
         url, headers = self._auth_headers(token_override)
-        if require_auth and "Authorization" not in headers:
+        if not send_auth:
+            headers.pop("Authorization", None)
+        elif require_auth and "Authorization" not in headers:
             raise HubClientError(401, "FC API key or room secret is required")
+        if extra_headers:
+            headers.update(extra_headers)
         full = f"{url}{path}"
         sess = self._acquire_session()
         try:
@@ -684,6 +692,42 @@ class HubClient:
             body={"add": list(add or ()), "remove": [int(x) for x in (remove or ())]},
         )
 
+    def cofc_login(self, eve_jwt: str) -> dict[str, Any]:
+        """Exchange an online-only EVE JWT for a short-lived ``fcts_...`` session.
+
+        Hard pre-send guard refuses any token that is not strictly online-only
+        (or empty scope) BEFORE any network request leaves this PC.
+        """
+        tok = str(eve_jwt or "").strip()
+        if not hub_identity.is_allowed_hub_identity_jwt(tok):
+            raise HubClientError(
+                0,
+                "Refused to send an EVE sign-in token with extra or unknown rights.",
+            )
+        if _has_bad_token_chars(tok):
+            raise HubClientError(0, "Invalid EVE sign-in token.")
+        return self._request_json(
+            "POST",
+            "/fc/v1/cofc/login",
+            body=None,
+            require_auth=False,
+            send_auth=False,
+            extra_headers={hub_protocol.EVE_JWT_HEADER: tok},
+        )
+
+    def cofc_rooms(self, session_token: str) -> list[dict[str, Any]]:
+        """List open rooms this co-FC session may currently join."""
+        tok = str(session_token or "").strip()
+        if not tok:
+            raise HubClientError(401, "Co-FC session token is required")
+        data = self._request_json(
+            "GET",
+            "/fc/v1/cofc/rooms",
+            token_override=tok,
+        )
+        rooms = data.get("rooms")
+        return rooms if isinstance(rooms, list) else []
+
     def release_pilot(
         self, room_id: str, pilot: str, *, token_override: str = ""
     ) -> dict[str, Any]:
@@ -874,6 +918,7 @@ class HubClient:
         with self._lock:
             self._stream_stop = stop
             self._stream_room_id = room_id
+            self._stream_token = tok
 
         callbacks = {
             "snapshot": on_snapshot,
@@ -889,19 +934,25 @@ class HubClient:
         def _run() -> None:
             backoff_idx = 0
             stream_url = f"{url}/fc/v1/rooms/{room_id}/stream"
-            headers = {
-                "Authorization": f"Bearer {tok}",
-                "Accept": "text/event-stream",
-                hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
-                hub_protocol.FC_COMPACT_INTEL_HEADER: "1",
-                hub_protocol.FC_ACCEPT_ROLE_COMMANDS_HEADER: "1",
-            }
             # Dedicated Session on this worker thread avoids cross-thread pool races.
             sse_session = requests.Session()
             try:
                 while not stop.is_set():
                     resp = None
                     try:
+                        with self._lock:
+                            current_tok = (self._stream_token or self._token).strip()
+                        if not current_tok or _has_bad_token_chars(current_tok):
+                            if on_state:
+                                on_state("auth_error")
+                            return
+                        headers = {
+                            "Authorization": f"Bearer {current_tok}",
+                            "Accept": "text/event-stream",
+                            hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
+                            hub_protocol.FC_COMPACT_INTEL_HEADER: "1",
+                            hub_protocol.FC_ACCEPT_ROLE_COMMANDS_HEADER: "1",
+                        }
                         if on_state:
                             on_state("connecting")
                         resp = sse_session.get(
@@ -1073,6 +1124,16 @@ class HubClient:
                 cb(obj)
             except Exception:
                 log.warning("[hub] SSE callback %s raised", event_name, exc_info=True)
+
+    def update_stream_token(self, new_token: str) -> bool:
+        """Replace the bearer token used by the active SSE stream on reconnect."""
+        tok = str(new_token or "").strip()
+        if not tok or _has_bad_token_chars(tok):
+            return False
+        with self._lock:
+            changed = tok != self._stream_token
+            self._stream_token = tok
+            return changed
 
     def stop_stream(self, timeout: float = 1.5) -> None:
         """Stop the SSE stream without blocking the caller thread."""

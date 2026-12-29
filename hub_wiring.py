@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 import app_path
+import cofc_link
 import dpapi_helper
 import fast_calls
 import fc_toast_helper
@@ -228,6 +229,7 @@ DEFAULTS: dict[str, Any] = {
     "motd_prefix": "MC",
     "auto_create_room": True,
     "auto_embed_motd": True,
+    "cofc_auto_link": True,
     "toasts_enabled": False,
     "quick_texts": [],
     "saved_calls": [],
@@ -238,6 +240,14 @@ DEFAULTS: dict[str, Any] = {
     "member_enabled": True,
     "member_disabled_chars": [],
 }
+
+
+def _hub_is_cofc_token_room(room: Any) -> bool:
+    """True when *room* authenticates with a co-FC invite or FC-list session."""
+    return bool(
+        isinstance(room, dict)
+        and (room.get("is_cofc_secret", False) or room.get("is_cofc_session", False))
+    )
 
 
 def _count_conflicts(conflicts: Any) -> int:
@@ -543,7 +553,7 @@ class HubWiringMixin:
             except (TypeError, ValueError):
                 pass
         room = getattr(self, "_hub_room", None)
-        if not room or room.get("is_cofc_secret", False):
+        if not room or _hub_is_cofc_token_room(room):
             return
         # FCHUB-4: mark roster stale when primary lost boss and schedule one alt check.
         self._hub_roster_stale_non_boss = True
@@ -598,6 +608,10 @@ class HubWiringMixin:
         self._hub_client = hub_client.HubClient()
         self._links_sync = None
         self._hub_links_log_read_inflight = False
+        self._cofc_linker = cofc_link.CofcAutoLinker()
+        self._cofc_tick_inflight = False
+        self._cofc_recover_inflight_rid = ""
+        self._cofc_timer_after_id = None
         fleet_view_wiring.init_state(self)
         self._hub_toasts = hub_toasts.HubToastEngine(enabled=False)
         self._hub_room: dict[str, Any] | None = None
@@ -1401,8 +1415,17 @@ class HubWiringMixin:
             return explicit
         return bool(str(cfg.get("url") or "").strip())
 
-    def _hub_auto_watch_enabled(self) -> bool:
-        """True when Hub is enabled and both URL and FC key are configured."""
+    def _hub_has_fc_key(self) -> bool:
+        try:
+            cfg = self._hub_cfg(create=False, side_effects=False)
+        except Exception:
+            return False
+        if not isinstance(cfg, dict):
+            return False
+        return bool(str(cfg.get("url") or "").strip() and str(cfg.get("fc_api_key") or "").strip())
+
+    def _hub_cofc_auto_enabled(self) -> bool:
+        """True when Hub is enabled, URL is configured, and co-FC auto-linking is on."""
         if not self._hub_is_enabled():
             return False
         try:
@@ -1412,8 +1435,357 @@ class HubWiringMixin:
         if not isinstance(cfg, dict):
             return False
         url = str(cfg.get("url") or "").strip()
+        return bool(url and cfg.get("cofc_auto_link", True))
+
+    def _cofc_get_linker(self) -> cofc_link.CofcAutoLinker:
+        linker = getattr(self, "_cofc_linker", None)
+        if linker is None:
+            linker = cofc_link.CofcAutoLinker()
+            self._cofc_linker = linker
+        return linker
+
+    def _hub_own_char_names(self) -> set[str]:
+        names: set[str] = set()
+        for acct in (getattr(self, "esi_accounts", None) or ()):
+            nm = str(getattr(acct, "character_name", "") or "").strip()
+            if nm:
+                names.add(nm.casefold())
+        for attr in ("esi_auth", "_hub_boss_auth"):
+            acct = getattr(self, attr, None)
+            nm = str(getattr(acct, "character_name", "") or "").strip()
+            if nm:
+                names.add(nm.casefold())
+        return names
+
+    def _cofc_get_auth_for_char(self, char_id: int) -> Any:
+        """Return ONLY the existing login object in ``esi_accounts`` (never creates one)."""
+        try:
+            cid = int(char_id or 0)
+        except (TypeError, ValueError):
+            return None
+        if cid <= 0:
+            return None
+        for acct in (getattr(self, "esi_accounts", None) or ()):
+            if acct is None or not getattr(acct, "is_authenticated", False):
+                continue
+            try:
+                if int(getattr(acct, "character_id", 0) or 0) == cid:
+                    return acct
+            except (TypeError, ValueError):
+                continue
+        primary = getattr(self, "esi_auth", None)
+        if primary is not None and getattr(primary, "is_authenticated", False):
+            try:
+                if int(getattr(primary, "character_id", 0) or 0) == cid:
+                    return primary
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def _cofc_open_char_keys(self) -> set[str]:
+        provider = getattr(self, "_cofc_open_char_keys_fn", None)
+        if callable(provider):
+            return {
+                str(k or "").strip().casefold()
+                for k in (provider() or ())
+                if str(k or "").strip()
+            }
+        try:
+            import eve_client_tracker
+
+            return {
+                c.key.casefold()
+                for c in eve_client_tracker.find_clients()
+                if not c.is_login and c.key
+            }
+        except Exception:
+            log.debug("[cofc-link] open EVE client lookup failed", exc_info=True)
+            return set()
+
+    def _cofc_report_member_fleet(self, char_id: Any, char_name: str, fleet_id: Any) -> None:
+        if not self._hub_cofc_auto_enabled():
+            return
+        try:
+            cid = int(char_id or 0)
+            fid = int(fleet_id or 0)
+        except (TypeError, ValueError):
+            return
+        if cid <= 0 or fid <= 0:
+            return
+        self._cofc_get_linker().report_member_fleet(cid, char_name, fid)
+        post_ui = getattr(self, "_post_ui", None)
+        if threading.current_thread() is threading.main_thread():
+            self._cofc_arm_timer()
+        elif callable(post_ui):
+            post_ui(self._cofc_arm_timer)
+
+    def _cofc_report_no_fleet(self, char_id: Any) -> None:
+        try:
+            cid = int(char_id or 0)
+        except (TypeError, ValueError):
+            return
+        if cid <= 0:
+            return
+        self._cofc_get_linker().report_no_fleet(cid)
+
+    def _cofc_needs_timer(self) -> bool:
+        if not self._hub_cofc_auto_enabled():
+            return False
+        room = getattr(self, "_hub_room", None)
+        if isinstance(room, dict) and room.get("_auto_linked_with_key"):
+            return True
+        if isinstance(room, dict) and room.get("room_id"):
+            return False
+        return self._cofc_get_linker().has_tracked_fleets()
+
+    def _cofc_cancel_timer(self) -> None:
+        aid = getattr(self, "_cofc_timer_after_id", None)
+        self._cofc_timer_after_id = None
+        if aid is not None:
+            root = getattr(self, "root", None)
+            if root is not None and callable(getattr(root, "after_cancel", None)):
+                try:
+                    root.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _cofc_arm_timer(self) -> None:
+        if getattr(self, "_cofc_timer_after_id", None) is not None:
+            return
+        if not self._cofc_needs_timer():
+            return
+        root = getattr(self, "root", None)
+        if root is None or not callable(getattr(root, "after", None)):
+            return
+        try:
+            self._cofc_timer_after_id = root.after(
+                int(cofc_link.ROOMS_POLL_INTERVAL_S * 1000),
+                self._cofc_timer_tick,
+            )
+        except Exception:
+            self._cofc_timer_after_id = None
+
+    def _cofc_timer_tick(self) -> None:
+        self._cofc_timer_after_id = None
+        if not self._cofc_needs_timer():
+            return
+        self._cofc_tick_async()
+        self._cofc_arm_timer()
+
+    def _cofc_my_org_id(self) -> str:
+        me = getattr(self, "_hub_me_info", None)
+        if isinstance(me, dict):
+            oid = str(me.get("org_id") or "").strip()
+            if oid:
+                return oid
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        url = str(cfg.get("url") or "").strip()
         key = str(cfg.get("fc_api_key") or "").strip()
-        return bool(url and key)
+        if not url or not key:
+            return ""
+        try:
+            self._hub_client.configure(url, key)
+            info = self._hub_client.me()
+        except Exception:
+            return ""
+        if isinstance(info, dict):
+            oid = str(info.get("org_id") or "").strip()
+            if oid:
+                self._hub_me_info = dict(info)
+                return oid
+        return ""
+
+    def _cofc_warn_missing_scope(self, _char_name: str) -> None:
+        msg = cofc_link.MISSING_ONLINE_SCOPE_MSG
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists():
+            panel.set_message(msg, FG_ORANGE)
+        log.info("[cofc-link] %s (%s)", msg, _char_name)
+
+    def _cofc_tick_async(self) -> bool:
+        if not self._hub_cofc_auto_enabled():
+            return False
+        if (
+            getattr(self, "_cofc_tick_inflight", False)
+            or getattr(self, "_hub_auto_inflight", False)
+            or getattr(self, "_hub_manual_open_inflight", False)
+        ):
+            return False
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        url = str(cfg.get("url") or "").strip()
+        raw_key = str(cfg.get("fc_api_key") or "").strip()
+        if not url or not hub_client.is_https_or_loopback(url):
+            return False
+        self._hub_client.configure(url, raw_key)
+        room_snap = dict(self._hub_room) if isinstance(getattr(self, "_hub_room", None), dict) else None
+        boss_auth = getattr(self, "_hub_boss_auth", None) or getattr(self, "esi_auth", None)
+        boss_cid = 0
+        if boss_auth is not None and getattr(self, "_hub_pending_own_fleet", None) is not None:
+            try:
+                boss_cid = int(getattr(boss_auth, "character_id", 0) or 0)
+            except (TypeError, ValueError):
+                boss_cid = 0
+        self._cofc_tick_inflight = True
+
+        def _work() -> None:
+            try:
+                self._cofc_get_linker().tick(
+                    enabled=True,
+                    hub_url=url,
+                    client=self._hub_client,
+                    current_room=room_snap,
+                    has_org_key=bool(raw_key),
+                    get_my_org_id=self._cofc_my_org_id,
+                    get_auth_for_char=self._cofc_get_auth_for_char,
+                    get_open_char_keys=self._cofc_open_char_keys,
+                    on_join_session=lambda r, tok, cid, cname: self._hub_open_auto_cofc_room(
+                        r, tok, cid, cname, use_org_key=False, hub_url=url, org_key=raw_key
+                    ),
+                    on_join_org_key=lambda r, cid, cname: self._hub_open_auto_cofc_room(
+                        r, "", cid, cname, use_org_key=True, hub_url=url, org_key=raw_key
+                    ),
+                    on_quiet_detach=lambda rid: self._post_ui(self._cofc_quiet_detach, rid),
+                    on_warn_missing_scope=lambda cn: self._post_ui(self._cofc_warn_missing_scope, cn),
+                    boss_first_char_id=boss_cid,
+                )
+            except Exception as exc:
+                log.debug("[cofc-link] tick error: %s", type(exc).__name__)
+            finally:
+                self._cofc_tick_inflight = False
+
+        threading.Thread(target=_work, daemon=True, name="cofc-autolink-tick").start()
+        return True
+
+    def _hub_open_auto_cofc_room(
+        self,
+        room_info: dict[str, Any],
+        session_token: str,
+        char_id: int,
+        char_name: str,
+        *,
+        use_org_key: bool,
+        hub_url: str,
+        org_key: str,
+    ) -> None:
+        """Worker-thread fetch + UI-thread attach for an auto-linked co-FC room."""
+        rid = str(room_info.get("room_id") or "").strip()
+        if not rid:
+            return
+        tok_override = "" if use_org_key else str(session_token or "").strip()
+        if not use_org_key and not tok_override:
+            return
+        self._hub_client.configure(hub_url, org_key)
+        try:
+            snap = self._hub_client.get_snapshot(rid, token_override=tok_override)
+        except Exception as exc:
+            status = int(getattr(exc, "status", 0) or 0)
+            if status in (401, 403) and not use_org_key:
+                self._cofc_get_linker().clear_char_session(char_id)
+            log.debug("[cofc-link] auto-join snapshot failed (%s)", status)
+            return
+        meta = {
+            "room_id": snap.get("room_id", rid),
+            "member_code": snap.get("member_code", ""),
+            "fc_code": None,
+            "eve_fleet_id": snap.get("eve_fleet_id", room_info.get("eve_fleet_id")),
+            "owner_fc_id": str(snap.get("owner_fc_id") or ""),
+            "is_owner": False if not use_org_key else (snap.get("is_owner") if isinstance(snap.get("is_owner"), bool) else None),
+            "can_manage_roles": False if not use_org_key else (snap.get("can_manage_roles") if isinstance(snap.get("can_manage_roles"), bool) else None),
+            "is_cofc_secret": False,
+            "is_cofc_session": not use_org_key,
+            "_joined_by_room_id": True,
+            "_auto_linked": True,
+            "_auto_linked_with_key": bool(use_org_key),
+            "_auto_linked_char_id": int(char_id or 0),
+            "_auto_created": False,
+            "_created": False,
+        }
+        stream_tok = org_key if use_org_key else tok_override
+        self._post_ui(self._cofc_apply_auto_room, meta, snap, stream_tok, char_id, use_org_key)
+
+    def _cofc_apply_auto_room(
+        self,
+        meta: dict[str, Any],
+        snap: dict[str, Any],
+        stream_tok: str,
+        char_id: int,
+        use_org_key: bool,
+    ) -> None:
+        if not self._hub_cofc_auto_enabled():
+            return
+        # Never replace an already-open room or override a manual Leave.
+        if getattr(self, "_hub_room", None):
+            return
+        fid = meta.get("eve_fleet_id")
+        linker = self._cofc_get_linker()
+        if linker.is_fleet_left(fid):
+            return
+        rid = str(meta.get("room_id") or "").strip()
+        if use_org_key:
+            linker.set_active_key_room(rid, char_id)
+        else:
+            linker.set_active_session_char(char_id)
+        self._hub_room_ready(meta, snap, stream_tok)
+        panel = getattr(self, "_hub_panel", None)
+        if panel is not None and panel.exists():
+            panel.set_message(cofc_link.LINKED_MESSAGE, FG_GREEN)
+        if use_org_key:
+            self._cofc_arm_timer()
+
+    def _cofc_recover_auth_lost_async(self, room_id: str, char_id: int) -> None:
+        rid = str(room_id or "").strip()
+        if not rid or getattr(self, "_cofc_recover_inflight_rid", "") == rid:
+            return
+        cfg = self._hub_cfg(create=False, side_effects=False)
+        url = str(cfg.get("url") or "").strip()
+        raw_key = str(cfg.get("fc_api_key") or "").strip()
+        self._cofc_recover_inflight_rid = rid
+
+        def _work() -> None:
+            try:
+                self._cofc_get_linker().recover_session_auth_lost(
+                    rid,
+                    char_id,
+                    hub_url=url,
+                    client=self._hub_client,
+                    get_auth_for_char=self._cofc_get_auth_for_char,
+                    on_replace_token=lambda r, tok: self._post_ui(self._cofc_replace_session_token, r, tok),
+                    on_quiet_detach=lambda r: self._post_ui(self._cofc_quiet_detach, r),
+                    on_warn_missing_scope=lambda cn: self._post_ui(self._cofc_warn_missing_scope, cn),
+                )
+            except Exception as exc:
+                log.debug("[cofc-link] session recovery failed: %s", type(exc).__name__)
+                self._post_ui(self._cofc_quiet_detach, rid)
+            finally:
+                if getattr(self, "_cofc_recover_inflight_rid", "") == rid:
+                    self._cofc_recover_inflight_rid = ""
+
+        threading.Thread(target=_work, daemon=True, name="cofc-recover").start()
+
+    def _cofc_replace_session_token(self, room_id: str, new_token: str) -> None:
+        if not self._hub_matches_room(room_id):
+            return
+        room = getattr(self, "_hub_room", None)
+        if not isinstance(room, dict) or not room.get("is_cofc_session"):
+            return
+        self._hub_room_token_override = new_token
+        self._hub_client.update_stream_token(new_token)
+        ls = getattr(self, "_links_sync", None)
+        if ls is not None and callable(getattr(ls, "update_token_override", None)):
+            ls.update_token_override(new_token)
+        self._hub_start_room_stream(room_id, new_token)
+
+    def _cofc_quiet_detach(self, room_id: str) -> None:
+        if not self._hub_matches_room(room_id):
+            return
+        self._cofc_get_linker().reset_room_tracking()
+        self._hub_detach_room(mark_ended=False, reason_state="idle")
+        if self._cofc_needs_timer():
+            self._cofc_arm_timer()
+
+    def _hub_auto_watch_enabled(self) -> bool:
+        """True when Hub is enabled with URL and either FC key or co-FC auto-link."""
+        return self._hub_has_fc_key() or self._hub_cofc_auto_enabled()
 
     def _hub_get_event_buffer(self) -> deque[str]:
         buf = getattr(self, "_hub_event_buffer", None)
@@ -1734,7 +2106,12 @@ class HubWiringMixin:
         ):
             active_alt = None
 
-        if not active_nudge_names and not startup_once and active_alt is None:
+        tracked_cofc_ids = (
+            self._cofc_get_linker().tracked_char_ids()
+            if self._hub_cofc_auto_enabled()
+            else set()
+        )
+        if not active_nudge_names and not startup_once and active_alt is None and not tracked_cofc_ids:
             return False
 
         primary = getattr(self, "esi_auth", None)
@@ -1749,13 +2126,22 @@ class HubWiringMixin:
             if acct is primary:
                 continue
             cid = getattr(acct, "character_id", None)
+            try:
+                cid_int = int(cid or 0)
+            except (TypeError, ValueError):
+                cid_int = 0
             cname_cf = str(getattr(acct, "character_name", "") or "").strip().casefold()
             if primary_id is not None and cid == primary_id:
                 continue
             if primary_cf and cname_cf == primary_cf:
                 continue
             is_active = (acct is active_alt)
-            if not is_active and cname_cf not in active_nudge_names and cname_cf not in startup_once:
+            if (
+                not is_active
+                and cname_cf not in active_nudge_names
+                and cname_cf not in startup_once
+                and cid_int not in tracked_cofc_ids
+            ):
                 continue
             if id(acct) in seen_accts:
                 continue
@@ -1796,12 +2182,18 @@ class HubWiringMixin:
                 continue
             if not info or not info.get("fleet_id"):
                 _clear_startup_once(acct_cf)
+                self._cofc_report_no_fleet(getattr(acct, "character_id", 0))
                 if acct is active_alt:
                     active_alt_end_mark = True
                 continue
             is_boss_fn = getattr(acct, "is_boss", None)
             if not callable(is_boss_fn) or not is_boss_fn(info, getattr(acct, "character_id", None)):
                 _clear_startup_once(acct_cf)
+                self._cofc_report_member_fleet(
+                    getattr(acct, "character_id", 0),
+                    str(getattr(acct, "character_name", "") or ""),
+                    info.get("fleet_id"),
+                )
                 if acct is active_alt:
                     # Still in fleet, just no longer boss -> do NOT mark fleet ended.
                     active_alt_end_mark = False
@@ -1828,6 +2220,12 @@ class HubWiringMixin:
                 if acct is active_alt:
                     active_alt_end_mark = True
                 continue
+            if not self._hub_has_fc_key():
+                self._cofc_report_member_fleet(
+                    getattr(acct, "character_id", 0),
+                    str(getattr(acct, "character_name", "") or ""),
+                    fleet_id,
+                )
             enriched = _enrich_fleet_members(members)
             ct = getattr(self, "charge_tracker", None)
             reconcile_fn = getattr(ct, "reconcile_fleet_members", None)
@@ -1860,6 +2258,8 @@ class HubWiringMixin:
         elif active_alt_end_mark is False and active_alt is not None:
             self._hub_alt_no_fleet_misses = 0
             self._post_ui(self._hub_on_alt_fleet_ended, active_alt, False)
+        if self._cofc_needs_timer():
+            self._cofc_tick_async()
         return False
 
     def _hub_on_alt_fleet_ended(self, ended_auth: Any, mark_ended: bool = True) -> None:
@@ -1874,7 +2274,7 @@ class HubWiringMixin:
         room = getattr(self, "_hub_room", None)
         if room is not None and not (
             room.get("eve_fleet_id") is None
-            or room.get("is_cofc_secret", False)
+            or _hub_is_cofc_token_room(room)
             or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
         ):
             self._hub_detach_room(mark_ended=bool(mark_ended))
@@ -2300,6 +2700,10 @@ class HubWiringMixin:
             log.warning("[hub] config save failed", exc_info=True)
         if not cfg.get("auto_create_room", True):
             self._hub_cancel_auto_retry()
+        if not cfg.get("cofc_auto_link", True):
+            self._cofc_cancel_timer()
+        if new_url.rstrip("/") != old_url.rstrip("/"):
+            self._cofc_get_linker().reset_health_cache()
         if preserve_unreadable:
             self._hub_notify_key_unreadable()
         elif self._hub_auth_failed:
@@ -2309,7 +2713,7 @@ class HubWiringMixin:
                 self._hub_detach_room(mark_ended=False)
             elif creds_changed:
                 rid = str(self._hub_room["room_id"])
-                is_cofc = bool(self._hub_room.get("is_cofc_secret"))
+                is_cofc = _hub_is_cofc_token_room(self._hub_room)
                 tok = self._hub_room_token_override if is_cofc else raw_key
                 self._hub_state = "connecting"
                 self._hub_set_badge("HUB: ...", FG_YELLOW)
@@ -2324,6 +2728,9 @@ class HubWiringMixin:
             self._hub_set_badge("HUB: --", FG_DIM)
         self._hub_refresh_motd_preview()
         self._member_sync()
+        if self._cofc_needs_timer():
+            self._cofc_arm_timer()
+            self._cofc_tick_async()
 
     def _hub_save_fc_code(self, room_id: str, code: str) -> None:
         rid = str(room_id or "").strip()
@@ -2467,7 +2874,7 @@ class HubWiringMixin:
         if not code:
             return
         room = getattr(self, "_hub_room", None)
-        if not room or room.get("is_cofc_secret", False):
+        if not room or _hub_is_cofc_token_room(room):
             return
         room_fid = room.get("eve_fleet_id")
         if room_fid is None or fleet_id is None:
@@ -2740,6 +3147,7 @@ class HubWiringMixin:
             get_member_status=self._member_get_status,
             probe_hub_me=self._hub_probe_me,
             open_fc_keys=self._hub_open_fc_keys,
+            get_own_char_names=self._hub_own_char_names,
         )
 
     def _hub_close_fc_keys_dialog(self) -> None:
@@ -3009,7 +3417,7 @@ class HubWiringMixin:
         if isinstance(room, dict) and room.get("room_id"):
             if room.get("fc_code"):
                 room["fc_code"] = ""
-            if not room.get("is_cofc_secret"):
+            if not _hub_is_cofc_token_room(room):
                 cur_rid = str(room["room_id"])
                 cur_is_owned = bool(room.get("is_owner"))
                 # N2: Advance stream gen ONLY when we are actually going to restart the stream.
@@ -3128,7 +3536,7 @@ class HubWiringMixin:
 
     def _hub_restart_stream_after_own_key(self, rid: str, raw_key: str, dialog: Any) -> None:
         if self._hub_is_enabled() and self._hub_matches_room(rid) and self._hub_room:
-            if not self._hub_room.get("is_cofc_secret"):
+            if not _hub_is_cofc_token_room(self._hub_room):
                 self._hub_start_room_stream(rid, raw_key)
         self._hub_refresh_keys_dlg_if_open(dialog)
 
@@ -3256,9 +3664,12 @@ class HubWiringMixin:
             if room and not bool(self._hub_client.is_streaming):
                 rid = str(room.get("room_id") or "").strip()
                 if rid:
-                    if room.get("is_cofc_secret"):
+                    if _hub_is_cofc_token_room(room):
                         tok = str(getattr(self, "_hub_room_token_override", "") or "").strip()
                         if not tok:
+                            if room.get("is_cofc_session"):
+                                self._cofc_quiet_detach(rid)
+                                return True
                             self._hub_detach_room(mark_ended=False)
                             self._hub_set_badge("HUB: check key", FG_ORANGE)
                             msg = "Co-FC session secret missing. Paste the co-FC invite to rejoin."
@@ -3338,6 +3749,7 @@ class HubWiringMixin:
                 pass
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
+        self._cofc_cancel_timer()
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()
         self._hub_close_calls_dialogs()
@@ -3396,7 +3808,7 @@ class HubWiringMixin:
                 eve_fleet_id is None
                 and self._hub_room
                 and self._hub_room.get("eve_fleet_id") is None
-                and not self._hub_room.get("is_cofc_secret", False)
+                and not _hub_is_cofc_token_room(self._hub_room)
             ):
                 code = str(self._hub_room.get("member_code") or "")
                 if self._hub_panel and self._hub_panel.exists():
@@ -3408,6 +3820,7 @@ class HubWiringMixin:
             self._hub_closed_notice_fleet_id = None
             self._hub_auto_retry_fleet_id = None
             self._hub_left_fleet_id_set().clear()
+            self._cofc_get_linker().clear_left_fleets()
             if eve_fleet_id is not None:
                 try:
                     fid_int = int(eve_fleet_id)
@@ -3468,6 +3881,7 @@ class HubWiringMixin:
                         "is_owner": snap.get("is_owner") if isinstance(snap.get("is_owner"), bool) else None,
                         "can_manage_roles": snap.get("can_manage_roles") if isinstance(snap.get("can_manage_roles"), bool) else None,
                         "is_cofc_secret": using_room_secret,
+                        "is_cofc_session": False,
                         "_joined_by_room_id": bool(room_id),
                         "_auto_created": _auto_created,
                         "_created": False,
@@ -3489,6 +3903,7 @@ class HubWiringMixin:
                         "is_owner": res.get("is_owner") if isinstance(res.get("is_owner"), bool) else None,
                         "can_manage_roles": res.get("can_manage_roles") if isinstance(res.get("can_manage_roles"), bool) else None,
                         "is_cofc_secret": False,
+                        "is_cofc_session": False,
                         "_joined_by_room_id": False,
                         "_auto_created": _auto_created,
                         "_created": bool(res.get("created")),
@@ -3534,7 +3949,11 @@ class HubWiringMixin:
             ls = getattr(self, "_links_sync", None)
             if ls is not None:
                 ls.clear_room()
-        if not meta.get("_auto_created") and not meta.get("is_cofc_secret"):
+        if (
+            not meta.get("_auto_created")
+            and not _hub_is_cofc_token_room(meta)
+            and not meta.get("_auto_linked")
+        ):
             self._hub_manual_open_inflight = False
         self._hub_cancel_auto_retry()
         self._hub_auto_retry_after = 0.0
@@ -3542,7 +3961,7 @@ class HubWiringMixin:
 
         if not self._hub_is_enabled():
             rid = str(meta.get("room_id") or "").strip()
-            if meta.get("_created") and rid and not meta.get("is_cofc_secret"):
+            if meta.get("_created") and rid and not _hub_is_cofc_token_room(meta):
                 tok_override = str(token or "").strip()
 
                 def _close_aborted() -> None:
@@ -3596,7 +4015,7 @@ class HubWiringMixin:
                 return
 
         rid = str(meta["room_id"])
-        is_cofc = bool(meta.get("is_cofc_secret"))
+        is_cofc = _hub_is_cofc_token_room(meta)
 
         # R11: Persist new co-FC secret encrypted via DPAPI, or restore on rejoin.
         if meta.get("fc_code"):
@@ -3825,7 +4244,7 @@ class HubWiringMixin:
         if not self._hub_matches_room(expected_room_id):
             return
         room = self._hub_room
-        if not room or room.get("is_cofc_secret"):
+        if not room or _hub_is_cofc_token_room(room):
             return
         owner_id = str(room.get("owner_fc_id") or "")
         if owner_id:
@@ -3957,6 +4376,7 @@ class HubWiringMixin:
                 self._hub_left_fleet_id_set().add(int(fid))
             except (TypeError, ValueError):
                 pass
+            self._cofc_get_linker().note_manual_leave(fid)
         self._hub_detach_room(mark_ended=False, reason_state="left")
         self._hub_boss_auth = None
         if self._hub_panel and self._hub_panel.exists():
@@ -4052,7 +4472,7 @@ class HubWiringMixin:
 
     def _hub_rotate_secret(self) -> None:
         room = self._hub_room
-        if not room or room.get("is_cofc_secret"):
+        if not room or _hub_is_cofc_token_room(room):
             return
         rid = str(room["room_id"])
 
@@ -4145,6 +4565,9 @@ class HubWiringMixin:
         self._hub_active_cynos = {}
         self._hub_room = None
         self._hub_room_token_override = ""
+        self._cofc_get_linker().reset_room_tracking()
+        if not self._cofc_needs_timer():
+            self._cofc_cancel_timer()
         self._hub_latest_snapshot = None
         self._hub_snapshot_at = None
         self._hub_state = "idle"
@@ -4629,7 +5052,7 @@ class HubWiringMixin:
         room = getattr(self, "_hub_room", None)
         if not room:
             return True
-        if room.get("is_cofc_secret"):
+        if _hub_is_cofc_token_room(room):
             return False
         if isinstance(room.get("can_manage_roles"), bool):
             return room["can_manage_roles"]
@@ -6347,6 +6770,13 @@ class HubWiringMixin:
                         self._hub_panel.set_message("", FG_DIM)
         elif state == "auth_error":
             self._hub_active_cynos = {}
+            if bool(room.get("is_cofc_session")):
+                rid = str(room.get("room_id") or "")
+                cid = int(room.get("_auto_linked_char_id") or 0)
+                if not cid:
+                    cid = self._cofc_get_linker().get_active_session_char()
+                self._cofc_recover_auth_lost_async(rid, cid)
+                return
             if bool(room.get("is_cofc_secret")):
                 self._hub_last_error_msg = "Ask your FC for the new code."
                 self._hub_last_error_color = FG_RED
@@ -6366,7 +6796,7 @@ class HubWiringMixin:
             if fid is None:
                 fid = self._hub_last_roster_fleet_id
             is_other_room = bool(
-                room.get("is_cofc_secret", False)
+                _hub_is_cofc_token_room(room)
                 or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
             )
             pending = getattr(self, "_hub_pending_own_fleet", None)
@@ -6466,7 +6896,7 @@ class HubWiringMixin:
         # SYS-3/AW2/AW13: follow role/doctrine ownership separately from hard room owner.
         cur_room = getattr(self, "_hub_room", None)
         if cur_room is not None and isinstance(snap, dict):
-            if not cur_room.get("is_cofc_secret", False):
+            if not _hub_is_cofc_token_room(cur_room):
                 if isinstance(snap.get("is_owner"), bool):
                     cur_room["is_owner"] = snap["is_owner"]
                 if isinstance(snap.get("can_manage_roles"), bool):
@@ -6693,7 +7123,7 @@ class HubWiringMixin:
         pending = getattr(self, "_hub_pending_own_fleet", None)
         room = getattr(self, "_hub_room", None)
         is_other_room = room is not None and bool(
-            room.get("is_cofc_secret", False)
+            _hub_is_cofc_token_room(room)
             or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
         )
         if (
@@ -7317,7 +7747,7 @@ class HubWiringMixin:
         room = self._hub_room
         if room is not None and fleet_id is not None:
             is_other_room = bool(
-                room.get("is_cofc_secret", False)
+                _hub_is_cofc_token_room(room)
                 or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
             )
             if is_other_room:
@@ -7405,7 +7835,7 @@ class HubWiringMixin:
         room = self._hub_room
         if (
             room is not None
-            and not room.get("is_cofc_secret", False)
+            and not _hub_is_cofc_token_room(room)
             and not (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
             and room.get("eve_fleet_id") is not None
             and fleet_id is not None
@@ -7465,7 +7895,7 @@ class HubWiringMixin:
         room = self._hub_room
         if not room:
             return
-        if room.get("is_cofc_secret", False):
+        if _hub_is_cofc_token_room(room):
             return
         room_fleet_id = room.get("eve_fleet_id")
 
@@ -7592,7 +8022,7 @@ class HubWiringMixin:
         room = getattr(self, "_hub_room", None)
         if room is not None and (
             room.get("eve_fleet_id") is None
-            or room.get("is_cofc_secret", False)
+            or _hub_is_cofc_token_room(room)
             or (room.get("_joined_by_room_id", False) and not room.get("is_owner", False))
         ):
             return
@@ -8702,6 +9132,7 @@ class HubWiringMixin:
         self._hub_flush_episodes()
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
+        self._cofc_cancel_timer()
         self._hub_cancel_role_publish()
         self._hub_stop_calls_hotkeys()
         self._hub_cancel_call_queue_drain()

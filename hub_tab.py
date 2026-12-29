@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
+import cofc_link
 import ui_helpers
 from hub_telemetry_panel import HubPanelCallbacks, HubTelemetryPanel
 from ui_theme import (
@@ -236,6 +237,7 @@ class HubSetupDialog:
         row3.pack(fill=tk.X, padx=10, pady=6)
         self._auto_room_var = tk.BooleanVar()
         self._auto_motd_var = tk.BooleanVar()
+        self._cofc_auto_link_var = tk.BooleanVar(value=True)
         self._toasts_var = tk.BooleanVar()
         for txt, var in (
             ("Auto-create room on fleet", self._auto_room_var),
@@ -246,6 +248,19 @@ class HubSetupDialog:
                 font=_FONT, fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
                 activebackground=BG_PANEL, activeforeground=FG_TEXT,
             ).pack(side=tk.LEFT, padx=(0, 12))
+
+        row3b = tk.Frame(box, bg=BG_PANEL)
+        row3b.pack(fill=tk.X, padx=10, pady=(0, 4))
+        tk.Checkbutton(
+            row3b, text="Link me as co-FC by itself",
+            variable=self._cofc_auto_link_var, command=self._save_settings,
+            font=_FONT, fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_TEXT,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Label(
+            row3b, text=cofc_link.PRIVACY_NOTE, font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=440,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         row4 = tk.Frame(box, bg=BG_PANEL)
         row4.pack(fill=tk.X, padx=10, pady=(4, 4))
@@ -321,6 +336,7 @@ class HubSetupDialog:
         self._prefix_var.set(str(cfg.get("motd_prefix") or "MC"))
         self._auto_room_var.set(bool(cfg.get("auto_create_room", True)))
         self._auto_motd_var.set(bool(cfg.get("auto_embed_motd", True)))
+        self._cofc_auto_link_var.set(bool(cfg.get("cofc_auto_link", True)))
         self._toasts_var.set(bool(cfg.get("toasts_enabled", False)))
 
     def refresh_from_cfg(self) -> None:
@@ -396,7 +412,10 @@ class HubSetupDialog:
         can_rotate = (
             bool(self._room_meta.get("room_id"))
             and bool(self._room_meta.get("is_owner"))
-            and not bool(self._room_meta.get("is_cofc_secret"))
+            and not bool(
+                self._room_meta.get("is_cofc_secret")
+                or self._room_meta.get("is_cofc_session")
+            )
         )
         try:
             self._btn_rotate_secret.configure(
@@ -435,6 +454,7 @@ class HubSetupDialog:
             "motd_prefix": (raw_prefix or "MC"),
             "auto_create_room": bool(self._auto_room_var.get()),
             "auto_embed_motd": bool(self._auto_motd_var.get()),
+            "cofc_auto_link": bool(self._cofc_auto_link_var.get()),
             "toasts_enabled": bool(self._toasts_var.get()),
         })
         if self.exists() and not getattr(self, "_msg_error_seen", False) and not self._msg_lbl.cget("text"):

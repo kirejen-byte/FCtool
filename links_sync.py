@@ -239,6 +239,13 @@ class LinksSyncController:
 
     # ── Lifecycle & snapshot entry points ──────────────────────────────────
 
+    def update_token_override(self, token_override: str) -> None:
+        """Update cached bearer token for an open room (no-op if no room is set)."""
+        with self._lock:
+            if not self._room_id:
+                return
+            self._token_override = str(token_override or "")
+
     def clear_room(self) -> None:
         with self._lock:
             self._room_id = ""

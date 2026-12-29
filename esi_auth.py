@@ -926,12 +926,16 @@ class ESIAuth:
 
             try:
                 data = resp.json()
+                old_access_token = self._access_token
+                import hub_identity
+                hub_identity.capture_baseline_scopes(self, old_access_token)
                 self._access_token = data["access_token"]
                 self._refresh_token = data["refresh_token"]
                 self._expires_at = datetime.now(timezone.utc) + timedelta(
                     seconds=data.get("expires_in", 1199)
                 )
                 self._clear_refresh_backoff()
+                hub_identity.check_normal_refresh_scopes(self, self._access_token)
             except Exception as e:
                 print(f"[ESI Auth] Refresh response parse error: {e}")
                 self._access_token = None
