@@ -1105,10 +1105,6 @@ class HubTabHost:
                 self._last_room_meta["is_owner"] = snap["is_owner"]
             if snap.get("tidi") is not None and self._setup_dlg is not None and self._setup_dlg.exists():
                 self._setup_dlg.set_tidi(snap["tidi"])
-            fv = snap.get("fleet_view")
-            if isinstance(fv, dict) and isinstance(fv.get("controls"), dict):
-                if self._setup_dlg is not None and self._setup_dlg.exists():
-                    self._setup_dlg.update_fleet_controls(fv["controls"])
         p = self.active_panel
         if p is None:
             self._pending_snapshot_dirty = True

@@ -873,6 +873,9 @@ def apply_mirrored_view(
     host._fleet_view_last_key = (view.view_id, view.rev)
     host._fleet_view_base_age_s = view.age_s
     host._fleet_view_fetched_mono = time.monotonic()
+    pend_doc = getattr(host, "_mirrored_pending_doctrine", None)
+    if isinstance(pend_doc, tuple) and len(pend_doc) == 3 and (pend_doc[0], pend_doc[1]) != (view.view_id, view.rev):
+        host._mirrored_pending_doctrine = None
 
     host._update_fleet_composition(view.ship_counts, view.total)
     host._apply_fleet_locations(view.locations)
@@ -910,6 +913,7 @@ def clear_mirror(host: Any, *, keep_own_display: bool = False) -> None:
     host._fleet_view_fetched_mono = 0.0
     host._relay_fleet_session = None
     host._relay_latest_mirror_view = None
+    host._mirrored_pending_doctrine = None
     _hide_banner_ui(host)
 
     if keep_own_display:

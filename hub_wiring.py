@@ -2117,17 +2117,6 @@ class HubWiringMixin:
         """
         if not self._hub_auto_watch_enabled():
             return False
-        # S4: without an FC key, probe /fc/v1/health first (cached 1 h on "no") so
-        # members on the public pilot address never trigger extra alt ESI polls.
-        has_key_pre = getattr(self, "_hub_has_fc_key", None)
-        if callable(has_key_pre) and isinstance(getattr(self, "config", None), dict) and not has_key_pre():
-            cfg = self._hub_cfg(create=False, side_effects=False)
-            url = str(cfg.get("url") or "").strip()
-            if not url or not hub_client.is_https_or_loopback(url):
-                return False
-            self._hub_client.configure(url, "")
-            if not self._cofc_get_linker().check_fc_list_supported(self._hub_client, url):
-                return False
         now_mono = time.monotonic()
         with self._hub_get_fleet_log_lock():
             nudge_chars = self._hub_nudge_chars_map()
@@ -2197,6 +2186,18 @@ class HubWiringMixin:
 
         if not candidates:
             return False
+
+        # S4/W3: without an FC key, probe /fc/v1/health only when there is an alt
+        # to poll (cached 1 h on "no") so keyless users in no fleet make 0 calls.
+        has_key_pre = getattr(self, "_hub_has_fc_key", None)
+        if callable(has_key_pre) and isinstance(getattr(self, "config", None), dict) and not has_key_pre():
+            cfg = self._hub_cfg(create=False, side_effects=False)
+            url = str(cfg.get("url") or "").strip()
+            if not url or not hub_client.is_https_or_loopback(url):
+                return False
+            self._hub_client.configure(url, "")
+            if not self._cofc_get_linker().check_fc_list_supported(self._hub_client, url):
+                return False
 
         def _clear_startup_once(name_cf: str) -> None:
             if not name_cf:
@@ -7477,10 +7478,6 @@ class HubWiringMixin:
             if not _hub_is_cofc_token_room(cur_room):
                 if isinstance(snap.get("is_owner"), bool):
                     cur_room["is_owner"] = snap["is_owner"]
-                    if snap["is_owner"] and cur_room.get("_auto_linked_with_key"):
-                        cur_room.pop("_auto_linked_with_key", None)
-                        cur_room.pop("_auto_linked", None)
-                        self._cofc_get_linker().reset_room_tracking()
                 if isinstance(snap.get("can_manage_roles"), bool):
                     prev_can = bool(cur_room.get("can_manage_roles", cur_room.get("is_owner", False)))
                     cur_room["can_manage_roles"] = snap["can_manage_roles"]
@@ -8366,9 +8363,10 @@ class HubWiringMixin:
                 same_fid = r_fid is not None and int(r_fid) == int(fleet_id)
             except (TypeError, ValueError):
                 same_fid = False
-            if same_fid and room.get("is_owner") is True:
+            if same_fid:
                 room.pop("_auto_linked_with_key", None)
                 room.pop("_auto_linked", None)
+                room.pop("_auto_linked_char_id", None)
                 self._cofc_get_linker().reset_room_tracking()
         # FCHUB-4/FCHUB-8: remember last valid fleet/boss and mark roster fresh.
         self._hub_roster_stale_non_boss = False

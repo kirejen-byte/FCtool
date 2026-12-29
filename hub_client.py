@@ -822,51 +822,80 @@ class HubClient:
         *,
         token_override: str = "",
     ) -> tuple[bool, dict[str, Any]]:
-        """Send a co-FC fleet command and wait for the FC's FCTool answer."""
+        """Send a co-FC fleet command and wait for the FC's FCTool answer.
+
+        Retries once with the exact same payload (same ``cmd_id``) on a
+        network/transport error only — never on HTTP 4xx/5xx answers.
+        """
         try:
             rid = _validate_room_id(room_id)
-            data = self._request_json(
-                "POST",
-                f"/fc/v1/rooms/{rid}/fleet-commands",
-                body=dict(payload or {}),
-                token_override=token_override,
-                timeout=(5.0, 15.0),
-            )
-            return True, data
-        except HubClientError as exc:
-            raw_detail = str(exc.detail or "").strip()
-            detail_low = raw_detail.lower()
-            if (
-                raw_detail
-                and not raw_detail.startswith("HTTP ")
-                and detail_low not in _GENERIC_AUTH_DETAILS
-                and detail_low not in _JARGON_MESSAGES
-                and not any(w in detail_low for w in _JARGON_WORDS)
-            ):
-                reason = raw_detail
-            else:
-                reason = str(exc)
-            err_dict: dict[str, Any] = {
+        except Exception as exc:
+            reason = str(exc) or "Invalid room ID."
+            return False, {
                 "ok": False,
                 "running": False,
                 "reason": reason,
                 "error": reason,
-                "status": exc.status,
-                "code": exc.code,
-            }
-            if exc.retry_after_s is not None:
-                err_dict["retry_after_s"] = exc.retry_after_s
-            return False, err_dict
-        except Exception as exc:
-            log.warning("[hub] send_fleet_command failed: %s", exc)
-            return False, {
-                "ok": False,
-                "running": False,
-                "reason": "The FC's FCTool did not answer.",
-                "error": "Could not reach the hub.",
                 "status": 0,
                 "code": "",
             }
+        body_copy = dict(payload or {})
+        for attempt in range(2):
+            try:
+                data = self._request_json(
+                    "POST",
+                    f"/fc/v1/rooms/{rid}/fleet-commands",
+                    body=body_copy,
+                    token_override=token_override,
+                    timeout=(5.0, 15.0),
+                )
+                return True, data
+            except HubClientError as exc:
+                if not exc.status and attempt == 0:
+                    continue
+                raw_detail = str(exc.detail or "").strip()
+                detail_low = raw_detail.lower()
+                if (
+                    raw_detail
+                    and not raw_detail.startswith("HTTP ")
+                    and detail_low not in _GENERIC_AUTH_DETAILS
+                    and detail_low not in _JARGON_MESSAGES
+                    and not any(w in detail_low for w in _JARGON_WORDS)
+                ):
+                    reason = raw_detail
+                else:
+                    reason = str(exc)
+                err_dict: dict[str, Any] = {
+                    "ok": False,
+                    "running": False,
+                    "reason": reason,
+                    "error": reason,
+                    "status": exc.status,
+                    "code": exc.code,
+                }
+                if exc.retry_after_s is not None:
+                    err_dict["retry_after_s"] = exc.retry_after_s
+                return False, err_dict
+            except Exception as exc:
+                if attempt == 0:
+                    continue
+                log.warning("[hub] send_fleet_command failed: %s", exc)
+                return False, {
+                    "ok": False,
+                    "running": False,
+                    "reason": "The FC's FCTool did not answer.",
+                    "error": "Could not reach the hub.",
+                    "status": 0,
+                    "code": "",
+                }
+        return False, {
+            "ok": False,
+            "running": False,
+            "reason": "The FC's FCTool did not answer.",
+            "error": "Could not reach the hub.",
+            "status": 0,
+            "code": "",
+        }
 
     def claim_fleet_command(
         self,

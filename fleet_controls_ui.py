@@ -248,6 +248,8 @@ def send_fleet_command_async(
     *,
     on_done: Callable[[bool, dict[str, Any]], None] | None = None,
     success_text: str = "",
+    expected_room_id: str | None = None,
+    expected_fleet_id: int | None = None,
 ) -> str | None:
     """Validate eligibility and send a Co-FC fleet command off the Tk thread."""
     allowed, why = may_control_fleet(host)
@@ -267,6 +269,14 @@ def send_fleet_command_async(
         if on_done is not None:
             on_done(False, {"ok": False, "running": False, "reason": msg})
         return None
+    if (expected_room_id is not None and rid != str(expected_room_id)) or (
+        expected_fleet_id is not None and int(fleet_id) != int(expected_fleet_id)
+    ):
+        msg = "The fleet has changed."
+        show_activity(host, msg)
+        if on_done is not None:
+            on_done(False, {"ok": False, "running": False, "reason": msg})
+        return None
 
     cmd_id = f"fc_{uuid.uuid4().hex[:16]}"
     body: dict[str, Any] = {
@@ -282,7 +292,8 @@ def send_fleet_command_async(
 
     def _finish(ok_http: bool, resp: dict[str, Any]) -> None:
         if resp.get("running") is True:
-            show_activity(host, "Running in the FC's FCTool...")
+            if cmd_id in _pending_map(host):
+                show_activity(host, "Running in the FC's FCTool...")
             return
         entry = _pending_map(host).pop(cmd_id, None)
         cb = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else on_done
@@ -290,8 +301,7 @@ def send_fleet_command_async(
         ok = bool(ok_http and resp.get("ok"))
         reason = str(resp.get("reason") or resp.get("error") or "").strip()
         if ok:
-            if ok_msg or reason:
-                show_activity(host, ok_msg or reason)
+            show_activity(host, ok_msg or reason)
         elif reason:
             show_activity(host, reason)
         if cb is not None:
@@ -327,8 +337,7 @@ def on_fleet_command_done(host: Any, ev: dict[str, Any]) -> None:
     reason = str(ev.get("reason") or "").strip()
     if ok:
         ok_msg = entry[2] if isinstance(entry, tuple) and len(entry) >= 3 else ""
-        if ok_msg or reason:
-            show_activity(host, ok_msg or reason)
+        show_activity(host, ok_msg or reason)
     elif reason:
         show_activity(host, reason)
     cb = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else None
@@ -356,10 +365,19 @@ def sync_mirrored_doctrine_combo(host: Any) -> None:
     active_name = str(active_doc.get("name") or "") if isinstance(active_doc, dict) else ""
     if active_name and active_name not in names:
         names.append(active_name)
+    display_name = active_name
+    pend = getattr(host, "_mirrored_pending_doctrine", None)
+    if (
+        isinstance(pend, tuple)
+        and len(pend) == 3
+        and (pend[0], pend[1]) == (getattr(mv, "view_id", ""), getattr(mv, "rev", 0))
+        and pend[2] in names
+    ):
+        display_name = pend[2]
     allowed, _why = may_control_fleet(host)
     try:
         combo["values"] = [""] + names
-        var.set(active_name)
+        var.set(display_name)
         combo.config(state=("readonly" if allowed else "disabled"))
     except Exception:
         pass
@@ -420,21 +438,30 @@ def on_mirrored_doctrine_selected(host: Any) -> None:
             pass
         return
 
+    exp_room = str((getattr(host, "_hub_room", None) or {}).get("room_id") or "").strip() or None
+    exp_fleet = getattr(mv, "eve_fleet_id", None)
+    cur_key = (getattr(mv, "view_id", ""), getattr(mv, "rev", 0))
+    host._mirrored_pending_doctrine = (cur_key[0], cur_key[1], chosen_name)
+
     def _done(ok: bool, _resp: dict[str, Any]) -> None:
-        if not ok and getattr(host, "_fleet_view_source", "") == "mirror":
-            cur_mv = getattr(host, "_fleet_view_mirrored", None)
-            cur_doc = getattr(cur_mv, "active_doctrine", None) if cur_mv is not None else None
-            cur_name = str(cur_doc.get("name") or "") if isinstance(cur_doc, dict) else ""
-            try:
-                var.set(cur_name)
-            except Exception:
-                pass
+        if not ok:
+            host._mirrored_pending_doctrine = None
+            if getattr(host, "_fleet_view_source", "") == "mirror":
+                cur_mv = getattr(host, "_fleet_view_mirrored", None)
+                cur_doc = getattr(cur_mv, "active_doctrine", None) if cur_mv is not None else None
+                cur_name = str(cur_doc.get("name") or "") if isinstance(cur_doc, dict) else ""
+                try:
+                    var.set(cur_name)
+                except Exception:
+                    pass
 
     send_fleet_command_async(
         host,
         "set_doctrine",
         {"doctrine_id": target_id},
         on_done=_done,
+        expected_room_id=exp_room,
+        expected_fleet_id=exp_fleet,
     )
 
 
@@ -475,6 +502,8 @@ def handle_mirrored_set_motd(
         return False
 
     mv = getattr(host, "_fleet_view_mirrored", None)
+    exp_room = str((getattr(host, "_hub_room", None) or {}).get("room_id") or "").strip() or None
+    exp_fleet = getattr(mv, "eve_fleet_id", None)
     fc_name = str(getattr(mv, "fc_character", "") or "").strip() or "the FC"
     markup, _compacted = host._motd_output_markup()
     import motd_builder
@@ -516,6 +545,8 @@ def handle_mirrored_set_motd(
         {"motd": markup},
         on_done=_done,
         success_text="MOTD updated.",
+        expected_room_id=exp_room,
+        expected_fleet_id=exp_fleet,
     )
     return cmd_id is not None
 
@@ -539,6 +570,8 @@ def handle_mirrored_kick_pods(host: Any) -> None:
         return
 
     mv = getattr(host, "_fleet_view_mirrored", None)
+    exp_room = str((getattr(host, "_hub_room", None) or {}).get("room_id") or "").strip() or None
+    exp_fleet = getattr(mv, "eve_fleet_id", None)
     members = list(getattr(mv, "members", None) or ())
     import ship_classes
     from zkill_monitor import resolve_name
@@ -595,6 +628,8 @@ def handle_mirrored_kick_pods(host: Any) -> None:
         "kick_pods",
         {"character_ids": [cid for cid, _n in pods]},
         on_done=_done,
+        expected_room_id=exp_room,
+        expected_fleet_id=exp_fleet,
     )
 
 
@@ -724,7 +759,7 @@ def on_pilot_right_click(
     if cid <= 0:
         return None
     label = str(char_name or "").strip() or str(cid)
-    parent = getattr(event, "widget", None) or getattr(host, "root", None)
+    parent = getattr(host, "root", None) or getattr(event, "widget", None)
     x_root = int(getattr(event, "x_root", 0) or 0)
     y_root = int(getattr(event, "y_root", 0) or 0)
 
@@ -734,6 +769,8 @@ def on_pilot_right_click(
         if not allowed:
             return None
         mv = getattr(host, "_fleet_view_mirrored", None)
+        exp_room = str((getattr(host, "_hub_room", None) or {}).get("room_id") or "").strip() or None
+        exp_fleet = getattr(mv, "eve_fleet_id", None)
         wings = list(getattr(mv, "wings", None) or ())
 
         def _mirror_move(wid: int, sid: int) -> None:
@@ -746,6 +783,9 @@ def on_pilot_right_click(
                     "wing_id": int(wid),
                     "squad_id": int(sid),
                 },
+                success_text=f"Moved {label}.",
+                expected_room_id=exp_room,
+                expected_fleet_id=exp_fleet,
             )
 
         def _mirror_kick() -> None:
@@ -756,6 +796,8 @@ def on_pilot_right_click(
                 "kick_member",
                 {"character_id": cid},
                 success_text=f"Kicked {label}.",
+                expected_room_id=exp_room,
+                expected_fleet_id=exp_fleet,
             )
 
         return _post_pilot_menu(
@@ -822,11 +864,6 @@ def on_pilot_right_click(
     if isinstance(cached, tuple) and len(cached) == 3 and cached[0] == fid_int and (now - cached[1]) < OWN_WINGS_CACHE_TTL_S and isinstance(cached[2], list):
         return _post_pilot_menu(
             host, parent, x_root, y_root, cached[2],
-            on_move=_own_move, on_kick=_own_kick,
-        )
-    if getattr(host, "_fv_cached_wings_fid", None) == fid_int and isinstance(getattr(host, "_fv_cached_wings", None), list):
-        return _post_pilot_menu(
-            host, parent, x_root, y_root, list(host._fv_cached_wings),
             on_move=_own_move, on_kick=_own_kick,
         )
 
