@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import math
 import queue
 import threading
 import time
@@ -16,6 +17,7 @@ from typing import Any, Callable
 import fleet_esi
 import hub_protocol
 import kick_pods
+import rate_limiter
 
 MAX_DONE_CMDS = hub_protocol.MAX_FLEET_DONE_CMDS
 REFRESH_MIN_INTERVAL_S = 6.0
@@ -193,8 +195,23 @@ class MotdOverrideTracker:
         was_auto_on = bool(is_auto_update_on_fn())
         if was_auto_on:
             disarm_auto_update_fn()
+            # T10: wait once more after disarming so an own push that started
+            # between the first wait and disarm lands first (or re-arm on timeout).
+            if not wait_idle_fn():
+                with self._lock:
+                    fc_touched = self._fc_gen != gen_before
+                if not fc_touched:
+                    rearm_auto_update_fn()
+                return CommandResult(False, "Another MOTD update is still running. Try again.")
 
-        ok_write, status, err_msg, headers = write_motd_fn(final_text)
+        try:
+            ok_write, status, err_msg, headers = write_motd_fn(final_text)
+        except Exception as exc:
+            # T9: treat raising writer identically to a refusal so Auto-update re-arms.
+            ok_write = False
+            status = getattr(exc, "status", None)
+            err_msg = getattr(exc, "detail", "") or str(exc) or "EVE refused the MOTD change."
+            headers = {}
         if not ok_write:
             if was_auto_on:
                 with self._lock:
@@ -210,8 +227,10 @@ class MotdOverrideTracker:
 
         clean_sender = str(sender or "").strip() or "Co-FC"
         with self._lock:
-            self._set_by = clean_sender
-            self._last_pushed_text = final_text
+            # T8: only start the override if FC did not touch MOTD or end fleet during write.
+            if self._fc_gen == gen_before:
+                self._set_by = clean_sender
+                self._last_pushed_text = final_text
         msg = (
             f"{clean_sender} set the MOTD. Auto-update is off."
             if was_auto_on
@@ -260,7 +279,10 @@ class FleetCommandExecutor:
         on_boss_lost_fn: Callable[[], None] | None = None,
         on_schedule_refresh_fn: Callable[[float], None] | None = None,
         on_activity_fn: Callable[[str], None] | None = None,
+        on_activity_event_fn: Callable[[dict[str, Any]], None] | None = None,
         resolve_char_name_fn: Callable[[int], str] | None = None,
+        get_backoff_remaining_fn: Callable[[], float] | None = None,
+        move_coalesce_s: float = 0.75,
         clock: Callable[[], float] = time.monotonic,
         refresh_min_interval_s: float = REFRESH_MIN_INTERVAL_S,
         post_change_refresh_delay_s: float = POST_CHANGE_REFRESH_DELAY_S,
@@ -283,7 +305,12 @@ class FleetCommandExecutor:
         self._on_boss_lost_fn = on_boss_lost_fn
         self._on_schedule_refresh_fn = on_schedule_refresh_fn
         self._on_activity_fn = on_activity_fn
+        self._on_activity_event_fn = on_activity_event_fn
         self._resolve_char_name_fn = resolve_char_name_fn
+        self._get_backoff_remaining_fn = get_backoff_remaining_fn or (
+            lambda: float(rate_limiter.backoff_remaining("esi", "fleets") or 0.0)
+        )
+        self._move_coalesce_s = max(0.0, float(move_coalesce_s))
         self._clock = clock
         self._refresh_min_interval_s = max(0.0, float(refresh_min_interval_s))
         self._post_change_refresh_delay_s = max(0.0, float(post_change_refresh_delay_s))
@@ -294,6 +321,7 @@ class FleetCommandExecutor:
         self._last_refresh_at: float = -1e9
         self._refresh_pending = False
         self._move_counts: dict[str, int] = {}
+        self._move_timer: threading.Timer | None = None
 
         self._q: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._worker: threading.Thread | None = None
@@ -311,28 +339,55 @@ class FleetCommandExecutor:
         with self._lock:
             self._stopped = True
             worker = self._worker
+            timer = self._move_timer
+            self._move_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
         self._q.put(None)
         if worker is not None and worker.is_alive() and threading.current_thread() is not worker:
             worker.join(timeout=timeout)
 
     def submit(self, cmd: dict[str, Any]) -> None:
+        with self._lock:
+            if self._stopped:
+                return
         self.start()
         self._q.put(dict(cmd))
+
+    def _report(self, cmd_id: str, res: CommandResult) -> None:
+        """T3: report stored result with up to 3 attempts; never crash worker or swap result."""
+        if not cmd_id:
+            return
+        for attempt in range(3):
+            try:
+                ret = self._report_result_fn(cmd_id, res)
+                if ret is False:
+                    return
+                return
+            except Exception:
+                if attempt < 2:
+                    time.sleep(0.02)
 
     def _run_loop(self) -> None:
         while True:
             item = self._q.get()
             if item is None:
                 return
+            # T2: stop immediately even if commands remain queued behind the sentinel.
+            with self._lock:
+                if self._stopped:
+                    return
             try:
                 self.execute_one(item)
             except Exception as exc:
                 cmd_id = str(item.get("cmd_id") or "").strip() if isinstance(item, dict) else ""
                 if cmd_id:
-                    self._report_result_fn(
-                        cmd_id,
-                        CommandResult(False, f"Internal error: {type(exc).__name__}"),
-                    )
+                    err_res = CommandResult(False, f"Internal error: {type(exc).__name__}")
+                    self._store_done(cmd_id, err_res)
+                    self._report(cmd_id, err_res)
 
     def _store_done(self, cmd_id: str, res: CommandResult) -> None:
         with self._lock:
@@ -357,7 +412,12 @@ class FleetCommandExecutor:
             self._refresh_pending = False
             self._last_refresh_at = self._clock()
 
-    def _emit_activity(self, text: str) -> None:
+    def _emit_activity(self, text: str, *, event: dict[str, Any] | None = None) -> None:
+        if self._on_activity_event_fn is not None and event is not None:
+            try:
+                self._on_activity_event_fn(dict(event))
+            except Exception:
+                pass
         if self._on_activity_fn is not None and text:
             try:
                 self._on_activity_fn(text)
@@ -366,13 +426,41 @@ class FleetCommandExecutor:
 
     def _flush_move_activity(self) -> None:
         with self._lock:
+            timer = self._move_timer
+            self._move_timer = None
             counts = dict(self._move_counts)
             self._move_counts.clear()
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
         for actor_name, count in counts.items():
             if count == 1:
-                self._emit_activity(f"{actor_name} moved 1 pilot")
+                self._emit_activity(
+                    f"{actor_name} moved 1 pilot",
+                    event={"actor": actor_name, "action": "move_member", "character_id": None, "count": 1},
+                )
             elif count > 1:
-                self._emit_activity(f"{actor_name} moved {count} pilots")
+                self._emit_activity(
+                    f"{actor_name} moved {count} pilots",
+                    event={"actor": actor_name, "action": "move_member", "character_id": None, "count": count},
+                )
+
+    def _bump_move_activity(self, actor_name: str) -> None:
+        with self._lock:
+            self._move_counts[actor_name] = self._move_counts.get(actor_name, 0) + 1
+            if self._move_coalesce_s <= 0.0:
+                should_flush_now = True
+            else:
+                should_flush_now = False
+                if self._move_timer is None and not self._stopped:
+                    t = threading.Timer(self._move_coalesce_s, self._flush_move_activity)
+                    t.daemon = True
+                    self._move_timer = t
+                    t.start()
+        if should_flush_now:
+            self._flush_move_activity()
 
     def execute_one(self, cmd: dict[str, Any]) -> CommandResult:
         """Validate, claim, execute, cache, and report a single fleet command."""
@@ -381,15 +469,19 @@ class FleetCommandExecutor:
             with self._lock:
                 prev = self._done_cmds.get(cmd_id)
             if prev is not None:
-                self._report_result_fn(cmd_id, prev)
+                self._report(cmd_id, prev)
                 return prev
+
+        with self._lock:
+            if self._stopped:
+                return CommandResult(False, "Executor stopped.")
 
         valid, v_err = validate_command(cmd)
         if not valid:
             res = CommandResult(False, v_err)
             if cmd_id:
                 self._store_done(cmd_id, res)
-                self._report_result_fn(cmd_id, res)
+                self._report(cmd_id, res)
             return res
 
         actor_kind = str(cmd.get("actor_kind") or "").strip()
@@ -405,32 +497,89 @@ class FleetCommandExecutor:
         if not ok_auth:
             res = CommandResult(False, auth_msg)
             self._store_done(cmd_id, res)
-            self._report_result_fn(cmd_id, res)
+            self._report(cmd_id, res)
             return res
 
         active_fid = self._get_active_fleet_id()
         if active_fid is None or int(active_fid) != fleet_id:
             res = CommandResult(False, "Fleet ID does not match the active fleet.")
             self._store_done(cmd_id, res)
-            self._report_result_fn(cmd_id, res)
+            self._report(cmd_id, res)
             return res
 
         if not self._is_boss():
             res = CommandResult(False, "The FC is no longer fleet boss.", esi_status=403)
             self._store_done(cmd_id, res)
-            self._report_result_fn(cmd_id, res)
+            self._report(cmd_id, res)
             return res
+
+        # T7: check busy and own-character kick guard BEFORE claiming so refused kicks refund.
+        if self._is_local_busy():
+            res = CommandResult(False, "The FC is changing the fleet. Try again.")
+            self._store_done(cmd_id, res)
+            self._report(cmd_id, res)
+            return res
+
+        if action == "kick_member":
+            cid_chk = int(cmd["character_id"])
+            own_ids = {int(x) for x in (self._get_own_char_ids() or ())}
+            if cid_chk in own_ids:
+                res = CommandResult(False, "Cannot kick the fleet boss or FC's characters.")
+                self._store_done(cmd_id, res)
+                self._report(cmd_id, res)
+                return res
+
+        # T1: check EVE rate-limit/error-limit backoff BEFORE claiming so a claimed
+        # command never sleeps inside rate_limiter.wait() and fires after Pause.
+        if action in (
+            "refresh_fleet",
+            "kick_member",
+            "kick_pods",
+            "move_member",
+            "set_free_move",
+            "set_motd",
+        ):
+            try:
+                rem = float(self._get_backoff_remaining_fn() or 0.0)
+            except Exception:
+                rem = 0.0
+            if rem > 0.0:
+                secs = max(1, int(math.ceil(rem)))
+                res = CommandResult(
+                    False,
+                    f"EVE is limiting requests. Try again in {secs} s.",
+                    esi_status=429,
+                    headers={"Retry-After": str(secs)},
+                )
+                self._store_done(cmd_id, res)
+                self._report(cmd_id, res)
+                return res
 
         # Step 3: claim ONLY while the co-FC is still waiting.
         if not self._claim_fn(cmd_id):
             res = CommandResult(False, "Command expired before starting.")
             self._store_done(cmd_id, res)
+            # T4a: also report so if hub granted claim and reply was lost, it never sticks "running".
+            self._report(cmd_id, res)
             return res
 
-        if self._is_local_busy():
-            res = CommandResult(False, "The FC is changing the fleet. Try again.")
+        # T1 / T2: re-check stop and Pause/mode immediately after claiming, before touching EVE.
+        with self._lock:
+            stopped_now = self._stopped
+        if stopped_now:
+            res = CommandResult(False, "Command cancelled.")
             self._store_done(cmd_id, res)
-            self._report_result_fn(cmd_id, res)
+            self._report(cmd_id, res)
+            return res
+        ok_auth2, auth_msg2 = _actor_may_control(
+            actor_kind,
+            dict(self._get_controls_state() or {}),
+            str(self._get_fc_name() or ""),
+        )
+        if not ok_auth2:
+            res = CommandResult(False, auth_msg2)
+            self._store_done(cmd_id, res)
+            self._report(cmd_id, res)
             return res
 
         if action != "move_member":
@@ -451,12 +600,9 @@ class FleetCommandExecutor:
         ):
             self._schedule_post_change_refresh()
         if res.ok and action == "move_member":
-            with self._lock:
-                self._move_counts[actor_name] = self._move_counts.get(actor_name, 0) + 1
-            if self._q.empty():
-                self._flush_move_activity()
+            self._bump_move_activity(actor_name)
         self._store_done(cmd_id, res)
-        self._report_result_fn(cmd_id, res)
+        self._report(cmd_id, res)
         return res
 
     def _run_action(
@@ -471,11 +617,14 @@ class FleetCommandExecutor:
             with self._lock:
                 if (now - self._last_refresh_at) < self._refresh_min_interval_s:
                     return CommandResult(True, "Fleet list refreshed recently.")
-                self._last_refresh_at = now
-                self._refresh_pending = False
             if self._refresh_fleet_fn is None:
                 return CommandResult(False, "Fleet refresh unavailable.")
             ok, status, hdrs = self._refresh_fleet_fn()
+            # "For B2" #8: only advance _last_refresh_at when refresh succeeded.
+            if ok:
+                with self._lock:
+                    self._last_refresh_at = now
+                    self._refresh_pending = False
             if status == 403:
                 return CommandResult(False, "The FC is no longer fleet boss.", esi_status=403, headers=hdrs)
             return CommandResult(
@@ -529,7 +678,10 @@ class FleetCommandExecutor:
                         kicked_label = nm
                 except Exception:
                     pass
-            self._emit_activity(f"{actor_name} kicked {kicked_label}")
+            self._emit_activity(
+                f"{actor_name} kicked {kicked_label}",
+                event={"actor": actor_name, "action": "kick_member", "character_id": cid, "count": 1},
+            )
             return CommandResult(
                 True,
                 "",
@@ -560,6 +712,20 @@ class FleetCommandExecutor:
                 own_id=own_id,
             )
             if not reread_ok:
+                # T12: inspect get_fleet_members_ex to surface 403 boss-lost clearly.
+                gex = getattr(auth, "get_fleet_members_ex", None)
+                if callable(gex):
+                    try:
+                        _m, st_re = gex(fleet_id=fleet_id)
+                        if st_re == 403:
+                            return CommandResult(
+                                False,
+                                "The FC is no longer fleet boss.",
+                                esi_status=403,
+                                headers=extract_retry_headers(auth),
+                            )
+                    except Exception:
+                        pass
                 return CommandResult(False, "Could not re-read the fleet list; nobody kicked.")
             total_skipped = skipped + own_skipped
             if kicked > 0:
@@ -576,8 +742,16 @@ class FleetCommandExecutor:
                 return CommandResult(False, "EVE session unavailable.")
             cid = int(cmd["character_id"])
             role = str(cmd["role"])
-            wing_id = int(cmd["wing_id"]) if cmd.get("wing_id") is not None else None
-            squad_id = int(cmd["squad_id"]) if cmd.get("squad_id") is not None else None
+            # "For B2" #10: strip wing/squad when role does not take them.
+            if role == "fleet_commander":
+                wing_id = None
+                squad_id = None
+            elif role == "wing_commander":
+                wing_id = int(cmd["wing_id"]) if cmd.get("wing_id") is not None else None
+                squad_id = None
+            else:
+                wing_id = int(cmd["wing_id"]) if cmd.get("wing_id") is not None else None
+                squad_id = int(cmd["squad_id"]) if cmd.get("squad_id") is not None else None
             try:
                 fleet_esi.move_member(
                     session,

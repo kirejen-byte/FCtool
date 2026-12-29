@@ -909,26 +909,38 @@ class HubClient:
         client_id: str = "",
         token_override: str = "",
     ) -> bool:
-        """Report the outcome of a claimed fleet command to FCToolHub."""
+        """Report the outcome of a claimed fleet command to FCToolHub.
+
+        Retries on network/5xx errors; never retries on 409 (already finalized/expired).
+        """
         try:
             rid = _validate_room_id(room_id)
             cid = _validate_id(cmd_id, "command ID")
-            extra: dict[str, str] = {}
-            clean_client = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
-            if clean_client:
-                extra[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client
-            self._request_json(
-                "POST",
-                f"/fc/v1/rooms/{rid}/fleet-commands/{cid}/result",
-                body=dict(result_payload or {}),
-                token_override=token_override,
-                extra_headers=extra or None,
-                timeout=(5.0, 10.0),
-            )
-            return True
-        except Exception as exc:
-            log.debug("[hub] report_fleet_command_result failed: %s", exc)
+        except HubClientError:
             return False
+        extra: dict[str, str] = {}
+        clean_client = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
+        if clean_client:
+            extra[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client
+        body = dict(result_payload or {})
+        for attempt in range(3):
+            try:
+                self._request_json(
+                    "POST",
+                    f"/fc/v1/rooms/{rid}/fleet-commands/{cid}/result",
+                    body=body,
+                    token_override=token_override,
+                    extra_headers=extra or None,
+                    timeout=(5.0, 10.0),
+                )
+                return True
+            except HubClientError as exc:
+                if 400 <= exc.status < 500:
+                    return False
+                log.debug("[hub] report_fleet_command_result attempt %d failed: %s", attempt + 1, exc)
+            except Exception as exc:
+                log.debug("[hub] report_fleet_command_result attempt %d failed: %s", attempt + 1, exc)
+        return False
 
     def update_fleet_controls(
         self,
