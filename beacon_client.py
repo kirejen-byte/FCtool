@@ -255,6 +255,8 @@ def _parse_ingest_json_body(
         raw_acks = data.get("intel_acks")
         if raw_acks and isinstance(resp, object):
             setattr(resp, "_parsed_intel_acks", hp.parse_intel_acks(raw_acks))
+        if "links" in data and data["links"] is not None and isinstance(resp, object):
+            setattr(resp, "_parsed_links", data["links"])
         return out, idle_ms, role_state
     except Exception:
         log.warning("[beacon] ignored malformed ingest reply body")
@@ -483,6 +485,7 @@ class BeaconClient:
         on_intel_acks: Callable[[list[dict[str, str]]], None] | None = None,
         on_scout_delivered: Callable[[dict[str, Any]], None] | None = None,
         on_doctrine_version: Callable[[int], None] | None = None,
+        on_links: Callable[[dict[str, Any]], None] | None = None,
         accept_messages: bool = True,
         token_store_path: str | None = None,
         token_store_lock: threading.Lock | None = None,
@@ -505,6 +508,7 @@ class BeaconClient:
         self._on_intel_acks = on_intel_acks
         self._on_scout_delivered = on_scout_delivered
         self._on_doctrine_version = on_doctrine_version
+        self._on_links = on_links
         self._hub_doctrine_version: int = 0
         self._doctrine_fits_version: int = 0  # AP4: updated ONLY after HTTP 200 download succeeds!
         self._doctrine_retry_at: float = 0.0
@@ -562,6 +566,9 @@ class BeaconClient:
         self._pending_role_ops: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._accepted_role_ops: dict[str, int] = {}
         self._role_state: dict[str, Any] | None = None
+        self._want_links: bool = False
+        self._links_tag: str = ""
+        self._links_data: dict[str, Any] | None = None
 
         self.adaptive_interval_ms: int = 1500
         self.packets_sent: int = 0
@@ -819,6 +826,32 @@ class BeaconClient:
         self._accepted_role_ops.clear()
         self._role_state = None
 
+    def _clear_links_state_locked(self) -> None:
+        """Drop cached links list and tag without invoking on_links."""
+        self._links_tag = ""
+        self._links_data = None
+
+    @property
+    def links_state(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._links_data) if isinstance(self._links_data, dict) else None
+
+    def set_want_links(self, enabled: bool) -> None:
+        """Enable or disable requesting the shared command-burst links list."""
+        with self._lock:
+            want = bool(enabled)
+            changed = (want != self._want_links)
+            self._want_links = want
+        if changed:
+            self._wake.set()
+
+    def reset_links_tag(self) -> None:
+        """Forget cached links tag so the next hub request reloads the FC's list."""
+        with self._lock:
+            self._links_tag = ""
+            self._links_data = None
+        self._wake.set()
+
     def _clear_doctrine_state_locked(self) -> bool:
         had = (self._hub_doctrine_version > 0 or self._doctrine_fits_version > 0)
         self._hub_doctrine_version = 0
@@ -895,11 +928,13 @@ class BeaconClient:
                 if clean_url != old_url:
                     self._hub_features = frozenset()
                     self._clear_role_state_locked()
+                    self._clear_links_state_locked()
                     if self._clear_doctrine_state_locked():
                         cleared_doctrine = True
                 if changed_identity:
                     self._in_fleet = None
                     self._clear_role_state_locked()
+                    self._clear_links_state_locked()
                     if self._clear_doctrine_state_locked():
                         cleared_doctrine = True
 
@@ -953,6 +988,7 @@ class BeaconClient:
                 self._in_fleet = None
                 self._hub_features = frozenset()
                 self._clear_role_state_locked()
+                self._clear_links_state_locked()
                 cleared_doc_bad = self._clear_doctrine_state_locked()
             self._sync_collector_active(False, clear_now=True)
             if cleared_doc_bad:
@@ -1011,6 +1047,7 @@ class BeaconClient:
                 self._idle_interval_override_s = None
                 self._hub_features = frozenset()
                 self._clear_role_state_locked()
+                self._clear_links_state_locked()
                 cleared_doc_sw = self._clear_doctrine_state_locked()
                 self._fleet_channel_id = ch_id
                 self._last_closed_channel_id = ""
@@ -1057,6 +1094,7 @@ class BeaconClient:
             self._idle_interval_override_s = None
             self._hub_features = frozenset()
             self._clear_role_state_locked()
+            self._clear_links_state_locked()
             cleared_doc_ul = self._clear_doctrine_state_locked()
             if self._terminal_state in ("closed", "invalid_code"):
                 self._terminal_state = ""
@@ -1318,6 +1356,8 @@ class BeaconClient:
                 else []
             )
             role_rev_to_send = self._role_rev
+            want_links = bool(self._want_links)
+            links_tag_to_send = (self._links_tag or "0") if want_links else ""
             role_ops_to_send = (
                 [dict(v) for v in list(self._pending_role_ops.values())[:hp.MAX_ROLE_SIGNUP_OPS]]
                 if beacon_token and self._pending_role_ops
@@ -1338,6 +1378,7 @@ class BeaconClient:
                 self._in_fleet = None
                 self._hub_features = frozenset()
                 self._clear_role_state_locked()
+                self._clear_links_state_locked()
                 cleared_doc_bad = self._clear_doctrine_state_locked()
             self._sync_collector_active(False, clear_now=True)
             if cleared_doc_bad:
@@ -1429,6 +1470,8 @@ class BeaconClient:
         headers[hp.ACCEPT_ROLES_HEADER] = "1"
         headers[hp.ACCEPT_INTEL_ACKS_HEADER] = "1"
         headers[hp.ROLE_REV_HEADER] = str(role_rev_to_send)
+        if want_links and beacon_token:
+            headers[hp.LINKS_TAG_HEADER] = links_tag_to_send
         if (not beacon_token or is_conflict_state) and claim_nonce:
             headers["X-FCT-Claim-Nonce"] = claim_nonce
         if jwt_provider is not None and (not beacon_token or is_conflict_state or force_jwt):
@@ -1454,6 +1497,8 @@ class BeaconClient:
         received_messages: list[dict[str, Any]] = []
         received_role_state: dict[str, Any] | None = None
         received_intel_acks: list[dict[str, str]] = []
+        received_links_raw: Any = None
+        deliver_links: dict[str, Any] | None = None
         new_doctrine_ver: int | None = None
         cleared_doctrine_resp = False
         transient = False
@@ -1540,6 +1585,7 @@ class BeaconClient:
                     if status == 200:
                         received_messages, body_idle_ms, received_role_state = _parse_ingest_json_body(resp)
                         received_intel_acks = list(getattr(resp, "_parsed_intel_acks", ()) or ())
+                        received_links_raw = getattr(resp, "_parsed_links", None)
                         if not accept_messages:
                             received_messages = []
                         if parsed_idle_ms is None and body_idle_ms is not None:
@@ -1717,6 +1763,28 @@ class BeaconClient:
                                         pass
                             if hub_max_op > self._role_op_seq:
                                 self._role_op_seq = hub_max_op
+                        if received_links_raw is not None:
+                            clean_links_tag = (
+                                str(received_links_raw.get("tag") or "").strip()[:hp.MAX_LINKS_TAG_LEN]
+                                if isinstance(received_links_raw, dict)
+                                and isinstance(received_links_raw.get("tag"), str)
+                                else ""
+                            )
+                            if clean_links_tag:
+                                # Keep tag even if payload is unreadable so the hub stops repeating it.
+                                self._links_tag = clean_links_tag
+                            canon_links = None
+                            if isinstance(received_links_raw, dict):
+                                try:
+                                    import links_ledger as _ll
+                                    canon_links = _ll.content_from_dict(received_links_raw)
+                                except Exception:
+                                    canon_links = None
+                            if canon_links is not None and clean_links_tag:
+                                self._links_data = {"tag": clean_links_tag, **canon_links}
+                                deliver_links = dict(self._links_data)
+                            else:
+                                log.warning("[beacon] ignored malformed links payload from hub")
                         for ack_id in ack_ids_to_send:
                             self._pending_ack_ids.pop(ack_id, None)
                         if received_messages:
@@ -1779,6 +1847,7 @@ class BeaconClient:
                         self._idle_interval_override_s = None
                         self._hub_features = frozenset()
                         self._clear_role_state_locked()
+                        self._clear_links_state_locked()
                         if self._clear_doctrine_state_locked():
                             cleared_doctrine_resp = True
                         self._clear_token_entry_locked(hub_url, room_code, pilot)
@@ -1799,6 +1868,7 @@ class BeaconClient:
                         self._idle_interval_override_s = None
                         self._hub_features = frozenset()
                         self._clear_role_state_locked()
+                        self._clear_links_state_locked()
                         if self._clear_doctrine_state_locked():
                             cleared_doctrine_resp = True
                     elif is_conflict:
@@ -1927,6 +1997,14 @@ class BeaconClient:
                     cb_rs(dict(received_role_state))
                 except Exception:
                     log.warning("[beacon] on_role_state callback raised", exc_info=True)
+
+        if deliver_links is not None and not off_target and is_success:
+            cb_lk = getattr(self, "_on_links", None)
+            if cb_lk is not None:
+                try:
+                    cb_lk(dict(deliver_links))
+                except Exception:
+                    log.warning("[beacon] on_links callback raised", exc_info=True)
 
         if received_intel_acks and is_success:      # (they name what was sent: also off target)
             cb_ia = getattr(self, "_on_intel_acks", None)

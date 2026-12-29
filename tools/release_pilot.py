@@ -62,6 +62,7 @@ PILOT_FILES: tuple[str, ...] = (
     "ewar_cycles.py",
     "xup_counter.py",
     "charge_tracker.py",
+    "links_ledger.py",
     "command_bursts.py",
     "burst_ui.py",
     "role_presets.py",

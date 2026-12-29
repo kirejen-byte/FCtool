@@ -742,7 +742,73 @@ class HubWiringMixin:
             on_role_state_changed=lambda: self._post_ui(self._member_refresh_roles_dialog),
             on_role_placed=lambda n, it: self._post_ui(self._member_show_role_placed_toast, n, it),
             on_fit_check_changed=lambda: self._post_ui(self._member_refresh_ui),
+            on_links=lambda p: self._post_ui(self._member_on_links, p),
+            get_fc_room_fleet_id=self._member_fc_room_fleet_id,
+            get_screen_fleet_id=self._member_screen_fleet_id,
+            get_tracked_char=lambda: str(
+                (getattr(self, "config", None) or {}).get("tracked_character") or ""
+            ).strip(),
         )
+
+    def _member_screen_fleet_id(self) -> int | None:
+        ct = getattr(self, "charge_tracker", None)
+        if not isinstance(ct, links_ledger.LinksLedger):
+            return None
+        return links_ledger.parse_fleet_channel_id(ct.pinned_fleet_key())
+
+    def _member_has_links_for_fleet(self, fleet_id: int | str | None = None) -> bool:
+        ct = getattr(self, "charge_tracker", None)
+        if not isinstance(ct, links_ledger.LinksLedger):
+            return False
+        target_key = (
+            links_ledger.canonical_fleet_key(fleet_id)
+            if fleet_id is not None
+            else ct.active_fleet_key()
+        )
+        if not target_key:
+            return False
+        st = ct.get_sync_state(target_key, "member_beacon")
+        return bool(st.get("has_hub_list") and st.get("room_id") == "member_beacon")
+
+    def _member_fc_room_fleet_id(self) -> int | None:
+        room = getattr(self, "_hub_room", None)
+        if not isinstance(room, dict) or not self._hub_supports_links_ledger():
+            return None
+        fid = links_ledger.parse_fleet_channel_id(room.get("eve_fleet_id"))
+        if fid is None:
+            snap = getattr(self, "_hub_latest_snapshot", None)
+            if isinstance(snap, dict):
+                fid = links_ledger.parse_fleet_channel_id(snap.get("eve_fleet_id"))
+        return fid
+
+    def _member_on_links(self, payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        tag = str(payload.get("tag") or "").strip()
+        canon = links_ledger.content_from_dict(payload)
+        if not tag or canon is None:
+            return
+        fc_fid = self._member_fc_room_fleet_id()
+        if fc_fid is not None and fc_fid == canon["fleet"]:
+            return
+        ct = getattr(self, "charge_tracker", None)
+        if not isinstance(ct, links_ledger.LinksLedger):
+            return
+        if fc_fid is None:
+            ct.set_room_fleet(canon["fleet"], is_writer=False)
+        changed = ct.take_over_hub_list(
+            canon["fleet"],
+            room_id="member_beacon",
+            tag=tag,
+            since=canon["since"],
+            upto=canon["upto"],
+            pilots=canon["pilots"],
+            is_writer=False,
+        )
+        if changed:
+            sched = getattr(self, "_schedule_booster_refresh", None)
+            if callable(sched):
+                sched()
 
     def _member_resolve_chat_logs_path(self) -> str:
         raw = ""
@@ -4173,6 +4239,10 @@ class HubWiringMixin:
         if ls is not None:
             ls.clear_room()
         self._hub_sync_links_tooltip()
+        ml = getattr(self, "_member_link", None)
+        sync_ml = getattr(ml, "sync_links_requester", None)
+        if callable(sync_ml):
+            sync_ml()
         self._hub_doc_fits_last_hash = ""
         self._hub_doc_fits_last_room = ""
         self._hub_doc_fits_last_rev = None
@@ -4581,27 +4651,30 @@ class HubWiringMixin:
 
     def _hub_is_links_viewer(self, fleet_id: int | str | None = None) -> bool:
         room = getattr(self, "_hub_room", None)
-        if not room or not self._hub_supports_links_ledger():
-            return False
-        if self._hub_is_role_owner():
-            return False
-        room_fid = links_ledger.parse_fleet_channel_id(room.get("eve_fleet_id"))
-        if room_fid is None:
-            snap = getattr(self, "_hub_latest_snapshot", None)
-            if isinstance(snap, dict):
-                room_fid = links_ledger.parse_fleet_channel_id(snap.get("eve_fleet_id"))
-        if room_fid is None:
-            return False
-        ls = getattr(self, "_links_sync", None)
-        if ls is not None and ls.is_fleet_mismatched(room_fid):
-            return False
-        if fleet_id is not None:
-            return links_ledger.parse_fleet_channel_id(fleet_id) == room_fid
-        ct = getattr(self, "charge_tracker", None)
-        active_key = ct.active_fleet_key() if hasattr(ct, "active_fleet_key") else None
-        if active_key is None:
-            return True
-        return links_ledger.parse_fleet_channel_id(active_key) == room_fid
+        if room and self._hub_supports_links_ledger():
+            room_fid = links_ledger.parse_fleet_channel_id(room.get("eve_fleet_id"))
+            if room_fid is None:
+                snap = getattr(self, "_hub_latest_snapshot", None)
+                if isinstance(snap, dict):
+                    room_fid = links_ledger.parse_fleet_channel_id(snap.get("eve_fleet_id"))
+            ct = getattr(self, "charge_tracker", None)
+            target_key = (
+                links_ledger.canonical_fleet_key(fleet_id)
+                if fleet_id is not None
+                else (ct.active_fleet_key() if hasattr(ct, "active_fleet_key") else None)
+            )
+            if room_fid is not None and (
+                target_key is None
+                or links_ledger.parse_fleet_channel_id(target_key) == room_fid
+            ):
+                if self._hub_is_role_owner():
+                    return False
+                ls = getattr(self, "_links_sync", None)
+                if ls is not None and ls.is_fleet_mismatched(room_fid):
+                    return False
+                return True
+        mem_fn = getattr(self, "_member_has_links_for_fleet", None)
+        return bool(callable(mem_fn) and mem_fn(fleet_id))
 
     def _hub_ensure_links_sync(self) -> links_sync.LinksSyncController | None:
         ls = getattr(self, "_links_sync", None)
@@ -6611,6 +6684,10 @@ class HubWiringMixin:
                         name="hub-links-log-read",
                     ).start()
             self._hub_sync_links_tooltip()
+            ml_cur = getattr(self, "_member_link", None)
+            sync_ml = getattr(ml_cur, "sync_links_requester", None)
+            if callable(sync_ml):
+                sync_ml()
         # AF5: If we already have a pending own fleet (co-FC in ended room) and
         # the snapshot now reports fleet_ended=True, open our own room automatically.
         pending = getattr(self, "_hub_pending_own_fleet", None)
