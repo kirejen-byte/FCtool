@@ -2119,7 +2119,8 @@ class HubWiringMixin:
             return False
         # S4: without an FC key, probe /fc/v1/health first (cached 1 h on "no") so
         # members on the public pilot address never trigger extra alt ESI polls.
-        if not self._hub_has_fc_key():
+        has_key_pre = getattr(self, "_hub_has_fc_key", None)
+        if callable(has_key_pre) and isinstance(getattr(self, "config", None), dict) and not has_key_pre():
             cfg = self._hub_cfg(create=False, side_effects=False)
             url = str(cfg.get("url") or "").strip()
             if not url or not hub_client.is_https_or_loopback(url):
