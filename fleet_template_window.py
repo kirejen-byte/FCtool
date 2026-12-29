@@ -1268,10 +1268,10 @@ class FleetTemplateWindow:
         wing = t.wings[squad_path[0]]
         squad = wing.squads[squad_path[1]]
         # Build live id maps (drag targets concrete existing wings/squads).
-        wing_ids = {fleet_esi.match_name(w["name"]): w["id"]
+        wing_ids = {fleet_esi.clamp_name(w["name"]): w["id"]
                     for w in self._live_structure.get("wings", [])}
-        squad_ids = {(fleet_esi.match_name(w["name"]),
-                      fleet_esi.match_name(s["name"])): s["id"]
+        squad_ids = {(fleet_esi.clamp_name(w["name"]),
+                      fleet_esi.clamp_name(s["name"])): s["id"]
                      for w in self._live_structure.get("wings", [])
                      for s in w.get("squads", [])}
         moves = [fleet_composer.Move(pilot_id=cid,
@@ -1300,8 +1300,8 @@ class FleetTemplateWindow:
                       if w["id"] == wing_id
                       for s in w.get("squads", [])
                       if s["id"] == squad_id), None)
-        wkey = fleet_esi.match_name(wname) if wname is not None else None
-        skey = fleet_esi.match_name(sname) if sname is not None else None
+        wkey = fleet_esi.clamp_name(wname) if wname is not None else None
+        skey = fleet_esi.clamp_name(sname) if sname is not None else None
         wing_ids = {wkey: wing_id} if wkey is not None else {}
         squad_ids = {(wkey, skey): squad_id} if skey is not None else {}
         moves = [fleet_composer.Move(pilot_id=cid,
@@ -2175,10 +2175,10 @@ class FleetTemplateWindow:
             passes=(1, 2))
         self._ensure_executor()
         # id -> (wing, squad) live-name lookup for concrete ids.
-        wing_ids = {fleet_esi.match_name(w["name"]): w["id"]
+        wing_ids = {fleet_esi.clamp_name(w["name"]): w["id"]
                     for w in self._live_structure.get("wings", [])}
-        squad_ids = {(fleet_esi.match_name(w["name"]),
-                      fleet_esi.match_name(s["name"])): s["id"]
+        squad_ids = {(fleet_esi.clamp_name(w["name"]),
+                      fleet_esi.clamp_name(s["name"])): s["id"]
                      for w in self._live_structure.get("wings", [])
                      for s in w.get("squads", [])}
         import time
@@ -2197,11 +2197,7 @@ class FleetTemplateWindow:
             # still-misplaced pilot is re-enqueued on the next tick — no starvation.
             if self._executor.has_pending(mv.pilot_id):
                 continue
-            wkey = (fleet_esi.match_name(mv.target_wing_name)
-                    if mv.target_wing_name else None)
-            wid = wing_ids.get(wkey) if wkey else None
-            sid = squad_ids.get((wkey, fleet_esi.match_name(mv.target_squad_name))) \
-                if mv.target_squad_name and wid is not None else None
+            wid, sid = self._resolve_move_ids(mv, wing_ids, squad_ids, tpl=t)
             reason = self._unresolved_reason(mv, wid, sid, "autosort")
             if reason is not None:             # FLEET-2: never send an id-less move
                 skipped.append(reason)
@@ -2642,6 +2638,42 @@ class FleetTemplateWindow:
         except tk.TclError:
             pass
 
+    @staticmethod
+    def _resolve_clamped_key(name, live_keys, taken_keys):
+        """Exact 10-char clamped name first; trailing-space-trimmed fallback only
+        when exact is missing and the live name is not itself in the template."""
+        k = fleet_esi.clamp_name(name)
+        if k in live_keys:
+            return k
+        kr = k.rstrip()
+        return next(
+            (x for x in live_keys if x not in taken_keys and x.rstrip() == kr),
+            None,
+        )
+
+    def _resolve_move_ids(self, mv, wing_ids, squad_ids, tpl=None):
+        """Resolve (wing_id, squad_id) with exact-first, non-colliding fallback."""
+        t = tpl
+        if t is None and callable(getattr(self, "current_template", None)):
+            t = self.current_template()
+        tpl_w = {fleet_esi.clamp_name(w.name) for w in t.wings} if t is not None else set()
+        wk_tpl = fleet_esi.clamp_name(mv.target_wing_name) if mv.target_wing_name else None
+        lw = (self._resolve_clamped_key(mv.target_wing_name, wing_ids, tpl_w)
+              if mv.target_wing_name else None)
+        wing_id = wing_ids.get(lw) if lw is not None else None
+        squad_id = None
+        if mv.target_squad_name and wing_id is not None:
+            here = {sk: v for (wk, sk), v in squad_ids.items() if wk == lw}
+            tpl_s_here = (
+                {fleet_esi.clamp_name(s.name)
+                 for w in t.wings if fleet_esi.clamp_name(w.name) == wk_tpl
+                 for s in w.squads}
+                if t is not None else set()
+            )
+            ls = self._resolve_clamped_key(mv.target_squad_name, here, tpl_s_here)
+            squad_id = here.get(ls) if ls is not None else None
+        return wing_id, squad_id
+
     def _enqueue_moves_sync(self, moves, wing_ids, squad_ids, source):
         """Build + submit MoveJobs on the Tk thread. Used directly by drag/drop
         (ids known up front) and by the Apply worker's _post callback.
@@ -2653,26 +2685,7 @@ class FleetTemplateWindow:
         submitted = []
         skipped = []
         for mv in moves:
-            wkey = (fleet_esi.clamp_name(mv.target_wing_name)
-                    if mv.target_wing_name is not None else None)
-            wing_id = wing_ids.get(wkey) if wkey is not None else None
-            if wing_id is None and wkey is not None:
-                wm = fleet_esi.match_name(mv.target_wing_name)
-                hit_wk = next((k for k in wing_ids if fleet_esi.match_name(k) == wm), None)
-                if hit_wk is not None:
-                    wkey = hit_wk
-                    wing_id = wing_ids[hit_wk]
-            squad_id = None
-            if mv.target_squad_name is not None and wing_id is not None:
-                skey = fleet_esi.clamp_name(mv.target_squad_name)
-                squad_id = squad_ids.get((wkey, skey))
-                if squad_id is None:
-                    sm = fleet_esi.match_name(mv.target_squad_name)
-                    squad_id = next(
-                        (v for (wk, sk), v in squad_ids.items()
-                         if wk == wkey and fleet_esi.match_name(sk) == sm),
-                        None,
-                    )
+            wing_id, squad_id = self._resolve_move_ids(mv, wing_ids, squad_ids)
             reason = self._unresolved_reason(mv, wing_id, squad_id, source)
             if reason is not None:
                 skipped.append(reason)
