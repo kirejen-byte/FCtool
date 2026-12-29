@@ -2456,7 +2456,7 @@ class FleetTemplateWindow:
                                   wing_id=job.wing_id, squad_id=job.squad_id,
                                   role=job.role)
         except fleet_esi.FleetESIError as e:
-            if e.reason == "boss_lost" and self._is_mirror_mode:
+            if e.reason == "boss_lost" and getattr(self, "_is_mirror_mode", False):
                 info_reason = self._mirror_info_deny_reason()
                 self._last_mirror_boss_lost_msg = (
                     info_reason or e.detail or "The FC is no longer fleet boss."
