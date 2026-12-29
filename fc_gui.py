@@ -27814,7 +27814,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                         if callable(pinned_fn):
                             pinned = pinned_fn(ch, tr)
                             cid = pinned[1] if (pinned and pinned[1]) else None
-                            if tracker.set_pinned_fleet(cid):
+                            prev_pin = tracker.pinned_fleet_key() if hasattr(tracker, "pinned_fleet_key") else None
+                            vis_changed = tracker.set_pinned_fleet(cid)
+                            new_pin = tracker.pinned_fleet_key() if hasattr(tracker, "pinned_fleet_key") else cid
+                            if new_pin != prev_pin:
+                                if (new_pin and self._member_fc_room_fleet_id() is None
+                                        and not self._member_has_links_for_fleet(new_pin)):
+                                    vis_changed = tracker.set_room_fleet(None) or vis_changed
+                                ml = getattr(self, "_member_link", None)
+                                if ml is not None and hasattr(ml, "sync_links_requester"):
+                                    ml.sync_links_requester()
+                            if vis_changed:
                                 self._schedule_booster_refresh()
             except Exception:
                 pass
@@ -28482,10 +28492,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             try:
                 if is_viewer:
                     ls = getattr(self, "_links_sync", None)
-                    if ls is not None:
+                    member_has_fn = getattr(self, "_member_has_links_for_fleet", None)
+                    has_fc_room = bool(getattr(self, "_hub_room", None)) and not bool(
+                        callable(member_has_fn) and member_has_fn()
+                    )
+                    if ls is not None and has_fc_room:
                         ls.on_viewer_reset()
-                    elif hasattr(tracker, "viewer_reset"):
-                        tracker.viewer_reset()
+                    else:
+                        if hasattr(tracker, "viewer_reset"):
+                            tracker.viewer_reset()
+                        ml = getattr(self, "_member_link", None)
+                        if ml is not None and hasattr(ml, "reset_links_for_viewer"):
+                            ml.reset_links_for_viewer()
                 else:
                     tracker.clear()
                     ls = getattr(self, "_links_sync", None)

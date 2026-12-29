@@ -598,6 +598,11 @@ class LinksLedger:
             after_vis = self._visible_comb_locked()
             return after_vis != before_vis
 
+    def pinned_fleet_key(self) -> str | None:
+        """Return the canonical fleet key currently pinned from chat logs, or None."""
+        with self._lock:
+            return self._pinned_fleet_key
+
     def set_room_fleet(self, fleet_id: str | int | None, *, is_writer: bool = False) -> bool:
         """Select the active hub room's fleet and whether this FCTool writes it."""
         new_key = canonical_fleet_key(fleet_id)
