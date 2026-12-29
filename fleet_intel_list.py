@@ -188,7 +188,8 @@ def build_rows(store: Any, episodes: Iterable[Any], now: float, *, blues: bool,
                              + ", names not checked")
                 tag = "away"
             elif own:
-                texts.append(rep.summary.removeprefix("Capture, "))
+                old = hir.old_capture(getattr(rep.extra.get("episode"), "note", ""), rep.ts)
+                texts.append(lead(old) + rep.summary.removeprefix("Capture, "))
                 tag = "away"
             old = None if kinds else old        # its Local or D-scan is as new as it says
             if raw or own:
@@ -826,8 +827,20 @@ class FleetIntelMixin:
     def _intelflow_counts_text(self, ep):
         return hir.episode_counts_text(ep)
 
+    def _intelflow_taken(self, ep):
+        """One sent late shows its own time in an export, not when it came in."""
+        old = hir.old_capture(ep.note, ep.created)
+        if old is None:
+            return ep.created
+        # its note has the EVE clock time, and an age in whole hours or days; the
+        # scout's clock can be some minutes ahead
+        later = (int(old[0][:2]) * 3600 + int(old[0][3:]) * 60 - old[1]) % 86400
+        return min(old[1] + later - (86400 if later > 900 else 0), ep.created)
+
     def _intelflow_source_text(self, ep):
-        return hir.source_text(ep.source)
+        old = hir.old_capture(ep.note, ep.created)
+        return hir.source_text(ep.source) + (f" (captured {old[0]} EVE time, sent later)"
+                                             if old else "")
 
     def _intelflow_recheck_done(self, ep_id, asked, res, manual):
         if manual and ep_id == self._fleet_intel_asked[0]:
