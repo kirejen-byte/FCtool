@@ -26492,6 +26492,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         self.config["tracked_character"] = new_tracked
         self._save_config()
+        if isinstance(getattr(self, "charge_tracker", None), links_ledger.LinksLedger):
+            self.charge_tracker.set_tracked_character(new_tracked or None)
 
         # Recreate the chat monitor with the new listener_filter
         logs_path = self.config.get("eve_logs_path", "")
@@ -27805,18 +27807,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     self._chat_initial_pass_done = True
                     tracker = getattr(self, "charge_tracker", None)
                     if isinstance(tracker, links_ledger.LinksLedger):
+                        ch = self.config.get("xup", {}).get("channel_name", "Fleet")
+                        tr = self.config.get("tracked_character", "") or None
+                        tracker.set_tracked_character(tr)
                         pinned_fn = getattr(monitor, "pinned_session_file", None)
                         if callable(pinned_fn):
-                            ch = self.config.get("xup", {}).get("channel_name", "Fleet")
-                            tr = self.config.get("tracked_character", "") or None
                             pinned = pinned_fn(ch, tr)
-                            if pinned and pinned[1]:
-                                fp, cid = pinned
-                                changed = self._links_read_session_for_channel(cid, filepath=fp)
-                                if tracker.set_pinned_fleet(cid):
-                                    changed = True
-                                if changed:
-                                    self._schedule_booster_refresh()
+                            cid = pinned[1] if (pinned and pinned[1]) else None
+                            if tracker.set_pinned_fleet(cid):
+                                self._schedule_booster_refresh()
             except Exception:
                 pass
             # A successor generation already owns the tails (this thread
@@ -27872,12 +27871,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             changed = False
             if cid:
                 changed = self._links_read_session_for_channel(cid)
+            read_pending = bool(cid and tracker.is_log_read_pending(cid))
             if tracker.record(
                 msg.sender,
                 msg.message,
                 timestamp=getattr(msg, "timestamp", None),
                 channel_id=cid or None,
                 live=bool(getattr(self, "_chat_initial_pass_done", False)),
+                is_writer=(not read_pending),
             ):
                 changed = True
             if changed:
@@ -27970,25 +27971,31 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             channel = self.config.get("xup", {}).get("channel_name", "Fleet")
             tracked_char = self.config.get("tracked_character", "") or None
             want_cid = f"fleet_{fid}"
+            mon = getattr(self, "chat_monitor", None)
+            pinned_fn = getattr(mon, "pinned_session_file", None)
+            if callable(pinned_fn):
+                pinned = pinned_fn(channel, tracked_char)
+                if pinned and pinned[0] and links_ledger.canonical_fleet_key(pinned[1]) == want_cid:
+                    return pinned[0]
             cand = chat_monitor.find_current_session_file(
                 logs_path,
                 channel,
                 tracked_char,
                 channel_id_prefix=want_cid,
+                max_age_s=86400,
             )
             if not cand:
                 return None
             # Guard against prefix collisions (e.g. fleet_123 vs fleet_1234).
-            try:
-                lf = chat_monitor.ChatLogFile(cand)
-                with open(cand, "rb") as fh:
-                    raw = fh.read(2048)
-                if len(raw) % 2 == 1:
-                    raw = raw[:-1]
-                lf._parse_header(raw.decode("utf-16-le", errors="replace").split("\n"))
-                if lf.channel_id and links_ledger.canonical_fleet_key(lf.channel_id) != want_cid:
-                    return None
-            except OSError:
+            # Let OSError propagate so LinksLedger retries with backoff instead of
+            # treating a transient file lock as "no log yet".
+            lf = chat_monitor.ChatLogFile(cand)
+            with open(cand, "rb") as fh:
+                raw = fh.read(2048)
+            if len(raw) % 2 == 1:
+                raw = raw[:-1]
+            lf._parse_header(raw.decode("utf-16-le", errors="replace").split("\n"))
+            if lf.channel_id and links_ledger.canonical_fleet_key(lf.channel_id) != want_cid:
                 return None
             return cand
 
@@ -28003,6 +28010,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         tracker = getattr(self, "charge_tracker", None)
         if not isinstance(tracker, links_ledger.LinksLedger):
             return
+        tr = self.config.get("tracked_character", "") or None
+        tracker.set_tracked_character(tr)
         fid = fleet_id if fleet_id is not None else getattr(self, "_last_polled_fleet_id", None)
         changed = False
         pinned_cid = ""
@@ -28010,7 +28019,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         pinned_fn = getattr(mon, "pinned_session_file", None)
         if callable(pinned_fn):
             ch = self.config.get("xup", {}).get("channel_name", "Fleet")
-            tr = self.config.get("tracked_character", "") or None
             pinned = pinned_fn(ch, tr)
             if pinned and pinned[1]:
                 pinned_cid = pinned[1]

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
-from app_io import atomic_write_json
+from app_io import atomic_write_json, decode_bom_text, read_bytes_retrying
 from charge_tracker import CoverageStatus
 from command_bursts import DISCIPLINES, DISCIPLINE_CHARGES, parse_charges
 
@@ -39,6 +39,7 @@ MAX_FLEETS = 3
 STATE_TTL_S = 86400.0
 SAVE_DEBOUNCE_S = 2.0
 LOG_READ_ATTEMPTS = 3
+LOG_READ_BACKOFF_S = 15.0
 STATE_FILENAME = "links_ledger_state.json"
 STATE_VERSION = 1
 
@@ -123,10 +124,11 @@ class FleetLinksState:
     open_removals: dict[str, int] = field(default_factory=dict)
     updated_wall: float = 0.0
     # In-memory only (not persisted):
-    hidden: bool = False
+    hidden: bool = True
     has_hub_list: bool = False
     log_read_done: bool = False
     log_read_attempts_left: int = LOG_READ_ATTEMPTS
+    read_retry_after_mono: float = 0.0
     missing_since: dict[str, float] = field(default_factory=dict)
 
 
@@ -238,6 +240,8 @@ class LinksLedger:
         self._save_timer: threading.Timer | None = None
         self._save_error_logged: bool = False
         self._matched_fleet_logged: set[int] = set()
+        self._mismatch_fleet_logged: set[int] = set()
+        self._tracked_char_cf: str | None = None
 
         if self._state_path:
             self._load_state()
@@ -250,15 +254,15 @@ class LinksLedger:
             st = FleetLinksState(
                 fleet_key=fleet_key,
                 fleet_id=parse_fleet_channel_id(fleet_key),
-                updated_wall=float(self._clock_wall()) if touch_wall else 0.0,
+                updated_wall=float(self._clock_wall()),
             )
             self._fleets[fleet_key] = st
-            self._prune_fleets_locked()
+            self._prune_fleets_locked(keep_key=fleet_key)
         elif touch_wall:
             st.updated_wall = float(self._clock_wall())
         return st
 
-    def _prune_fleets_locked(self) -> bool:
+    def _prune_fleets_locked(self, *, keep_key: str | None = None) -> bool:
         now = float(self._clock_wall())
         changed = False
         expired = [
@@ -273,7 +277,7 @@ class LinksLedger:
             # Drop the oldest fleet (lowest updated_wall, deterministic tiebreak by key).
             oldest_key = min(
                 self._fleets,
-                key=lambda k: (self._fleets[k].updated_wall, k),
+                key=lambda k: (k == keep_key, self._fleets[k].updated_wall, k),
             )
             del self._fleets[oldest_key]
             changed = True
@@ -355,7 +359,7 @@ class LinksLedger:
             st = self._get_or_create_locked(fk, touch_wall=False)
             if self._record_ts_locked(st, t):
                 st.updated_wall = float(self._clock_wall())
-                self._prune_fleets_locked()
+                self._prune_fleets_locked(keep_key=fk)
                 self._mark_dirty_locked()
 
     def record(
@@ -397,18 +401,25 @@ class LinksLedger:
                 k_legacy = raw_sender.casefold()
                 mask_legacy = charges_to_mask(charges)
                 if live and st.pilots.get(k_legacy) == (raw_sender, mask_legacy):
+                    st.hidden = False
+                    self._screen_hidden = False
                     after_vis = self._visible_comb_locked()
                     return after_vis != before_vis
                 t = max(st.last, st.upto) + (1 if live else 0)
                 if self._record_ts_locked(st, t):
                     persisted_changed = True
 
+            if live and t >= prev_last:
+                st.hidden = False
+                self._screen_hidden = False
+
             if not charges:
                 if persisted_changed:
                     st.updated_wall = float(self._clock_wall())
-                    self._prune_fleets_locked()
+                    self._prune_fleets_locked(keep_key=fk)
                     self._mark_dirty_locked()
-                return False
+                after_vis = self._visible_comb_locked()
+                return after_vis != before_vis
 
             mask = charges_to_mask(charges)
             k = raw_sender.casefold()
@@ -430,23 +441,19 @@ class LinksLedger:
                         st.upto = t
                         persisted_changed = True
                     st.missing_since.pop(k, None)
-                    st.hidden = False
-                    self._screen_hidden = False
                 elif t > st.upto:
                     _prepare_writer_mutation(st)
                     if st.pilots.get(k) != (raw_sender, mask):
                         st.pilots[k] = (raw_sender, mask)
                         persisted_changed = True
-                    st.upto = t
-                    persisted_changed = True
+                    if t > st.upto:
+                        st.upto = t
+                        persisted_changed = True
                     st.missing_since.pop(k, None)
-            elif is_new:
-                st.hidden = False
-                self._screen_hidden = False
 
             if persisted_changed:
                 st.updated_wall = float(self._clock_wall())
-                self._prune_fleets_locked()
+                self._prune_fleets_locked(keep_key=fk)
                 self._mark_dirty_locked()
 
             after_vis = self._visible_comb_locked()
@@ -480,7 +487,7 @@ class LinksLedger:
             st.open_removals[k] = new_upto
             st.missing_since.pop(k, None)
             st.updated_wall = float(self._clock_wall())
-            self._prune_fleets_locked()
+            self._prune_fleets_locked(keep_key=key)
             self._mark_dirty_locked()
             return True
 
@@ -494,7 +501,7 @@ class LinksLedger:
         if not is_writer:
             return
         with self._lock:
-            key = self._resolve_target_key_locked(fleet_id)
+            key = self._resolve_target_key_locked(fleet_id) or self._pinned_fleet_key
             if not key:
                 return
             st = self._fleets.get(key)
@@ -508,7 +515,7 @@ class LinksLedger:
             st.open_removals["*"] = new_upto
             st.missing_since.clear()
             st.updated_wall = float(self._clock_wall())
-            self._prune_fleets_locked()
+            self._prune_fleets_locked(keep_key=key)
             self._mark_dirty_locked()
 
     def hide(self, fleet_id: str | int | None = None) -> bool:
@@ -554,11 +561,35 @@ class LinksLedger:
             before_vis = self._visible_comb_locked()
             if new_key != self._pinned_fleet_key:
                 self._pinned_fleet_key = new_key
-                self._screen_hidden = False
-                if new_key is not None and new_key in self._fleets:
-                    self._fleets[new_key].hidden = False
             after_vis = self._visible_comb_locked()
             return after_vis != before_vis
+
+    def is_log_read_pending(self, channel_id: str | int | None) -> bool:
+        """True while the fleet's initial session log read has not finished."""
+        fk = canonical_fleet_key(channel_id)
+        if not fk:
+            return False
+        with self._lock:
+            st = self._fleets.get(fk)
+            if st is None:
+                return True
+            return not st.log_read_done and st.log_read_attempts_left > 0
+
+    def set_tracked_character(self, tracked_char: str | None) -> bool:
+        """Reset session-log read state when the tracked character changes."""
+        norm = (tracked_char or "").strip().casefold()
+        with self._lock:
+            if self._tracked_char_cf is None:
+                self._tracked_char_cf = norm
+                return False
+            if norm == self._tracked_char_cf:
+                return False
+            self._tracked_char_cf = norm
+            for st in self._fleets.values():
+                st.log_read_done = False
+                st.log_read_attempts_left = LOG_READ_ATTEMPTS
+                st.read_retry_after_mono = 0.0
+            return True
 
     def snapshot(self, fleet_id: str | int | None = None) -> list[tuple[str, set[tuple[str, str]]]]:
         with self._lock:
@@ -627,7 +658,7 @@ class LinksLedger:
                     removed.append(display_name)
                 st.upto = new_upto
                 st.updated_wall = float(self._clock_wall())
-                self._prune_fleets_locked()
+                self._prune_fleets_locked(keep_key=key)
                 self._mark_dirty_locked()
         return removed
 
@@ -642,7 +673,8 @@ class LinksLedger:
         """Read a fleet's session log once from byte 0 before live lines count.
 
         Worker-thread only. Holds ``_io_lock`` during file I/O, never ``_lock``.
-        Retries up to LOG_READ_ATTEMPTS on OSError without marking done or setting since.
+        Retries up to LOG_READ_ATTEMPTS (spaced by LOG_READ_BACKOFF_S) on OSError
+        or missing log without marking done or setting since.
         """
         fk = canonical_fleet_key(channel_id)
         if not fk:
@@ -652,6 +684,9 @@ class LinksLedger:
                 st = self._get_or_create_locked(fk, touch_wall=False)
                 if st.log_read_done or st.log_read_attempts_left <= 0:
                     return False
+                now_m = float(self._clock_mono())
+                if st.read_retry_after_mono > 0.0 and now_m < st.read_retry_after_mono:
+                    return False
                 before_vis = self._visible_comb_locked()
 
             try:
@@ -659,8 +694,8 @@ class LinksLedger:
                 if not filepath:
                     with self._lock:
                         st = self._get_or_create_locked(fk, touch_wall=False)
-                        st.log_read_done = True
-                        st.log_read_attempts_left = 0
+                        st.log_read_attempts_left = max(0, st.log_read_attempts_left - 1)
+                        st.read_retry_after_mono = float(self._clock_mono()) + LOG_READ_BACKOFF_S
                     return False
                 if read_fn is None:
                     import chat_monitor
@@ -672,28 +707,52 @@ class LinksLedger:
                 with self._lock:
                     st = self._get_or_create_locked(fk, touch_wall=False)
                     st.log_read_attempts_left = max(0, st.log_read_attempts_left - 1)
+                    st.read_retry_after_mono = float(self._clock_mono()) + LOG_READ_BACKOFF_S
                 return False
 
             # Process in chronological order (stable sort preserves line order on ties).
+            # Apply each line with is_writer=False so a pending future own_line cannot
+            # bump upto mid-batch and drop older posts in this same log.
             ordered = sorted(
                 enumerate(messages or ()),
                 key=lambda item: (eve_ts_seconds(getattr(item[1], "timestamp", None)) or 0, item[0]),
             )
+            touched_keys: set[str] = {fk}
             for _idx, msg in ordered:
                 msg_cid = getattr(msg, "channel_id", None) or fk
+                mk = canonical_fleet_key(msg_cid)
+                if mk:
+                    touched_keys.add(mk)
                 self.record(
                     getattr(msg, "sender", ""),
                     getattr(msg, "message", ""),
                     timestamp=getattr(msg, "timestamp", None),
                     channel_id=msg_cid,
                     live=False,
-                    is_writer=is_writer,
+                    is_writer=False,
                 )
 
             with self._lock:
+                if is_writer:
+                    for tk in touched_keys:
+                        st_t = self._fleets.get(tk)
+                        if st_t is None:
+                            continue
+                        comb = _combined_map(st_t)
+                        max_own = max((t for _n, _m, t in st_t.own_lines.values()), default=0)
+                        if comb != st_t.pilots or max_own > st_t.upto:
+                            old_upto = st_t.upto
+                            _prepare_writer_mutation(st_t)
+                            for ok, (_on, _om, ot) in st_t.own_lines.items():
+                                if ot > old_upto:
+                                    st_t.missing_since.pop(ok, None)
+                            st_t.updated_wall = float(self._clock_wall())
+                            self._prune_fleets_locked(keep_key=tk)
+                            self._mark_dirty_locked()
                 st = self._get_or_create_locked(fk, touch_wall=False)
                 st.log_read_done = True
                 st.log_read_attempts_left = 0
+                st.read_retry_after_mono = 0.0
                 after_vis = self._visible_comb_locked()
                 return after_vis != before_vis
 
@@ -707,13 +766,19 @@ class LinksLedger:
         chan_id = parse_fleet_channel_id(chat_channel_id)
         if esi_id is None or chan_id is None:
             return
+        matched = (esi_id == chan_id)
         with self._lock:
-            if esi_id in self._matched_fleet_logged:
-                return
-            self._matched_fleet_logged.add(esi_id)
+            if matched:
+                if esi_id in self._matched_fleet_logged:
+                    return
+                self._matched_fleet_logged.add(esi_id)
+            else:
+                if esi_id in self._matched_fleet_logged or esi_id in self._mismatch_fleet_logged:
+                    return
+                self._mismatch_fleet_logged.add(esi_id)
         log.info(
             "[Links] fleet_id_match=%s (esi_fleet_id=%s, chat_channel_id=%s)",
-            esi_id == chan_id,
+            matched,
             esi_id,
             chan_id,
         )
@@ -744,9 +809,9 @@ class LinksLedger:
         if not self._state_path or not os.path.isfile(self._state_path):
             return
         try:
-            with open(self._state_path, "r", encoding="utf-8") as fh:
-                import json
-                raw = json.load(fh)
+            import json
+            raw_bytes = read_bytes_retrying(self._state_path)
+            raw = json.loads(decode_bom_text(raw_bytes))
         except Exception:
             log.warning("[Links] Ignoring unreadable state file %s", self._state_path, exc_info=True)
             return
