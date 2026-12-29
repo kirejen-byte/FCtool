@@ -181,6 +181,16 @@ def prime_names(entries) -> None:
             _name_cache[(category, entity_id)] = name
 
 
+def mark_names_unresolved(entries) -> None:
+    """Neg-cache ``(category, id)`` rows for ``_NAME_NEG_TTL`` without touching
+    entries already present in the permanent ``_name_cache``."""
+    expiry = time.monotonic() + _NAME_NEG_TTL
+    for category, entity_id in entries:
+        key = (category, entity_id)
+        if key not in _name_cache:
+            _name_neg_cache[key] = (str(entity_id), expiry)
+
+
 def resolve_name(entity_id: int, category: str = "solar_system") -> str:
     """Resolve an EVE entity ID to a name.
 

@@ -29,6 +29,7 @@ import app_path
 import dpapi_helper
 import fast_calls
 import fc_toast_helper
+import fleet_view_wiring
 import hotkey_service
 import hub_client
 import hub_protocol
@@ -340,6 +341,8 @@ def _enrich_fleet_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]
             "system_name": resolve_name(sys_id, "solar_system") if (sys_id and resolve_name) else "",
             "station_id": m.get("station_id"),
             "structure_id": m.get("structure_id"),
+            "wing_id": m.get("wing_id"),
+            "squad_id": m.get("squad_id"),
             "role": m.get("role", ""),
             "is_tackle": is_tackle(stid) if (stid and is_tackle) else False,
         })
@@ -591,6 +594,7 @@ class HubWiringMixin:
 
     def _hub_init(self) -> None:
         self._hub_client = hub_client.HubClient()
+        fleet_view_wiring.init_state(self)
         self._hub_toasts = hub_toasts.HubToastEngine(enabled=False)
         self._hub_room: dict[str, Any] | None = None
         self._hub_room_token_override: str = ""
@@ -3437,6 +3441,11 @@ class HubWiringMixin:
         self, meta: dict[str, Any], initial_snap: dict[str, Any] | None, token: str
     ) -> None:
         self._hub_auto_inflight = False
+        old_rid = str((getattr(self, "_hub_room", None) or {}).get("room_id") or "")
+        if old_rid and old_rid != str(meta.get("room_id") or ""):
+            fleet_view_wiring.clear_mirror(self)
+            self._fleet_view_doc_fits_ver = 0
+            self._hub_doctrine_fits_payload = None
         if not meta.get("_auto_created") and not meta.get("is_cofc_secret"):
             self._hub_manual_open_inflight = False
         self._hub_cancel_auto_retry()
@@ -4135,6 +4144,9 @@ class HubWiringMixin:
                     pass
         self._hub_last_fit_compliance = None
         self._hub_doctrine_fits_payload = None
+        fleet_view_wiring.clear_mirror(self)
+        self._fleet_view_doc_fits_ver = 0
+        fleet_view_wiring.reset_fc_cache(self)
         self._hub_doc_fits_last_hash = ""
         self._hub_doc_fits_last_room = ""
         self._hub_doc_fits_last_rev = None
@@ -6447,6 +6459,8 @@ class HubWiringMixin:
         if isinstance(snap, dict):
             self._hub_ingest_snapshot_intel(snap)
             self._hub_update_fit_compliance(snap)
+            cur_rid = expected_room_id or str((getattr(self, "_hub_room", None) or {}).get("room_id") or "")
+            fleet_view_wiring.on_snapshot(self, snap, cur_rid)
         # AF5: If we already have a pending own fleet (co-FC in ended room) and
         # the snapshot now reports fleet_ended=True, open our own room automatically.
         pending = getattr(self, "_hub_pending_own_fleet", None)
@@ -6719,10 +6733,14 @@ class HubWiringMixin:
         roster = getattr(self, "_booster_roster", None)
         # FCHUB-7/AW7: fall back to last enriched fleet list (real key: character_name).
         if not isinstance(roster, dict) or not roster:
-            last_enriched = getattr(self, "_hub_last_enriched_members", None)
-            if isinstance(last_enriched, list) and last_enriched:
+            if getattr(self, "_fleet_view_source", "") == "mirror":
+                mv = getattr(self, "_fleet_view_mirrored", None)
+                src_members = getattr(mv, "enriched", None) if mv is not None else None
+            else:
+                src_members = getattr(self, "_hub_last_enriched_members", None)
+            if isinstance(src_members, list) and src_members:
                 roster = {}
-                for m in last_enriched:
+                for m in src_members:
                     if not isinstance(m, dict):
                         continue
                     nm = str(m.get("character_name") or m.get("name") or "").strip().casefold()
@@ -6959,6 +6977,11 @@ class HubWiringMixin:
                 "ship_type_id": int(m.get("ship_type_id") or 0),
                 "ship_name": str(m.get("ship_name") or ""),
                 "role": str(m.get("role") or "squad_member"),
+                "solar_system_id": m.get("solar_system_id"),
+                "station_id": m.get("station_id"),
+                "structure_id": m.get("structure_id"),
+                "wing_id": m.get("wing_id"),
+                "squad_id": m.get("squad_id"),
             }
             for m in (enriched_members or ())
             if (m.get("character_name") or m.get("name"))
@@ -6971,6 +6994,8 @@ class HubWiringMixin:
                 doctrine_name = str(getattr(doc_obj, "name", doc_obj) or "")[:80]
             except Exception:
                 doctrine_name = ""
+        fv_extras = fleet_view_wiring.collect_fc_sync_extras_ui(self, fid_param)
+        boss_auth = self._hub_active_boss_auth()
         self._hub_roster_inflight = True
 
         def _clear_roster_backoff(_rid: str = rid) -> None:
@@ -6982,8 +7007,22 @@ class HubWiringMixin:
             ok = False
             got_403 = False
             try:
+                wings_out, settings_out = fleet_view_wiring.fetch_fc_esi_extras_worker(
+                    self, boss_auth, fid_param, bool(fv_extras["has_cofc"])
+                )
                 self._hub_client.sync_roster(
-                    rid, members_payload, doctrine_name=doctrine_name, eve_fleet_id=fid_param
+                    rid,
+                    members_payload,
+                    doctrine_name=doctrine_name,
+                    eve_fleet_id=fid_param,
+                    client_id=fv_extras["client_id"],
+                    wings=wings_out,
+                    settings=settings_out,
+                    losses=fv_extras["losses"],
+                    guidance=fv_extras["guidance"],
+                    doctrines=fv_extras["doctrines"],
+                    active_doctrine=fv_extras["active_doctrine"],
+                    controls=fv_extras["controls"],
                 )
                 ok = True
                 self._post_ui(_clear_roster_backoff)
@@ -8429,6 +8468,7 @@ class HubWiringMixin:
     # -- shutdown -----------------------------------------------------------
 
     def _hub_shutdown(self) -> None:
+        fleet_view_wiring.shutdown(self)
         self._hub_flush_episodes()
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
