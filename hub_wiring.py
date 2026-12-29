@@ -2106,9 +2106,11 @@ class HubWiringMixin:
         ):
             active_alt = None
 
+        cofc_auto_fn = getattr(self, "_hub_cofc_auto_enabled", None)
+        cofc_auto = bool(callable(cofc_auto_fn) and cofc_auto_fn())
         tracked_cofc_ids = (
             self._cofc_get_linker().tracked_char_ids()
-            if self._hub_cofc_auto_enabled()
+            if cofc_auto
             else set()
         )
         if not active_nudge_names and not startup_once and active_alt is None and not tracked_cofc_ids:
@@ -2182,18 +2184,22 @@ class HubWiringMixin:
                 continue
             if not info or not info.get("fleet_id"):
                 _clear_startup_once(acct_cf)
-                self._cofc_report_no_fleet(getattr(acct, "character_id", 0))
+                no_fl_fn = getattr(self, "_cofc_report_no_fleet", None)
+                if callable(no_fl_fn):
+                    no_fl_fn(getattr(acct, "character_id", 0))
                 if acct is active_alt:
                     active_alt_end_mark = True
                 continue
             is_boss_fn = getattr(acct, "is_boss", None)
             if not callable(is_boss_fn) or not is_boss_fn(info, getattr(acct, "character_id", None)):
                 _clear_startup_once(acct_cf)
-                self._cofc_report_member_fleet(
-                    getattr(acct, "character_id", 0),
-                    str(getattr(acct, "character_name", "") or ""),
-                    info.get("fleet_id"),
-                )
+                mem_fl_fn = getattr(self, "_cofc_report_member_fleet", None)
+                if callable(mem_fl_fn):
+                    mem_fl_fn(
+                        getattr(acct, "character_id", 0),
+                        str(getattr(acct, "character_name", "") or ""),
+                        info.get("fleet_id"),
+                    )
                 if acct is active_alt:
                     # Still in fleet, just no longer boss -> do NOT mark fleet ended.
                     active_alt_end_mark = False
@@ -2220,8 +2226,10 @@ class HubWiringMixin:
                 if acct is active_alt:
                     active_alt_end_mark = True
                 continue
-            if not self._hub_has_fc_key():
-                self._cofc_report_member_fleet(
+            has_key_fn = getattr(self, "_hub_has_fc_key", None)
+            mem_fl_fn = getattr(self, "_cofc_report_member_fleet", None)
+            if callable(has_key_fn) and not has_key_fn() and callable(mem_fl_fn):
+                mem_fl_fn(
                     getattr(acct, "character_id", 0),
                     str(getattr(acct, "character_name", "") or ""),
                     fleet_id,
@@ -2258,8 +2266,10 @@ class HubWiringMixin:
         elif active_alt_end_mark is False and active_alt is not None:
             self._hub_alt_no_fleet_misses = 0
             self._post_ui(self._hub_on_alt_fleet_ended, active_alt, False)
-        if self._cofc_needs_timer():
-            self._cofc_tick_async()
+        needs_timer_fn = getattr(self, "_cofc_needs_timer", None)
+        tick_fn = getattr(self, "_cofc_tick_async", None)
+        if callable(needs_timer_fn) and needs_timer_fn() and callable(tick_fn):
+            tick_fn()
         return False
 
     def _hub_on_alt_fleet_ended(self, ended_auth: Any, mark_ended: bool = True) -> None:
