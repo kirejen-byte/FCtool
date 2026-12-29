@@ -178,10 +178,9 @@ A fleet hub is a private server that a group runs for itself. It collects live c
 **For FCs.** The **Hub** tab (it can be popped out into its own window) shows:
 - fleet damage out and in, focus, and lists for combat, EWAR, pilots and events; the FC HUD has optional tiles for the same data,
 - whether pilots' fits match the active doctrine, role sign-ups, and scout reports, which also appear on the **Intelligence** tab and the star map,
-- a message bar: a short text to everyone or to a group such as Logi, Dictors or Dreads. It pops up on those pilots' screens,
-- if your hub supports it, **FC keys...**: hub admins create and replace the keys of the group's FCs and keep a list of its FCs.
+- a message bar: a short text to everyone or to a group such as Logi, Dictors or Dreads. It pops up on those pilots' screens.
 
-A second FC in the same fleet can manage the role slots too, in the **Role Tracker**.
+A second FC in the same fleet can manage the role slots too, in the **Role Tracker**. If your hub supports it, the hub setup window has a button **FC keys...** for hub admins, to create and replace the keys of the group's FCs and to keep a list of its FCs. Other FCs see the list there as **FC list...**.
 
 FCTool opens a room for your fleet and puts a short fleet code into the fleet MOTD, so pilots link by themselves. Both can be switched off in the hub setup.
 
