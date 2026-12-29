@@ -27,6 +27,7 @@ _RECONNECT_STEPS_S = (1.0, 2.0, 4.0, 8.0, 15.0)
 _BAD_URL_MSG = "Hub URL must use https:// (http:// allowed only for localhost)"
 _ROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_REST_JSON_BYTES = 2 * 1024 * 1024  # 2 MB
+_UNSET: Any = object()
 _MAX_SSE_EVENT_BYTES = 1 * 1024 * 1024  # 1 MB
 _HTML_STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
 _HTML_SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
@@ -343,7 +344,8 @@ class HubClient:
         timeout: tuple[float, float] = (5.0, 12.0),
         token_override: str = "",
         require_auth: bool = True,
-    ) -> dict[str, Any]:
+        allow_no_content: bool = False,
+    ) -> Any:
         url, headers = self._auth_headers(token_override)
         if require_auth and "Authorization" not in headers:
             raise HubClientError(401, "FC API key or room secret is required")
@@ -399,6 +401,8 @@ class HubClient:
                         code=err_code,
                         retry_after_s=retry_after_s,
                     )
+                if allow_no_content and resp.status_code == 204:
+                    return None
                 try:
                     raw_bytes = _read_bounded_body(
                         resp, _MAX_REST_JSON_BYTES, truncate=False
@@ -462,6 +466,14 @@ class HubClient:
         allowed_weapons: dict[str, list[str]] | None = None,
         allowed_ammo: dict[str, list[str]] | None = None,
         eve_fleet_id: int | None = None,
+        client_id: str = "",
+        wings: Any = _UNSET,
+        settings: Any = _UNSET,
+        losses: Any = _UNSET,
+        guidance: Any = _UNSET,
+        doctrines: Any = _UNSET,
+        active_doctrine: Any = _UNSET,
+        controls: Any = _UNSET,
         token_override: str = "",
     ) -> dict[str, Any]:
         rid = _validate_room_id(room_id)
@@ -473,10 +485,43 @@ class HubClient:
         }
         if eve_fleet_id is not None:
             body["eve_fleet_id"] = int(eve_fleet_id)
+        if client_id:
+            body["client_id"] = str(client_id).strip()[:64]
+        for key, val in (
+            ("wings", wings),
+            ("settings", settings),
+            ("losses", losses),
+            ("guidance", guidance),
+            ("doctrines", doctrines),
+            ("active_doctrine", active_doctrine),
+            ("controls", controls),
+        ):
+            if val is not _UNSET:
+                body[key] = val
         return self._request_json(
             "POST", f"/fc/v1/rooms/{rid}/roster", body=body,
             token_override=token_override,
         )
+
+    def get_fleet_view(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+        """Fetch the full in-memory Co-FC fleet view for ``room_id``."""
+        rid = _validate_room_id(room_id)
+        return self._request_json(
+            "GET", f"/fc/v1/rooms/{rid}/fleet-view", token_override=token_override
+        )
+
+    def get_doctrine_fits(
+        self, room_id: str, *, token_override: str = ""
+    ) -> dict[str, Any] | None:
+        """Fetch the room's sanitized active-doctrine fits, or None on 204."""
+        rid = _validate_room_id(room_id)
+        data = self._request_json(
+            "GET",
+            f"/fc/v1/rooms/{rid}/doctrine-fits",
+            token_override=token_override,
+            allow_no_content=True,
+        )
+        return data if isinstance(data, dict) else None
 
     def push_doctrine_fits(
         self,

@@ -163,6 +163,7 @@ import ping_wiring
 import intel_assign_wiring
 import overview_scan_wiring
 import hub_wiring
+import fleet_view_wiring
 import preview_wiring
 from preview_wiring import (
     PIN_LAYOUT_NOT_READY,
@@ -3148,7 +3149,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 fleet_state=lambda: (
                     bool(self.esi_auth and self.esi_auth.is_authenticated),
                     getattr(self, "_last_polled_fleet_id", None),
-                    bool(getattr(self, "_last_polled_fleet_is_boss", False))),
+                    bool(getattr(self, "_last_polled_fleet_is_boss", False)),
+                    str(getattr(self, "_fleet_view_source", "own") or "own")),
                 # The command-burst report the Specialized Roles area already
                 # shows. All four members are Tk-thread-only state written by
                 # _apply_booster_compute; read (never mutated) here, and
@@ -5192,8 +5194,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                               highlightbackground=BORDER_COLOR, highlightthickness=1)
         comp_left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 4))
 
-        tk.Label(comp_left, text="Fleet Composition", font=("Consolas", 10, "bold"),
-                 fg=FG_ACCENT, bg=BG_PANEL).pack(anchor=tk.W, padx=8, pady=(4, 2))
+        comp_hdr = tk.Frame(comp_left, bg=BG_PANEL)
+        comp_hdr.pack(fill=tk.X, padx=8, pady=(4, 2))
+        tk.Label(comp_hdr, text="Fleet Composition", font=("Consolas", 10, "bold"),
+                 fg=FG_ACCENT, bg=BG_PANEL).pack(side=tk.LEFT)
+        self._fleet_mirror_banner_lbl = tk.Label(
+            comp_hdr, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_PANEL)
 
         # Fleet Size and the fleet's modeled DPS/volley share ONE row (owner
         # request 2026-09-08: a bold, visible headline near Fleet Size).
@@ -8100,22 +8106,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._last_specialized_args = (members, ship_counts, total)
 
         # Compute doctrine-driven guidance when a doctrine is active (Phase C).
-        self._fleet_guidance = None
-        doc = self._active_fleet_doctrine()
-        if doc is not None:
-            cmd = sum(c for tid, c in ship_counts.items()
-                      if tid in ALL_LINKS_COMMAND)
-            frac = (cmd / total) if total else 0.0
-            try:
-                exempt_ids, hull_ids = self._resolve_exemptions_for_counts(
-                    doc, ship_counts)
-                self._fleet_guidance = fleet_guidance.compute_fleet_guidance(
-                    doc, self.fittings.get_fit, self.type_catalog,
-                    ship_counts, total, command_ship_fraction=frac,
-                    exempt_type_ids=exempt_ids, doctrine_hull_ids=hull_ids)
-            except Exception as exc:
-                print(f"[Fleet] guidance compute failed: {exc}")
-                self._fleet_guidance = None
+        # In Co-FC mirror mode, show the FC's guidance instead of our own doctrine.
+        if getattr(self, "_fleet_view_source", "") == "mirror":
+            self._fleet_guidance = getattr(self, "_mirrored_fleet_guidance", None)
+        else:
+            self._fleet_guidance = None
+            doc = self._active_fleet_doctrine()
+            if doc is not None:
+                cmd = sum(c for tid, c in ship_counts.items()
+                          if tid in ALL_LINKS_COMMAND)
+                frac = (cmd / total) if total else 0.0
+                try:
+                    exempt_ids, hull_ids = self._resolve_exemptions_for_counts(
+                        doc, ship_counts)
+                    self._fleet_guidance = fleet_guidance.compute_fleet_guidance(
+                        doc, self.fittings.get_fit, self.type_catalog,
+                        ship_counts, total, command_ship_fraction=frac,
+                        exempt_type_ids=exempt_ids, doctrine_hull_ids=hull_ids)
+                except Exception as exc:
+                    print(f"[Fleet] guidance compute failed: {exc}")
+                    self._fleet_guidance = None
 
         # Rebuild the command-burst roster (lowercased pilot name -> ship_type_id)
         # so charge-up calls in fleet chat can be matched to booster ships. The
@@ -28253,7 +28263,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # non-boss. NOTE: best-effort heuristic — an empty roster also occurs when
         # we ARE the boss but the fleet is empty, or the ESI member fetch failed,
         # so this can be a false positive.
-        self._booster_is_boss = bool(self._booster_roster)
+        is_mirror = (getattr(self, "_fleet_view_source", "") == "mirror")
+        self._booster_is_boss = False if is_mirror else bool(self._booster_roster)
         self._render_coverage_strip(coverage)
         self._render_boss_banner()
         self._render_links_section()
@@ -28282,7 +28293,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         Packed on _spec_roles_frame just before the Links container (so it stays
         visible even when the Links section is collapsed); forgotten when boss."""
-        if not self._booster_is_boss:
+        has_hull_roster = bool(
+            self._booster_is_boss
+            or (getattr(self, "_fleet_view_source", "") == "mirror" and self._booster_roster)
+        )
+        if not has_hull_roster:
             self._booster_banner.config(
                 text="⚠ Ship verification unavailable (not fleet boss) — "
                      "charges shown, hulls not checked")
@@ -28299,7 +28314,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         charge-posters are appended flagged; when not boss, charges are hidden and
         only the plain ship-type/pilot listing renders. Uses pre-computed dict
         state only (no network). Must NOT trigger a refresh / role update."""
-        rows_by_name = self._booster_rows_by_name if self._booster_is_boss else None
+        has_hull_roster = bool(
+            self._booster_is_boss
+            or (getattr(self, "_fleet_view_source", "") == "mirror" and self._booster_roster)
+        )
+        rows_by_name = self._booster_rows_by_name if has_hull_roster else None
         # Apply doctrine guidance to the links count badge if present. Computed
         # here (not just in the synchronous section loop) because this method also
         # re-renders asynchronously from the booster refresh; recomputing keeps the
@@ -28312,7 +28331,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                                     threshold=self._links_threshold,
                                     rows_by_name=rows_by_name,
                                     status_override=status_override)
-        if self._booster_is_boss:
+        if has_hull_roster:
             self._append_offhull_rows()
 
     def _append_offhull_rows(self):
@@ -30672,9 +30691,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _refresh_fleet_locations(self):
         """Periodically fetch fleet member data and update role tracker + composition."""
         if not self.esi_auth or not self.esi_auth.is_authenticated:
-            # Clear composition display when not authenticated
-            self.root.after(0, self._update_fleet_composition, {}, 0)
-            self._clear_booster_state()
+            # Clear composition display when not authenticated unless showing a Co-FC mirror
+            if getattr(self, "_fleet_view_source", "") != "mirror":
+                self.root.after(0, self._update_fleet_composition, {}, 0)
+                self._clear_booster_state()
             # Drop any pending Set Primary nudge FIRST: there is no fetch to
             # bring forward while logged out, and leaving it set would clamp
             # this 30s arm to 100 ms for as long as the user stays that way —
@@ -30763,9 +30783,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     self._fleet_transient_since = None
                 verdict = classify_fleet_poll(info, polled_is_boss, members)
                 if verdict == FLEET_POLL_ROSTER:
-                    # Got a real fleet — reset miss counter and fast-poll nudge
+                    # Got a real own boss fleet — reset miss counter, fast-poll nudge,
+                    # and yield any active Co-FC mirror so own fleet always wins.
                     self._no_fleet_misses = 0
                     self._fleet_nudge_until = 0.0
+                    self._post_ui(fleet_view_wiring.clear_mirror, self, keep_own_display=True)
                     # Derive locations (pass pre-fetched members to avoid duplicate call)
                     locations = self.esi_auth.get_fleet_member_locations(members=members)
                     if locations:
@@ -30801,6 +30823,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             "system_name": resolve_name(sys_id, "solar_system") if sys_id else "",
                             "station_id": m.get("station_id"),
                             "structure_id": m.get("structure_id"),
+                            "wing_id": m.get("wing_id"),
+                            "squad_id": m.get("squad_id"),
                             "role": m.get("role", ""),
                             "is_tackle": is_tackle(stid) if stid else False,
                         })
@@ -30819,15 +30843,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # Keep chat-fed command-burst charges; only the hull roster is
                     # unknown. Do NOT run the grace/clear path (that wipes charges).
                     self._no_fleet_misses = 0
-                    self._booster_roster = {}        # hulls unverified; charges kept
-                    self._schedule_booster_refresh()
+                    if getattr(self, "_fleet_view_source", "") != "mirror":
+                        self._booster_roster = {}        # hulls unverified; charges kept
+                        self._schedule_booster_refresh()
                     # Same gate as the roster branch: we ARE in a fleet, so the
                     # newest session log is this fleet's. Not being boss changes
                     # nothing about the chat we can read.
                     self._links_backfill_current_session()
                     # The capsule tracker is dead here (no member list), but the
                     # zKill side can still work — see _process_nonboss_losses.
-                    self._post_ui(self._process_nonboss_losses, fleet_id)
+                    if getattr(self, "_fleet_view_source", "") != "mirror":
+                        self._post_ui(self._process_nonboss_losses, fleet_id)
                     alt_found = self._hub_poll_alt_boss_fleet()
                     if not alt_found:
                         self._post_ui(self._hub_on_fleet_non_boss, fleet_id)
@@ -30843,16 +30869,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # NO_FLEET_GRACE consecutive misses to avoid flicker.
                     self._no_fleet_misses += 1
                     if self._no_fleet_misses >= NO_FLEET_GRACE:
-                        self._post_ui(self._update_fleet_composition, {}, 0)
-                        # The last roster is now CONFIRMED gone — drop it, or the
-                        # HUD fleet tile (which reads the snapshot through
-                        # HudHost.fleet_snapshot) keeps rendering a dead fleet's
-                        # composition for as long as ESI keeps serving the stale
-                        # fleet_id that satisfies its status gate.
-                        self._post_ui(self._clear_fleet_snapshot)
-                        self._post_ui(self._process_loss_tracking, None, [])
+                        if getattr(self, "_fleet_view_source", "") != "mirror":
+                            self._post_ui(self._update_fleet_composition, {}, 0)
+                            # The last roster is now CONFIRMED gone — drop it, or the
+                            # HUD fleet tile (which reads the snapshot through
+                            # HudHost.fleet_snapshot) keeps rendering a dead fleet's
+                            # composition for as long as ESI keeps serving the stale
+                            # fleet_id that satisfies its status gate.
+                            self._post_ui(self._clear_fleet_snapshot)
+                            self._post_ui(self._process_loss_tracking, None, [])
+                            self._clear_booster_state()
                         self._post_ui(self._hub_on_primary_no_fleet)
-                        self._clear_booster_state()
                     else:
                         print(f"[Fleet] No fleet data (miss {self._no_fleet_misses}/"
                               f"{NO_FLEET_GRACE}) — keeping previous state")

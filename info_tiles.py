@@ -780,7 +780,8 @@ def _breakdown(counter: Counter) -> tuple:
 def build_fleet_comp_model(members, ship_counts, total,
                            authenticated: bool, fleet_id, is_boss: bool,
                            resolve_type_name=None,
-                           resolve_group_name=None) -> FleetCompModel:
+                           resolve_group_name=None,
+                           view_source: str = "own") -> FleetCompModel:
     """Roll a fleet snapshot up into the tile's view model. Pure.
 
     `members` is accepted (and unused) because the snapshot fc_gui publishes is
@@ -792,12 +793,14 @@ def build_fleet_comp_model(members, ship_counts, total,
     defaults are the OFFLINE bundled-SDE lookups, because this runs on the Tk
     thread once a second (see ``_catalog_entry``).
     """
-    if not authenticated:
-        return FleetCompModel(FLEET_STATUS_NO_AUTH, 0, ())
-    if not fleet_id or not is_boss:
-        # The ESI members route is boss-only (403 otherwise), so this is an
-        # answer about the world, not a failure to fetch.
-        return FleetCompModel(FLEET_STATUS_NOT_BOSS, 0, ())
+    is_mirror = (view_source == "mirror")
+    if not is_mirror:
+        if not authenticated:
+            return FleetCompModel(FLEET_STATUS_NO_AUTH, 0, ())
+        if not fleet_id or not is_boss:
+            # The ESI members route is boss-only (403 otherwise), so this is an
+            # answer about the world, not a failure to fetch.
+            return FleetCompModel(FLEET_STATUS_NOT_BOSS, 0, ())
     if not isinstance(ship_counts, dict) or not ship_counts:
         return FleetCompModel(FLEET_STATUS_NO_DATA, 0, ())
 
@@ -1876,7 +1879,12 @@ def fleet_is_live(state) -> bool:
     direction is up (see ``InfoTileController._relevant``).
     """
     try:
-        _authenticated, fleet_id, _is_boss = state
+        if len(state) == 4:
+            _authenticated, fleet_id, _is_boss, view_source = state
+            if view_source == "mirror":
+                return True
+        else:
+            _authenticated, fleet_id, _is_boss = state
     except (TypeError, ValueError):
         return True
     return bool(fleet_id)
@@ -4636,10 +4644,14 @@ class InfoTileController:
     def _fleet_model(self) -> FleetCompModel:
         state = _call(self._host.fleet_state, default=None) or (False, None,
                                                                 False)
+        view_source = "own"
         try:
-            authenticated, fleet_id, is_boss = state
+            if len(state) == 4:
+                authenticated, fleet_id, is_boss, view_source = state
+            else:
+                authenticated, fleet_id, is_boss = state
         except (TypeError, ValueError):
-            authenticated, fleet_id, is_boss = False, None, False
+            authenticated, fleet_id, is_boss, view_source = False, None, False, "own"
         snapshot = _call(self._host.fleet_snapshot, default=None)
         members, ship_counts, total = (), None, 0
         if snapshot:
@@ -4651,7 +4663,8 @@ class InfoTileController:
         model = build_fleet_comp_model(
             members, ship_counts, total, authenticated, fleet_id, is_boss,
             resolve_type_name=lambda tid: offline_type_name(tid, catalog),
-            resolve_group_name=lambda tid: offline_group_name(tid, catalog))
+            resolve_group_name=lambda tid: offline_group_name(tid, catalog),
+            view_source=str(view_source or "own"))
         return replace(model, links=self._links_model(),
                        stats=self._stats_model())
 
