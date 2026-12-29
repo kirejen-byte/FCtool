@@ -4467,7 +4467,7 @@ class InfoTileController:
             out.append((glyph, self._strip_action_tips.get((key, idx), tip), fn))
         return out
 
-    def set_strip_action_tooltip(self, tile_key: str, tip: str, index: int = 0) -> None:
+    def _set_strip_action_tooltip(self, tile_key: str, tip: str, index: int = 0) -> None:
         """Remember and apply a strip action glyph tooltip (live or before spawn)."""
         text = str(tip)
         self._strip_action_tips[(tile_key, index)] = text

@@ -4640,7 +4640,7 @@ class HubWiringMixin:
             except Exception:
                 pass
         ctrl = getattr(self, "_info_tiles", None)
-        setter = getattr(ctrl, "set_strip_action_tooltip", None)
+        setter = getattr(ctrl, "_set_strip_action_tooltip", None)
         if callable(setter):
             try:
                 setter("fleet", tip)
