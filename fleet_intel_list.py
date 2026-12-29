@@ -832,10 +832,11 @@ class FleetIntelMixin:
         old = hir.old_capture(ep.note, ep.created)
         if old is None:
             return ep.created
-        # its note has the EVE clock time, and an age in whole hours or days; the
-        # scout's clock can be some minutes ahead
+        # its note has the EVE clock time, and an age in whole hours or days; a PC
+        # clock can be off: the nearest such time, while the age is in hours
         later = (int(old[0][:2]) * 3600 + int(old[0][3:]) * 60 - old[1]) % 86400
-        return min(old[1] + later - (86400 if later > 900 else 0), ep.created)
+        off = 43_200 if ep.created - old[1] < 172_800 else 900
+        return min(old[1] + later - (86400 if later > off else 0), ep.created)
 
     def _intelflow_source_text(self, ep):
         old = hir.old_capture(ep.note, ep.created)

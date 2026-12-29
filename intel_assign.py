@@ -590,6 +590,7 @@ class SendRecord:
     targets: dict[str, Hostile] = field(default_factory=dict)   # everyone mailed as target
     #: list title -> {pilot key: target key} as mailed: a new window starts from it
     pairs: dict[str, dict[str, str]] = field(default_factory=dict)
+    typed: set[str] = field(default_factory=set)        # in the open window's "Also assign"
     busy: bool = False                                  # a queue is still running
     renamed: dict[str, Hostile] = field(default_factory=dict)   # key read first -> him now
     _seen: list[tuple[object, str]] = field(default_factory=list)   # (pilot, his name)
@@ -628,11 +629,14 @@ class SendRecord:
         return [t.name for t in now if t.key not in others]
 
     def friends_text(self, blue_names, blue_ids, fleet_names, fleet_ids) -> str:
-        """"Already mailed as target, now blue: X", or ""."""
+        """"Already mailed as target, now blue: X", or "". Who was only typed in
+        as a pilot to assign is said to be just that."""
         blue = self.now_among(blue_names, blue_ids)
         mates = [n for n in self.now_among(fleet_names, fleet_ids) if n not in blue]
+        typed = [n for n in self.now_among(self.typed, ()) if n not in blue + mates]
         return "\n".join(f"Already mailed as target, now {what}: {names_text(names)}"
-                         for what, names in (("blue", blue), ("in your fleet", mates))
+                         for what, names in (("blue", blue), ("in your fleet", mates),
+                                            ("in 'Also assign'", typed))
                          if names)
 
 
