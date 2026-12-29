@@ -10,6 +10,7 @@ Never imports tkinter. Never included in ``PILOT_FILES``.
 """
 from __future__ import annotations
 
+from collections import deque
 import copy
 import re
 import threading
@@ -77,6 +78,7 @@ class RelayFleetSession:
         fetch_mirror_fn: Callable[[], Any] | None = None,
         refresh_wait_s: float = 10.0,
         poll_step_s: float = 0.05,
+        max_cmds_per_min: int = 110,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -89,12 +91,36 @@ class RelayFleetSession:
         self._fetch_mirror_fn = fetch_mirror_fn
         self._refresh_wait_s = max(0.0, float(refresh_wait_s))
         self._poll_step_s = max(0.005, float(poll_step_s))
+        self._max_cmds_per_min = max(1, int(max_cmds_per_min))
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
         self.last_headers: dict[str, str] = {}
         self._lock = threading.Lock()
+        self._cmd_times: deque[float] = deque()
         self._dirty = False
+        self._dirty_view_id = ""
         self._dirty_rev = 0
+        self._dirty_write_mono = 0.0
+        self._expected_wing_ids: set[int] = set()
+        self._deleted_wing_ids: set[int] = set()
+        self._expected_squad_ids: set[int] = set()
+        self._deleted_squad_ids: set[int] = set()
+        self._recent_created_wing_ids: dict[int, float] = {}
+        self._recent_created_squad_ids: dict[int, float] = {}
+
+    def _pace_before_send(self) -> None:
+        while True:
+            wait_s = 0.0
+            with self._lock:
+                now = self._clock_fn()
+                cutoff = now - 60.0
+                while self._cmd_times and self._cmd_times[0] <= cutoff:
+                    self._cmd_times.popleft()
+                if len(self._cmd_times) < self._max_cmds_per_min:
+                    self._cmd_times.append(now)
+                    return
+                wait_s = max(0.01, (self._cmd_times[0] + 60.05) - now)
+            self._sleep_fn(wait_s)
 
     def _mirror_rev(self) -> int:
         mv = self._get_mirror_fn()
@@ -105,7 +131,7 @@ class RelayFleetSession:
 
     def _check_fleet_id(self, fid_str: str) -> None:
         if int(fid_str) != self.fleet_id:
-            _disallow(f"Fleet ID mismatch in path: {fid_str}")
+            _disallow("The fleet has changed.")
 
     def _validate_optional_name_body(self, body: Any, path: str) -> str | None:
         if body is None:
@@ -256,6 +282,7 @@ class RelayFleetSession:
     def _send_and_await(
         self, action: str, fields: dict[str, Any]
     ) -> tuple[bool, dict[str, Any]]:
+        self._pace_before_send()
         cmd_id = f"ft_{uuid.uuid4().hex[:16]}"
         body: dict[str, Any] = {
             "cmd_id": cmd_id,
@@ -274,7 +301,7 @@ class RelayFleetSession:
                 resp_dict = {
                     "ok": False,
                     "running": False,
-                    "reason": "The FC's FCTool did not answer.",
+                    "reason": "Unknown if it was done. Check the fleet.",
                     "esi_status": None,
                     "headers": {},
                     "data": {},
@@ -294,11 +321,102 @@ class RelayFleetSession:
         resp_dict["headers"] = hdrs
         return bool(ok_http), resp_dict
 
+    def _clear_dirty_locked(self) -> None:
+        self._dirty = False
+        self._expected_wing_ids.clear()
+        self._deleted_wing_ids.clear()
+        self._expected_squad_ids.clear()
+        self._deleted_squad_ids.clear()
+
+    def _view_matches_expectations(
+        self,
+        mv: Any,
+        exp_w: set[int],
+        del_w: set[int],
+        exp_s: set[int],
+        del_s: set[int],
+    ) -> bool:
+        if mv is None or getattr(mv, "eve_fleet_id", None) != self.fleet_id:
+            return False
+        if not (exp_w or del_w or exp_s or del_s):
+            return True
+        wings = list(getattr(mv, "wings", None) or ())
+        w_ids = {int(w["id"]) for w in wings if isinstance(w, dict) and isinstance(w.get("id"), int)}
+        s_ids = {
+            int(s["id"])
+            for w in wings
+            if isinstance(w, dict)
+            for s in (w.get("squads") or ())
+            if isinstance(s, dict) and isinstance(s.get("id"), int)
+        }
+        if not exp_w.issubset(w_ids):
+            return False
+        if del_w & w_ids:
+            return False
+        if not exp_s.issubset(s_ids):
+            return False
+        if del_s & s_ids:
+            return False
+        return True
+
+    def _is_view_fresh(
+        self,
+        mv: Any,
+        base_view_id: str,
+        base_rev: int,
+        write_mono: float,
+        exp_w: set[int],
+        del_w: set[int],
+        exp_s: set[int],
+        del_s: set[int],
+        *,
+        after_refresh_ok: bool = False,
+    ) -> bool:
+        if not self._view_matches_expectations(mv, exp_w, del_w, exp_s, del_s):
+            return False
+        vid = str(getattr(mv, "view_id", "") or "")
+        rev = getattr(mv, "rev", 0)
+        rev_i = int(rev) if isinstance(rev, int) and not isinstance(rev, bool) else 0
+        if vid != base_view_id:
+            return True
+        if rev_i > base_rev:
+            return True
+        has_struct = bool(exp_w or del_w or exp_s or del_s)
+        if after_refresh_ok and not has_struct:
+            age_s = getattr(mv, "age_s", None)
+            if isinstance(age_s, (int, float)) and not isinstance(age_s, bool):
+                if (self._clock_fn() - float(age_s)) >= (write_mono - 0.5):
+                    return True
+        return False
+
     def _refresh_before_read(self) -> None:
+        now_m = self._clock_fn()
         with self._lock:
             if not self._dirty:
                 return
-            base_rev = max(self._dirty_rev, self._mirror_rev())
+            self._recent_created_wing_ids = {
+                wid: ts for wid, ts in self._recent_created_wing_ids.items()
+                if (now_m - ts) < 30.0
+            }
+            self._recent_created_squad_ids = {
+                sid: ts for sid, ts in self._recent_created_squad_ids.items()
+                if (now_m - ts) < 30.0
+            }
+            base_view_id = self._dirty_view_id
+            base_rev = self._dirty_rev
+            write_mono = self._dirty_write_mono
+            exp_w = set(self._expected_wing_ids) | set(self._recent_created_wing_ids)
+            del_w = set(self._deleted_wing_ids)
+            exp_s = set(self._expected_squad_ids) | set(self._recent_created_squad_ids)
+            del_s = set(self._deleted_squad_ids)
+            has_struct = bool(exp_w or del_w or exp_s or del_s)
+
+        if self._is_view_fresh(
+            self._get_mirror_fn(), base_view_id, base_rev, write_mono, exp_w, del_w, exp_s, del_s
+        ):
+            with self._lock:
+                self._clear_dirty_locked()
+            return
 
         ok_http, resp = self._send_and_await("refresh_fleet", {})
         esi_status = resp.get("esi_status")
@@ -309,14 +427,35 @@ class RelayFleetSession:
                 detail=str(resp.get("reason") or "The FC is no longer fleet boss."),
             )
         refresh_ok = bool(ok_http and resp.get("ok"))
+        if not refresh_ok:
+            if self._is_view_fresh(
+                self._get_mirror_fn(), base_view_id, base_rev, write_mono, exp_w, del_w, exp_s, del_s
+            ):
+                with self._lock:
+                    self._clear_dirty_locked()
+                return
+            raise fleet_esi.FleetESIError(
+                "http_error",
+                status=esi_status if isinstance(esi_status, int) else None,
+                detail=str(resp.get("reason") or "Could not refresh the fleet list. Try again."),
+            )
         start = self._clock_fn()
         deadline = start + self._refresh_wait_s
         last_fetch = start - 0.5
-        fetched_after_refresh = False
         while True:
-            if self._mirror_rev() > base_rev:
+            if self._is_view_fresh(
+                self._get_mirror_fn(),
+                base_view_id,
+                base_rev,
+                write_mono,
+                exp_w,
+                del_w,
+                exp_s,
+                del_s,
+                after_refresh_ok=True,
+            ):
                 with self._lock:
-                    self._dirty = False
+                    self._clear_dirty_locked()
                 return
             now = self._clock_fn()
             if now >= deadline:
@@ -327,25 +466,35 @@ class RelayFleetSession:
                 last_fetch = now
                 try:
                     self._fetch_mirror_fn()
-                    fetched_after_refresh = True
                 except Exception:
                     pass
-                if self._mirror_rev() > base_rev:
+                if self._is_view_fresh(
+                    self._get_mirror_fn(),
+                    base_view_id,
+                    base_rev,
+                    write_mono,
+                    exp_w,
+                    del_w,
+                    exp_s,
+                    del_s,
+                    after_refresh_ok=True,
+                ):
                     with self._lock:
-                        self._dirty = False
+                        self._clear_dirty_locked()
                     return
             rem = deadline - self._clock_fn()
             if rem <= 0.0:
                 break
             self._sleep_fn(min(self._poll_step_s, rem))
 
-        if refresh_ok and fetched_after_refresh:
-            with self._lock:
-                self._dirty = False
-        elif refresh_ok:
-            with self._lock:
-                if self._mirror_rev() >= base_rev:
-                    self._dirty = False
+        raise fleet_esi.FleetESIError(
+            "timeout",
+            detail=(
+                "The new wings are not visible yet. Try again."
+                if has_struct
+                else "The updated fleet list is not visible yet. Try again."
+            ),
+        )
 
     def _handle_read(self, kind: str) -> _RelayResponse:
         self._refresh_before_read()
@@ -355,7 +504,13 @@ class RelayFleetSession:
                 "not_found", status=404, detail="No mirrored fleet data."
             )
         if kind == "read_wings":
-            return _RelayResponse(200, copy.deepcopy(list(getattr(mv, "wings", None) or [])))
+            wings = list(getattr(mv, "wings", None) or [])
+            if not wings:
+                raise fleet_esi.FleetESIError(
+                    "not_ready",
+                    detail="The fleet's wings are not known yet. Try again in a few seconds.",
+                )
+            return _RelayResponse(200, copy.deepcopy(wings))
         return _RelayResponse(200, copy.deepcopy(list(getattr(mv, "members", None) or [])))
 
     def request(self, method: str, path: str, json: Any = None) -> _RelayResponse:
@@ -363,14 +518,39 @@ class RelayFleetSession:
         if action in ("read_wings", "read_members"):
             return self._handle_read(action)
 
+        pre_mv = self._get_mirror_fn()
+        pre_view_id = str(getattr(pre_mv, "view_id", "") or "") if pre_mv is not None else ""
         pre_rev = self._mirror_rev()
         ok_http, resp = self._send_and_await(action, fields)
         hdrs = dict(self.last_headers)
         if ok_http and resp.get("ok"):
             if action != "set_free_move":
+                data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
                 with self._lock:
                     self._dirty = True
+                    self._dirty_view_id = pre_view_id
                     self._dirty_rev = pre_rev
+                    self._dirty_write_mono = self._clock_fn()
+                    if action == "create_wing" and _is_pos_int(data.get("wing_id")):
+                        wid = int(data["wing_id"])
+                        self._expected_wing_ids.add(wid)
+                        self._recent_created_wing_ids[wid] = self._dirty_write_mono
+                        self._deleted_wing_ids.discard(wid)
+                    elif action == "delete_wing" and _is_pos_int(fields.get("wing_id")):
+                        wid = int(fields["wing_id"])
+                        self._deleted_wing_ids.add(wid)
+                        self._expected_wing_ids.discard(wid)
+                        self._recent_created_wing_ids.pop(wid, None)
+                    elif action == "create_squad" and _is_pos_int(data.get("squad_id")):
+                        sid = int(data["squad_id"])
+                        self._expected_squad_ids.add(sid)
+                        self._recent_created_squad_ids[sid] = self._dirty_write_mono
+                        self._deleted_squad_ids.discard(sid)
+                    elif action == "delete_squad" and _is_pos_int(fields.get("squad_id")):
+                        sid = int(fields["squad_id"])
+                        self._deleted_squad_ids.add(sid)
+                        self._expected_squad_ids.discard(sid)
+                        self._recent_created_squad_ids.pop(sid, None)
             raw_status = resp.get("esi_status")
             status = (
                 int(raw_status)

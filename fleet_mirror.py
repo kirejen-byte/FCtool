@@ -272,6 +272,7 @@ def parse_fleet_view(
             structure_id = _safe_int(m.get("structure_id"), default=None, min_val=0)
             wing_id = _safe_int(m.get("wing_id"), default=-1, min_val=-1)
             squad_id = _safe_int(m.get("squad_id"), default=-1, min_val=-1)
+            join_time = _safe_str(m.get("join_time"), 40)
 
             sys_name = ""
             region_name = ""
@@ -310,6 +311,7 @@ def parse_fleet_view(
                     "wing_id": wing_id,
                     "squad_id": squad_id,
                     "role": role,
+                    "join_time": join_time,
                 }
             )
             if ship_type_id > 0:
@@ -327,6 +329,7 @@ def parse_fleet_view(
                     "station_id": station_id,
                     "structure_id": structure_id,
                     "role": role,
+                    "join_time": join_time,
                     "is_tackle": tackle,
                 }
             )
