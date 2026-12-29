@@ -123,22 +123,81 @@ def _disabled_state_path() -> str:
     return os.path.join(app_dir(), DISABLED_STATE_FILE)
 
 
+def _load_state_unlocked() -> dict[str, Any] | None:
+    path = _disabled_state_path()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        log.warning("[hub-identity] could not read %s; keeping small tokens disabled", DISABLED_STATE_FILE)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _persist_baseline_scopes(auth: Any, scopes: frozenset[str] | set[str]) -> None:
+    """S3: persist scope names ONLY (never tokens) by char ID before small token."""
+    raw_cid = getattr(auth, "_character_id", None) or getattr(auth, "character_id", None)
+    try:
+        cid = int(raw_cid or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    if cid <= 0:
+        return
+    clean_scopes = sorted({str(s).strip() for s in scopes if str(s).strip()})
+    with _disabled_lock:
+        data = _load_state_unlocked()
+        if data is None or bool(data.get("disabled", False)):
+            return
+        baselines = data.get("baselines")
+        if not isinstance(baselines, dict):
+            baselines = {}
+        baselines[str(cid)] = clean_scopes
+        payload = {"disabled": False, "baselines": baselines}
+        path = _disabled_state_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            app_io.atomic_write_json(path, payload)
+        except Exception:
+            log.debug("[hub-identity] failed to persist scope baseline", exc_info=True)
+
+
+def _pop_persisted_baseline(auth: Any) -> set[str] | None:
+    raw_cid = getattr(auth, "_character_id", None) or getattr(auth, "character_id", None)
+    try:
+        cid = int(raw_cid or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    if cid <= 0:
+        return None
+    with _disabled_lock:
+        data = _load_state_unlocked()
+        if not data or bool(data.get("disabled", False)):
+            return None
+        baselines = data.get("baselines")
+        if not isinstance(baselines, dict):
+            return None
+        raw_list = baselines.pop(str(cid), None)
+        if not isinstance(raw_list, list):
+            return None
+        path = _disabled_state_path()
+        try:
+            app_io.atomic_write_json(path, {"disabled": False, "baselines": baselines})
+        except Exception:
+            pass
+        return {str(s).strip() for s in raw_list if str(s).strip()}
+
+
 def is_small_token_disabled() -> bool:
     """True when this PC permanently disabled small-token requests."""
     with _disabled_lock:
-        path = _disabled_state_path()
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except FileNotFoundError:
+        data = _load_state_unlocked()
+        if data is None:
+            return True
+        if not data:
             return False
-        except Exception:
-            # Fail closed if the marker file exists but cannot be read/parsed.
-            log.warning("[hub-identity] could not read %s; keeping small tokens disabled", DISABLED_STATE_FILE)
-            return True
-        if not isinstance(data, dict):
-            return True
-        return bool(data.get("disabled", True))
+        return bool(data.get("disabled", False))
 
 
 def disable_small_tokens_permanently(
@@ -240,8 +299,11 @@ def _clear_hub_refresh_backoff(auth: Any) -> None:
     auth._hub_refresh_retry_at = 0.0
 
 
-def _capture_baseline_if_needed(auth: Any, access_token: Any = None) -> None:
-    if getattr(auth, "_hub_small_token_baseline_scopes", None) is not None:
+def _capture_baseline_if_needed(auth: Any, access_token: Any = None, *, persist: bool = False) -> None:
+    existing = getattr(auth, "_hub_small_token_baseline_scopes", None)
+    if existing is not None:
+        if persist:
+            _persist_baseline_scopes(auth, existing)
         return
     tok = access_token if access_token is not None else getattr(auth, "_access_token", None)
     scopes = decode_jwt_scopes(tok) if isinstance(tok, str) and tok else None
@@ -253,7 +315,10 @@ def _capture_baseline_if_needed(auth: Any, access_token: Any = None) -> None:
             except TypeError:
                 scopes = None
     if scopes is not None:
-        auth._hub_small_token_baseline_scopes = frozenset(scopes)
+        frozen = frozenset(scopes)
+        auth._hub_small_token_baseline_scopes = frozen
+        if persist:
+            _persist_baseline_scopes(auth, frozen)
 
 
 def capture_baseline_scopes(auth: Any, old_access_token: Any) -> None:
@@ -267,16 +332,26 @@ def check_normal_refresh_scopes(auth: Any, new_access_token: Any) -> bool:
     """Check a completed normal refresh's scopes against the pre-small-token baseline.
 
     Never alters ``_access_token``, ``_refresh_token``, ``_expires_at``, or the
-    token file. If any scope disappeared after a small-token request, disables
-    small tokens permanently on this PC, clears cached small-token fields, logs
-    a warning, and returns ``False``.
+    token file. If any scope disappeared after a small-token request (even across
+    a restart, via persisted scope-name baselines in ``hub_identity_disabled.json``),
+    disables small tokens permanently on this PC, clears cached small-token fields,
+    logs a warning, and returns ``False``.
     """
-    if auth is None or not getattr(auth, "_hub_small_token_used", False):
+    if auth is None:
         return True
+    used_mem = bool(getattr(auth, "_hub_small_token_used", False))
     new_scopes = decode_jwt_scopes(new_access_token)
     if new_scopes is None:
         return True
-    baseline = getattr(auth, "_hub_small_token_baseline_scopes", None)
+    baseline = getattr(auth, "_hub_small_token_baseline_scopes", None) if used_mem else None
+    from_disk = False
+    if baseline is None:
+        disk_base = _pop_persisted_baseline(auth)
+        if disk_base is not None:
+            baseline = frozenset(disk_base)
+            from_disk = True
+        elif not used_mem:
+            return True
     if baseline is None:
         auth._hub_small_token_baseline_scopes = frozenset(new_scopes)
         return True
@@ -296,6 +371,8 @@ def check_normal_refresh_scopes(auth: Any, new_access_token: Any) -> bool:
             ", ".join(lost),
         )
         return False
+    if not from_disk:
+        _pop_persisted_baseline(auth)
     auth._hub_small_token_baseline_scopes = frozenset(new_scopes)
     return True
 
@@ -342,7 +419,7 @@ def request_hub_identity_jwt(
         if _in_hub_refresh_backoff(auth):
             return ""
 
-        _capture_baseline_if_needed(auth)
+        _capture_baseline_if_needed(auth, persist=True)
         auth._hub_small_token_used = True
 
         session = getattr(auth, "_session", None)

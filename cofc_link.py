@@ -29,10 +29,12 @@ LINKED_MESSAGE = "Linked as co-FC"
 MISSING_ONLINE_SCOPE_MSG = "Sign this character in again to link as co-FC"
 
 HEALTH_CACHE_TTL_S = 60.0
+HEALTH_NO_CACHE_TTL_S = 3600.0
 NOT_LISTED_BACKOFF_S = 600.0
 ROOMS_POLL_INTERVAL_S = 20.0
 KEY_ROOM_MISSING_GRACE_S = 120.0
 LOGIN_RETRY_BACKOFF_S = 60.0
+RECOVER_COOLDOWN_S = 60.0
 
 
 def format_cofcs_line(entries: Any, own_names: set[str] | frozenset[str] = frozenset()) -> str:
@@ -111,6 +113,9 @@ class CofcAutoLinker:
         self._key_room_missing_since: float | None = None
         self._key_room_last_poll_at: float = -1e9
         self._active_session_char_id: int = 0
+        self._fleet_mismatch_room_id: str = ""
+        self._fleet_mismatch_since: float | None = None
+        self._recover_last_at: dict[str, float] = {}
         self._org_id_cache_url: str = ""
         self._org_id_cache_val: str = ""
         self._org_id_cache_at: float = -1e9
@@ -188,6 +193,11 @@ class CofcAutoLinker:
             self._org_id_cache_url = ""
             self._org_id_cache_val = ""
             self._org_id_cache_at = -1e9
+            # S8: clear old hub's sessions, not-listed backoffs, and recovery cooldowns.
+            self._states.clear()
+            self._recover_last_at.clear()
+            self._fleet_mismatch_room_id = ""
+            self._fleet_mismatch_since = None
 
     def reset_room_tracking(self) -> None:
         with self._lock:
@@ -196,6 +206,8 @@ class CofcAutoLinker:
             self._key_room_missing_since = None
             self._key_room_last_poll_at = -1e9
             self._active_session_char_id = 0
+            self._fleet_mismatch_room_id = ""
+            self._fleet_mismatch_since = None
 
     def set_active_session_char(self, char_id: int) -> None:
         with self._lock:
@@ -231,21 +243,26 @@ class CofcAutoLinker:
 
     # -- hub capability & session helpers -----------------------------------
 
+    def check_fc_list_supported(self, client: Any, hub_url: str) -> bool:
+        """Public cached probe for ``fc_list`` capability (used before alt ESI polls)."""
+        return self._check_fc_list_supported(client, hub_url, self._clock())
+
     def _check_fc_list_supported(self, client: Any, hub_url: str, now: float) -> bool:
         norm_url = str(hub_url or "").strip().rstrip("/")
         with self._lock:
             if (
                 self._health_cache_url == norm_url
                 and self._health_supports_fc_list is not None
-                and (now - self._health_cache_at) < HEALTH_CACHE_TTL_S
             ):
-                return self._health_supports_fc_list
+                ttl = HEALTH_CACHE_TTL_S if self._health_supports_fc_list else HEALTH_NO_CACHE_TTL_S
+                if (now - self._health_cache_at) < ttl:
+                    return self._health_supports_fc_list
         try:
             data = client.health()
         except Exception as exc:
             status = int(getattr(exc, "status", 0) or 0)
             if status == 404:
-                # Public pilot port or old hub without /fc/v1/health.
+                # Public pilot port or old hub without /fc/v1/health (cache 1 hour).
                 with self._lock:
                     self._health_cache_url = norm_url
                     self._health_cache_at = now
@@ -389,7 +406,7 @@ class CofcAutoLinker:
         if not isinstance(rooms, list) or not rooms:
             return None
         matching: list[dict[str, Any]] = []
-        others: list[dict[str, Any]] = []
+        unbound: list[dict[str, Any]] = []
         for r in rooms:
             if not isinstance(r, dict) or not str(r.get("room_id") or "").strip():
                 continue
@@ -398,17 +415,18 @@ class CofcAutoLinker:
             if r.get("new_link") is False:
                 continue
             rfid = r.get("eve_fleet_id")
+            if rfid is None:
+                unbound.append(r)
+                continue
             try:
-                if rfid is not None and int(rfid) == int(fleet_id):
+                if int(rfid) == int(fleet_id):
                     matching.append(r)
-                    continue
             except (TypeError, ValueError):
-                pass
-            others.append(r)
-        # Hub returns cofc/rooms sorted newest-first by created_monotonic.
+                continue
+        # S6: never auto-link a room bound to a different fleet ID.
         if matching:
             return matching[0]
-        return others[0] if others else None
+        return unbound[0] if unbound else None
 
     def _poll_rooms_with_relogin(
         self,
@@ -477,11 +495,47 @@ class CofcAutoLinker:
             return "disabled"
         now = self._clock()
 
-        # Monitor an open room that we auto-joined using the org FC key.
+        # Monitor an open room that FCTool auto-joined (session OR org FC key).
         if isinstance(current_room, dict) and current_room.get("room_id"):
-            if not current_room.get("_auto_linked_with_key"):
+            is_auto = bool(
+                current_room.get("_auto_linked")
+                or current_room.get("_auto_linked_with_key")
+                or current_room.get("is_cofc_session")
+            )
+            if not is_auto:
                 return "room_open"
             rid = str(current_room.get("room_id") or "").strip()
+            # S1: if the linked character's own poll shows a different fleet ID
+            # for >= KEY_ROOM_MISSING_GRACE_S (2 min), detach quietly so search finds the new room.
+            room_fid_raw = current_room.get("eve_fleet_id")
+            try:
+                room_fid = int(room_fid_raw) if room_fid_raw is not None else None
+            except (TypeError, ValueError):
+                room_fid = None
+            linked_cid_raw = current_room.get("_auto_linked_char_id")
+            with self._lock:
+                linked_cid = int(linked_cid_raw or 0) or self._key_room_char_id or self._active_session_char_id
+                cur_entry = self._member_fleets.get(linked_cid) if linked_cid else None
+                cur_fid = cur_entry[0] if cur_entry is not None else None
+                mismatch = bool(room_fid is not None and cur_fid is not None and cur_fid != room_fid)
+                if mismatch:
+                    if self._fleet_mismatch_room_id != rid or self._fleet_mismatch_since is None:
+                        self._fleet_mismatch_room_id = rid
+                        self._fleet_mismatch_since = now
+                        detach_mismatch = False
+                    else:
+                        detach_mismatch = (now - self._fleet_mismatch_since) >= KEY_ROOM_MISSING_GRACE_S
+                else:
+                    if self._fleet_mismatch_room_id == rid:
+                        self._fleet_mismatch_room_id = ""
+                        self._fleet_mismatch_since = None
+                    detach_mismatch = False
+            if detach_mismatch:
+                self.reset_room_tracking()
+                on_quiet_detach(rid)
+                return "detached_fleet_changed"
+            if not current_room.get("_auto_linked_with_key"):
+                return "monitoring_session_room"
             with self._lock:
                 if self._key_room_id != rid:
                     self._key_room_id = rid
@@ -635,6 +689,19 @@ class CofcAutoLinker:
         cid = int(char_id or 0)
         now = self._clock()
         self.clear_char_session(cid)
+        # S2: enforce at most one recovery attempt per room per RECOVER_COOLDOWN_S (60 s).
+        if rid:
+            with self._lock:
+                last_at = self._recover_last_at.get(rid, -1e9)
+                if (now - last_at) < RECOVER_COOLDOWN_S:
+                    too_soon = True
+                else:
+                    self._recover_last_at[rid] = now
+                    too_soon = False
+            if too_soon:
+                self.reset_room_tracking()
+                on_quiet_detach(rid)
+                return False
         auth = get_auth_for_char(cid) if cid else None
         if (
             not rid
@@ -662,8 +729,11 @@ class CofcAutoLinker:
             self.reset_room_tracking()
             on_quiet_detach(rid)
             return False
+        # S2: new_link=False means roster is older than 15 min -> cannot start new link stream.
         still_allowed = any(
-            isinstance(r, dict) and str(r.get("room_id") or "").strip() == rid
+            isinstance(r, dict)
+            and str(r.get("room_id") or "").strip() == rid
+            and r.get("new_link") is not False
             for r in (rooms or ())
         )
         if not still_allowed:
