@@ -98,19 +98,6 @@ def _safe_str(value: Any, max_len: int, *, allow_newline: bool = False) -> str:
     return hub_protocol.sanitize_text(value, max_len, allow_newline=allow_newline)
 
 
-def _load_region_cache_offline() -> dict[str, str]:
-    """Load the local disk region cache only; never triggers HTTP."""
-    try:
-        from system_cache import load_region_cache
-
-        cached = load_region_cache()
-        if isinstance(cached, dict):
-            return cached
-    except Exception:
-        pass
-    return {}
-
-
 def _parse_wings(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, (list, tuple)):
         return []
@@ -160,7 +147,9 @@ def _parse_losses(raw: Any) -> MirroredLossLine | None:
         raw.get("relevant_deaths"), default=0, min_val=0, max_val=100_000
     ) or 0
     baseline = _safe_int(raw.get("baseline"), default=0, min_val=0, max_val=100_000) or 0
-    pct = _safe_float(raw.get("pct"), default=0.0, min_val=0.0, max_val=1000.0) or 0.0
+    pct = _safe_float(
+        raw.get("pct"), default=0.0, min_val=0.0, max_val=hub_protocol.MAX_FLEET_LOSS_PCT
+    ) or 0.0
     mode = _safe_str(raw.get("mode"), 24) or "main"
     text = _safe_str(raw.get("text"), 200)
     return MirroredLossLine(
@@ -264,7 +253,6 @@ def parse_fleet_view(
     prime_entries: list[tuple[str, int, str]] = []
     seen_prime: set[tuple[str, int]] = set()
 
-    region_cache: dict[str, str] | None = None
     raw_members = raw.get("members")
     if isinstance(raw_members, (list, tuple)):
         for m in raw_members:
@@ -298,16 +286,10 @@ def parse_fleet_view(
                     resolved_sys = None
                 sys_name = resolved_sys if isinstance(resolved_sys, str) and resolved_sys else "???"
 
-                if char_name:
+                if char_name and region_name_fn is not None:
                     try:
-                        if region_name_fn is not None:
-                            rname = region_name_fn(sys_id)
-                            region_name = rname if isinstance(rname, str) else ""
-                        else:
-                            if region_cache is None:
-                                region_cache = _load_region_cache_offline()
-                            rname = region_cache.get(str(sys_id), "")
-                            region_name = rname if isinstance(rname, str) else ""
+                        rname = region_name_fn(sys_id)
+                        region_name = rname if isinstance(rname, str) else ""
                     except Exception:
                         region_name = ""
 
@@ -349,16 +331,27 @@ def parse_fleet_view(
                 }
             )
 
-            if char_id > 0 and char_name and ("character", char_id) not in seen_prime:
+            if (
+                char_id > 0
+                and char_name
+                and char_name != str(char_id)
+                and ("character", char_id) not in seen_prime
+            ):
                 seen_prime.add(("character", char_id))
                 prime_entries.append(("character", char_id, char_name))
-            if ship_type_id > 0 and ship_name and ("type", ship_type_id) not in seen_prime:
+            if (
+                ship_type_id > 0
+                and ship_name
+                and ship_name != str(ship_type_id)
+                and ("type", ship_type_id) not in seen_prime
+            ):
                 seen_prime.add(("type", ship_type_id))
                 prime_entries.append(("type", ship_type_id, ship_name))
             if (
                 sys_id is not None
                 and sys_name
                 and sys_name != "???"
+                and sys_name != str(sys_id)
                 and ("solar_system", sys_id) not in seen_prime
             ):
                 seen_prime.add(("solar_system", sys_id))
@@ -406,7 +399,13 @@ def prime_view_names(
     entries = getattr(view, "prime_entries", None)
     if not entries:
         return 0
-    items = list(entries)
+    items = [
+        (cat, eid, name)
+        for (cat, eid, name) in entries
+        if name and name != str(eid)
+    ]
+    if not items:
+        return 0
     try:
         fn = prime_fn
         if fn is None:
