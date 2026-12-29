@@ -815,6 +815,141 @@ class HubClient:
                 "code": "",
             }
 
+    def send_fleet_command(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        *,
+        token_override: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Send a co-FC fleet command and wait for the FC's FCTool answer."""
+        try:
+            rid = _validate_room_id(room_id)
+            data = self._request_json(
+                "POST",
+                f"/fc/v1/rooms/{rid}/fleet-commands",
+                body=dict(payload or {}),
+                token_override=token_override,
+                timeout=(5.0, 15.0),
+            )
+            return True, data
+        except HubClientError as exc:
+            raw_detail = str(exc.detail or "").strip()
+            detail_low = raw_detail.lower()
+            if (
+                raw_detail
+                and not raw_detail.startswith("HTTP ")
+                and detail_low not in _GENERIC_AUTH_DETAILS
+                and detail_low not in _JARGON_MESSAGES
+                and not any(w in detail_low for w in _JARGON_WORDS)
+            ):
+                reason = raw_detail
+            else:
+                reason = str(exc)
+            err_dict: dict[str, Any] = {
+                "ok": False,
+                "running": False,
+                "reason": reason,
+                "error": reason,
+                "status": exc.status,
+                "code": exc.code,
+            }
+            if exc.retry_after_s is not None:
+                err_dict["retry_after_s"] = exc.retry_after_s
+            return False, err_dict
+        except Exception as exc:
+            log.warning("[hub] send_fleet_command failed: %s", exc)
+            return False, {
+                "ok": False,
+                "running": False,
+                "reason": "The FC's FCTool did not answer.",
+                "error": "Could not reach the hub.",
+                "status": 0,
+                "code": "",
+            }
+
+    def claim_fleet_command(
+        self,
+        room_id: str,
+        cmd_id: str,
+        *,
+        client_id: str = "",
+        token_override: str = "",
+    ) -> tuple[bool, str]:
+        """Claim a queued fleet command on the boss FC's PC before acting."""
+        try:
+            rid = _validate_room_id(room_id)
+            cid = _validate_id(cmd_id, "command ID")
+            extra: dict[str, str] = {}
+            clean_client = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
+            if clean_client:
+                extra[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client
+            data = self._request_json(
+                "POST",
+                f"/fc/v1/rooms/{rid}/fleet-commands/{cid}/claim",
+                body={},
+                token_override=token_override,
+                extra_headers=extra or None,
+                timeout=(5.0, 8.0),
+            )
+            claimed = bool(data.get("claim") or data.get("ok"))
+            return claimed, str(data.get("reason") or "")
+        except HubClientError as exc:
+            return False, str(exc)
+        except Exception as exc:
+            log.debug("[hub] claim_fleet_command failed: %s", exc)
+            return False, "Could not reach the hub."
+
+    def report_fleet_command_result(
+        self,
+        room_id: str,
+        cmd_id: str,
+        result_payload: dict[str, Any],
+        *,
+        client_id: str = "",
+        token_override: str = "",
+    ) -> bool:
+        """Report the outcome of a claimed fleet command to FCToolHub."""
+        try:
+            rid = _validate_room_id(room_id)
+            cid = _validate_id(cmd_id, "command ID")
+            extra: dict[str, str] = {}
+            clean_client = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
+            if clean_client:
+                extra[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client
+            self._request_json(
+                "POST",
+                f"/fc/v1/rooms/{rid}/fleet-commands/{cid}/result",
+                body=dict(result_payload or {}),
+                token_override=token_override,
+                extra_headers=extra or None,
+                timeout=(5.0, 10.0),
+            )
+            return True
+        except Exception as exc:
+            log.debug("[hub] report_fleet_command_result failed: %s", exc)
+            return False
+
+    def update_fleet_controls(
+        self,
+        room_id: str,
+        *,
+        paused: bool,
+        mode: str | None = None,
+        token_override: str = "",
+    ) -> dict[str, Any]:
+        """Update the active fleet's Co-FC control pause/mode setting on the hub."""
+        rid = _validate_room_id(room_id)
+        body: dict[str, Any] = {"paused": bool(paused)}
+        if mode is not None:
+            body["mode"] = str(mode).strip().lower()
+        return self._request_json(
+            "POST",
+            f"/fc/v1/rooms/{rid}/fleet-controls",
+            body=body,
+            token_override=token_override,
+        )
+
     def send_fc_message(
         self,
         room_id: str,
@@ -879,6 +1014,7 @@ class HubClient:
         room_id: str,
         *,
         token_override: str = "",
+        client_id: str = "",
         on_snapshot: Callable[[dict[str, Any]], None] | None = None,
         on_scout_intel: Callable[[dict[str, Any]], None] | None = None,
         on_scout_episode: Callable[[dict[str, Any]], None] | None = None,
@@ -887,6 +1023,8 @@ class HubClient:
         on_room_closed: Callable[[dict[str, Any]], None] | None = None,
         on_secret_rotated: Callable[[dict[str, Any]], None] | None = None,
         on_role_command: Callable[[dict[str, Any]], None] | None = None,
+        on_fleet_command: Callable[[dict[str, Any]], None] | None = None,
+        on_fleet_command_done: Callable[[dict[str, Any]], None] | None = None,
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         self.stop_stream()
@@ -929,7 +1067,10 @@ class HubClient:
             "room_closed": on_room_closed,
             "secret_rotated": on_secret_rotated,
             "role_command": on_role_command,
+            "fleet_command": on_fleet_command,
+            "fleet_command_done": on_fleet_command_done,
         }
+        clean_client_id = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
 
         def _run() -> None:
             backoff_idx = 0
@@ -952,7 +1093,10 @@ class HubClient:
                             hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
                             hub_protocol.FC_COMPACT_INTEL_HEADER: "1",
                             hub_protocol.FC_ACCEPT_ROLE_COMMANDS_HEADER: "1",
+                            hub_protocol.FC_ACCEPT_FLEET_COMMANDS_HEADER: "1",
                         }
+                        if clean_client_id:
+                            headers[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client_id
                         if on_state:
                             on_state("connecting")
                         resp = sse_session.get(

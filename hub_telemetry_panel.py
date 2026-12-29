@@ -201,6 +201,8 @@ class HubPanelCallbacks:
     probe_hub_me: Callable[[Callable[[dict[str, Any] | None], None]], None] | None = None
     open_fc_keys: Callable[[tk.Misc, dict[str, Any]], None] | None = None
     get_own_char_names: Callable[[], set[str]] | None = None
+    get_fleet_controls: Callable[[], dict[str, Any]] | None = None
+    set_fleet_controls: Callable[[str | None, bool | None], None] | None = None
 
 
 _MAX_CONFLICT_ROWS = 1

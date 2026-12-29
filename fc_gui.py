@@ -164,6 +164,7 @@ import ping_wiring
 import intel_assign_wiring
 import overview_scan_wiring
 import hub_wiring
+import fleet_controls_ui
 import fleet_view_wiring
 import preview_wiring
 from preview_wiring import (
@@ -5092,8 +5093,18 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._role_cofc_view.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=2, pady=2)
         self._role_cofc_view.grid_remove()
 
+        self._role_cofc_activity_bar = tk.Frame(tab, bg=BG_DARK)
         self._role_cofc_activity_lbl = tk.Label(
-            tab, text="", font=("Consolas", 8), fg=FG_DIM, bg=BG_DARK, anchor=tk.W
+            self._role_cofc_activity_bar, text="", font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_DARK, anchor=tk.W
+        )
+        self._role_cofc_pause_link = tk.Label(
+            self._role_cofc_activity_bar, text="Pause Co-FC controls",
+            font=("Consolas", 8, "underline"), fg=FG_YELLOW, bg=BG_DARK,
+            cursor="hand2", anchor=tk.W
+        )
+        self._role_cofc_pause_link.bind(
+            "<Button-1>", lambda _e: self._hub_pause_fleet_controls_clicked()
         )
 
         # Mouse-wheel scrolling handled by the global router (_on_global_mousewheel).
@@ -8452,6 +8463,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._last_polled_fleet_id = None
             self._last_polled_fleet_is_boss = False
             try:
+                end_ctrl = getattr(self, "_hub_on_fleet_ended_controls", None)
+                if callable(end_ctrl):
+                    end_ctrl()
                 self._hub_on_fleet_ended()
             except Exception:
                 pass
@@ -8602,13 +8616,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 else:
                     loc_text = ""
                 if rows_by_name is None:
-                    tk.Label(pilot_frame,
+                    plbl = tk.Label(pilot_frame,
                              text=f"    {char_name} {loc_text}",
                              font=("Consolas", 8), fg=FG_GREEN, bg=BG_PANEL, anchor=tk.W
-                             ).pack(anchor=tk.W)
+                             )
+                    plbl.pack(anchor=tk.W)
+                    plbl.bind(
+                        "<Button-3>",
+                        lambda e, _cid=_char_id, _cn=char_name: (
+                            fleet_controls_ui.on_pilot_right_click(self, e, _cid, _cn)
+                        ),
+                    )
                 else:
                     prow = rows_by_name.get(char_name.lower())
-                    self._build_decorated_pilot_row(pilot_frame, char_name, loc_text, prow)
+                    self._build_decorated_pilot_row(
+                        pilot_frame, char_name, loc_text, prow, char_id=_char_id
+                    )
 
             # If this ship type was expanded before the rebuild, restore the
             # open state immediately (mirrors the toggle's "open" branch).
@@ -8632,7 +8655,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             for w in (ship_row, arrow, ship_label):
                 w.bind("<Button-1>", toggle)
 
-    def _build_decorated_pilot_row(self, parent, char_name, loc_text, prow):
+    def _build_decorated_pilot_row(self, parent, char_name, loc_text, prow, char_id=None):
         """Render one pilot row, optionally decorated with inline booster cells.
 
         The name label matches the plain (undecorated) pilot label exactly so a
@@ -8643,9 +8666,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         off-thread into self._booster_ship_names."""
         rf = tk.Frame(parent, bg=BG_PANEL)
         rf.pack(anchor=tk.W, fill=tk.X)
-        tk.Label(rf, text=f"    {char_name} {loc_text}",
+        plbl = tk.Label(rf, text=f"    {char_name} {loc_text}",
                  font=("Consolas", 8), fg=FG_GREEN, bg=BG_PANEL, anchor=tk.W
-                 ).pack(side=tk.LEFT)
+                 )
+        plbl.pack(side=tk.LEFT)
+        if char_id:
+            plbl.bind(
+                "<Button-3>",
+                lambda e, _cid=char_id, _cn=char_name: (
+                    fleet_controls_ui.on_pilot_right_click(self, e, _cid, _cn)
+                ),
+            )
         if prow is None or not prow.cells:
             return
         ship_name = (self._booster_ship_names.get(prow.ship_type_id)
@@ -16893,6 +16924,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _refresh_fleet_doctrine_combo(self):
         """Keep the Fleet-tab doctrine dropdown's values in sync with the library.
         Preserves the current selection if it still exists."""
+        if getattr(self, "_fleet_view_source", "") == "mirror":
+            fleet_controls_ui.sync_mirrored_doctrine_combo(self)
+            return
         combo = getattr(self, "_fleet_doctrine_combo", None)
         if combo is None:
             return
@@ -16907,6 +16941,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _on_fleet_doctrine_change(self):
         """Persist the Fleet-tab doctrine pick and re-render the role sections."""
+        if getattr(self, "_fleet_view_source", "") == "mirror":
+            fleet_controls_ui.on_mirrored_doctrine_selected(self)
+            return
         var = getattr(self, "_fleet_doctrine_var", None)
         if var is None:
             return
@@ -18499,7 +18536,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._motd_is_boss = bool(is_boss)
         btn = getattr(self, "_motd_set_btn", None)
         if btn is not None:
-            btn.config(state=(tk.NORMAL if self._motd_is_boss else tk.DISABLED))
+            can_click = bool(
+                self._motd_is_boss
+                or getattr(self, "_fleet_view_source", "") == "mirror"
+            )
+            btn.config(state=(tk.NORMAL if can_click else tk.DISABLED))
         color = FG_GREEN if is_boss else (FG_YELLOW if fleet_id else FG_DIM)
         self._motd_fleet_status.config(text=msg, fg=color)
 
@@ -18538,12 +18579,36 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     pass
             return False
 
+        if quiet:
+            skip_fn = getattr(self, "_hub_should_skip_auto_motd", None)
+            if callable(skip_fn):
+                skip, skip_msg = skip_fn()
+                if skip:
+                    label = getattr(self, "_motd_fleet_status", None)
+                    if label is not None:
+                        try:
+                            label.config(text=skip_msg, fg=FG_YELLOW)
+                        except tk.TclError:
+                            pass
+                    return False
+
+        if (
+            not quiet
+            and (not self._motd_is_boss or not self._motd_fleet_id)
+            and getattr(self, "_fleet_view_source", "") == "mirror"
+        ):
+            return fleet_controls_ui.handle_mirrored_set_motd(self, on_done=on_done)
+
         if not quiet and (not self._motd_is_boss or not self._motd_fleet_id):
             messagebox.showwarning(
                 "Cannot set MOTD",
                 "The selected FC character must be the current fleet boss. "
                 "Use 'Refresh fleet' after forming/joining a fleet.", parent=root)
             return False
+        if not quiet:
+            touched_fn = getattr(self, "_hub_on_fc_touched_motd", None)
+            if callable(touched_fn):
+                touched_fn()
         auth = self._motd_selected_fc_auth() or self.esi_auth
         if auth is None or not auth.is_authenticated:
             if quiet:
@@ -18792,6 +18857,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             pass
         if self._motd_link_enabled:
             import time
+            touched_fn = getattr(self, "_hub_on_fc_touched_motd", None)
+            if callable(touched_fn):
+                touched_fn()
             self._motd_last_check_ts = time.monotonic()
             self._motd_maybe_autopush()   # push now if something changed
         self._motd_update_link_indicator()
@@ -18823,6 +18891,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         returns nothing proceeds exactly as if the guard were off, so a transient
         ESI hiccup never drops the link."""
         if not getattr(self, "_motd_link_enabled", False):
+            return
+        skip_fn = getattr(self, "_hub_should_skip_auto_motd", None)
+        if callable(skip_fn) and skip_fn()[0]:
             return
         # AV1: a restored draft waits until the FC edits, loads a template, or hits Set.
         if getattr(self, "_motd_draft_pending_edit", False):
@@ -19300,6 +19371,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._clear_motd_builder()
         self._motd_draft_pending_edit = False
         self._motd_clear_draft()
+        touched_fn = getattr(self, "_hub_on_fc_touched_motd", None)
+        if callable(touched_fn):
+            touched_fn()
         if getattr(self, "_motd_link_enabled", False):
             try:
                 self._motd_last_pushed_markup = self._motd_output_markup()[0]
@@ -24381,6 +24455,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 return "(MOTD not pushed — no doctrine in the MOTD composer)"
             if getattr(shown, "id", None) != doctrine_id:
                 return "(MOTD not pushed — composer shows another doctrine)"
+        skip_fn = getattr(self, "_hub_should_skip_auto_motd", None)
+        if callable(skip_fn):
+            skip, skip_msg = skip_fn()
+            if skip:
+                self._motd_set_fleet_status(skip_msg, FG_YELLOW)
+                return skip_msg
         if getattr(self, "_motd_link_enabled", False):
             return "MOTD auto-update will push"
         if not getattr(self, "_motd_is_boss", False) or \
@@ -31703,6 +31783,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         import ship_classes
         fleet_id = getattr(self, "_last_polled_fleet_id", None)
         is_boss = bool(getattr(self, "_last_polled_fleet_is_boss", False))
+        if (not fleet_id or not is_boss) and getattr(self, "_fleet_view_source", "") == "mirror":
+            fleet_controls_ui.handle_mirrored_kick_pods(self)
+            return
         if not fleet_id or not is_boss:
             self._themed_modal(
                 "Kick Pods",
@@ -31757,6 +31840,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             _do_kick(pods)
 
         def _do_kick(pods):
+            self._kick_pods_inflight = True
+
             def worker():
                 try:
                     import kick_pods
@@ -31771,6 +31856,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             threading.Thread(target=worker, daemon=True).start()
 
         def _done(kicked, failed, skipped=0, reread_ok=True):
+            self._kick_pods_inflight = False
             if reread_ok is None:
                 self._themed_modal(
                     "Kick Pods",
@@ -31805,7 +31891,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         menu = tk.Menu(btn, tearoff=0, bg=BG_PANEL, fg=FG_TEXT,
                        activebackground=FG_ACCENT, activeforeground=BG_DARK)
         menu.add_command(label="Kick Pods", command=self._kick_pods_from_fleet)
-        menu.add_command(label="Disband Fleet", command=self._disband_fleet)
+        if getattr(self, "_fleet_view_source", "") != "mirror":
+            menu.add_command(label="Disband Fleet", command=self._disband_fleet)
         self._post_menu(menu, btn.winfo_rootx(),
                         btn.winfo_rooty() + btn.winfo_height())
 

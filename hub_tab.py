@@ -262,6 +262,38 @@ class HubSetupDialog:
             fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=440,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+        row3c = tk.Frame(box, bg=BG_PANEL)
+        row3c.pack(fill=tk.X, padx=10, pady=(0, 4))
+        tk.Label(
+            row3c, text="Co-FCs may control my fleet:", font=_FONT,
+            fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self._fleet_ctrl_mode_labels = {
+            "nobody": "Nobody",
+            "keys": "FCs with their own key",
+            "all": "All Co-FCs",
+        }
+        self._fleet_ctrl_label_to_mode = {v: k for k, v in self._fleet_ctrl_mode_labels.items()}
+        self._fleet_ctrl_mode_var = tk.StringVar(value=self._fleet_ctrl_mode_labels["keys"])
+        self._fleet_ctrl_paused = False
+        self._fleet_ctrl_combo = ttk.Combobox(
+            row3c,
+            textvariable=self._fleet_ctrl_mode_var,
+            state="readonly",
+            width=24,
+            values=tuple(self._fleet_ctrl_mode_labels[k] for k in ("nobody", "keys", "all")),
+        )
+        self._fleet_ctrl_combo.pack(side=tk.LEFT, padx=(0, 8))
+        self._fleet_ctrl_combo.bind("<<ComboboxSelected>>", self._on_fleet_ctrl_mode_change)
+        self._btn_fleet_ctrl_pause = ttk.Button(
+            row3c,
+            text="Pause",
+            style="Dark.TButton",
+            command=self._on_fleet_ctrl_pause_toggle,
+            state=tk.DISABLED,
+        )
+        self._btn_fleet_ctrl_pause.pack(side=tk.LEFT)
+
         row4 = tk.Frame(box, bg=BG_PANEL)
         row4.pack(fill=tk.X, padx=10, pady=(4, 4))
         ttk.Button(row4, text="Save", style="Dark.TButton",
@@ -338,6 +370,18 @@ class HubSetupDialog:
         self._auto_motd_var.set(bool(cfg.get("auto_embed_motd", True)))
         self._cofc_auto_link_var.set(bool(cfg.get("cofc_auto_link", True)))
         self._toasts_var.set(bool(cfg.get("toasts_enabled", False)))
+        raw_fc = cfg.get("fleet_controls")
+        mode = str(raw_fc.get("mode") if isinstance(raw_fc, dict) else "keys").strip().lower()
+        if mode not in self._fleet_ctrl_mode_labels:
+            mode = "keys"
+        self._fleet_ctrl_mode_var.set(self._fleet_ctrl_mode_labels[mode])
+        get_fc = getattr(self._cb, "get_fleet_controls", None)
+        if callable(get_fc):
+            try:
+                cur_fc = get_fc() or {}
+                self.update_fleet_controls(cur_fc)
+            except Exception:
+                pass
 
     def refresh_from_cfg(self) -> None:
         if not self.exists():
@@ -423,6 +467,50 @@ class HubSetupDialog:
             )
         except tk.TclError:
             pass
+        try:
+            self._btn_fleet_ctrl_pause.configure(
+                state=(tk.NORMAL if can_rotate else tk.DISABLED)
+            )
+        except tk.TclError:
+            pass
+
+    def update_fleet_controls(self, controls: dict[str, Any] | None) -> None:
+        if not self.exists() or not isinstance(controls, dict):
+            return
+        mode = str(controls.get("mode") or "keys").strip().lower()
+        if mode in self._fleet_ctrl_mode_labels:
+            try:
+                self._fleet_ctrl_mode_var.set(self._fleet_ctrl_mode_labels[mode])
+            except tk.TclError:
+                pass
+        self._fleet_ctrl_paused = bool(controls.get("paused", False))
+        try:
+            self._btn_fleet_ctrl_pause.configure(
+                text=("Resume" if self._fleet_ctrl_paused else "Pause")
+            )
+        except tk.TclError:
+            pass
+
+    def _on_fleet_ctrl_mode_change(self, _event: Any = None) -> None:
+        mode = self._fleet_ctrl_label_to_mode.get(self._fleet_ctrl_mode_var.get(), "keys")
+        setter = getattr(self._cb, "set_fleet_controls", None)
+        if callable(setter):
+            setter(mode, None)
+        else:
+            self._save_settings()
+
+    def _on_fleet_ctrl_pause_toggle(self) -> None:
+        target = not bool(self._fleet_ctrl_paused)
+        setter = getattr(self._cb, "set_fleet_controls", None)
+        if callable(setter):
+            setter(None, target)
+            self._fleet_ctrl_paused = target
+            try:
+                self._btn_fleet_ctrl_pause.configure(
+                    text=("Resume" if target else "Pause")
+                )
+            except tk.TclError:
+                pass
 
     def set_message(self, text: str, color: str = FG_DIM) -> None:
         if not self.exists():
@@ -456,6 +544,10 @@ class HubSetupDialog:
             "auto_embed_motd": bool(self._auto_motd_var.get()),
             "cofc_auto_link": bool(self._cofc_auto_link_var.get()),
             "toasts_enabled": bool(self._toasts_var.get()),
+            "fleet_controls": {
+                "mode": self._fleet_ctrl_label_to_mode.get(self._fleet_ctrl_mode_var.get(), "keys"),
+                "paused": False,
+            },
         })
         if self.exists() and not getattr(self, "_msg_error_seen", False) and not self._msg_lbl.cget("text"):
             self.set_message("Saved.", FG_GREEN)
@@ -1013,6 +1105,10 @@ class HubTabHost:
                 self._last_room_meta["is_owner"] = snap["is_owner"]
             if snap.get("tidi") is not None and self._setup_dlg is not None and self._setup_dlg.exists():
                 self._setup_dlg.set_tidi(snap["tidi"])
+            fv = snap.get("fleet_view")
+            if isinstance(fv, dict) and isinstance(fv.get("controls"), dict):
+                if self._setup_dlg is not None and self._setup_dlg.exists():
+                    self._setup_dlg.update_fleet_controls(fv["controls"])
         p = self.active_panel
         if p is None:
             self._pending_snapshot_dirty = True
@@ -1185,3 +1281,8 @@ class HubTabHost:
         p = self.active_panel
         if p is not None:
             p.set_fit_compliance(agg, on_click=self._last_fit_compliance_click)
+
+    def update_fleet_controls(self, controls: dict[str, Any] | None) -> None:
+        dlg = self._setup_dlg
+        if dlg is not None and dlg.exists():
+            dlg.update_fleet_controls(controls)

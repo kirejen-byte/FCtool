@@ -30,6 +30,8 @@ import cofc_link
 import dpapi_helper
 import fast_calls
 import fc_toast_helper
+import fleet_commands
+import fleet_controls_ui
 import fleet_view_wiring
 import hotkey_service
 import hub_client
@@ -239,6 +241,7 @@ DEFAULTS: dict[str, Any] = {
     "popout_geometry": "",
     "member_enabled": True,
     "member_disabled_chars": [],
+    "fleet_controls": {"mode": "keys", "paused": False},
 }
 
 
@@ -613,6 +616,14 @@ class HubWiringMixin:
         self._cofc_recover_inflight_rid = ""
         self._cofc_timer_after_id = None
         fleet_view_wiring.init_state(self)
+        self._fleet_motd_override = fleet_commands.MotdOverrideTracker()
+        self._fleet_cmd_executor: fleet_commands.FleetCommandExecutor | None = None
+        self._hub_fleet_cmd_exec_rid: str = ""
+        self._hub_fleet_controls_paused: bool = False
+        self._hub_pending_fleet_cmds: dict[str, Any] = {}
+        self._hub_activity_clear_after_id: str | None = None
+        self._hub_post_cmd_refresh_after_id: str | None = None
+        self._own_fleet_wings_cache: tuple[int, float, list[dict[str, Any]]] | None = None
         self._hub_toasts = hub_toasts.HubToastEngine(enabled=False)
         self._hub_room: dict[str, Any] | None = None
         self._hub_room_token_override: str = ""
@@ -1456,6 +1467,19 @@ class HubWiringMixin:
             if nm:
                 names.add(nm.casefold())
         return names
+
+    def _hub_own_char_ids(self) -> set[int]:
+        ids: set[int] = set()
+        for acct in (getattr(self, "esi_accounts", None) or ()):
+            cid = getattr(acct, "character_id", None)
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+                ids.add(cid)
+        for attr in ("esi_auth", "_hub_boss_auth"):
+            acct = getattr(self, attr, None)
+            cid = getattr(acct, "character_id", None)
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+                ids.add(cid)
+        return ids
 
     def _cofc_get_auth_for_char(self, char_id: int) -> Any:
         """Return ONLY the existing login object in ``esi_accounts`` (never creates one)."""
@@ -2661,11 +2685,31 @@ class HubWiringMixin:
         old_stored = str(cfg.get("fc_api_key") or "").strip()
         old_key, old_ok = dpapi_helper.unprotect_secret_checked(old_stored)
         old_key = old_key.strip()
+        old_fc_raw = cfg.get("fleet_controls")
+        old_fc_mode = (
+            str(old_fc_raw.get("mode") or "keys").strip().lower()
+            if isinstance(old_fc_raw, dict)
+            else "keys"
+        )
         for k in DEFAULTS:
             if k == "fc_api_key":
                 continue
+            if k == "fleet_controls":
+                if k in values and isinstance(values[k], dict):
+                    raw_mode = str(values[k].get("mode") or "keys").strip().lower()
+                    if raw_mode not in hub_protocol.FLEET_CONTROLS_MODES:
+                        raw_mode = "keys"
+                    # Paused is per-fleet in memory; never persist paused=True.
+                    cfg["fleet_controls"] = {"mode": raw_mode, "paused": False}
+                continue
             if k in values:
                 cfg[k] = values[k]
+        new_fc_raw = cfg.get("fleet_controls")
+        new_fc_mode = (
+            str(new_fc_raw.get("mode") or "keys").strip().lower()
+            if isinstance(new_fc_raw, dict)
+            else "keys"
+        )
         entered_new_key = False
         preserve_unreadable = False
         if "fc_api_key" in values:
@@ -2714,6 +2758,12 @@ class HubWiringMixin:
             self._cofc_cancel_timer()
         if new_url.rstrip("/") != old_url.rstrip("/"):
             self._cofc_get_linker().reset_health_cache()
+        if new_fc_mode != old_fc_mode:
+            fleet_controls_ui.push_controls_async(
+                self,
+                paused=bool(getattr(self, "_hub_fleet_controls_paused", False)),
+                mode=new_fc_mode,
+            )
         if preserve_unreadable:
             self._hub_notify_key_unreadable()
         elif self._hub_auth_failed:
@@ -3158,6 +3208,8 @@ class HubWiringMixin:
             probe_hub_me=self._hub_probe_me,
             open_fc_keys=self._hub_open_fc_keys,
             get_own_char_names=self._hub_own_char_names,
+            get_fleet_controls=self._hub_get_fleet_controls,
+            set_fleet_controls=self._hub_set_fleet_controls,
         )
 
     def _hub_close_fc_keys_dialog(self) -> None:
@@ -3936,6 +3988,7 @@ class HubWiringMixin:
         self._hub_client.start_stream(
             rid,
             token_override=token,
+            client_id=str(getattr(self, "_fleet_view_client_id", "") or ""),
             on_snapshot=lambda s, _rid=rid: self._post_ui(self._hub_apply_snapshot, s, _rid),
             on_scout_intel=lambda i, _rid=rid: self._post_ui(self._hub_on_scout_intel, i, _rid),
             on_scout_episode=lambda e, _rid=rid: self._hub_on_scout_episode(e, _rid),
@@ -3944,6 +3997,8 @@ class HubWiringMixin:
             on_room_closed=lambda c, _rid=rid: self._post_ui(self._hub_on_room_closed, c, _rid),
             on_secret_rotated=lambda d, _rid=rid: self._post_ui(self._hub_on_secret_rotated, d, _rid),
             on_role_command=lambda cmd, _rid=rid: self._post_ui(self._hub_on_role_command, cmd, _rid),
+            on_fleet_command=lambda cmd, _rid=rid: self._post_ui(self._hub_on_fleet_command, cmd, _rid),
+            on_fleet_command_done=lambda ev, _rid=rid: self._post_ui(self._hub_on_fleet_command_done, ev, _rid),
             on_state=lambda st, _rid=rid, _g=sgen: self._post_ui(self._hub_on_stream_state, st, _rid, _g),
         )
 
@@ -4596,6 +4651,10 @@ class HubWiringMixin:
         self._hub_role_cmd_inflight = False
         self._hub_role_cmd_gen = getattr(self, "_hub_role_cmd_gen", 0) + 1
         self._hub_awaiting_role_adopt = False
+        self._hub_on_fleet_ended_controls()
+        pending_fc = getattr(self, "_hub_pending_fleet_cmds", None)
+        if isinstance(pending_fc, dict):
+            pending_fc.clear()
         self._hub_set_role_cofc_activity("")
         self._hub_clear_pending_own_fleet()
         wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
@@ -5161,26 +5220,479 @@ class HubWiringMixin:
             return False
         return bool(self._hub_supports_cofc_roles() and snap.get("role_commands") is True)
 
-    def _hub_set_role_cofc_activity(self, text: str) -> None:
+    def _hub_set_role_cofc_activity(
+        self,
+        text: str,
+        *,
+        show_pause_link: bool = False,
+        auto_clear_ms: int = 0,
+    ) -> None:
+        old_aid = getattr(self, "_hub_activity_clear_after_id", None)
+        self._hub_activity_clear_after_id = None
+        root = getattr(self, "root", None)
+        if old_aid is not None and root is not None:
+            try:
+                root.after_cancel(old_aid)
+            except Exception:
+                pass
         lbl = getattr(self, "_role_cofc_activity_lbl", None)
         if lbl is None:
             return
+        bar = getattr(self, "_role_cofc_activity_bar", None)
+        pause_link = getattr(self, "_role_cofc_pause_link", None)
         clean = str(text or "").strip()
         try:
             if clean:
                 lbl.config(text=clean)
-                if not lbl.winfo_manager():
-                    outer = getattr(self, "_role_outer", None)
-                    if outer is not None and outer.winfo_manager() == "pack":
-                        lbl.pack(fill=tk.X, padx=12, pady=(0, 2), after=outer)
-                    else:
-                        lbl.pack(fill=tk.X, padx=12, pady=(0, 2))
+                if bar is not None:
+                    if not bar.winfo_manager():
+                        outer = getattr(self, "_role_outer", None)
+                        if outer is not None and outer.winfo_manager() == "pack":
+                            bar.pack(fill=tk.X, padx=12, pady=(0, 2), after=outer)
+                        else:
+                            bar.pack(fill=tk.X, padx=12, pady=(0, 2))
+                    if not lbl.winfo_manager():
+                        lbl.pack(side=tk.LEFT)
+                    if pause_link is not None:
+                        want_pause = bool(
+                            show_pause_link
+                            and not getattr(self, "_hub_fleet_controls_paused", False)
+                        )
+                        if want_pause and not pause_link.winfo_manager():
+                            pause_link.pack(side=tk.LEFT, padx=(10, 0))
+                        elif not want_pause and pause_link.winfo_manager():
+                            pause_link.pack_forget()
+                else:
+                    if not lbl.winfo_manager():
+                        outer = getattr(self, "_role_outer", None)
+                        if outer is not None and outer.winfo_manager() == "pack":
+                            lbl.pack(fill=tk.X, padx=12, pady=(0, 2), after=outer)
+                        else:
+                            lbl.pack(fill=tk.X, padx=12, pady=(0, 2))
+                if auto_clear_ms > 0 and root is not None:
+                    def _clear_later() -> None:
+                        self._hub_activity_clear_after_id = None
+                        self._hub_set_role_cofc_activity("")
+
+                    try:
+                        self._hub_activity_clear_after_id = root.after(int(auto_clear_ms), _clear_later)
+                    except Exception:
+                        self._hub_activity_clear_after_id = None
             else:
                 lbl.config(text="")
                 if lbl.winfo_manager():
                     lbl.pack_forget()
+                if pause_link is not None and pause_link.winfo_manager():
+                    pause_link.pack_forget()
+                if bar is not None and bar.winfo_manager():
+                    bar.pack_forget()
         except Exception:
             log.warning("[hub] failed to update role activity label", exc_info=True)
+
+    # -- B2: Co-FC fleet controls -------------------------------------------
+
+    def _hub_get_fleet_controls(self) -> dict[str, Any]:
+        return fleet_controls_ui.get_controls_state(self)
+
+    def _hub_set_fleet_controls(
+        self, mode: str | None = None, paused: bool | None = None
+    ) -> None:
+        if mode is not None:
+            fleet_controls_ui.set_controls_mode(self, mode)
+        if paused is not None:
+            fleet_controls_ui.set_controls_paused(self, paused)
+
+    def _hub_pause_fleet_controls_clicked(self) -> None:
+        fleet_controls_ui.set_controls_paused(self, True)
+
+    def _hub_on_fc_touched_motd(self) -> None:
+        tracker = getattr(self, "_fleet_motd_override", None)
+        if tracker is not None:
+            tracker.on_fc_touched_motd()
+
+    def _hub_should_skip_auto_motd(self) -> tuple[bool, str]:
+        tracker = getattr(self, "_fleet_motd_override", None)
+        if tracker is None:
+            return (False, "")
+        return tracker.should_skip_auto_motd()
+
+    def _hub_stop_fleet_cmd_executor(self) -> None:
+        ex = getattr(self, "_fleet_cmd_executor", None)
+        self._fleet_cmd_executor = None
+        self._hub_fleet_cmd_exec_rid = ""
+        if ex is not None:
+            try:
+                ex.stop(timeout=0.0)
+            except Exception:
+                pass
+        aid = getattr(self, "_hub_post_cmd_refresh_after_id", None)
+        self._hub_post_cmd_refresh_after_id = None
+        root = getattr(self, "root", None)
+        if aid is not None and root is not None:
+            try:
+                root.after_cancel(aid)
+            except Exception:
+                pass
+
+    def _hub_on_fleet_ended_controls(self) -> None:
+        self._hub_fleet_controls_paused = False
+        tracker = getattr(self, "_fleet_motd_override", None)
+        if tracker is not None:
+            tracker.on_fleet_ended()
+        self._hub_stop_fleet_cmd_executor()
+
+    def _hub_on_fleet_command(
+        self, cmd: dict[str, Any], expected_room_id: str | None = None
+    ) -> None:
+        if not self._hub_matches_room(expected_room_id):
+            return
+        if not isinstance(cmd, dict):
+            return
+        room = getattr(self, "_hub_room", None) or {}
+        if _hub_is_cofc_token_room(room):
+            return
+        rid = str(room.get("room_id") or "").strip()
+        if not rid:
+            return
+        ex = self._hub_ensure_fleet_cmd_executor(rid)
+        ex.submit(cmd)
+
+    def _hub_on_fleet_command_done(
+        self, ev: dict[str, Any], expected_room_id: str | None = None
+    ) -> None:
+        if not self._hub_matches_room(expected_room_id):
+            return
+        fleet_controls_ui.on_fleet_command_done(self, ev)
+
+    def _hub_schedule_post_cmd_refresh(self, delay_s: float) -> None:
+        if getattr(self, "_hub_post_cmd_refresh_after_id", None) is not None:
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        delay_ms = max(0, int(float(delay_s or 0.0) * 1000))
+
+        def _fire() -> None:
+            self._hub_post_cmd_refresh_after_id = None
+            ex = getattr(self, "_fleet_cmd_executor", None)
+            if ex is not None:
+                ex.mark_refresh_completed()
+            self._fleet_refresh_asap = True
+            ref = getattr(self, "_refresh_fleet_locations", None)
+            if callable(ref):
+                try:
+                    ref()
+                except Exception:
+                    pass
+
+        try:
+            self._hub_post_cmd_refresh_after_id = root.after(delay_ms, _fire)
+        except Exception:
+            self._hub_post_cmd_refresh_after_id = None
+
+    def _hub_record_fleet_cmd_activity(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        self._hub_set_role_cofc_activity(
+            clean,
+            show_pause_link=True,
+            auto_clear_ms=fleet_controls_ui.ACTIVITY_AUTO_CLEAR_MS,
+        )
+        tab_host = getattr(self, "_hub_tab_host", None)
+        if tab_host is not None and callable(getattr(tab_host, "append_event_line", None)):
+            tab_host.append_event_line(f"[Co-FC] {clean}")
+        elif self._hub_panel and self._hub_panel.exists():
+            self._hub_panel.append_event_line(f"[Co-FC] {clean}")
+
+    def _hub_motd_budget_plain(self) -> int:
+        try:
+            import motd_builder
+
+            default_b = motd_builder.MOTD_BUDGET_DEFAULT
+        except Exception:
+            default_b = 3000
+        try:
+            val = int(
+                ((getattr(self, "config", None) or {}).get("fittings") or {}).get(
+                    "motd_budget", default_b
+                )
+            )
+            return val if val > 0 else default_b
+        except (TypeError, ValueError):
+            return default_b
+
+    def _hub_active_boss_fleet_id_plain(self) -> int | None:
+        if getattr(self, "_hub_boss_auth", None) is not None:
+            fid = getattr(self, "_hub_last_roster_fleet_id", None)
+        else:
+            fid = getattr(self, "_last_polled_fleet_id", None)
+        try:
+            return int(fid) if fid is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _hub_apply_cofc_motd_worker(self, motd_text: str, sender: str) -> fleet_commands.CommandResult:
+        import fleet_esi
+        import motd_builder
+
+        tracker = getattr(self, "_fleet_motd_override", None)
+        if tracker is None:
+            tracker = fleet_commands.MotdOverrideTracker()
+            self._fleet_motd_override = tracker
+
+        fid = self._hub_active_boss_fleet_id_plain()
+        auth = self._hub_active_boss_auth()
+        if not fid or auth is None or not getattr(auth, "is_authenticated", False):
+            return fleet_commands.CommandResult(
+                False, "The FC is no longer fleet boss.", esi_status=403
+            )
+
+        def _ensure_code_and_check(text: str) -> tuple[bool, str, str]:
+            final_text = str(text or "")
+            budget = self._hub_motd_budget_plain()
+            hub_cfg = self._hub_cfg(create=False, side_effects=False)
+            hub_prefix = str(hub_cfg.get("motd_prefix") or "MC")
+            if bool(hub_cfg.get("auto_embed_motd", True)):
+                code = self._hub_motd_code(fleet_id=fid)
+                if code:
+                    embedded, _ = embed_hub_code_in_motd(final_text, code, prefix=hub_prefix)
+                    final_text = embedded
+            if motd_builder.estimate_length(final_text) > budget:
+                return (
+                    False,
+                    "",
+                    f"MOTD is too long ({motd_builder.estimate_length(final_text)} of {budget} chars).",
+                )
+            return (True, final_text, "")
+
+        def _wait_idle() -> bool:
+            deadline = time.monotonic() + 15.0
+            while True:
+                busy = bool(
+                    getattr(self, "_motd_autopush_inflight", False)
+                    or getattr(self, "_motd_quiet_inflight", False)
+                    or getattr(self, "_motd_refit_inflight", False)
+                    or getattr(self, "_hub_motd_embed_inflight", False)
+                    or getattr(self, "_motd_manual_inflight", False)
+                    or getattr(getattr(self, "_form_controller", None), "push_inflight", False)
+                )
+                if not busy:
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.05)
+
+        def _run_on_ui(fn: Callable[[], Any], timeout_s: float = 3.0) -> None:
+            done = threading.Event()
+
+            def _wrap() -> None:
+                try:
+                    fn()
+                finally:
+                    done.set()
+
+            self._post_ui(_wrap)
+            done.wait(timeout=timeout_s)
+
+        def _disarm() -> None:
+            def _do() -> None:
+                fn = getattr(self, "_motd_disarm_link", None)
+                if callable(fn):
+                    fn()
+                else:
+                    self._motd_link_enabled = False
+
+            _run_on_ui(_do)
+
+        def _rearm() -> None:
+            def _do() -> None:
+                var = getattr(self, "_motd_link_var", None)
+                tog = getattr(self, "_motd_toggle_link", None)
+                if var is not None and callable(tog):
+                    var.set(True)
+                    tog()
+                else:
+                    self._motd_link_enabled = True
+
+            _run_on_ui(_do)
+
+        def _write(final_text: str) -> tuple[bool, int | None, str, dict[str, str]]:
+            ex_fn = getattr(auth, "set_fleet_motd_ex", None)
+            if callable(ex_fn):
+                ok_w, st_w, detail_w = ex_fn(fid, final_text)
+                status_w = int(st_w) if isinstance(st_w, int) and not isinstance(st_w, bool) else None
+                err_w = (
+                    "The FC is no longer fleet boss."
+                    if status_w == 403
+                    else str(detail_w or "")
+                )
+            else:
+                ok_w = bool(auth.set_fleet_motd(fid, final_text))
+                status_w = 204 if ok_w else None
+                err_w = "" if ok_w else "EVE refused the MOTD change."
+            hdrs = fleet_commands.extract_retry_headers(auth) if auth is not None else {}
+            if ok_w:
+                # Update baseline WITHOUT calling _motd_record_manual_push so FC's
+                # draft and doctrine targets remain untouched.
+                def _note_baseline() -> None:
+                    self._motd_last_pushed_markup = final_text
+                    self._motd_baseline_gen = getattr(self, "_motd_baseline_gen", 0) + 1
+
+                _run_on_ui(_note_baseline)
+            return (bool(ok_w), status_w, err_w, hdrs)
+
+        return tracker.apply_cofc_motd(
+            sender=sender,
+            motd_text=motd_text,
+            wait_idle_fn=_wait_idle,
+            is_auto_update_on_fn=lambda: bool(getattr(self, "_motd_link_enabled", False)),
+            disarm_auto_update_fn=_disarm,
+            rearm_auto_update_fn=_rearm,
+            write_motd_fn=_write,
+            ensure_code_and_check_fn=_ensure_code_and_check,
+        )
+
+    def _hub_apply_cofc_doctrine_worker(
+        self, doctrine_id: str, sender: str
+    ) -> fleet_commands.CommandResult:
+        fittings = getattr(self, "fittings", None)
+        target = None
+        if fittings is not None and callable(getattr(fittings, "list_doctrines", None)):
+            for d in fittings.list_doctrines() or ():
+                if str(getattr(d, "id", "") or "") == doctrine_id:
+                    target = d
+                    break
+        if target is None:
+            return fleet_commands.CommandResult(False, "Doctrine not found.")
+        dname = str(getattr(target, "name", "") or "")
+        done = threading.Event()
+        err_holder: list[str] = []
+
+        def _apply() -> None:
+            try:
+                fvar = getattr(self, "_fleet_doctrine_var", None)
+                if fvar is None:
+                    err_holder.append("Doctrine selector unavailable.")
+                    return
+                fvar.set(dname)
+                fn = getattr(self, "_on_fleet_doctrine_change", None)
+                if callable(fn):
+                    fn()
+            except Exception as exc:
+                err_holder.append(str(exc))
+            finally:
+                done.set()
+
+        self._post_ui(_apply)
+        done.wait(timeout=3.0)
+        if err_holder:
+            return fleet_commands.CommandResult(False, err_holder[0])
+        return fleet_commands.CommandResult(True, f"{sender} changed the doctrine to {dname}")
+
+    def _hub_ensure_fleet_cmd_executor(self, rid: str) -> fleet_commands.FleetCommandExecutor:
+        cur = getattr(self, "_fleet_cmd_executor", None)
+        if cur is not None and getattr(self, "_hub_fleet_cmd_exec_rid", "") == rid:
+            return cur
+        if cur is not None:
+            self._hub_stop_fleet_cmd_executor()
+
+        client_id = str(getattr(self, "_fleet_view_client_id", "") or "")
+
+        def _claim(cmd_id: str) -> bool:
+            ok_c, _why = self._hub_client.claim_fleet_command(
+                rid, cmd_id, client_id=client_id,
+                token_override=str(getattr(self, "_hub_room_token_override", "") or ""),
+            )
+            return ok_c
+
+        def _report(cmd_id: str, res: fleet_commands.CommandResult) -> None:
+            self._hub_client.report_fleet_command_result(
+                rid, cmd_id, res.to_payload(), client_id=client_id,
+                token_override=str(getattr(self, "_hub_room_token_override", "") or ""),
+            )
+
+        def _get_session() -> Any:
+            import fleet_esi
+
+            auth = self._hub_active_boss_auth()
+            if auth is None or not getattr(auth, "is_authenticated", False):
+                return None
+            return fleet_esi.AuthEsiSession(auth)
+
+        def _get_capsule_ids() -> set[int]:
+            import ship_classes
+
+            return set(ship_classes.CAPSULE_TYPE_IDS)
+
+        def _is_boss() -> bool:
+            if getattr(self, "_hub_boss_auth", None) is not None:
+                return bool(getattr(self, "_hub_boss_auth").is_authenticated)
+            return bool(getattr(self, "_last_polled_fleet_is_boss", False))
+
+        def _refresh_now() -> tuple[bool, int | None, dict[str, str]]:
+            import fleet_esi
+
+            auth = self._hub_active_boss_auth()
+            fid = self._hub_active_boss_fleet_id_plain()
+            if not fid or auth is None or not getattr(auth, "is_authenticated", False):
+                return (False, 403, {})
+            gex = getattr(auth, "get_fleet_members_ex", None)
+            if callable(gex):
+                members, status = gex(fleet_id=fid)
+                hdrs = fleet_commands.extract_retry_headers(auth)
+                ok_r = status == 200 and isinstance(members, list)
+            else:
+                members = auth.get_fleet_members(fleet_id=fid)
+                status = 200 if isinstance(members, list) else 500
+                hdrs = {}
+                ok_r = isinstance(members, list)
+            if ok_r:
+                def _nudge() -> None:
+                    self._fleet_refresh_asap = True
+                    ref = getattr(self, "_refresh_fleet_locations", None)
+                    if callable(ref):
+                        ref()
+
+                self._post_ui(_nudge)
+            return (ok_r, status, hdrs)
+
+        def _resolve_name_offline(cid: int) -> str:
+            import zkill_monitor
+
+            cached = zkill_monitor._name_cache.get(("character", int(cid)))
+            return cached if isinstance(cached, str) else ""
+
+        ex = fleet_commands.FleetCommandExecutor(
+            claim_fn=_claim,
+            report_result_fn=_report,
+            get_controls_state=lambda: fleet_controls_ui.get_controls_state(self),
+            get_active_fleet_id=self._hub_active_boss_fleet_id_plain,
+            is_boss=_is_boss,
+            is_local_busy=lambda: bool(
+                getattr(getattr(self, "_disband_flow", None), "busy", False)
+                or getattr(self, "_kick_pods_inflight", False)
+            ),
+            get_own_char_ids=self._hub_own_char_ids,
+            get_fc_name=lambda: str(getattr(self._hub_active_boss_auth(), "character_name", "") or ""),
+            get_session=_get_session,
+            get_auth=self._hub_active_boss_auth,
+            get_capsule_ids=_get_capsule_ids,
+            refresh_fleet_fn=_refresh_now,
+            set_motd_fn=self._hub_apply_cofc_motd_worker,
+            set_doctrine_fn=self._hub_apply_cofc_doctrine_worker,
+            on_boss_lost_fn=lambda: self._post_ui(
+                self._hub_on_fleet_non_boss, self._hub_active_boss_fleet_id_plain()
+            ),
+            on_schedule_refresh_fn=lambda delay_s: self._post_ui(
+                self._hub_schedule_post_cmd_refresh, delay_s
+            ),
+            on_activity_fn=lambda txt: self._post_ui(self._hub_record_fleet_cmd_activity, txt),
+            resolve_char_name_fn=_resolve_name_offline,
+        )
+        self._fleet_cmd_executor = ex
+        self._hub_fleet_cmd_exec_rid = rid
+        return ex
 
     def _hub_restore_own_slots_on_startup(self) -> None:
         if getattr(self, "_hub_room", None):
@@ -7856,6 +8368,7 @@ class HubWiringMixin:
                         "[hub] fleet changed %s -> %s; switching room immediately",
                         room["eve_fleet_id"], fleet_id,
                     )
+                    self._hub_on_fleet_ended_controls()
                     self._hub_detach_room(mark_ended=False)
                     self._hub_boss_auth = boss_auth
                     room = None
@@ -8070,6 +8583,7 @@ class HubWiringMixin:
             self._hub_auto_fleet_id = None
             self._hub_last_fleet_id = None
             self._hub_last_boss_auth = None
+            self._hub_on_fleet_ended_controls()
             self._hub_close_room(from_disband=True)
         else:
             log.info("[hub] disband incomplete; keeping room open")
@@ -9135,6 +9649,7 @@ class HubWiringMixin:
     # -- shutdown -----------------------------------------------------------
 
     def _hub_shutdown(self) -> None:
+        self._hub_on_fleet_ended_controls()
         fleet_view_wiring.shutdown(self)
         ls = getattr(self, "_links_sync", None)
         if ls is not None:

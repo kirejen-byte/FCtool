@@ -260,6 +260,7 @@ class FleetCommandExecutor:
         on_boss_lost_fn: Callable[[], None] | None = None,
         on_schedule_refresh_fn: Callable[[float], None] | None = None,
         on_activity_fn: Callable[[str], None] | None = None,
+        resolve_char_name_fn: Callable[[int], str] | None = None,
         clock: Callable[[], float] = time.monotonic,
         refresh_min_interval_s: float = REFRESH_MIN_INTERVAL_S,
         post_change_refresh_delay_s: float = POST_CHANGE_REFRESH_DELAY_S,
@@ -282,6 +283,7 @@ class FleetCommandExecutor:
         self._on_boss_lost_fn = on_boss_lost_fn
         self._on_schedule_refresh_fn = on_schedule_refresh_fn
         self._on_activity_fn = on_activity_fn
+        self._resolve_char_name_fn = resolve_char_name_fn
         self._clock = clock
         self._refresh_min_interval_s = max(0.0, float(refresh_min_interval_s))
         self._post_change_refresh_delay_s = max(0.0, float(post_change_refresh_delay_s))
@@ -519,7 +521,15 @@ class FleetCommandExecutor:
                     esi_status=exc.status,
                     headers=extract_retry_headers(session),
                 )
-            self._emit_activity(f"{actor_name} kicked pilot {cid}")
+            kicked_label = f"pilot {cid}"
+            if self._resolve_char_name_fn is not None:
+                try:
+                    nm = str(self._resolve_char_name_fn(cid) or "").strip()
+                    if nm and nm != str(cid):
+                        kicked_label = nm
+                except Exception:
+                    pass
+            self._emit_activity(f"{actor_name} kicked {kicked_label}")
             return CommandResult(
                 True,
                 "",
