@@ -373,7 +373,7 @@ class _PlanTab:
         """This list now. A new window starts from what was mailed already."""
         plan = self.plan()
         roster = roster + ia.manual_friendlies(plan.extra_pilots, plan.kind, self.owner.ids)
-        earlier = self.pairs or record.pairs.get(plan.title) or {}
+        earlier = {**(record.pairs.get(plan.title) or {}), **self.pairs}
         keep = {} if self.respread else {f: record.key_now(t) for f, t in earlier.items()}
         result = ia.assign(plan, roster, hostiles, keep=keep)
         if roster:                       # else nobody yet, or EVE gave no names
@@ -462,6 +462,7 @@ class AssignWindow:
         self._names_after = None
         #: What was mailed for this capture: shared with its earlier windows.
         self.record = record if record is not None else ia.SendRecord()
+        self.record.typed = set()
         self._sent_mail_keys: set[tuple[str, str, tuple[int, ...]]] = self.record.sent
         self._unknown_mail_keys: dict[tuple[str, str, tuple[int, ...]], str] = \
             self.record.unknown
@@ -499,9 +500,10 @@ class AssignWindow:
     # -- who the targets are --------------------------------------------------
     def _friends(self) -> tuple[set[str], set[int]]:
         """``(names, character ids)`` nobody is ever sent against: the fleet,
-        the user's characters and the blues, whatever EVE says about them (most
-        fleet mates are "neutral" to it)."""
-        return (self.own_names | self._fleet_names | {b.name for b in self.blue},
+        the user's characters, the blues and who is typed into "Also assign",
+        whatever EVE says about them (most fleet mates are "neutral" to it)."""
+        return (self.own_names | self._fleet_names | {b.name for b in self.blue}
+                | self.record.typed,
                 self.own_ids | self._fleet_ids | {b.char_id for b in self.blue})
 
     def _build_targets(self):
@@ -727,7 +729,7 @@ class AssignWindow:
         self.notebook.forget(tab.frame)
         tab.frame.destroy()
         self.tabs.remove(tab)
-        self.recompute()
+        self.names_changed()
 
     # -- fleet / names --------------------------------------------------------
     def refresh_fleet(self):
@@ -877,6 +879,8 @@ class AssignWindow:
                        if n.casefold() not in {k.casefold() for k in self.ids}})
         if want:
             self.actions.resolve_ids(want, self.add_ids)
+        self.record.typed = {n for t in self.tabs for n in t.extra_names()}
+        self._targets_changed()          # a pilot to assign is never a target
 
     def add_ids(self, ids):
         if not self.exists():
@@ -1110,7 +1114,10 @@ class AssignWindow:
                    for a in m.assignments]
         friends = self.record.now_among(*self._friends(), waiting)
         if friends:
-            self._stop_for = f"{ia.names_text(friends)} turned out blue or in your fleet"
+            how = ("blue, in your fleet or in 'Also assign'"
+                   if self.record.now_among(self.record.typed, (), waiting)
+                   else "blue or in your fleet")
+            self._stop_for = f"{ia.names_text(friends)} turned out {how}"
             self._queue.cancel()
             self.set_status(f"Stopping: {self._stop_for}.", FG_RED)
 
@@ -1216,6 +1223,7 @@ class AssignWindow:
                                        parent=self.win):
                 return
             self._queue.cancel()
+        self.record.typed = set()
         try:
             for timer in (self._watch_after, self._names_after, self._recompute_after):
                 if timer is not None:
