@@ -129,24 +129,7 @@ def make_region_name_fn(
         region_map = {}
 
     def _lookup(system_id: int) -> str | None:
-        sname = system_name_fn(system_id)
-        if sname and region_map:
-            rname = region_map.get(sname)
-            if isinstance(rname, str) and rname:
-                return rname
-        try:
-            sid = int(system_id)
-        except (TypeError, ValueError):
-            return ""
-        try:
-            sys_regs = system_cache._bundled_system_regions()
-            reg_names = system_cache._bundled_region_names()
-            rid = sys_regs.get(sid)
-            if rid is not None:
-                return reg_names.get(rid, "")
-        except Exception:
-            pass
-        return ""
+        return region_map.get(str(system_id), "")
 
     return _lookup
 
@@ -238,7 +221,7 @@ def prime_and_resolve_view_names_worker(
                     resolved_type = ""
                     if type_catalog is not None:
                         try:
-                            val = type_catalog.name_of(tid, offline=True)
+                            val = type_catalog.resolve_name(tid, offline=True)
                             if isinstance(val, str) and val.strip() and val.strip() != str(tid):
                                 resolved_type = val.strip()
                         except Exception:
@@ -311,6 +294,22 @@ def prime_and_resolve_view_names_worker(
         is_tackle_fn=is_tackle_fn,
     )
     fleet_mirror.prime_view_names(view)
+    import ship_classes
+    group_cat = type_catalog
+    if group_cat is None:
+        try:
+            group_cat = ship_classes._get_offline_type_catalog()
+        except Exception:
+            group_cat = None
+    if group_cat is not None:
+        for hull in view.ship_counts:           # the roles list asks this on the Tk thread
+            try:
+                gid = group_cat.group_of(hull, offline=True)
+            except Exception:
+                gid = None
+            if isinstance(gid, int) and not isinstance(gid, bool):
+                with ship_classes._group_cache_lock:
+                    ship_classes._group_cache.setdefault(hull, gid)
 
     # Neg-cache any IDs still absent from _name_cache so Tk thread never hits HTTP.
     unresolved: list[tuple[str, int]] = []
@@ -725,7 +724,7 @@ def _maybe_fetch_doctrine_fits(host: Any, snap: dict[str, Any], room_id: str) ->
         if err:
             return
         host._fleet_view_doc_fits_ver = d_ver
-        if isinstance(payload, dict):
+        if isinstance(payload, dict) and payload.get("hulls"):
             host._hub_doctrine_fits_payload = {**payload, "version": d_ver}
         else:
             host._hub_doctrine_fits_payload = None
@@ -800,8 +799,12 @@ def on_snapshot(host: Any, snap: dict[str, Any], room_id: str) -> None:
     fv = hub_protocol.sanitize_fleet_view_summary(snap.get("fleet_view"))
     if fv is None:
         return
+    if fv["client_id"] and fv["client_id"] == getattr(host, "_fleet_view_client_id", ""):
+        return          # my own list: never a mirror
 
     if has_own_boss_fleet(host):
+        if getattr(host, "_fleet_view_source", "") == "mirror":
+            clear_mirror(host)
         host._fleet_view_source = "own"
         _cancel_age_timer(host)
         _hide_banner_ui(host)
@@ -843,6 +846,8 @@ def apply_mirrored_view(
     if not host._hub_matches_room(room_id):
         return
     if has_own_boss_fleet(host):
+        if getattr(host, "_fleet_view_source", "") == "mirror":
+            clear_mirror(host)
         host._fleet_view_source = "own"
         _cancel_age_timer(host)
         _hide_banner_ui(host)
@@ -862,8 +867,8 @@ def apply_mirrored_view(
     host._fleet_view_fetched_mono = time.monotonic()
 
     host._update_fleet_composition(view.ship_counts, view.total)
-    host._update_specialized_roles(view.members, view.ship_counts, view.total)
     host._apply_fleet_locations(view.locations)
+    host._update_specialized_roles(view.members, view.ship_counts, view.total)
     host._push_fleet_to_map(view.enriched)
 
     # Losses: mirror FC's line directly — never call _process_loss_tracking.
@@ -877,6 +882,11 @@ def apply_mirrored_view(
     _schedule_age_tick(host)
 
 
+def on_own_roster(host: Any) -> None:
+    """The own boss fleet answered: it replaces a mirrored view (Tk thread)."""
+    clear_mirror(host, keep_own_display=True)
+
+
 def clear_mirror(host: Any, *, keep_own_display: bool = False) -> None:
     """Clear mirrored fleet state (and optionally wipe UI when no own fleet)."""
     _cancel_age_timer(host)
@@ -886,7 +896,6 @@ def clear_mirror(host: Any, *, keep_own_display: bool = False) -> None:
     host._fleet_view_last_key = ("", 0)
     host._fleet_view_base_age_s = None
     host._fleet_view_fetched_mono = 0.0
-    host._fleet_view_doc_fits_ver = 0
     _hide_banner_ui(host)
 
     if keep_own_display:
@@ -897,10 +906,9 @@ def clear_mirror(host: Any, *, keep_own_display: bool = False) -> None:
         host._fleet_view_source = ""
         for fn_name, args in (
             ("_update_fleet_composition", ({}, 0)),
-            ("_clear_fleet_snapshot", ()),
             ("_apply_fleet_locations", ({},)),
+            ("_clear_fleet_snapshot", (False,)),
             ("_push_fleet_to_map", ([],)),
-            ("_clear_booster_state", ()),
         ):
             fn = getattr(host, fn_name, None)
             if callable(fn):

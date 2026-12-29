@@ -730,5 +730,6 @@ def sanitize_fleet_view_summary(raw: Any) -> dict[str, Any] | None:
         "id": view_id,
         "rev": raw_rev,
         "age_s": age_s,
+        "client_id": sanitize_text(raw.get("client_id"), 64, allow_newline=False),
         "controls": sanitize_fleet_controls(raw.get("controls")),
     }

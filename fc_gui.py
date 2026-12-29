@@ -8107,11 +8107,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         # Compute doctrine-driven guidance when a doctrine is active (Phase C).
         # In Co-FC mirror mode, show the FC's guidance instead of our own doctrine.
+        doc = self._active_fleet_doctrine()
         if getattr(self, "_fleet_view_source", "") == "mirror":
             self._fleet_guidance = getattr(self, "_mirrored_fleet_guidance", None)
         else:
             self._fleet_guidance = None
-            doc = self._active_fleet_doctrine()
             if doc is not None:
                 cmd = sum(c for tid, c in ship_counts.items()
                           if tid in ALL_LINKS_COMMAND)
@@ -8421,7 +8421,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._rebuild_custom_spec_sections()
         self._refresh_specialized_roles_from_cache()
 
-    def _clear_fleet_snapshot(self):
+    def _clear_fleet_snapshot(self, own=True):
         """Drop every last-fleet artifact after a CONFIRMED no-fleet. Tk thread.
 
         Called only from the NO_FLEET_GRACE expiry in ``_refresh_fleet_locations``
@@ -8456,12 +8456,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except Exception as exc:
             print(f"[Fleet] clearing specialized roles failed: {exc}")
         self._last_specialized_args = None
-        self._last_polled_fleet_id = None
-        self._last_polled_fleet_is_boss = False
-        try:
-            self._hub_on_fleet_ended()
-        except Exception:
-            pass
+        if own:                 # False: only a Co-FC's mirrored view ended
+            self._last_polled_fleet_id = None
+            self._last_polled_fleet_is_boss = False
+            try:
+                self._hub_on_fleet_ended()
+            except Exception:
+                pass
         # The HUD's fleet DPS/volley aggregate, all four fields together: the
         # stored VM (else the tile keeps printing a dead fleet's DPS), the key
         # (else the next real fleet with the same shape would be suppressed as
@@ -30787,7 +30788,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # and yield any active Co-FC mirror so own fleet always wins.
                     self._no_fleet_misses = 0
                     self._fleet_nudge_until = 0.0
-                    self._post_ui(fleet_view_wiring.clear_mirror, self, keep_own_display=True)
+                    self._post_ui(fleet_view_wiring.on_own_roster, self)
                     # Derive locations (pass pre-fetched members to avoid duplicate call)
                     locations = self.esi_auth.get_fleet_member_locations(members=members)
                     if locations:

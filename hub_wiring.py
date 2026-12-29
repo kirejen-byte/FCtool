@@ -3441,6 +3441,10 @@ class HubWiringMixin:
         self, meta: dict[str, Any], initial_snap: dict[str, Any] | None, token: str
     ) -> None:
         self._hub_auto_inflight = False
+        old_rid = str((getattr(self, "_hub_room", None) or {}).get("room_id") or "")
+        if old_rid and old_rid != str(meta.get("room_id") or ""):
+            fleet_view_wiring.clear_mirror(self)
+            self._fleet_view_doc_fits_ver = 0
         if not meta.get("_auto_created") and not meta.get("is_cofc_secret"):
             self._hub_manual_open_inflight = False
         self._hub_cancel_auto_retry()
@@ -4140,6 +4144,7 @@ class HubWiringMixin:
         self._hub_last_fit_compliance = None
         self._hub_doctrine_fits_payload = None
         fleet_view_wiring.clear_mirror(self)
+        self._fleet_view_doc_fits_ver = 0
         fleet_view_wiring.reset_fc_cache(self)
         self._hub_doc_fits_last_hash = ""
         self._hub_doc_fits_last_room = ""
@@ -6989,7 +6994,7 @@ class HubWiringMixin:
             except Exception:
                 doctrine_name = ""
         fv_extras = fleet_view_wiring.collect_fc_sync_extras_ui(self, fid_param)
-        boss_auth = getattr(self, "_hub_boss_auth", None)
+        boss_auth = self._hub_active_boss_auth()
         self._hub_roster_inflight = True
 
         def _clear_roster_backoff(_rid: str = rid) -> None:
