@@ -22,6 +22,7 @@ PILOT_FILES: tuple[str, ...] = (
     "fctool.manifest",
     "requirements.txt",
     # Hub telemetry & MOTD auto-link
+    "hub_identity.py",
     "hub_protocol.py",
     "weapon_class.py",
     "telemetry_collector.py",

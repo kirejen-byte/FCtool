@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
+import cofc_link
 import ui_helpers
 from hub_telemetry_panel import HubPanelCallbacks, HubTelemetryPanel
 from ui_theme import (
@@ -236,6 +237,7 @@ class HubSetupDialog:
         row3.pack(fill=tk.X, padx=10, pady=6)
         self._auto_room_var = tk.BooleanVar()
         self._auto_motd_var = tk.BooleanVar()
+        self._cofc_auto_link_var = tk.BooleanVar(value=True)
         self._toasts_var = tk.BooleanVar()
         for txt, var in (
             ("Auto-create room on fleet", self._auto_room_var),
@@ -246,6 +248,51 @@ class HubSetupDialog:
                 font=_FONT, fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
                 activebackground=BG_PANEL, activeforeground=FG_TEXT,
             ).pack(side=tk.LEFT, padx=(0, 12))
+
+        row3b = tk.Frame(box, bg=BG_PANEL)
+        row3b.pack(fill=tk.X, padx=10, pady=(0, 4))
+        tk.Checkbutton(
+            row3b, text="Link me as co-FC by itself",
+            variable=self._cofc_auto_link_var, command=self._save_settings,
+            font=_FONT, fg=FG_TEXT, bg=BG_PANEL, selectcolor=BG_ENTRY,
+            activebackground=BG_PANEL, activeforeground=FG_TEXT,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Label(
+            row3b, text=cofc_link.PRIVACY_NOTE, font=("Consolas", 8),
+            fg=FG_DIM, bg=BG_PANEL, anchor="w", justify="left", wraplength=440,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        row3c = tk.Frame(box, bg=BG_PANEL)
+        row3c.pack(fill=tk.X, padx=10, pady=(0, 4))
+        tk.Label(
+            row3c, text="Co-FCs may control my fleet:", font=_FONT,
+            fg=FG_TEXT, bg=BG_PANEL, anchor="w",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self._fleet_ctrl_mode_labels = {
+            "nobody": "Nobody",
+            "keys": "FCs with their own key",
+            "all": "All Co-FCs",
+        }
+        self._fleet_ctrl_label_to_mode = {v: k for k, v in self._fleet_ctrl_mode_labels.items()}
+        self._fleet_ctrl_mode_var = tk.StringVar(value=self._fleet_ctrl_mode_labels["keys"])
+        self._fleet_ctrl_paused = False
+        self._fleet_ctrl_combo = ttk.Combobox(
+            row3c,
+            textvariable=self._fleet_ctrl_mode_var,
+            state="readonly",
+            width=24,
+            values=tuple(self._fleet_ctrl_mode_labels[k] for k in ("nobody", "keys", "all")),
+        )
+        self._fleet_ctrl_combo.pack(side=tk.LEFT, padx=(0, 8))
+        self._fleet_ctrl_combo.bind("<<ComboboxSelected>>", self._on_fleet_ctrl_mode_change)
+        self._btn_fleet_ctrl_pause = ttk.Button(
+            row3c,
+            text="Pause",
+            style="Dark.TButton",
+            command=self._on_fleet_ctrl_pause_toggle,
+            state=tk.DISABLED,
+        )
+        self._btn_fleet_ctrl_pause.pack(side=tk.LEFT)
 
         row4 = tk.Frame(box, bg=BG_PANEL)
         row4.pack(fill=tk.X, padx=10, pady=(4, 4))
@@ -321,7 +368,20 @@ class HubSetupDialog:
         self._prefix_var.set(str(cfg.get("motd_prefix") or "MC"))
         self._auto_room_var.set(bool(cfg.get("auto_create_room", True)))
         self._auto_motd_var.set(bool(cfg.get("auto_embed_motd", True)))
+        self._cofc_auto_link_var.set(bool(cfg.get("cofc_auto_link", True)))
         self._toasts_var.set(bool(cfg.get("toasts_enabled", False)))
+        raw_fc = cfg.get("fleet_controls")
+        mode = str(raw_fc.get("mode") if isinstance(raw_fc, dict) else "keys").strip().lower()
+        if mode not in self._fleet_ctrl_mode_labels:
+            mode = "keys"
+        self._fleet_ctrl_mode_var.set(self._fleet_ctrl_mode_labels[mode])
+        get_fc = getattr(self._cb, "get_fleet_controls", None)
+        if callable(get_fc):
+            try:
+                cur_fc = get_fc() or {}
+                self.update_fleet_controls(cur_fc)
+            except Exception:
+                pass
 
     def refresh_from_cfg(self) -> None:
         if not self.exists():
@@ -396,7 +456,10 @@ class HubSetupDialog:
         can_rotate = (
             bool(self._room_meta.get("room_id"))
             and bool(self._room_meta.get("is_owner"))
-            and not bool(self._room_meta.get("is_cofc_secret"))
+            and not bool(
+                self._room_meta.get("is_cofc_secret")
+                or self._room_meta.get("is_cofc_session")
+            )
         )
         try:
             self._btn_rotate_secret.configure(
@@ -404,6 +467,50 @@ class HubSetupDialog:
             )
         except tk.TclError:
             pass
+        try:
+            self._btn_fleet_ctrl_pause.configure(
+                state=(tk.NORMAL if can_rotate else tk.DISABLED)
+            )
+        except tk.TclError:
+            pass
+
+    def update_fleet_controls(self, controls: dict[str, Any] | None) -> None:
+        if not self.exists() or not isinstance(controls, dict):
+            return
+        mode = str(controls.get("mode") or "keys").strip().lower()
+        if mode in self._fleet_ctrl_mode_labels:
+            try:
+                self._fleet_ctrl_mode_var.set(self._fleet_ctrl_mode_labels[mode])
+            except tk.TclError:
+                pass
+        self._fleet_ctrl_paused = bool(controls.get("paused", False))
+        try:
+            self._btn_fleet_ctrl_pause.configure(
+                text=("Resume" if self._fleet_ctrl_paused else "Pause")
+            )
+        except tk.TclError:
+            pass
+
+    def _on_fleet_ctrl_mode_change(self, _event: Any = None) -> None:
+        mode = self._fleet_ctrl_label_to_mode.get(self._fleet_ctrl_mode_var.get(), "keys")
+        setter = getattr(self._cb, "set_fleet_controls", None)
+        if callable(setter):
+            setter(mode, None)
+        else:
+            self._save_settings()
+
+    def _on_fleet_ctrl_pause_toggle(self) -> None:
+        target = not bool(self._fleet_ctrl_paused)
+        setter = getattr(self._cb, "set_fleet_controls", None)
+        if callable(setter):
+            setter(None, target)
+            self._fleet_ctrl_paused = target
+            try:
+                self._btn_fleet_ctrl_pause.configure(
+                    text=("Resume" if target else "Pause")
+                )
+            except tk.TclError:
+                pass
 
     def set_message(self, text: str, color: str = FG_DIM) -> None:
         if not self.exists():
@@ -435,7 +542,12 @@ class HubSetupDialog:
             "motd_prefix": (raw_prefix or "MC"),
             "auto_create_room": bool(self._auto_room_var.get()),
             "auto_embed_motd": bool(self._auto_motd_var.get()),
+            "cofc_auto_link": bool(self._cofc_auto_link_var.get()),
             "toasts_enabled": bool(self._toasts_var.get()),
+            "fleet_controls": {
+                "mode": self._fleet_ctrl_label_to_mode.get(self._fleet_ctrl_mode_var.get(), "keys"),
+                "paused": False,
+            },
         })
         if self.exists() and not getattr(self, "_msg_error_seen", False) and not self._msg_lbl.cget("text"):
             self.set_message("Saved.", FG_GREEN)
@@ -1165,3 +1277,8 @@ class HubTabHost:
         p = self.active_panel
         if p is not None:
             p.set_fit_compliance(agg, on_click=self._last_fit_compliance_click)
+
+    def update_fleet_controls(self, controls: dict[str, Any] | None) -> None:
+        dlg = self._setup_dlg
+        if dlg is not None and dlg.exists():
+            dlg.update_fleet_controls(controls)

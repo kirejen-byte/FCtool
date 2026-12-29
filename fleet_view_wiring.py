@@ -463,6 +463,7 @@ def collect_fc_sync_extras_ui(host: Any, fleet_id: int | None) -> dict[str, Any]
     controls = hub_protocol.sanitize_fleet_controls(
         raw_controls if isinstance(raw_controls, dict) else {"mode": "keys", "paused": False}
     )
+    controls["paused"] = bool(getattr(host, "_hub_fleet_controls_paused", False))
 
     snap = getattr(host, "_hub_latest_snapshot", None)
     connected_fcs = 0
@@ -829,6 +830,11 @@ def on_snapshot(host: Any, snap: dict[str, Any], room_id: str) -> None:
         mv = getattr(host, "_fleet_view_mirrored", None)
         if mv is not None:
             _update_banner_ui(host, mv.fc_character, fv["age_s"])
+            mv.controls = dict(fv["controls"])
+            import fleet_controls_ui
+
+            fleet_controls_ui.sync_mirrored_doctrine_combo(host)
+            fleet_controls_ui.sync_motd_button(host)
 
     want_key = (fv["id"], fv["rev"])
     if want_key != getattr(host, "_fleet_view_last_key", ("", 0)):
@@ -867,6 +873,9 @@ def apply_mirrored_view(
     host._fleet_view_last_key = (view.view_id, view.rev)
     host._fleet_view_base_age_s = view.age_s
     host._fleet_view_fetched_mono = time.monotonic()
+    pend_doc = getattr(host, "_mirrored_pending_doctrine", None)
+    if isinstance(pend_doc, tuple) and len(pend_doc) == 3 and (pend_doc[0], pend_doc[1]) != (view.view_id, view.rev):
+        host._mirrored_pending_doctrine = None
 
     host._update_fleet_composition(view.ship_counts, view.total)
     host._apply_fleet_locations(view.locations)
@@ -882,6 +891,10 @@ def apply_mirrored_view(
 
     _update_banner_ui(host, view.fc_character, view.age_s)
     _schedule_age_tick(host)
+    import fleet_controls_ui
+
+    fleet_controls_ui.sync_mirrored_doctrine_combo(host)
+    fleet_controls_ui.sync_motd_button(host)
 
 
 def on_own_roster(host: Any) -> None:
@@ -898,14 +911,24 @@ def clear_mirror(host: Any, *, keep_own_display: bool = False) -> None:
     host._fleet_view_last_key = ("", 0)
     host._fleet_view_base_age_s = None
     host._fleet_view_fetched_mono = 0.0
+    host._mirrored_pending_doctrine = None
     _hide_banner_ui(host)
 
     if keep_own_display:
         host._fleet_view_source = "own"
+        if was_mirror:
+            import fleet_controls_ui
+
+            fleet_controls_ui.restore_own_doctrine_combo(host)
+            fleet_controls_ui.sync_motd_button(host)
         return
 
     if was_mirror:
         host._fleet_view_source = ""
+        import fleet_controls_ui
+
+        fleet_controls_ui.restore_own_doctrine_combo(host)
+        fleet_controls_ui.sync_motd_button(host)
         for fn_name, args in (
             ("_update_fleet_composition", ({}, 0)),
             ("_apply_fleet_locations", ({},)),

@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import requests
 
+import hub_identity
 import hub_protocol
 
 log = logging.getLogger(__name__)
@@ -265,6 +266,7 @@ class HubClient:
         self._stream_thread: threading.Thread | None = None
         self._stream_resp: requests.Response | None = None
         self._stream_room_id: str = ""
+        self._stream_token: str = ""
 
     def _acquire_session(self) -> requests.Session:
         try:
@@ -344,11 +346,17 @@ class HubClient:
         timeout: tuple[float, float] = (5.0, 12.0),
         token_override: str = "",
         require_auth: bool = True,
+        send_auth: bool = True,
+        extra_headers: dict[str, str] | None = None,
         allow_no_content: bool = False,
     ) -> Any:
         url, headers = self._auth_headers(token_override)
-        if require_auth and "Authorization" not in headers:
+        if not send_auth:
+            headers.pop("Authorization", None)
+        elif require_auth and "Authorization" not in headers:
             raise HubClientError(401, "FC API key or room secret is required")
+        if extra_headers:
+            headers.update(extra_headers)
         full = f"{url}{path}"
         sess = self._acquire_session()
         try:
@@ -684,6 +692,42 @@ class HubClient:
             body={"add": list(add or ()), "remove": [int(x) for x in (remove or ())]},
         )
 
+    def cofc_login(self, eve_jwt: str) -> dict[str, Any]:
+        """Exchange an online-only EVE JWT for a short-lived ``fcts_...`` session.
+
+        Hard pre-send guard refuses any token that is not strictly online-only
+        (or empty scope) BEFORE any network request leaves this PC.
+        """
+        tok = str(eve_jwt or "").strip()
+        if not hub_identity.is_allowed_hub_identity_jwt(tok):
+            raise HubClientError(
+                0,
+                "Refused to send an EVE sign-in token with extra or unknown rights.",
+            )
+        if _has_bad_token_chars(tok):
+            raise HubClientError(0, "Invalid EVE sign-in token.")
+        return self._request_json(
+            "POST",
+            "/fc/v1/cofc/login",
+            body=None,
+            require_auth=False,
+            send_auth=False,
+            extra_headers={hub_protocol.EVE_JWT_HEADER: tok},
+        )
+
+    def cofc_rooms(self, session_token: str) -> list[dict[str, Any]]:
+        """List open rooms this co-FC session may currently join."""
+        tok = str(session_token or "").strip()
+        if not tok:
+            raise HubClientError(401, "Co-FC session token is required")
+        data = self._request_json(
+            "GET",
+            "/fc/v1/cofc/rooms",
+            token_override=tok,
+        )
+        rooms = data.get("rooms")
+        return rooms if isinstance(rooms, list) else []
+
     def release_pilot(
         self, room_id: str, pilot: str, *, token_override: str = ""
     ) -> dict[str, Any]:
@@ -771,6 +815,182 @@ class HubClient:
                 "code": "",
             }
 
+    def send_fleet_command(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        *,
+        token_override: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Send a co-FC fleet command and wait for the FC's FCTool answer.
+
+        Retries once with the exact same payload (same ``cmd_id``) on a
+        network/transport error only — never on HTTP 4xx/5xx answers.
+        """
+        try:
+            rid = _validate_room_id(room_id)
+        except Exception as exc:
+            reason = str(exc) or "Invalid room ID."
+            return False, {
+                "ok": False,
+                "running": False,
+                "reason": reason,
+                "error": reason,
+                "status": 0,
+                "code": "",
+            }
+        body_copy = dict(payload or {})
+        for attempt in range(2):
+            try:
+                data = self._request_json(
+                    "POST",
+                    f"/fc/v1/rooms/{rid}/fleet-commands",
+                    body=body_copy,
+                    token_override=token_override,
+                    timeout=(5.0, 15.0),
+                )
+                return True, data
+            except HubClientError as exc:
+                if not exc.status and attempt == 0:
+                    continue
+                raw_detail = str(exc.detail or "").strip()
+                detail_low = raw_detail.lower()
+                if (
+                    raw_detail
+                    and not raw_detail.startswith("HTTP ")
+                    and detail_low not in _GENERIC_AUTH_DETAILS
+                    and detail_low not in _JARGON_MESSAGES
+                    and not any(w in detail_low for w in _JARGON_WORDS)
+                ):
+                    reason = raw_detail
+                else:
+                    reason = str(exc)
+                err_dict: dict[str, Any] = {
+                    "ok": False,
+                    "running": False,
+                    "reason": reason,
+                    "error": reason,
+                    "status": exc.status,
+                    "code": exc.code,
+                }
+                if exc.retry_after_s is not None:
+                    err_dict["retry_after_s"] = exc.retry_after_s
+                return False, err_dict
+            except Exception as exc:
+                if attempt == 0:
+                    continue
+                log.warning("[hub] send_fleet_command failed: %s", exc)
+                return False, {
+                    "ok": False,
+                    "running": False,
+                    "reason": "The FC's FCTool did not answer.",
+                    "error": "Could not reach the hub.",
+                    "status": 0,
+                    "code": "",
+                }
+        return False, {
+            "ok": False,
+            "running": False,
+            "reason": "The FC's FCTool did not answer.",
+            "error": "Could not reach the hub.",
+            "status": 0,
+            "code": "",
+        }
+
+    def claim_fleet_command(
+        self,
+        room_id: str,
+        cmd_id: str,
+        *,
+        client_id: str = "",
+        token_override: str = "",
+    ) -> tuple[bool, str]:
+        """Claim a queued fleet command on the boss FC's PC before acting."""
+        try:
+            rid = _validate_room_id(room_id)
+            cid = _validate_id(cmd_id, "command ID")
+            extra: dict[str, str] = {}
+            clean_client = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
+            if clean_client:
+                extra[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client
+            data = self._request_json(
+                "POST",
+                f"/fc/v1/rooms/{rid}/fleet-commands/{cid}/claim",
+                body={},
+                token_override=token_override,
+                extra_headers=extra or None,
+                timeout=(5.0, 8.0),
+            )
+            claimed = bool(data.get("claim") or data.get("ok"))
+            return claimed, str(data.get("reason") or "")
+        except HubClientError as exc:
+            return False, str(exc)
+        except Exception as exc:
+            log.debug("[hub] claim_fleet_command failed: %s", exc)
+            return False, "Could not reach the hub."
+
+    def report_fleet_command_result(
+        self,
+        room_id: str,
+        cmd_id: str,
+        result_payload: dict[str, Any],
+        *,
+        client_id: str = "",
+        token_override: str = "",
+    ) -> bool:
+        """Report the outcome of a claimed fleet command to FCToolHub.
+
+        Retries on network/5xx errors; never retries on 409 (already finalized/expired).
+        """
+        try:
+            rid = _validate_room_id(room_id)
+            cid = _validate_id(cmd_id, "command ID")
+        except HubClientError:
+            return False
+        extra: dict[str, str] = {}
+        clean_client = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
+        if clean_client:
+            extra[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client
+        body = dict(result_payload or {})
+        for attempt in range(3):
+            try:
+                self._request_json(
+                    "POST",
+                    f"/fc/v1/rooms/{rid}/fleet-commands/{cid}/result",
+                    body=body,
+                    token_override=token_override,
+                    extra_headers=extra or None,
+                    timeout=(5.0, 10.0),
+                )
+                return True
+            except HubClientError as exc:
+                if 400 <= exc.status < 500:
+                    return False
+                log.debug("[hub] report_fleet_command_result attempt %d failed: %s", attempt + 1, exc)
+            except Exception as exc:
+                log.debug("[hub] report_fleet_command_result attempt %d failed: %s", attempt + 1, exc)
+        return False
+
+    def update_fleet_controls(
+        self,
+        room_id: str,
+        *,
+        paused: bool,
+        mode: str | None = None,
+        token_override: str = "",
+    ) -> dict[str, Any]:
+        """Update the active fleet's Co-FC control pause/mode setting on the hub."""
+        rid = _validate_room_id(room_id)
+        body: dict[str, Any] = {"paused": bool(paused)}
+        if mode is not None:
+            body["mode"] = str(mode).strip().lower()
+        return self._request_json(
+            "POST",
+            f"/fc/v1/rooms/{rid}/fleet-controls",
+            body=body,
+            token_override=token_override,
+        )
+
     def send_fc_message(
         self,
         room_id: str,
@@ -835,6 +1055,7 @@ class HubClient:
         room_id: str,
         *,
         token_override: str = "",
+        client_id: str = "",
         on_snapshot: Callable[[dict[str, Any]], None] | None = None,
         on_scout_intel: Callable[[dict[str, Any]], None] | None = None,
         on_scout_episode: Callable[[dict[str, Any]], None] | None = None,
@@ -843,6 +1064,8 @@ class HubClient:
         on_room_closed: Callable[[dict[str, Any]], None] | None = None,
         on_secret_rotated: Callable[[dict[str, Any]], None] | None = None,
         on_role_command: Callable[[dict[str, Any]], None] | None = None,
+        on_fleet_command: Callable[[dict[str, Any]], None] | None = None,
+        on_fleet_command_done: Callable[[dict[str, Any]], None] | None = None,
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         self.stop_stream()
@@ -874,6 +1097,7 @@ class HubClient:
         with self._lock:
             self._stream_stop = stop
             self._stream_room_id = room_id
+            self._stream_token = tok
 
         callbacks = {
             "snapshot": on_snapshot,
@@ -884,24 +1108,36 @@ class HubClient:
             "room_closed": on_room_closed,
             "secret_rotated": on_secret_rotated,
             "role_command": on_role_command,
+            "fleet_command": on_fleet_command,
+            "fleet_command_done": on_fleet_command_done,
         }
+        clean_client_id = str(client_id or "").strip()[:hub_protocol.MAX_CLIENT_ID_LEN]
 
         def _run() -> None:
             backoff_idx = 0
             stream_url = f"{url}/fc/v1/rooms/{room_id}/stream"
-            headers = {
-                "Authorization": f"Bearer {tok}",
-                "Accept": "text/event-stream",
-                hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
-                hub_protocol.FC_COMPACT_INTEL_HEADER: "1",
-                hub_protocol.FC_ACCEPT_ROLE_COMMANDS_HEADER: "1",
-            }
             # Dedicated Session on this worker thread avoids cross-thread pool races.
             sse_session = requests.Session()
             try:
                 while not stop.is_set():
                     resp = None
                     try:
+                        with self._lock:
+                            current_tok = (self._stream_token or self._token).strip()
+                        if not current_tok or _has_bad_token_chars(current_tok):
+                            if on_state:
+                                on_state("auth_error")
+                            return
+                        headers = {
+                            "Authorization": f"Bearer {current_tok}",
+                            "Accept": "text/event-stream",
+                            hub_protocol.FC_ACCEPT_INTEL_REPORTS_HEADER: "1",
+                            hub_protocol.FC_COMPACT_INTEL_HEADER: "1",
+                            hub_protocol.FC_ACCEPT_ROLE_COMMANDS_HEADER: "1",
+                            hub_protocol.FC_ACCEPT_FLEET_COMMANDS_HEADER: "1",
+                        }
+                        if clean_client_id:
+                            headers[hub_protocol.FC_CLIENT_ID_HEADER] = clean_client_id
                         if on_state:
                             on_state("connecting")
                         resp = sse_session.get(
@@ -1073,6 +1309,16 @@ class HubClient:
                 cb(obj)
             except Exception:
                 log.warning("[hub] SSE callback %s raised", event_name, exc_info=True)
+
+    def update_stream_token(self, new_token: str) -> bool:
+        """Replace the bearer token used by the active SSE stream on reconnect."""
+        tok = str(new_token or "").strip()
+        if not tok or _has_bad_token_chars(tok):
+            return False
+        with self._lock:
+            changed = tok != self._stream_token
+            self._stream_token = tok
+            return changed
 
     def stop_stream(self, timeout: float = 1.5) -> None:
         """Stop the SSE stream without blocking the caller thread."""

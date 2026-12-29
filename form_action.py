@@ -370,6 +370,9 @@ class FormController:
                 self._show_failure(title, "not_boss", doctrine_id,
                                    client_rect)
                 return False
+            touched_fn = getattr(host, "_hub_on_fc_touched_motd", None)
+            if callable(touched_fn):
+                touched_fn()
             host._motd_set_fleet_status(STATUS_BUSY, self._busy_colour)
             self._push_gen += 1
             gen = self._live_gen = self._push_gen
@@ -540,6 +543,9 @@ class FormController:
             log.warning("[form] MOTD pushed while an auto-update push was "
                         "still out - the auto-update link will re-push it")
             return
+        touched_fn = getattr(host, "_hub_on_fc_touched_motd", None)
+        if callable(touched_fn):
+            touched_fn()
         host._motd_record_manual_push(markup)
 
     def _note_fleet_state(self, fleet_state):
