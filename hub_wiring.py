@@ -5691,6 +5691,13 @@ class HubWiringMixin:
                 hdrs = {}
                 ok_r = isinstance(members, list)
             if ok_r:
+                try:
+                    import fleet_view_wiring
+
+                    fleet_view_wiring.fetch_fc_esi_extras_worker(self, auth, fid, True)
+                except Exception:
+                    pass
+
                 def _nudge() -> None:
                     self._fleet_refresh_asap = True
                     ref = getattr(self, "_refresh_fleet_locations", None)
@@ -5715,6 +5722,9 @@ class HubWiringMixin:
             is_local_busy=lambda: bool(
                 getattr(getattr(self, "_disband_flow", None), "busy", False)
                 or getattr(self, "_kick_pods_inflight", False)
+            ),
+            is_fc_sorting=lambda: bool(
+                getattr(getattr(self, "_fleet_template_window", None), "mode", "") == "live"
             ),
             get_own_char_ids=self._hub_own_char_ids,
             get_fc_name=lambda: str(getattr(self._hub_active_boss_auth(), "character_name", "") or ""),

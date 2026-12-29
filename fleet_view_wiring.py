@@ -908,6 +908,8 @@ def clear_mirror(host: Any, *, keep_own_display: bool = False) -> None:
     host._fleet_view_last_key = ("", 0)
     host._fleet_view_base_age_s = None
     host._fleet_view_fetched_mono = 0.0
+    host._relay_fleet_session = None
+    host._relay_latest_mirror_view = None
     _hide_banner_ui(host)
 
     if keep_own_display:

@@ -321,6 +321,7 @@ def on_fleet_command_done(host: Any, ev: dict[str, Any]) -> None:
     cmd_id = str(ev.get("cmd_id") or "").strip()
     if not cmd_id:
         return
+    _resolve_cmd_waiter(host, cmd_id, ev)
     entry = _pending_map(host).pop(cmd_id, None)
     ok = bool(ev.get("ok"))
     reason = str(ev.get("reason") or "").strip()
@@ -851,3 +852,147 @@ def on_pilot_right_click(
 
     threading.Thread(target=_fetch_wings, daemon=True, name="fleet-own-wings").start()
     return None
+
+
+# ── Co-FC Fleet Templates relay wiring (Part C) ─────────────────────────────
+
+
+def _cmd_waiters(host: Any) -> dict[str, tuple[threading.Event, list[dict[str, Any]]]]:
+    lock = getattr(host, "_hub_cmd_waiters_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        host._hub_cmd_waiters_lock = lock
+    with lock:
+        m = getattr(host, "_hub_cmd_waiters", None)
+        if not isinstance(m, dict):
+            m = {}
+            host._hub_cmd_waiters = m
+        return m
+
+
+def _register_cmd_waiter(host: Any, cmd_id: str) -> threading.Event:
+    lock = getattr(host, "_hub_cmd_waiters_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        host._hub_cmd_waiters_lock = lock
+    waiters = _cmd_waiters(host)
+    ev = threading.Event()
+    with lock:
+        waiters[cmd_id] = (ev, [])
+    return ev
+
+
+def _wait_cmd_done(host: Any, cmd_id: str, timeout_s: float) -> dict[str, Any] | None:
+    lock = getattr(host, "_hub_cmd_waiters_lock", None)
+    if lock is None:
+        return None
+    with lock:
+        pair = getattr(host, "_hub_cmd_waiters", {}).get(cmd_id)
+    if pair is None:
+        return None
+    ev, box = pair
+    ev.wait(max(0.0, float(timeout_s)))
+    with lock:
+        getattr(host, "_hub_cmd_waiters", {}).pop(cmd_id, None)
+    return box[0] if box else None
+
+
+def _resolve_cmd_waiter(host: Any, cmd_id: str, payload: dict[str, Any]) -> None:
+    lock = getattr(host, "_hub_cmd_waiters_lock", None)
+    if lock is None:
+        return
+    with lock:
+        pair = getattr(host, "_hub_cmd_waiters", {}).get(cmd_id)
+        if pair is None:
+            return
+        ev, box = pair
+        if not box:
+            box.append(dict(payload))
+        ev.set()
+
+
+def get_fleet_templates_info(host: Any) -> dict[str, Any] | None:
+    """Return ``FleetTemplateWindow`` fleet info for a mirrored Co-FC view."""
+    mv = getattr(host, "_fleet_view_mirrored", None)
+    if mv is None:
+        return None
+    allowed, why = may_control_fleet(host)
+    fid = getattr(mv, "eve_fleet_id", None)
+    fc_name = str(getattr(mv, "fc_character", "") or "").strip()
+    return {
+        "fleet_id": fid,
+        "is_boss": False,
+        "may_control": bool(allowed),
+        "is_mirror": True,
+        "fc_character": fc_name,
+        "deny_reason": why,
+    }
+
+
+def _latest_mirror_for_fleet(host: Any, fleet_id: int) -> Any:
+    best = None
+    best_rev = -1
+    for attr in ("_fleet_view_mirrored", "_relay_latest_mirror_view"):
+        cand = getattr(host, attr, None)
+        if cand is None or getattr(cand, "eve_fleet_id", None) != fleet_id:
+            continue
+        rev = getattr(cand, "rev", 0)
+        rev_i = int(rev) if isinstance(rev, int) and not isinstance(rev, bool) else 0
+        if rev_i >= best_rev:
+            best = cand
+            best_rev = rev_i
+    return best
+
+
+def get_fleet_templates_session(host: Any) -> Any:
+    """Return a cached ``RelayFleetSession`` for the active mirrored fleet."""
+    allowed, _why = may_control_fleet(host)
+    if not allowed:
+        return None
+    room = getattr(host, "_hub_room", None) or {}
+    rid = str(room.get("room_id") or "").strip()
+    mv = getattr(host, "_fleet_view_mirrored", None)
+    fid = getattr(mv, "eve_fleet_id", None)
+    client = getattr(host, "_hub_client", None)
+    if not rid or not fid or client is None:
+        return None
+    fid_int = int(fid)
+    key = (rid, fid_int)
+    cached = getattr(host, "_relay_fleet_session", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+        return cached[1]
+
+    import fleet_relay_session
+
+    def _send(body: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        cmd_id = str(body.get("cmd_id") or "").strip()
+        if cmd_id:
+            _register_cmd_waiter(host, cmd_id)
+        tok = str(getattr(host, "_hub_room_token_override", "") or "")
+        ok_http, resp = client.send_fleet_command(rid, body, token_override=tok)
+        if isinstance(resp, dict) and resp.get("running") is not True and cmd_id:
+            lock = getattr(host, "_hub_cmd_waiters_lock", None)
+            if lock is not None:
+                with lock:
+                    getattr(host, "_hub_cmd_waiters", {}).pop(cmd_id, None)
+        return ok_http, resp
+
+    def _fetch_mirror() -> Any:
+        tok = str(getattr(host, "_hub_room_token_override", "") or "")
+        cat = getattr(host, "type_catalog", None)
+        raw = client.get_fleet_view(rid, token_override=tok)
+        view = fleet_view_wiring.prime_and_resolve_view_names_worker(raw, type_catalog=cat)
+        if getattr(view, "eve_fleet_id", None) == fid_int:
+            host._relay_latest_mirror_view = view
+            _post_ui(host, fleet_view_wiring.apply_mirrored_view, host, view, rid)
+        return view
+
+    sess = fleet_relay_session.RelayFleetSession(
+        fleet_id=fid_int,
+        get_mirror_fn=lambda: _latest_mirror_for_fleet(host, fid_int),
+        send_command_fn=_send,
+        wait_done_fn=lambda cid, timeout_s: _wait_cmd_done(host, cid, timeout_s),
+        fetch_mirror_fn=_fetch_mirror,
+    )
+    host._relay_fleet_session = (key, sess)
+    return sess

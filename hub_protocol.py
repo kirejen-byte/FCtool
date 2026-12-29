@@ -146,6 +146,12 @@ FLEET_COMMAND_ACTIONS: tuple[str, ...] = (
     "set_free_move",
     "set_motd",
     "set_doctrine",
+    "create_wing",
+    "rename_wing",
+    "delete_wing",
+    "create_squad",
+    "rename_squad",
+    "delete_squad",
 )
 FleetCommandAction = Literal[
     "refresh_fleet",
@@ -155,6 +161,12 @@ FleetCommandAction = Literal[
     "set_free_move",
     "set_motd",
     "set_doctrine",
+    "create_wing",
+    "rename_wing",
+    "delete_wing",
+    "create_squad",
+    "rename_squad",
+    "delete_squad",
 ]
 MAX_ROLE_CMD_ID_LEN = 64
 MAX_ROLE_DONE_CMDS = 64
