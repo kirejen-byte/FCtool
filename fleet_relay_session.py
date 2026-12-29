@@ -101,6 +101,7 @@ class RelayFleetSession:
         self._dirty_view_id = ""
         self._dirty_rev = 0
         self._dirty_write_mono = 0.0
+        self._last_write_mono = 0.0
         self._expected_wing_ids: dict[int, float] = {}
         self._deleted_wing_ids: dict[int, float] = {}
         self._expected_squad_ids: dict[int, float] = {}
@@ -393,8 +394,7 @@ class RelayFleetSession:
             return True
         if rev_i > base_rev:
             return True
-        has_struct = bool(exp_w or del_w or exp_s or del_s)
-        if after_refresh_ok and fetched_mono is not None and not has_struct:
+        if after_refresh_ok and fetched_mono is not None:
             age_s = getattr(mv, "age_s", None)
             if isinstance(age_s, (int, float)) and not isinstance(age_s, bool):
                 # Hub rounds age_s to 0.1 s; subtract 0.06 s so a view written
@@ -435,6 +435,7 @@ class RelayFleetSession:
             base_view_id = self._dirty_view_id
             base_rev = self._dirty_rev
             write_mono = self._dirty_write_mono
+            last_write_mono = self._last_write_mono
             exp_w = set(self._expected_wing_ids) | set(self._recent_created_wing_ids)
             del_w = set(self._deleted_wing_ids)
             exp_s = set(self._expected_squad_ids) | set(self._recent_created_squad_ids)
@@ -469,6 +470,8 @@ class RelayFleetSession:
                 status=esi_status if isinstance(esi_status, int) else None,
                 detail=str(resp.get("reason") or "Could not refresh the fleet list. Try again."),
             )
+        if "refreshed recently" in str(resp.get("reason") or "").casefold():
+            write_mono = max(last_write_mono, write_mono - 6.0)
         start = self._clock_fn()
         deadline = start + self._refresh_wait_s
         last_fetch = start - 0.5
@@ -568,6 +571,7 @@ class RelayFleetSession:
                     self._dirty_view_id = pre_view_id
                     self._dirty_rev = pre_rev
                     self._dirty_write_mono = self._clock_fn()
+                    self._last_write_mono = self._dirty_write_mono
                     if action == "create_wing" and _is_pos_int(data.get("wing_id")):
                         wid = int(data["wing_id"])
                         self._expected_wing_ids[wid] = self._dirty_write_mono
