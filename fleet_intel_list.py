@@ -313,9 +313,10 @@ class FleetIntelList:
         tree.bind("<Button-3>", host._intelflow_on_menu)
         tree.bind("<Delete>", lambda e: host._intelflow_delete())
 
-        btns = tk.Frame(self._content, bg=BG_PANEL)
+        btns = self._btns_bar = tk.Frame(self._content, bg=BG_PANEL)
         btns.pack(fill=tk.X, pady=(4, 0))
         self.buttons: dict[str, ttk.Button] = {}
+        self.share_btn: ttk.Button | None = None
         for text, style, cmd in (
                 ("Assign EWAR / tackle…", "Green.TButton", self.assign),
                 ("Check names again", "Dark.TButton", self.recheck),
@@ -570,7 +571,47 @@ class FleetIntelList:
         somebody whose chat link was read here."""
         rid = str(row.report.extra.get("report_id") or "") if row.report else ""
         return (bool(getattr(self.host, "_hub_room", None)) and row.scout not in ("", OWN)
-                and not rid.startswith(("link-", "paste-")))
+                and not rid.startswith(("link-", "paste-", "fccap-", "fc-")))
+
+    def _share_visible(self) -> bool:
+        fn = getattr(self.host, "_hub_supports_fc_intel_share", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    def _shareable(self, row: IntelRow | None) -> bool:
+        if row is None or row.scout != OWN or not self._share_visible():
+            return False
+        if row.ep is not None:
+            own_store = getattr(self.host, "_intelflow_store", None)
+            if own_store is None or own_store.get(row.ep_id) is None:
+                return False
+            return row.ep.status == "ready" and bool(row.ep.pilots or row.ep.unnamed)
+        if row.report is not None and row.report.kind == "intel_report":
+            extra = row.report.extra if isinstance(row.report.extra, dict) else {}
+            return bool(extra.get("local_names")) or isinstance(extra.get("dscan"), dict)
+        return False
+
+    def sync_share_visibility(self) -> None:
+        try:
+            visible = self._share_visible()
+            if visible:
+                if self.share_btn is None:
+                    self.share_btn = ttk.Button(
+                        self._btns_bar, text="Share", style="Dark.TButton", command=self.share
+                    )
+                if not self.share_btn.winfo_manager():
+                    self.share_btn.pack(side=tk.LEFT, padx=(0, 6), before=self.buttons["More ▾"])
+                state = "normal" if self._shareable(self.selected()) else "disabled"
+                if str(self.share_btn.cget("state")) != state:
+                    self.share_btn.configure(state=state)
+            elif self.share_btn is not None and self.share_btn.winfo_manager():
+                self.share_btn.pack_forget()
+        except tk.TclError:
+            pass
 
     def _sync_buttons(self, row: IntelRow | None) -> None:
         can = self.can(row)
@@ -580,6 +621,7 @@ class FleetIntelList:
             state = "normal" if can[what] else "disabled"
             if str(self.buttons[text].cget("state")) != state:
                 self.buttons[text].configure(state=state)
+        self.sync_share_visibility()
 
     # -- detail ----------------------------------------------------------------
     def _merged(self, row: IntelRow) -> dict[str, Any]:
@@ -690,6 +732,30 @@ class FleetIntelList:
         if row is not None and self._on_map(row.system):
             self.host._fleet_intel_show_on_map(row.system)
 
+    def share(self) -> None:
+        self.flush()
+        row = self.selected()
+        if not self._shareable(row):
+            self.say("Select one of your own scans to share.")
+            return
+        fn = getattr(self.host, "_hub_share_intel_row", None)
+        if not callable(fn):
+            self.say("This hub does not support sharing FC intel scans.")
+            return
+        if self.share_btn is not None:
+            try:
+                self.share_btn.configure(state="disabled")
+            except tk.TclError:
+                pass
+        self.host._intelflow_set_status("Sharing with room…")
+
+        def _done(ok: bool, msg: str) -> None:
+            self.sync_share_visibility()
+            if not ok and msg:
+                self.say(msg)
+
+        fn(row=row, ep=row.ep, on_done=_done)
+
     def mute(self) -> None:
         row = self.selected()
         if row is not None and self._mutable(row):
@@ -739,6 +805,9 @@ class FleetIntelList:
                                  ("Copy", self.copy, "copy")):
             menu.add_command(label=label, command=cmd,
                              state="normal" if can[what] else "disabled")
+        if self._share_visible():
+            menu.add_command(label="Share", command=self.share,
+                             state="normal" if self._shareable(self.selected()) else "disabled")
         if iid.startswith("p:"):
             menu.add_command(label="Fix this name…",
                              command=lambda: self.host._intelflow_rename(iid))
@@ -896,9 +965,16 @@ class FleetIntelMixin:
         for key in row.keys:
             store.dismiss(key)
         if row.ep_id:
-            if self._intelflow_store.get(row.ep_id) is not None:
+            own_ep = self._intelflow_store.get(row.ep_id)
+            if own_ep is not None:
                 self._intelflow_store.remove(row.ep_id)
                 self._intelflow_save()
+                forget_own = getattr(self, "_hub_forget_own_shared_episode", None)
+                if callable(forget_own):
+                    try:
+                        forget_own(row.ep_id, own_ep)
+                    except TypeError:
+                        forget_own(row.ep_id)
             else:       # a scout's: the hub sends it again on each reconnect
                 store.dismiss(("episode", row.ep_id))
                 if not self._hub_delete_episode(row.ep_id):

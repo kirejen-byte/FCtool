@@ -17131,6 +17131,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 out[name.strip().lower()] = cid
         return out
 
+    def _fleet_templates_session(self):
+        if getattr(self, "_fleet_view_source", "") == "mirror":
+            import fleet_view_wiring
+            if not fleet_view_wiring.has_own_boss_fleet(self):
+                import fleet_controls_ui
+                return fleet_controls_ui.get_fleet_templates_session(self)
+        return self._fleet_boss_session()
+
+    def _fleet_templates_info(self):
+        if getattr(self, "_fleet_view_source", "") == "mirror":
+            import fleet_view_wiring
+            if not fleet_view_wiring.has_own_boss_fleet(self):
+                import fleet_controls_ui
+                return fleet_controls_ui.get_fleet_templates_info(self)
+        return self._fleet_boss_info()
+
     def _open_fleet_templates(self):
         from fleet_template_window import FleetTemplateWindow
         existing = self._fleet_template_window
@@ -17146,8 +17162,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             store=self.fleet_templates,
             fittings=self.fittings,
             config=self.config,
-            esi_session_provider=self._fleet_boss_session,
-            fleet_info_provider=self._fleet_boss_info,
+            esi_session_provider=self._fleet_templates_session,
+            fleet_info_provider=self._fleet_templates_info,
             doctrine_provider=self._active_doctrine_obj,
             character_names_provider=self._authed_character_names,
             resolve_names_provider=self._resolve_names,
@@ -17158,6 +17174,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         orig_destroy = win.destroy
 
         def _wrapped_destroy():
+            if not getattr(win, "_is_mirror_mode", False):
+                self._fleet_template_last_executor = getattr(win, "_executor", None)
             orig_destroy()
             self._fleet_template_window = None
 
@@ -31012,6 +31030,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             "wing_id": m.get("wing_id"),
                             "squad_id": m.get("squad_id"),
                             "role": m.get("role", ""),
+                            "join_time": str(m.get("join_time") or "")[:40],
                             "is_tackle": is_tackle(stid) if stid else False,
                         })
                     self._post_ui(self._process_loss_tracking, fleet_id, enriched)

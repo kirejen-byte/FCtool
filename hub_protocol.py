@@ -43,7 +43,7 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store", "fc_list", "fleet_view", "links_ledger", "fleet_commands")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store", "fc_list", "fleet_view", "links_ledger", "fleet_commands", "fc_intel_share")
 EVE_JWT_HEADER = "X-FCT-EVE-JWT"
 HUB_IDENTITY_SCOPE = "esi-location.read_online.v1"
 HUB_ALLOWED_IDENTITY_SCOPES: frozenset[str] = frozenset({HUB_IDENTITY_SCOPE})
@@ -146,6 +146,12 @@ FLEET_COMMAND_ACTIONS: tuple[str, ...] = (
     "set_free_move",
     "set_motd",
     "set_doctrine",
+    "create_wing",
+    "rename_wing",
+    "delete_wing",
+    "create_squad",
+    "rename_squad",
+    "delete_squad",
 )
 FleetCommandAction = Literal[
     "refresh_fleet",
@@ -155,6 +161,12 @@ FleetCommandAction = Literal[
     "set_free_move",
     "set_motd",
     "set_doctrine",
+    "create_wing",
+    "rename_wing",
+    "delete_wing",
+    "create_squad",
+    "rename_squad",
+    "delete_squad",
 ]
 MAX_ROLE_CMD_ID_LEN = 64
 MAX_ROLE_DONE_CMDS = 64

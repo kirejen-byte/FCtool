@@ -110,6 +110,8 @@ class AssignActions:
     copy: Callable[[str], None]
     # () -> a value that changes when the automatic doctrine may have changed
     doctrine_state: Callable[[], object] | None = None
+    # (on_done(ok, msg)) -> None, set only for own captures when hub supports fc_intel_share
+    share: Callable[[Callable[[bool, str], None]], None] | None = None
 
 
 class _PlanTab:
@@ -430,7 +432,8 @@ class AssignWindow:
                  own_ids: Iterable[int] = (), doctrine_id: str = "",
                  blue: Sequence[ia.Hostile] = (), fleet_names: Iterable[str] = (),
                  fleet_ids: Iterable[int] = (), record: ia.SendRecord | None = None,
-                 old_note: Callable[[], str] = str):
+                 old_note: Callable[[], str] = str,
+                 show_share: bool | None = None):
         self.actions = actions
         self.confirmed = list(hostiles)
         self.unknown = list(unknown)             # pilots not identified yet
@@ -488,6 +491,7 @@ class AssignWindow:
         # Back from the browser login: re-check the mail permission.
         win.bind("<FocusIn>", lambda e: self._render_send() if e.widget is win else None)
         win.bind("<Configure>", self._on_resize)
+        self._show_share_init = show_share
         self._build(title, fleet_note)
         self._sync_unknown_box()
         self._sync_old()
@@ -664,7 +668,7 @@ class AssignWindow:
                                anchor="w", justify=tk.LEFT, wraplength=860)
         self.status.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         _wrap_to_width(self.status)
-        brow = tk.Frame(bottom, bg=BG_DARK)
+        brow = self._brow = tk.Frame(bottom, bg=BG_DARK)
         brow.pack(side=tk.BOTTOM, fill=tk.X)
         self.send_btn = tk.Button(brow, text="SEND", font=("Consolas", 11, "bold"),
                                   bg=SEND_BG, fg=FG_WHITE, activebackground=SEND_BG_ACTIVE,
@@ -674,13 +678,20 @@ class AssignWindow:
         self.send_btn.pack(side=tk.RIGHT)
         self.cancel_btn = ttk.Button(brow, text="Stop sending", style="Dark.TButton",
                                      command=self.cancel_send)
-        ttk.Button(brow, text="Copy mail text", style="Dark.TButton",
-                   command=self.copy_mails).pack(side=tk.LEFT)
+        self._copy_btn = ttk.Button(brow, text="Copy mail text", style="Dark.TButton",
+                                    command=self.copy_mails)
+        self._copy_btn.pack(side=tk.LEFT)
+        self.share_btn: ttk.Button | None = None
         self.auth_btn = ttk.Button(brow, text="Authorize EVE-mail…", style="Dark.TButton",
                                    command=self.authorize)
         self.auth_btn.pack(side=tk.LEFT, padx=6)
         self.sender_label = tk.Label(brow, text="", font=FONT, fg=FG_DIM, bg=BG_DARK)
         self.sender_label.pack(side=tk.LEFT, padx=6)
+        self.set_share_visible(
+            callable(self.actions.share)
+            if self._show_share_init is None
+            else bool(self._show_share_init)
+        )
         # Someone already mailed as target who is a friend after all.
         self.mailed_label = tk.Label(bottom, text="", font=FONT_B, fg=FG_RED, bg=BG_DARK,
                                      anchor="w", justify=tk.LEFT)
@@ -1005,6 +1016,46 @@ class AssignWindow:
             self.status.config(text=text, fg=color)
         except tk.TclError:
             pass
+
+    def set_share_visible(self, visible: bool) -> None:
+        if not self.exists():
+            return
+        try:
+            if visible and callable(self.actions.share):
+                if self.share_btn is None:
+                    self.share_btn = ttk.Button(
+                        self._brow, text="Share", style="Dark.TButton",
+                        command=self.share_capture,
+                    )
+                if not self.share_btn.winfo_manager():
+                    self.share_btn.pack(side=tk.LEFT, padx=(6, 0), after=self._copy_btn)
+                self.share_btn.state(["!disabled"])
+            elif self.share_btn is not None and self.share_btn.winfo_manager():
+                self.share_btn.pack_forget()
+        except tk.TclError:
+            pass
+
+    def share_capture(self) -> None:
+        if not callable(self.actions.share):
+            return
+        if self.share_btn is not None:
+            try:
+                self.share_btn.state(["disabled"])
+            except tk.TclError:
+                pass
+        self.set_status("Sharing with room…", FG_DIM)
+
+        def _done(ok: bool, msg: str) -> None:
+            if not self.exists():
+                return
+            if self.share_btn is not None and self.share_btn.winfo_manager():
+                try:
+                    self.share_btn.state(["!disabled"])
+                except tk.TclError:
+                    pass
+            self.set_status(msg, FG_GREEN if ok else FG_ORANGE)
+
+        self.actions.share(_done)
 
     def copy_mails(self):
         sender = self.actions.sender_name() or ""

@@ -655,6 +655,17 @@ class IntelAssignMixin(FleetIntelMixin):
                     self._intelflow_assign_episode(ep.id) or ep, record)
             return self._intelflow_send(mails, on_progress, done)
 
+        own_store = getattr(self, "_intelflow_store", None)
+        is_own = own_store is not None and own_store.get(ep.id) is not None
+        share_fn = getattr(self, "_hub_share_intel_row", None)
+        supports_share_fn = getattr(self, "_hub_supports_fc_intel_share", None)
+        share_cb = (
+            (lambda done, _eid=ep.id: self._hub_share_intel_row(
+                ep=self._intelflow_assign_episode(_eid) or ep, on_done=done
+            ))
+            if is_own and callable(share_fn)
+            else None
+        )
         # this window's last pull; read = it asked EVE itself and got an answer
         box = SimpleNamespace(pull=_FleetPull(members, pulled_at), error="", read=False)
         actions = AssignActions(
@@ -668,7 +679,9 @@ class IntelAssignMixin(FleetIntelMixin):
             authorize_mail=self._intelflow_authorize_mail,
             sender_name=lambda: getattr(self._intelflow_mail_auth(), "character_name", "")
             or "",
-            copy=self._ovscan_copy)
+            copy=self._ovscan_copy,
+            share=share_cb)
+        show_share = bool(is_own and callable(supports_share_fn) and supports_share_fn())
         win = AssignWindow(self.root, title=_title(ep),
                            hostiles=hostiles, roster=[],
                            fleet_note="Reading the latest fleet pull…",
@@ -680,7 +693,9 @@ class IntelAssignMixin(FleetIntelMixin):
                            unknown=unknown, blue=blue, own_names=own_names,
                            own_ids=own_ids, fleet_names=fleet_names,
                            fleet_ids=fleet_ids, record=record,
-                           doctrine_id=str(getattr(self._intelflow_doctrine(), "id", "") or ""))
+                           doctrine_id=str(getattr(self._intelflow_doctrine(), "id", "") or ""),
+                           show_share=show_share)
+        win._share_is_own = bool(is_own)
         self._intelflow_assign[ep.id] = win
         if box.pull.members:
             win.evaluate()

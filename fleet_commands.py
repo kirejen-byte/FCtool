@@ -24,6 +24,37 @@ MAX_DONE_CMDS = hub_protocol.MAX_FLEET_DONE_CMDS
 REFRESH_MIN_INTERVAL_S = 6.0
 POST_CHANGE_REFRESH_DELAY_S = 6.0
 
+_WING_SQUAD_ACTIONS = frozenset(
+    {
+        "create_wing",
+        "rename_wing",
+        "delete_wing",
+        "create_squad",
+        "rename_squad",
+        "delete_squad",
+    }
+)
+_SORT_STRUCTURE_ACTIONS = frozenset({"move_member"}) | _WING_SQUAD_ACTIONS
+_ESI_WRITE_ACTIONS = frozenset(
+    {
+        "refresh_fleet",
+        "kick_member",
+        "kick_pods",
+        "move_member",
+        "set_free_move",
+        "set_motd",
+    }
+) | _WING_SQUAD_ACTIONS
+_POST_CHANGE_REFRESH_ACTIONS = frozenset(
+    {
+        "kick_member",
+        "kick_pods",
+        "move_member",
+        "set_free_move",
+        "set_motd",
+    }
+) | _WING_SQUAD_ACTIONS
+
 _active_may_act_tls = threading.local()
 
 
@@ -226,6 +257,40 @@ def validate_command(cmd: Any) -> tuple[bool, str]:
         if not isinstance(did, str) or not did.strip() or len(did.strip()) > 64:
             return False, "set_doctrine requires non-empty doctrine_id."
         return True, ""
+    if action == "create_wing":
+        nm = cmd.get("name")
+        if nm is not None and (not isinstance(nm, str) or len(nm) > hub_protocol.MAX_NAME_LEN):
+            return False, "Invalid wing name."
+        return True, ""
+    if action == "rename_wing":
+        if not _is_pos_int(cmd.get("wing_id")):
+            return False, "rename_wing requires positive integer wing_id."
+        nm = cmd.get("name")
+        if not isinstance(nm, str) or not nm.strip() or len(nm) > hub_protocol.MAX_NAME_LEN:
+            return False, "rename_wing requires non-empty name."
+        return True, ""
+    if action == "delete_wing":
+        if not _is_pos_int(cmd.get("wing_id")):
+            return False, "delete_wing requires positive integer wing_id."
+        return True, ""
+    if action == "create_squad":
+        if not _is_pos_int(cmd.get("wing_id")):
+            return False, "create_squad requires positive integer wing_id."
+        nm = cmd.get("name")
+        if nm is not None and (not isinstance(nm, str) or len(nm) > hub_protocol.MAX_NAME_LEN):
+            return False, "Invalid squad name."
+        return True, ""
+    if action == "rename_squad":
+        if not _is_pos_int(cmd.get("squad_id")):
+            return False, "rename_squad requires positive integer squad_id."
+        nm = cmd.get("name")
+        if not isinstance(nm, str) or not nm.strip() or len(nm) > hub_protocol.MAX_NAME_LEN:
+            return False, "rename_squad requires non-empty name."
+        return True, ""
+    if action == "delete_squad":
+        if not _is_pos_int(cmd.get("squad_id")):
+            return False, "delete_squad requires positive integer squad_id."
+        return True, ""
     return False, f"Unknown action: {action!r}"
 
 
@@ -407,6 +472,7 @@ class FleetCommandExecutor:
         get_active_fleet_id: Callable[[], int | None],
         is_boss: Callable[[], bool],
         is_local_busy: Callable[[], bool] = lambda: False,
+        is_fc_sorting: Callable[[], bool] = lambda: False,
         get_own_char_ids: Callable[[], set[int]] = lambda: set(),
         get_fc_name: Callable[[], str] = lambda: "",
         get_session: Callable[[], Any] = lambda: None,
@@ -433,6 +499,7 @@ class FleetCommandExecutor:
         self._get_active_fleet_id = get_active_fleet_id
         self._is_boss = is_boss
         self._is_local_busy = is_local_busy
+        self._is_fc_sorting = is_fc_sorting
         self._get_own_char_ids = get_own_char_ids
         self._get_fc_name = get_fc_name
         self._get_session = get_session
@@ -459,6 +526,7 @@ class FleetCommandExecutor:
         self._done_cmds: OrderedDict[str, CommandResult] = OrderedDict()
         self._last_refresh_at: float = -1e9
         self._last_refresh_ok: bool = True
+        self._last_write_at: float = -1e9
         self._refresh_pending = False
         self._move_counts: dict[str, int] = {}
         self._move_timer: threading.Timer | None = None
@@ -551,6 +619,7 @@ class FleetCommandExecutor:
         with self._lock:
             self._refresh_pending = False
             self._last_refresh_at = self._clock()
+            self._last_refresh_ok = True
 
     def _emit_activity(self, text: str, *, event: dict[str, Any] | None = None) -> None:
         if self._on_activity_event_fn is not None and event is not None:
@@ -639,14 +708,9 @@ class FleetCommandExecutor:
             return False, "The FC is no longer fleet boss.", 403, {}
         if self._is_local_busy():
             return False, "The FC is changing the fleet. Try again.", None, {}
-        if check_backoff and action in (
-            "refresh_fleet",
-            "kick_member",
-            "kick_pods",
-            "move_member",
-            "set_free_move",
-            "set_motd",
-        ):
+        if action in _SORT_STRUCTURE_ACTIONS and self._is_fc_sorting():
+            return False, "The FC is sorting the fleet.", None, {}
+        if check_backoff and action in _ESI_WRITE_ACTIONS:
             try:
                 rem = float(self._get_backoff_remaining_fn() or 0.0)
             except Exception:
@@ -712,9 +776,15 @@ class FleetCommandExecutor:
             self._report(cmd_id, res)
             return res
 
-        # T7: check busy and own-character kick guard BEFORE claiming so refused kicks refund.
+        # T7: check busy, FC sorting, and own-character kick guard BEFORE claiming.
         if self._is_local_busy():
             res = CommandResult(False, "The FC is changing the fleet. Try again.")
+            self._store_done(cmd_id, res)
+            self._report(cmd_id, res)
+            return res
+
+        if action in _SORT_STRUCTURE_ACTIONS and self._is_fc_sorting():
+            res = CommandResult(False, "The FC is sorting the fleet.")
             self._store_done(cmd_id, res)
             self._report(cmd_id, res)
             return res
@@ -730,14 +800,7 @@ class FleetCommandExecutor:
 
         # T1: check EVE rate-limit/error-limit backoff BEFORE claiming so a claimed
         # command never sleeps inside rate_limiter.wait() and fires after Pause.
-        if action in (
-            "refresh_fleet",
-            "kick_member",
-            "kick_pods",
-            "move_member",
-            "set_free_move",
-            "set_motd",
-        ):
+        if action in _ESI_WRITE_ACTIONS:
             try:
                 rem = float(self._get_backoff_remaining_fn() or 0.0)
             except Exception:
@@ -782,13 +845,9 @@ class FleetCommandExecutor:
                 self._on_boss_lost_fn()
             except Exception:
                 pass
-        if res.ok and action in (
-            "kick_member",
-            "kick_pods",
-            "move_member",
-            "set_free_move",
-            "set_motd",
-        ):
+        if res.ok and action in _POST_CHANGE_REFRESH_ACTIONS:
+            with self._lock:
+                self._last_write_at = self._clock()
             self._schedule_post_change_refresh()
         if res.ok and action == "move_member":
             self._bump_move_activity(actor_name)
@@ -810,10 +869,12 @@ class FleetCommandExecutor:
         if action == "refresh_fleet":
             now = self._clock()
             with self._lock:
-                if (now - self._last_refresh_at) < self._refresh_min_interval_s:
-                    if self._last_refresh_ok:
+                within_window = (now - self._last_refresh_at) < self._refresh_min_interval_s
+                if within_window:
+                    if not self._last_refresh_ok:
+                        return CommandResult(False, "Could not refresh fleet list.")
+                    if self._last_write_at <= self._last_refresh_at:
                         return CommandResult(True, "Fleet list refreshed recently.")
-                    return CommandResult(False, "Could not refresh fleet list.")
             if self._refresh_fleet_fn is None:
                 return CommandResult(False, "Fleet refresh unavailable.")
             ok, status, hdrs = self._refresh_fleet_fn()
@@ -936,7 +997,7 @@ class FleetCommandExecutor:
                 )
             if not reread_ok:
                 # T12: inspect get_fleet_members_ex to surface 403 boss-lost clearly.
-                gex = getattr(auth, "get_fleet_members_ex", None)
+                gex = getattr(guarded_auth, "get_fleet_members_ex", None)
                 if callable(gex):
                     try:
                         _m, st_re = gex(fleet_id=fleet_id)
@@ -1057,4 +1118,92 @@ class FleetCommandExecutor:
                 self._emit_activity(res.reason or f"{actor_name} changed the doctrine")
             return res
 
+        if action in _WING_SQUAD_ACTIONS:
+            return self._run_wing_squad_action(action, fleet_id, cmd, actor_name, may_act_cb=check_cb)
+
+        return CommandResult(False, f"Unknown action: {action!r}")
+
+    def _esi_error_result(
+        self,
+        exc: fleet_esi.FleetESIError,
+        session: Any,
+        default_msg: str,
+    ) -> CommandResult:
+        hdrs = extract_retry_headers(session)
+        if exc.reason == "boss_lost" or exc.status == 403:
+            return CommandResult(
+                False,
+                "The FC is no longer fleet boss.",
+                esi_status=403,
+                headers=hdrs,
+            )
+        if exc.reason == "not_found" or exc.status == 404:
+            return CommandResult(
+                False,
+                exc.detail or "Fleet wing or squad not found.",
+                esi_status=404,
+                headers=hdrs,
+            )
+        return CommandResult(
+            False,
+            exc.detail or default_msg,
+            esi_status=exc.status,
+            headers=hdrs,
+        )
+
+    def _run_wing_squad_action(
+        self,
+        action: str,
+        fleet_id: int,
+        cmd: dict[str, Any],
+        actor_name: str,
+        *,
+        may_act_cb: Callable[[], tuple[bool, str, int | None, dict[str, str]]] | None = None,
+    ) -> CommandResult:
+        session = self._get_session()
+        if session is None:
+            return CommandResult(False, "EVE session unavailable.")
+        guarded = _GuardedSession(session, may_act_cb or (lambda: (True, "", None, {})))
+        raw_name = cmd.get("name")
+        clean_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        try:
+            if action == "create_wing":
+                wid = fleet_esi.create_wing(guarded, fleet_id, name=clean_name)
+                return CommandResult(
+                    True,
+                    "",
+                    esi_status=201,
+                    headers=extract_retry_headers(session),
+                    data={"wing_id": int(wid)} if isinstance(wid, int) and not isinstance(wid, bool) else {},
+                )
+            if action == "rename_wing":
+                fleet_esi.rename_wing(guarded, fleet_id, int(cmd["wing_id"]), str(cmd["name"]))
+                return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
+            if action == "delete_wing":
+                fleet_esi.delete_wing(guarded, fleet_id, int(cmd["wing_id"]))
+                return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
+            if action == "create_squad":
+                sid = fleet_esi.create_squad(guarded, fleet_id, int(cmd["wing_id"]), name=clean_name)
+                return CommandResult(
+                    True,
+                    "",
+                    esi_status=201,
+                    headers=extract_retry_headers(session),
+                    data={"squad_id": int(sid)} if isinstance(sid, int) and not isinstance(sid, bool) else {},
+                )
+            if action == "rename_squad":
+                fleet_esi.rename_squad(guarded, fleet_id, int(cmd["squad_id"]), str(cmd["name"]))
+                return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
+            if action == "delete_squad":
+                fleet_esi.delete_squad(guarded, fleet_id, int(cmd["squad_id"]))
+                return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
+        except _CommandAbortedError as exc:
+            return CommandResult(
+                False,
+                exc.detail or "Command stopped.",
+                esi_status=exc.status,
+                headers=exc.headers,
+            )
+        except fleet_esi.FleetESIError as exc:
+            return self._esi_error_result(exc, session, "EVE refused the fleet structure change.")
         return CommandResult(False, f"Unknown action: {action!r}")

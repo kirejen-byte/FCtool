@@ -44,7 +44,7 @@ class MirroredFleetView:
     total: int = 0
     locations: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     enriched: list[dict[str, Any]] = field(default_factory=list)
-    wings: list[dict[str, Any]] = field(default_factory=list)
+    wings: list[dict[str, Any]] | None = None
     settings: dict[str, Any] | None = None
     losses: MirroredLossLine | None = None
     guidance: fleet_guidance.GuidanceReport | None = None
@@ -98,9 +98,9 @@ def _safe_str(value: Any, max_len: int, *, allow_newline: bool = False) -> str:
     return hub_protocol.sanitize_text(value, max_len, allow_newline=allow_newline)
 
 
-def _parse_wings(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, (list, tuple)):
-        return []
+def _parse_wings(raw: Any) -> list[dict[str, Any]] | None:
+    if raw is None or not isinstance(raw, (list, tuple)):
+        return None
     out: list[dict[str, Any]] = []
     for raw_wing in raw[: hub_protocol.MAX_FLEET_WINGS]:
         if not isinstance(raw_wing, dict):
@@ -272,6 +272,7 @@ def parse_fleet_view(
             structure_id = _safe_int(m.get("structure_id"), default=None, min_val=0)
             wing_id = _safe_int(m.get("wing_id"), default=-1, min_val=-1)
             squad_id = _safe_int(m.get("squad_id"), default=-1, min_val=-1)
+            join_time = _safe_str(m.get("join_time"), 40)
 
             sys_name = ""
             region_name = ""
@@ -310,6 +311,7 @@ def parse_fleet_view(
                     "wing_id": wing_id,
                     "squad_id": squad_id,
                     "role": role,
+                    "join_time": join_time,
                 }
             )
             if ship_type_id > 0:
@@ -327,6 +329,7 @@ def parse_fleet_view(
                     "station_id": station_id,
                     "structure_id": structure_id,
                     "role": role,
+                    "join_time": join_time,
                     "is_tackle": tackle,
                 }
             )

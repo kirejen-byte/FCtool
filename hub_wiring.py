@@ -359,6 +359,7 @@ def _enrich_fleet_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]
             "wing_id": m.get("wing_id"),
             "squad_id": m.get("squad_id"),
             "role": m.get("role", ""),
+            "join_time": str(m.get("join_time") or "")[:40],
             "is_tackle": is_tackle(stid) if (stid and is_tackle) else False,
         })
     return enriched
@@ -717,6 +718,9 @@ class HubWiringMixin:
         self._hub_intel_reports_store: Any = None
         self._hub_intel_reports_panel: Any = None
         self._intel_reports_unread: int = 0
+        self._hub_own_shared_report_ids: set[str] = set()
+        self._hub_own_shared_ep_rids: dict[str, set[str]] = {}
+        self._hub_intel_share_inflight: set[str] = set()
         self._hub_role_slots_restored: bool = False
         wl = getattr(self, "_role_waiting", None)
         if wl is None:
@@ -4175,6 +4179,7 @@ class HubWiringMixin:
             self._hub_role_cmd_gen = getattr(self, "_hub_role_cmd_gen", 0) + 1
             self._hub_awaiting_role_adopt = False
             self._hub_set_role_cofc_activity("")
+        self._hub_sync_intel_share_ui()
 
         # D1: Run the 3-rule origin transition on BOTH rid != old_rid AND rid == old_rid
         # (Start/Join for the SAME room at hand-over must never empty the fleet's roles).
@@ -4701,6 +4706,7 @@ class HubWiringMixin:
             pending_fc.clear()
         self._hub_set_role_cofc_activity("")
         self._hub_clear_pending_own_fleet()
+        self._hub_sync_intel_share_ui()
         wl = getattr(self, "_role_waiting", None) or getattr(self, "_hub_role_waiting", None)
         if wl is not None:
             tr = role_signup.plan_role_list_transition(
@@ -5637,6 +5643,28 @@ class HubWiringMixin:
             return fleet_commands.CommandResult(False, err_holder[0])
         return fleet_commands.CommandResult(True, f"{sender} changed the doctrine to {dname}")
 
+    def _hub_is_fc_sorting(self) -> bool:
+        win = getattr(self, "_fleet_template_window", None)
+        if win is not None and not getattr(win, "_is_mirror_mode", False):
+            if getattr(win, "mode", "") == "live":
+                return True
+            ex_open = getattr(win, "_executor", None)
+            if ex_open is not None:
+                try:
+                    if ex_open.pending_pilot_ids():
+                        return True
+                except Exception:
+                    pass
+        ex_last = getattr(self, "_fleet_template_last_executor", None)
+        if ex_last is not None:
+            try:
+                worker = getattr(ex_last, "_worker", None)
+                if worker is not None and worker.is_alive() and ex_last.pending_pilot_ids():
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _hub_ensure_fleet_cmd_executor(self, rid: str) -> fleet_commands.FleetCommandExecutor:
         cur = getattr(self, "_fleet_cmd_executor", None)
         if cur is not None and getattr(self, "_hub_fleet_cmd_exec_rid", "") == rid:
@@ -5695,6 +5723,13 @@ class HubWiringMixin:
                 hdrs = {}
                 ok_r = isinstance(members, list)
             if ok_r:
+                try:
+                    import fleet_view_wiring
+
+                    fleet_view_wiring.fetch_fc_esi_extras_worker(self, auth, fid, True)
+                except Exception:
+                    pass
+
                 def _nudge() -> None:
                     self._fleet_refresh_asap = True
                     ref = getattr(self, "_refresh_fleet_locations", None)
@@ -5720,6 +5755,7 @@ class HubWiringMixin:
                 getattr(getattr(self, "_disband_flow", None), "busy", False)
                 or getattr(self, "_kick_pods_inflight", False)
             ),
+            is_fc_sorting=self._hub_is_fc_sorting,
             get_own_char_ids=self._hub_own_char_ids,
             get_fc_name=lambda: str(getattr(self._hub_active_boss_auth(), "character_name", "") or ""),
             get_session=_get_session,
@@ -7629,6 +7665,7 @@ class HubWiringMixin:
             self._hub_restore_normal_badge()
         if self._hub_panel and self._hub_panel.exists():
             self._hub_panel.update_snapshot(snap)
+        self._hub_sync_intel_share_ui()
         if isinstance(snap, dict):
             self._hub_ingest_snapshot_intel(snap)
             self._hub_update_fit_compliance(snap)
@@ -8208,6 +8245,7 @@ class HubWiringMixin:
                 "structure_id": m.get("structure_id"),
                 "wing_id": m.get("wing_id"),
                 "squad_id": m.get("squad_id"),
+                "join_time": str(m.get("join_time") or "")[:40],
             }
             for m in (enriched_members or ())
             if (m.get("character_name") or m.get("name"))
@@ -9496,6 +9534,447 @@ class HubWiringMixin:
             self._hub_after_intel_report(is_new)
         return rid
 
+    def _hub_supports_fc_intel_share(self) -> bool:
+        """True only when hub is enabled, a room is open, and hub advertises ``fc_intel_share``."""
+        if not self._hub_is_enabled():
+            return False
+        if not getattr(self, "_hub_room", None):
+            return False
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if not isinstance(snap, dict):
+            return False
+        feats = snap.get("features")
+        return isinstance(feats, (list, tuple, set, frozenset)) and "fc_intel_share" in feats
+
+    def _hub_sync_intel_share_ui(self) -> None:
+        """Tk thread. Show or hide the Share buttons in Fleet Intel and open Assign windows."""
+        visible = self._hub_supports_fc_intel_share()
+        lst = getattr(self, "_fleet_intel", None)
+        sync_lst = getattr(lst, "sync_share_visibility", None) if lst is not None else None
+        if callable(sync_lst):
+            try:
+                sync_lst()
+            except Exception:
+                pass
+        assign_map = getattr(self, "_intelflow_assign", None)
+        if isinstance(assign_map, dict):
+            for win in list(assign_map.values()):
+                if win is None or not getattr(win, "exists", lambda: False)():
+                    continue
+                is_own = bool(getattr(win, "_share_is_own", False))
+                bind_fn = getattr(win, "set_share_visible", None)
+                if callable(bind_fn):
+                    try:
+                        bind_fn(bool(visible and is_own))
+                    except Exception:
+                        pass
+
+    def _hub_own_shared_sets(self) -> tuple[set[str], dict[str, set[str]], set[str]]:
+        rids = getattr(self, "_hub_own_shared_report_ids", None)
+        if not isinstance(rids, set):
+            rids = set()
+            self._hub_own_shared_report_ids = rids
+        ep_map = getattr(self, "_hub_own_shared_ep_rids", None)
+        if not isinstance(ep_map, dict):
+            ep_map = {}
+            self._hub_own_shared_ep_rids = ep_map
+        inflight = getattr(self, "_hub_intel_share_inflight", None)
+        if not isinstance(inflight, set):
+            inflight = set()
+            self._hub_intel_share_inflight = inflight
+        return rids, ep_map, inflight
+
+    def _hub_is_own_shared_report(self, item: dict[str, Any]) -> bool:
+        """Return True if ``item`` is the hub's echo of a scan this PC shared."""
+        if not isinstance(item, dict):
+            return False
+        rid = str(item.get("report_id") or "").strip()
+        rids, _ep_map, _inflight = self._hub_own_shared_sets()
+        if rid and rid in rids:
+            return True
+        if rid.startswith("fccap-") and isinstance(item.get("capture"), dict):
+            cap_id = str(item["capture"].get("id") or "").strip()
+            own_store = getattr(self, "_intelflow_store", None)
+            if cap_id and own_store is not None:
+                for own_ep in getattr(own_store, "episodes", ()) or ():
+                    eid = str(getattr(own_ep, "id", "") or "")
+                    if eid and (cap_id == eid or cap_id.startswith(f"{eid[:55]}-")):
+                        return True
+        return False
+
+    def _hub_capture_wire_rids(self, ep: Any) -> set[str]:
+        """Compute deterministic wire report IDs for an own capture (with/without blues)."""
+        import zlib
+        eid = str(getattr(ep, "id", "") or "").strip()
+        if not eid:
+            return set()
+        out: set[str] = set()
+        pilots_all = list(getattr(ep, "pilots", ()) or ())
+        non_friendly = list(ep.non_friendly()) if callable(getattr(ep, "non_friendly", None)) else pilots_all
+        unnamed = list(getattr(ep, "unnamed", ()) or ())
+        for cand_pilots in (non_friendly, pilots_all):
+            seen = json.dumps([
+                sorted([str(getattr(p, "name", "") or "")[:hub_protocol.MAX_NAME_LEN],
+                        str(getattr(p, "ship", "") or "")[:hub_protocol.MAX_NAME_LEN]]
+                       for p in cand_pilots[: hub_protocol.MAX_LIST_ITEMS]),
+                sorted(str(u or "")[:hub_protocol.MAX_NAME_LEN] for u in unnamed[: hub_protocol.MAX_LIST_ITEMS]),
+            ])
+            crc = zlib.crc32(seen.encode("utf-8"))
+            out.add(f"fccap-{eid[:24]}-{crc:08x}"[: hub_protocol.MAX_INTEL_REPORT_ID_LEN])
+        return out
+
+    def _hub_forget_own_shared_episode(self, ep_id: str, ep: Any = None) -> None:
+        """Dismiss shared report IDs linked to a deleted own capture."""
+        eid = str(ep_id or "").strip()
+        if not eid:
+            return
+        _rids, ep_map, _inflight = self._hub_own_shared_sets()
+        dismiss_ids: set[str] = set(ep_map.pop(eid, None) or ())
+        if ep is None:
+            own_store = getattr(self, "_intelflow_store", None)
+            if own_store is not None:
+                ep = own_store.get(eid)
+        if ep is not None:
+            dismiss_ids.update(self._hub_capture_wire_rids(ep))
+        dismiss_ids.add(f"fccap-{eid[:24]}-")
+        store = self._hub_get_intel_reports_store()
+        for rid in dismiss_ids:
+            store.dismiss(("intel_report", rid))
+        store.schedule_save(self._hub_intel_state_path())
+
+    @staticmethod
+    def _hub_format_old_capture_note(created_ts: float) -> str:
+        age = max(0.0, time.time() - float(created_ts))
+        ago = (
+            f"{int(age // 86400)} d" if age >= 172_800
+            else f"{int(age // 3600)} h" if age >= 7_200
+            else f"{max(1, int(age // 60))} min"
+        )
+        when = datetime.fromtimestamp(float(created_ts), tz=timezone.utc)
+        return f"Captured {when:%H:%M} EVE time, {ago} ago"
+
+    def _hub_share_intel_row(
+        self,
+        *,
+        row: Any = None,
+        ep: Any = None,
+        on_done: Callable[[bool, str], None] | None = None,
+    ) -> tuple[bool, str]:
+        """Tk thread. Share one own scan/capture to connected FCs/Co-FCs on explicit click."""
+        import intel_episodes as ie
+        import intel_report_builder as irb
+        import secrets
+        import zlib
+
+        if not self._hub_supports_fc_intel_share():
+            msg = "This hub does not support sharing FC intel scans."
+            if callable(on_done):
+                on_done(False, msg)
+            return False, msg
+        room = getattr(self, "_hub_room", None)
+        room_id = str((room or {}).get("room_id") or "").strip()
+        if not room_id:
+            msg = "Join or open a hub room first."
+            if callable(on_done):
+                on_done(False, msg)
+            return False, msg
+        tok_override = str(getattr(self, "_hub_room_token_override", "") or "")
+        rids, ep_map, inflight = self._hub_own_shared_sets()
+        own_store = getattr(self, "_intelflow_store", None)
+        ep_id_str = ""
+        parts: list[dict[str, Any]] = []
+        rid = ""
+        orig_rid = ""
+        is_paste = False
+        partial_retry = False
+        trunc_note = ""
+        retry_map = getattr(self, "_hub_own_shared_retry_rids", None)
+        if not isinstance(retry_map, dict):
+            retry_map = {}
+            self._hub_own_shared_retry_rids = retry_map
+
+        if ep is not None:
+            ep_id_str = str(getattr(ep, "id", "") or "")
+            if own_store is None or own_store.get(ep_id_str) is None:
+                msg = "Only your own captures can be shared."
+                if callable(on_done):
+                    on_done(False, msg)
+                return False, msg
+            if getattr(ep, "status", "") != "ready":
+                msg = "Wait until the capture finishes reading."
+                if callable(on_done):
+                    on_done(False, msg)
+                return False, msg
+            inc_blues = bool(
+                getattr(self, "_intelflow_include_blues", lambda: False)()
+            )
+            if inc_blues:
+                wire_ep = ep
+            else:
+                wire_ep = ie.Episode(
+                    id=ep.id,
+                    created=ep.created,
+                    source=ep.source,
+                    captures=ep.captures,
+                    pilots=list(ep.non_friendly()),
+                    unnamed=list(ep.unnamed),
+                    status=ep.status,
+                    note=ep.note,
+                )
+            if not wire_ep.pilots and not wire_ep.unnamed:
+                msg = "No hostile or unknown pilots to share."
+                if callable(on_done):
+                    on_done(False, msg)
+                return False, msg
+            row_sys = str(getattr(row, "system", "") or "").strip() if row is not None else ""
+            created_ts = float(getattr(ep, "created", 0.0) or 0.0)
+            if row_sys:
+                system, sys_from = row_sys, "typed"
+            else:
+                ctx = self._hub_intel_merge_context()
+                fleet_sys = str(ctx.get("fleet_system") or "").strip()
+                entered_ts = ctx.get("fleet_system_entered_ts")
+                src_text = str(getattr(ep, "source", "") or "").strip()
+                main_name = str(
+                    getattr(getattr(self, "esi_auth", None), "character_name", "") or ""
+                ).strip()
+                src_other = False
+                if " in " in src_text:
+                    src_char = src_text.split(" in ", 1)[0].strip()
+                    if not main_name or src_char.casefold() != main_name.casefold():
+                        src_other = True
+                elif src_text.casefold() == "manual":
+                    accs = getattr(self, "esi_accounts", None)
+                    if isinstance(accs, (list, tuple)):
+                        signed = sum(1 for a in accs if getattr(a, "is_authenticated", True))
+                        if signed > 1:
+                            src_other = True
+                else:
+                    if not main_name or src_text.casefold() != main_name.casefold():
+                        src_other = True
+                ep_age_s = max(0.0, time.time() - created_ts) if created_ts > 0.0 else 0.0
+                poll_mono = getattr(self, "_own_location_mono", None)
+                poll_fresh = (
+                    isinstance(poll_mono, (int, float))
+                    and not isinstance(poll_mono, bool)
+                    and float(poll_mono) > 0.0
+                    and (time.monotonic() - float(poll_mono)) + 5.0 <= ep_age_s
+                )
+                if (
+                    fleet_sys
+                    and not src_other
+                    and poll_fresh
+                    and entered_ts is not None
+                    and created_ts > 0.0
+                    and float(entered_ts) <= created_ts
+                ):
+                    system, sys_from = fleet_sys, "log"
+                else:
+                    system, sys_from = "", ""
+            payload = hub_protocol.serialize_episode(wire_ep, system=system)
+            if len(wire_ep.pilots) > len(payload["pilots"]):
+                trunc_note = f"Shared the first {len(payload['pilots'])} of {len(wire_ep.pilots)} pilots."
+            seen = json.dumps(
+                [
+                    sorted([p["name"], p["ship"]] for p in payload["pilots"]),
+                    sorted(payload["unnamed"]),
+                ]
+            )
+            crc = zlib.crc32(seen.encode("utf-8"))
+            payload["id"] = f"{payload['id'][:55]}-{crc:08x}"
+            rid = f"fccap-{ep_id_str[:24]}-{crc:08x}"[: hub_protocol.MAX_INTEL_REPORT_ID_LEN]
+            age = max(0.0, time.time() - created_ts) if created_ts > 0.0 else 0.0
+            if age > hub_protocol.INTEL_REPORT_TTL_S and created_ts > 0.0:
+                old_txt = self._hub_format_old_capture_note(created_ts)
+                prev_note = str(payload.get("note") or "").strip()
+                payload["note"] = ", ".join(x for x in (old_txt, prev_note) if x)[:500]
+                item_age_s = 0.0
+            else:
+                item_age_s = round(min(hub_protocol.INTEL_REPORT_TTL_S - 1.0, age), 1)
+                payload["age_s"] = item_age_s
+            parts = [
+                {
+                    "report_id": rid,
+                    "system": hub_protocol.sanitize_text(system, hub_protocol.MAX_NAME_LEN),
+                    "system_from": sys_from,
+                    "age_s": item_age_s,
+                    "note": "",
+                    "local": [],
+                    "local_part": 1,
+                    "local_parts": 0,
+                    "capture": payload,
+                }
+            ]
+        elif row is not None and getattr(row, "scout", "") == "You":
+            rep = getattr(row, "report", None)
+            extra = getattr(rep, "extra", None) if rep is not None else None
+            if not isinstance(extra, dict):
+                msg = "Select one of your own scans to share."
+                if callable(on_done):
+                    on_done(False, msg)
+                return False, msg
+            local_names = list(extra.get("local_names") or ())
+            dscan = extra.get("dscan") if isinstance(extra.get("dscan"), dict) else None
+            if not local_names and dscan is None:
+                msg = "This report has no Local or D-scan data to share."
+                if callable(on_done):
+                    on_done(False, msg)
+                return False, msg
+            orig_rid = hub_protocol.sanitize_text(
+                extra.get("report_id") or "", hub_protocol.MAX_INTEL_REPORT_ID_LEN
+            )
+            if not orig_rid:
+                orig_rid = f"fc-{secrets.token_hex(8)}"
+            is_paste = True
+            prev_retry = retry_map.get(orig_rid)
+            if isinstance(prev_retry, tuple) and len(prev_retry) == 2:
+                prev_rid, prev_mono = prev_retry
+                if (
+                    prev_mono is None
+                    or (time.monotonic() - float(prev_mono)) < hub_protocol.INTEL_REPORT_PART_TIMEOUT_S
+                ):
+                    rid = str(prev_rid)
+                    if prev_mono is not None:
+                        partial_retry = True
+                else:
+                    rid = f"fc-{secrets.token_hex(8)}"
+                    store = self._hub_get_intel_reports_store()
+                    store.dismiss(("intel_report", rid))
+                    store.schedule_save(self._hub_intel_state_path())
+            else:
+                rid = str(prev_retry) if prev_retry else orig_rid
+            system = str(getattr(row, "system", "") or "").strip()
+            note = str(extra.get("note") or "").strip()
+            rep_ts = float(getattr(row, "ts", 0.0) or 0.0)
+            age = max(0.0, time.time() - rep_ts) if rep_ts > 0.0 else 0.0
+            if age > hub_protocol.INTEL_REPORT_TTL_S and rep_ts > 0.0:
+                msg = "Not sent: it is more than 30 minutes old."
+                if callable(on_done):
+                    on_done(False, msg)
+                return False, msg
+            item_age_s = round(min(hub_protocol.INTEL_REPORT_TTL_S - 1.0, age), 1)
+            draft = irb.IntelReportDraft(
+                system=system,
+                system_from=("typed" if system else ""),
+                local_names=local_names,
+                dscan=dscan,
+                note=note[: hub_protocol.MAX_INTEL_REPORT_NOTE_LEN],
+            )
+            parts = draft.build_wire_parts(report_id=rid)
+            for p in parts:
+                p["age_s"] = item_age_s
+        else:
+            msg = "Select one of your own scans to share."
+            if callable(on_done):
+                on_done(False, msg)
+            return False, msg
+
+        if not parts:
+            msg = "Nothing to share."
+            if callable(on_done):
+                on_done(False, msg)
+            return False, msg
+        if rid in inflight:
+            msg = "Already sharing this report."
+            if callable(on_done):
+                on_done(False, msg)
+            return False, msg
+        inflight.add(rid)
+        rids.add(rid)
+        if ep_id_str:
+            ep_map.setdefault(ep_id_str, set()).add(rid)
+
+        def _finish(
+            ok: bool,
+            err_msg: str,
+            sent_any: bool,
+            first_part_mono: float = 0.0,
+            final_rid: str = "",
+            rotated: bool = False,
+        ) -> None:
+            final_rid = final_rid or rid
+            inflight.discard(rid)
+            if rotated:
+                rids.add(final_rid)
+            if not ok and not sent_any:
+                if rotated:
+                    rids.discard(final_rid)
+                else:
+                    prev = retry_map.get(orig_rid) if is_paste and orig_rid else None
+                    if not (isinstance(prev, tuple) and len(prev) == 2 and prev[0] == rid):
+                        rids.discard(rid)
+                if ep_id_str and ep_id_str in ep_map:
+                    ep_map[ep_id_str].discard(rid)
+                    if not ep_map[ep_id_str]:
+                        ep_map.pop(ep_id_str, None)
+            elif ok and is_paste and orig_rid:
+                if orig_rid in retry_map or rotated:
+                    retry_map[orig_rid] = (final_rid, None)
+            elif not ok and sent_any and is_paste and orig_rid:
+                prev = retry_map.get(orig_rid)
+                if rotated or not (
+                    isinstance(prev, tuple)
+                    and len(prev) == 2
+                    and prev[0] == final_rid
+                    and prev[1] is not None
+                ):
+                    retry_map[orig_rid] = (final_rid, first_part_mono or time.monotonic())
+            msg_out = (trunc_note or "Shared with room.") if ok else (err_msg or "Could not share report.")
+            set_st = getattr(self, "_intelflow_set_status", None)
+            if callable(set_st):
+                try:
+                    set_st(msg_out, FG_GREEN if ok else FG_ORANGE)
+                except Exception:
+                    pass
+            if callable(on_done):
+                on_done(ok, msg_out)
+
+        def _work() -> None:
+            cur_rid = rid
+            cur_parts = parts
+            rotated = False
+            sent_any = False
+            first_part_mono = 0.0
+            idx = 0
+            try:
+                while idx < len(cur_parts):
+                    ok, resp = self._hub_client.send_intel_report(
+                        room_id, cur_parts[idx], token_override=tok_override
+                    )
+                    if not ok:
+                        err = str((resp or {}).get("error") or "Could not share report.")
+                        self._post_ui(_finish, False, err, sent_any, first_part_mono, cur_rid, rotated)
+                        return
+                    if (
+                        idx == 0
+                        and partial_retry
+                        and not rotated
+                        and len(cur_parts) > 1
+                        and isinstance(resp, dict)
+                        and resp.get("ready") is True
+                    ):
+                        cur_rid = f"fc-{secrets.token_hex(8)}"
+                        rotated = True
+                        store = self._hub_get_intel_reports_store()
+                        store.dismiss(("intel_report", cur_rid))
+                        store.schedule_save(self._hub_intel_state_path())
+                        cur_parts = [{**p, "report_id": cur_rid} for p in cur_parts]
+                        sent_any = False
+                        first_part_mono = 0.0
+                        idx = 0
+                        continue
+                    if not sent_any:
+                        first_part_mono = time.monotonic()
+                    sent_any = True
+                    idx += 1
+                self._post_ui(_finish, True, "", sent_any, first_part_mono, cur_rid, rotated)
+            except Exception as exc:
+                log.warning("[hub] intel share worker failed: %s", exc)
+                self._post_ui(_finish, False, "Could not reach the hub.", sent_any, first_part_mono, cur_rid, rotated)
+
+        threading.Thread(target=_work, daemon=True, name="hub-intel-share").start()
+        return True, "Sharing with room…"
+
     def _hub_on_intel_report(
         self, item: dict[str, Any], expected_room_id: str | None = None
     ) -> None:
@@ -9503,6 +9982,8 @@ class HubWiringMixin:
         if not self._hub_matches_room(expected_room_id):
             return
         if not isinstance(item, dict):
+            return
+        if self._hub_is_own_shared_report(item):
             return
         store = self._hub_get_intel_reports_store()
         if expected_room_id:
@@ -9566,6 +10047,8 @@ class HubWiringMixin:
             with_capture: list[Any] = []
             for item in raw_reports:
                 if not isinstance(item, dict):
+                    continue
+                if self._hub_is_own_shared_report(item):
                     continue
                 if item.get("compact"):
                     rid_cmp = str(item.get("report_id") or "").strip()

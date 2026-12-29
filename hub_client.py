@@ -991,6 +991,58 @@ class HubClient:
             token_override=token_override,
         )
 
+    def send_intel_report(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        *,
+        token_override: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Share one ``IntelReportItem`` part with connected FCs/Co-FCs in a room."""
+        try:
+            rid = _validate_room_id(room_id)
+            data = self._request_json(
+                "POST",
+                f"/fc/v1/rooms/{rid}/intel-reports",
+                body=dict(payload or {}),
+                token_override=token_override,
+                timeout=(5.0, 10.0),
+            )
+            return True, data
+        except HubClientError as exc:
+            if exc.status == 429:
+                err_msg = "Wait a few seconds before sharing again."
+            elif exc.status == 404:
+                err_msg = "Room is closed."
+            elif exc.status in (401, 403):
+                err_msg = "Not authorized for this room."
+            elif exc.status == 409:
+                err_msg = "This report ID already belongs to another sender."
+            else:
+                raw_detail = str(exc.detail or "").strip()
+                err_msg = (
+                    raw_detail
+                    if raw_detail and not raw_detail.startswith("HTTP ")
+                    else (str(exc) or "Could not reach the hub.")
+                )
+            err_dict: dict[str, Any] = {
+                "ok": False,
+                "error": err_msg,
+                "status": exc.status,
+                "code": exc.code,
+            }
+            if exc.retry_after_s is not None:
+                err_dict["retry_after_s"] = exc.retry_after_s
+            return False, err_dict
+        except Exception as exc:
+            log.warning("[hub] send_intel_report failed: %s", exc)
+            return False, {
+                "ok": False,
+                "error": "Could not reach the hub.",
+                "status": 0,
+                "code": "",
+            }
+
     def send_fc_message(
         self,
         room_id: str,
