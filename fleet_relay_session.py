@@ -101,12 +101,23 @@ class RelayFleetSession:
         self._dirty_view_id = ""
         self._dirty_rev = 0
         self._dirty_write_mono = 0.0
-        self._expected_wing_ids: set[int] = set()
-        self._deleted_wing_ids: set[int] = set()
-        self._expected_squad_ids: set[int] = set()
-        self._deleted_squad_ids: set[int] = set()
+        self._expected_wing_ids: dict[int, float] = {}
+        self._deleted_wing_ids: dict[int, float] = {}
+        self._expected_squad_ids: dict[int, float] = {}
+        self._deleted_squad_ids: dict[int, float] = {}
         self._recent_created_wing_ids: dict[int, float] = {}
         self._recent_created_squad_ids: dict[int, float] = {}
+
+    def force_refresh_next_read(self) -> None:
+        """Mark the session dirty so the next read asks the FC for a fresh view."""
+        mv = self._get_mirror_fn()
+        vid = str(getattr(mv, "view_id", "") or "") if mv is not None else ""
+        rev = self._mirror_rev()
+        with self._lock:
+            self._dirty = True
+            self._dirty_view_id = vid
+            self._dirty_rev = rev
+            self._dirty_write_mono = self._clock_fn()
 
     def _pace_before_send(self) -> None:
         while True:
@@ -371,6 +382,7 @@ class RelayFleetSession:
         del_s: set[int],
         *,
         after_refresh_ok: bool = False,
+        fetched_mono: float | None = None,
     ) -> bool:
         if not self._view_matches_expectations(mv, exp_w, del_w, exp_s, del_s):
             return False
@@ -382,10 +394,12 @@ class RelayFleetSession:
         if rev_i > base_rev:
             return True
         has_struct = bool(exp_w or del_w or exp_s or del_s)
-        if after_refresh_ok and not has_struct:
+        if after_refresh_ok and fetched_mono is not None and not has_struct:
             age_s = getattr(mv, "age_s", None)
             if isinstance(age_s, (int, float)) and not isinstance(age_s, bool):
-                if (self._clock_fn() - float(age_s)) >= (write_mono - 0.5):
+                # Hub rounds age_s to 0.1 s; subtract 0.06 s so a view written
+                # just before write_mono never looks fresh after rounding down.
+                if (float(fetched_mono) - float(age_s) - 0.06) >= write_mono:
                     return True
         return False
 
@@ -394,6 +408,22 @@ class RelayFleetSession:
         with self._lock:
             if not self._dirty:
                 return
+            self._expected_wing_ids = {
+                k: ts for k, ts in self._expected_wing_ids.items()
+                if (now_m - ts) < 30.0
+            }
+            self._deleted_wing_ids = {
+                k: ts for k, ts in self._deleted_wing_ids.items()
+                if (now_m - ts) < 30.0
+            }
+            self._expected_squad_ids = {
+                k: ts for k, ts in self._expected_squad_ids.items()
+                if (now_m - ts) < 30.0
+            }
+            self._deleted_squad_ids = {
+                k: ts for k, ts in self._deleted_squad_ids.items()
+                if (now_m - ts) < 30.0
+            }
             self._recent_created_wing_ids = {
                 wid: ts for wid, ts in self._recent_created_wing_ids.items()
                 if (now_m - ts) < 30.0
@@ -442,6 +472,8 @@ class RelayFleetSession:
         start = self._clock_fn()
         deadline = start + self._refresh_wait_s
         last_fetch = start - 0.5
+        fetched_after = False
+        fetched_mono: float | None = None
         while True:
             if self._is_view_fresh(
                 self._get_mirror_fn(),
@@ -452,7 +484,8 @@ class RelayFleetSession:
                 del_w,
                 exp_s,
                 del_s,
-                after_refresh_ok=True,
+                after_refresh_ok=fetched_after,
+                fetched_mono=fetched_mono,
             ):
                 with self._lock:
                     self._clear_dirty_locked()
@@ -465,7 +498,10 @@ class RelayFleetSession:
             ):
                 last_fetch = now
                 try:
+                    t_fetch = self._clock_fn()
                     self._fetch_mirror_fn()
+                    fetched_after = True
+                    fetched_mono = t_fetch
                 except Exception:
                     pass
                 if self._is_view_fresh(
@@ -477,7 +513,8 @@ class RelayFleetSession:
                     del_w,
                     exp_s,
                     del_s,
-                    after_refresh_ok=True,
+                    after_refresh_ok=fetched_after,
+                    fetched_mono=fetched_mono,
                 ):
                     with self._lock:
                         self._clear_dirty_locked()
@@ -504,13 +541,13 @@ class RelayFleetSession:
                 "not_found", status=404, detail="No mirrored fleet data."
             )
         if kind == "read_wings":
-            wings = list(getattr(mv, "wings", None) or [])
-            if not wings:
+            raw_wings = getattr(mv, "wings", None)
+            if raw_wings is None:
                 raise fleet_esi.FleetESIError(
                     "not_ready",
                     detail="The fleet's wings are not known yet. Try again in a few seconds.",
                 )
-            return _RelayResponse(200, copy.deepcopy(wings))
+            return _RelayResponse(200, copy.deepcopy(list(raw_wings)))
         return _RelayResponse(200, copy.deepcopy(list(getattr(mv, "members", None) or [])))
 
     def request(self, method: str, path: str, json: Any = None) -> _RelayResponse:
@@ -533,23 +570,23 @@ class RelayFleetSession:
                     self._dirty_write_mono = self._clock_fn()
                     if action == "create_wing" and _is_pos_int(data.get("wing_id")):
                         wid = int(data["wing_id"])
-                        self._expected_wing_ids.add(wid)
+                        self._expected_wing_ids[wid] = self._dirty_write_mono
                         self._recent_created_wing_ids[wid] = self._dirty_write_mono
-                        self._deleted_wing_ids.discard(wid)
+                        self._deleted_wing_ids.pop(wid, None)
                     elif action == "delete_wing" and _is_pos_int(fields.get("wing_id")):
                         wid = int(fields["wing_id"])
-                        self._deleted_wing_ids.add(wid)
-                        self._expected_wing_ids.discard(wid)
+                        self._deleted_wing_ids[wid] = self._dirty_write_mono
+                        self._expected_wing_ids.pop(wid, None)
                         self._recent_created_wing_ids.pop(wid, None)
                     elif action == "create_squad" and _is_pos_int(data.get("squad_id")):
                         sid = int(data["squad_id"])
-                        self._expected_squad_ids.add(sid)
+                        self._expected_squad_ids[sid] = self._dirty_write_mono
                         self._recent_created_squad_ids[sid] = self._dirty_write_mono
-                        self._deleted_squad_ids.discard(sid)
+                        self._deleted_squad_ids.pop(sid, None)
                     elif action == "delete_squad" and _is_pos_int(fields.get("squad_id")):
                         sid = int(fields["squad_id"])
-                        self._deleted_squad_ids.add(sid)
-                        self._expected_squad_ids.discard(sid)
+                        self._deleted_squad_ids[sid] = self._dirty_write_mono
+                        self._expected_squad_ids.pop(sid, None)
                         self._recent_created_squad_ids.pop(sid, None)
             raw_status = resp.get("esi_status")
             status = (

@@ -138,7 +138,7 @@ def match_name(name) -> str:
     return clamp_name(name).rstrip()
 
 
-def clamp_collisions(wanted) -> list:
+def clamp_collisions(wanted, *, strip_trailing: bool = False) -> list:
     """Names that become ONE live wing/squad after the 10-character clamp.
 
     wanted: [(wing_name, [squad_name, ...]), ...] (FULL template names, the
@@ -146,17 +146,18 @@ def clamp_collisions(wanted) -> list:
     two squads of one wing (written "Wing/Squad"), whose clamp_name is equal;
     exact duplicates included. Each later clash pairs with the first holder
     of that clamped name. Empty list = safe to materialize. Pure."""
+    key_fn = match_name if strip_trailing else clamp_name
     pairs: list = []
     first_wing: dict = {}
     for wing_name, squad_names in wanted:
-        wkey = clamp_name(wing_name)
+        wkey = key_fn(wing_name)
         if wkey in first_wing:
             pairs.append((first_wing[wkey], wing_name))
         else:
             first_wing[wkey] = wing_name
         first_squad: dict = {}
         for sn in squad_names:
-            skey = clamp_name(sn)
+            skey = key_fn(sn)
             label = f"{wing_name}/{sn}"
             if skey in first_squad:
                 pairs.append((first_squad[skey], label))
@@ -174,36 +175,89 @@ def ensure_structure(session, fleet_id, wanted, live_wings):
     Returns (wing_id_by_key, squad_id_by_key): wing key = clamp_name(wing);
     squad key = (clamp_name(wing), clamp_name(squad)).
 
-    Matching is by clamped name because ESI stores names clamped to 10 chars.
+    Matching prefers exact clamped 10-char names and only falls back to
+    trailing-space-stripped names when no exact match exists (so "DPS Squad"
+    and "DPS Squad " stay distinct while stripped relay names still match).
     Re-reads get_wings once after any wing creation to capture auto-created squads.
     """
     def _index(wings):
-        wmap = {match_name(w["name"]): w["id"] for w in wings}
+        w_exact = {clamp_name(w["name"]): w["id"] for w in wings}
+        w_match = {}
+        for w in wings:
+            w_match.setdefault(match_name(w["name"]), w["id"])
         squads = {w["id"]: [dict(s) for s in w.get("squads", [])] for w in wings}
-        return wmap, squads
+        return w_exact, w_match, squads
 
-    wmap, squads_by_wing = _index(live_wings)
+    w_exact, w_match, squads_by_wing = _index(live_wings)
+    wanted_w_exact = {clamp_name(wn) for wn, _sq in wanted}
 
-    created = False
+    def _find_wing(wing_name, used_wids=()):
+        wk = clamp_name(wing_name)
+        hit = w_exact.get(wk)
+        if hit is not None:
+            return hit
+        mk = match_name(wing_name)
+        cand = next(
+            (wid for wn, wid in w_exact.items()
+             if match_name(wn) == mk and wn not in wanted_w_exact and wid not in used_wids),
+            None,
+        )
+        return cand
+
+    created_wing_ids: dict = {}
+    used_wing_ids: set = set()
     for wing_name, _squads in wanted:
-        if match_name(wing_name) not in wmap:
-            wmap[match_name(wing_name)] = create_wing(session, fleet_id, wing_name)
-            created = True
-    if created:
+        wk = clamp_name(wing_name)
+        hit = _find_wing(wing_name, used_wing_ids)
+        if hit is not None:
+            w_exact[wk] = hit
+            used_wing_ids.add(hit)
+        else:
+            wid = create_wing(session, fleet_id, wing_name)
+            w_exact[wk] = wid
+            w_match.setdefault(match_name(wing_name), wid)
+            created_wing_ids[wk] = wid
+            used_wing_ids.add(wid)
+    if created_wing_ids:
         # Re-read to capture EVE's auto-created squads + the new wing ids.
-        wmap, squads_by_wing = _index(get_wings(session, fleet_id))
+        fresh_exact, fresh_match, squads_by_wing = _index(get_wings(session, fleet_id))
+        w_exact, w_match = fresh_exact, fresh_match
+        # N3: if a poll landed between create and rename, the wing exists under
+        # its default name ("Wing 2"); keep the id we just created.
+        for wk, wid in created_wing_ids.items():
+            if wk not in w_exact:
+                w_exact[wk] = wid
+                squads_by_wing.setdefault(wid, [])
 
+    wmap: dict = {}
     squad_ids: dict = {}
+    claimed_wids: set = set()
     for wing_name, squad_names in wanted:
-        wkey = match_name(wing_name)
-        wing_id = wmap[wkey]
+        wkey = clamp_name(wing_name)
+        wing_id = created_wing_ids.get(wkey)
+        if wing_id is None:
+            wing_id = _find_wing(wing_name, claimed_wids)
+        if wing_id is None:
+            wing_id = w_exact[wkey]
+        wmap[wkey] = wing_id
+        claimed_wids.add(wing_id)
+
         existing = squads_by_wing.get(wing_id, [])
-        by_key = {match_name(s["name"]): s for s in existing}
-        wanted_keys = {match_name(sn) for sn in squad_names}
+        by_exact = {clamp_name(s["name"]): s for s in existing}
+        wanted_keys = {clamp_name(sn) for sn in squad_names}
         claimed: set = set()
         for sn in squad_names:
-            skey = match_name(sn)
-            hit = by_key.get(skey)
+            skey = clamp_name(sn)
+            hit = by_exact.get(skey)
+            if hit is None:
+                smk = match_name(sn)
+                hit = next(
+                    (s for s in existing
+                     if s["id"] not in claimed
+                     and clamp_name(s["name"]) not in wanted_keys
+                     and match_name(s["name"]) == smk),
+                    None,
+                )
             if hit is not None and hit["id"] not in claimed:
                 squad_ids[(wkey, skey)] = hit["id"]
                 claimed.add(hit["id"])
@@ -212,7 +266,12 @@ def ensure_structure(session, fleet_id, wanted, live_wings):
             # this consumes EVE's auto-created "Squad 1" instead of duplicating.
             stray = next((s for s in existing
                           if s["id"] not in claimed
-                          and match_name(s["name"]) not in wanted_keys), None)
+                          and clamp_name(s["name"]) not in wanted_keys
+                          and match_name(s["name"]) not in {match_name(x) for x in wanted_keys}), None)
+            if stray is None:
+                stray = next((s for s in existing
+                              if s["id"] not in claimed
+                              and clamp_name(s["name"]) not in wanted_keys), None)
             if stray is not None:
                 rename_squad(session, fleet_id, stray["id"], sn)
                 stray["name"] = clamp_name(sn)   # reflect so it isn't reused twice

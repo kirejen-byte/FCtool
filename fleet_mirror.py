@@ -44,7 +44,7 @@ class MirroredFleetView:
     total: int = 0
     locations: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     enriched: list[dict[str, Any]] = field(default_factory=list)
-    wings: list[dict[str, Any]] = field(default_factory=list)
+    wings: list[dict[str, Any]] | None = None
     settings: dict[str, Any] | None = None
     losses: MirroredLossLine | None = None
     guidance: fleet_guidance.GuidanceReport | None = None
@@ -98,9 +98,9 @@ def _safe_str(value: Any, max_len: int, *, allow_newline: bool = False) -> str:
     return hub_protocol.sanitize_text(value, max_len, allow_newline=allow_newline)
 
 
-def _parse_wings(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, (list, tuple)):
-        return []
+def _parse_wings(raw: Any) -> list[dict[str, Any]] | None:
+    if raw is None or not isinstance(raw, (list, tuple)):
+        return None
     out: list[dict[str, Any]] = []
     for raw_wing in raw[: hub_protocol.MAX_FLEET_WINGS]:
         if not isinstance(raw_wing, dict):

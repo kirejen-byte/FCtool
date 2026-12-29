@@ -162,9 +162,25 @@ def compose(template, live_members, live_structure, *, doctrine=None,
     if 2 in passes:
         # Squad max_size lookup by (wing, squad) name.
         squad_caps: dict[tuple, int | None] = {}
+        tpl_wing_exact: set[str] = set()
+        tpl_squad_exact: dict[str, set[str]] = {}
         for w in template.wings:
+            w_clamped = _clamp(w.name)
+            tpl_wing_exact.add(w_clamped)
+            sq_set = tpl_squad_exact.setdefault(w_clamped, set())
             for sq in w.squads:
                 squad_caps[(w.name, sq.name)] = sq.max_size
+                sq_set.add(_clamp(sq.name))
+
+        def _names_match(cur, wanted, exact_pool):
+            if cur is None or wanted is None:
+                return cur == wanted
+            cc, cw = _clamp(cur), _clamp(wanted)
+            if cc == cw:
+                return True
+            if isinstance(cc, str) and isinstance(cw, str):
+                return cc.rstrip() == cw.rstrip() and cc not in exact_pool
+            return False
 
         # Occupants who count against a squad's cap = pool pilots PHYSICALLY in
         # that squad right now who are NOT being reassigned somewhere else this
@@ -176,7 +192,10 @@ def compose(template, live_members, live_structure, *, doctrine=None,
         # assigned-this-compose (Pass 1 pins + Pass 2 routes) via assigned_here.
         def _in_squad(m, wname, sname):
             cur_w, cur_s, _ = _current_placement(m, id_to_names)
-            return (_clamp(cur_w), _clamp(cur_s)) == (_clamp(wname), _clamp(sname))
+            return (
+                _names_match(cur_w, wname, tpl_wing_exact)
+                and _names_match(cur_s, sname, tpl_squad_exact.get(_clamp(wname), set()))
+            )
 
         def _staying_count(wname, sname, exclude=()):
             # Pilots physically in the squad and not reassigned this compose,
@@ -263,13 +282,35 @@ def compose(template, live_members, live_structure, *, doctrine=None,
                 claimed.add(pilot["character_id"])
 
     # Build moves (diff each assignment vs current placement).
+    tpl_wing_exact_diff = {_clamp(w.name) for w in template.wings}
+    tpl_squad_exact_diff = {
+        _clamp(w.name): {_clamp(s.name) for s in w.squads}
+        for w in template.wings
+    }
     member_by_id = {m["character_id"]: m for m in pool}
     for cid, (wname, sname, role) in assignment.items():
         m = member_by_id[cid]
         cur_w, cur_s, cur_role = _current_placement(m, id_to_names)
-        same = (cur_role == role
-                and _clamp(cur_w) == _clamp(wname)
-                and _clamp(cur_s) == _clamp(sname))
+        w_ok = (
+            _clamp(cur_w) == _clamp(wname)
+            or (
+                isinstance(cur_w, str)
+                and isinstance(wname, str)
+                and _clamp(cur_w).rstrip() == _clamp(wname).rstrip()
+                and _clamp(cur_w) not in tpl_wing_exact_diff
+            )
+        )
+        sq_pool = tpl_squad_exact_diff.get(_clamp(wname), set())
+        s_ok = (
+            _clamp(cur_s) == _clamp(sname)
+            or (
+                isinstance(cur_s, str)
+                and isinstance(sname, str)
+                and _clamp(cur_s).rstrip() == _clamp(sname).rstrip()
+                and _clamp(cur_s) not in sq_pool
+            )
+        )
+        same = cur_role == role and w_ok and s_ok
         skip = "already_correct" if same else None
         result.moves.append(Move(
             pilot_id=cid, pilot_name=m.get("name", ""),

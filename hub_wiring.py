@@ -5658,7 +5658,8 @@ class HubWiringMixin:
         ex_last = getattr(self, "_fleet_template_last_executor", None)
         if ex_last is not None:
             try:
-                if ex_last.pending_pilot_ids():
+                worker = getattr(ex_last, "_worker", None)
+                if worker is not None and worker.is_alive() and ex_last.pending_pilot_ids():
                     return True
             except Exception:
                 pass
