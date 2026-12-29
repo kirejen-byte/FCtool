@@ -8728,9 +8728,6 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 else:
                     ct.clear()
             self._post_ui(self._refresh_links_ui)
-        sync_lk = getattr(self, "_sync_links_requester", None)
-        if callable(sync_lk):
-            sync_lk()
         self._post_ui(self._clear_roles)
 
     def _maybe_clear_on_fleet_rollover(
@@ -10118,7 +10115,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     screen_fid = links_ledger.parse_fleet_channel_id(
                         getattr(self, "_active_chat_channel_id", "") or ""
                     )
-                    if screen_fid is None or canon["fleet"] == screen_fid:
+                    held = getattr(self, "_hub_links_payload", None)
+                    held_fid = held.get("fleet") if isinstance(held, dict) else None
+                    if held_fid != canon["fleet"] and (screen_fid is None or canon["fleet"] == screen_fid):
                         self._hub_links_payload = {"tag": tag, **canon}
         apply_fn = getattr(self, "_apply_hub_links_if_matching", None)
         if callable(apply_fn):
