@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable
 from app_io import atomic_write_json, decode_bom_text, read_bytes_retrying
 from charge_tracker import CoverageStatus
 from command_bursts import DISCIPLINES, DISCIPLINE_CHARGES, parse_charges
+import hub_protocol
 
 log = logging.getLogger(__name__)
 
@@ -210,6 +211,23 @@ def _normalize_member_name(member: dict[str, Any]) -> str | None:
     return cleaned
 
 
+def content_from_dict(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate and canonicalize a links payload dict received from the hub."""
+    try:
+        fleet = int(data.get("fleet") or 0)
+        since = int(data.get("since") or 0)
+        upto = int(data.get("upto") or 0)
+        pilots = data.get("pilots")
+        if fleet <= 0 or since < 0 or upto < since or not isinstance(pilots, list):
+            return None
+        return hub_protocol.canonical_links_content(fleet, since, upto, pilots)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+_content_from_dict = content_from_dict
+
+
 class LinksLedger:
     """Thread-safe, persistent, fleet-scoped links ledger (ChargeTracker-compatible)."""
 
@@ -299,24 +317,27 @@ class LinksLedger:
                 or st_room.has_hub_list
             ):
                 return self._room_fleet_key
-        # 2. Pinned fleet log's fleet (if not hidden, or kept visible by hub list).
+        # 2. Pinned fleet log's fleet (only when visible; else fall through to rule 3).
         if self._pinned_fleet_key is not None:
             st = self._fleets.get(self._pinned_fleet_key)
-            if st is None:
-                return None
-            if st.hidden and not st.has_hub_list:
-                return None
-            return self._pinned_fleet_key
-        # 3. Room fleet fallback (viewer without chat log, or writer with hub list).
+            if st is not None and not (st.hidden and not st.has_hub_list):
+                return self._pinned_fleet_key
+        # 3. Room fleet fallback (viewer without chat log, or older/hidden pinned log).
         if room_ok:
             st_room = self._fleets.get(self._room_fleet_key)
             if st_room is not None and st_room.has_hub_list:
                 return self._room_fleet_key
-        # Legacy fallback when no fleet channel ID was ever supplied.
-        st_def = self._fleets.get(_DEFAULT_FLEET_KEY)
-        if st_def is not None and not (st_def.hidden and not st_def.has_hub_list):
-            return _DEFAULT_FLEET_KEY
+        # Legacy fallback when no fleet channel ID was ever pinned.
+        if self._pinned_fleet_key is None:
+            st_def = self._fleets.get(_DEFAULT_FLEET_KEY)
+            if st_def is not None and not (st_def.hidden and not st_def.has_hub_list):
+                return _DEFAULT_FLEET_KEY
         return None
+
+    def active_fleet_key(self) -> str | None:
+        """Return the fleet key currently selected for display, or None."""
+        with self._lock:
+            return self._active_key_locked()
 
     def _resolve_target_key_locked(self, fleet_id: str | int | None) -> str | None:
         if fleet_id is not None:
@@ -582,6 +603,11 @@ class LinksLedger:
         new_key = canonical_fleet_key(fleet_id)
         with self._lock:
             before_vis = self._visible_comb_locked()
+            prev_key = self._room_fleet_key
+            if prev_key is not None and prev_key != new_key:
+                prev_st = self._fleets.get(prev_key)
+                if prev_st is not None:
+                    prev_st.has_hub_list = False
             self._room_fleet_key = new_key
             self._room_is_writer = bool(new_key and is_writer)
             after_vis = self._visible_comb_locked()
@@ -601,11 +627,9 @@ class LinksLedger:
             after_vis = self._visible_comb_locked()
             return after_vis != before_vis
 
-    def get_sync_state(self, fleet_id: str | int | None, room_id: str) -> dict[str, Any]:
-        """Return a lock-safe snapshot of one fleet's sync inputs for LinksSyncController."""
-        key = canonical_fleet_key(fleet_id)
-        rid = str(room_id or "")
-        if not key:
+    @staticmethod
+    def _sync_state_dict_locked(st: FleetLinksState | None, rid: str) -> dict[str, Any]:
+        if st is None:
             return {
                 "exists": False,
                 "has_chat_read": False,
@@ -619,48 +643,59 @@ class LinksLedger:
                 "upto": 0,
                 "last": 0,
             }
+        comb = _combined_map(st)
+        pilots = sorted(
+            [[n, int(m)] for n, m in comb.values()],
+            key=lambda r: (r[0].casefold(), r[0]),
+        )
+        max_own = max((t for _n, _m, t in st.own_lines.values()), default=0)
+        if st.since is not None:
+            eff_since = max(0, int(st.since))
+        elif st.first_read_ts is not None:
+            eff_since = max(0, int(st.first_read_ts))
+        else:
+            eff_since = 0
+        eff_upto = max(eff_since, int(st.upto), int(max_own))
+        return {
+            "exists": True,
+            "has_chat_read": bool(st.first_read_ts is not None or st.own_lines),
+            "log_read_pending": bool(not st.log_read_done and st.log_read_attempts_left > 0),
+            "has_hub_list": bool(st.has_hub_list),
+            "synced_tag": st.synced_tag if (rid and st.room_id == rid) else "",
+            "room_id": st.room_id,
+            "open_removals": dict(st.open_removals),
+            "combined_pilots": pilots,
+            "since": eff_since,
+            "upto": eff_upto,
+            "last": int(st.last),
+        }
+
+    def get_sync_state(self, fleet_id: str | int | None, room_id: str) -> dict[str, Any]:
+        """Return a lock-safe snapshot of one fleet's sync inputs for LinksSyncController."""
+        key = canonical_fleet_key(fleet_id)
+        rid = str(room_id or "")
+        if not key:
+            return self._sync_state_dict_locked(None, rid)
+        with self._lock:
+            return self._sync_state_dict_locked(self._fleets.get(key), rid)
+
+    def prepare_send_state(self, fleet_id: str | int | None, room_id: str) -> dict[str, Any]:
+        """Run section-4 writer preamble and return sync state for an outgoing POST."""
+        key = canonical_fleet_key(fleet_id)
+        rid = str(room_id or "")
+        if not key:
+            return self._sync_state_dict_locked(None, rid)
         with self._lock:
             st = self._fleets.get(key)
             if st is None:
-                return {
-                    "exists": False,
-                    "has_chat_read": False,
-                    "log_read_pending": False,
-                    "has_hub_list": False,
-                    "synced_tag": "",
-                    "room_id": "",
-                    "open_removals": {},
-                    "combined_pilots": [],
-                    "since": 0,
-                    "upto": 0,
-                    "last": 0,
-                }
-            comb = _combined_map(st)
-            pilots = sorted(
-                [[n, int(m)] for n, m in comb.values()],
-                key=lambda r: (r[0].casefold(), r[0]),
-            )
-            max_own = max((t for _n, _m, t in st.own_lines.values()), default=0)
-            if st.since is not None:
-                eff_since = max(0, int(st.since))
-            elif st.first_read_ts is not None:
-                eff_since = max(0, int(st.first_read_ts))
-            else:
-                eff_since = 0
-            eff_upto = max(eff_since, int(st.upto), int(max_own))
-            return {
-                "exists": True,
-                "has_chat_read": bool(st.first_read_ts is not None or st.own_lines),
-                "log_read_pending": bool(not st.log_read_done and st.log_read_attempts_left > 0),
-                "has_hub_list": bool(st.has_hub_list),
-                "synced_tag": st.synced_tag if (rid and st.room_id == rid) else "",
-                "room_id": st.room_id,
-                "open_removals": dict(st.open_removals),
-                "combined_pilots": pilots,
-                "since": eff_since,
-                "upto": eff_upto,
-                "last": int(st.last),
-            }
+                return self._sync_state_dict_locked(None, rid)
+            before = (dict(st.pilots), st.since, st.upto)
+            _prepare_writer_mutation(st)
+            if (st.pilots, st.since, st.upto) != before:
+                st.updated_wall = float(self._clock_wall())
+                self._prune_fleets_locked(keep_key=key)
+                self._mark_dirty_locked()
+            return self._sync_state_dict_locked(st, rid)
 
     def mark_sent(
         self,
@@ -775,6 +810,8 @@ class LinksLedger:
                 st.hidden = False
                 self._screen_hidden = False
 
+            if is_writer:
+                _prepare_writer_mutation(st)
             if is_writer and st.open_removals:
                 reset_ts = st.open_removals.get("*")
                 if reset_ts is not None:
@@ -782,6 +819,12 @@ class LinksLedger:
                     st.since = 0
                     if reset_ts > st.upto:
                         st.upto = reset_ts
+                    # Preserve own lines strictly newer than the open reset.
+                    for ok, (oname, omask, ot) in st.own_lines.items():
+                        if ot > reset_ts:
+                            st.pilots[ok] = (oname, omask)
+                            if ot > st.upto:
+                                st.upto = ot
                 for pk in [k for k in list(st.open_removals) if k != "*"]:
                     rem_ts = st.open_removals[pk]
                     own = st.own_lines.get(pk)

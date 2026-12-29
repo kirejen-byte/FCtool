@@ -1765,7 +1765,13 @@ class HubWiringMixin:
             enriched = _enrich_fleet_members(members)
             ct = getattr(self, "charge_tracker", None)
             reconcile_fn = getattr(ct, "reconcile_fleet_members", None)
-            if callable(reconcile_fn) and reconcile_fn(fleet_id, enriched):
+            viewer_fn = getattr(self, "_hub_is_links_viewer", None)
+            is_w = not bool(callable(viewer_fn) and viewer_fn(fleet_id))
+            if callable(reconcile_fn) and reconcile_fn(
+                fleet_id,
+                enriched,
+                is_writer=is_w,
+            ):
                 sched_fn = getattr(self, "_schedule_booster_refresh", None)
                 if callable(sched_fn):
                     sched_fn()
@@ -4573,16 +4579,29 @@ class HubWiringMixin:
         feats = snap.get("features")
         return isinstance(feats, (list, tuple, set, frozenset)) and "links_ledger" in feats
 
-    def _hub_is_links_viewer(self) -> bool:
+    def _hub_is_links_viewer(self, fleet_id: int | str | None = None) -> bool:
         room = getattr(self, "_hub_room", None)
         if not room or not self._hub_supports_links_ledger():
             return False
         if self._hub_is_role_owner():
             return False
-        ls = getattr(self, "_links_sync", None)
-        if ls is not None and ls.is_fleet_mismatched(room.get("eve_fleet_id")):
+        room_fid = links_ledger.parse_fleet_channel_id(room.get("eve_fleet_id"))
+        if room_fid is None:
+            snap = getattr(self, "_hub_latest_snapshot", None)
+            if isinstance(snap, dict):
+                room_fid = links_ledger.parse_fleet_channel_id(snap.get("eve_fleet_id"))
+        if room_fid is None:
             return False
-        return True
+        ls = getattr(self, "_links_sync", None)
+        if ls is not None and ls.is_fleet_mismatched(room_fid):
+            return False
+        if fleet_id is not None:
+            return links_ledger.parse_fleet_channel_id(fleet_id) == room_fid
+        ct = getattr(self, "charge_tracker", None)
+        active_key = ct.active_fleet_key() if hasattr(ct, "active_fleet_key") else None
+        if active_key is None:
+            return True
+        return links_ledger.parse_fleet_channel_id(active_key) == room_fid
 
     def _hub_ensure_links_sync(self) -> links_sync.LinksSyncController | None:
         ls = getattr(self, "_links_sync", None)
@@ -4601,18 +4620,32 @@ class HubWiringMixin:
         return ls
 
     def _hub_sync_links_tooltip(self) -> None:
-        glyph = getattr(self, "_links_reset_glyph", None)
-        if glyph is None:
-            return
         room = getattr(self, "_hub_room", None)
+        tip = "Reset link tracking"
         if room and self._hub_supports_links_ledger() and self._hub_is_role_owner():
-            tip = "Clears the list for everyone in the fleet"
-        else:
-            tip = "Reset link tracking"
-        try:
-            ui_helpers.update_tooltip(glyph, tip)
-        except Exception:
-            pass
+            room_fid = links_ledger.parse_fleet_channel_id(room.get("eve_fleet_id"))
+            if room_fid is None:
+                snap = getattr(self, "_hub_latest_snapshot", None)
+                if isinstance(snap, dict):
+                    room_fid = links_ledger.parse_fleet_channel_id(snap.get("eve_fleet_id"))
+            ct = getattr(self, "charge_tracker", None)
+            active_key = ct.active_fleet_key() if hasattr(ct, "active_fleet_key") else None
+            active_fid = links_ledger.parse_fleet_channel_id(active_key) if active_key else None
+            if room_fid is not None and (active_fid is None or active_fid == room_fid):
+                tip = "Clears the list for everyone in the fleet"
+        glyph = getattr(self, "_links_reset_glyph", None)
+        if glyph is not None:
+            try:
+                ui_helpers.update_tooltip(glyph, tip)
+            except Exception:
+                pass
+        ctrl = getattr(self, "_info_tiles", None)
+        setter = getattr(ctrl, "set_strip_action_tooltip", None)
+        if callable(setter):
+            try:
+                setter("fleet", tip)
+            except Exception:
+                pass
 
     def _hub_can_send_role_commands(self) -> bool:
         if not getattr(self, "_hub_room", None):

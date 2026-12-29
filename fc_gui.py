@@ -27873,7 +27873,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 changed = self._links_read_session_for_channel(cid)
             read_pending = bool(cid and tracker.is_log_read_pending(cid))
             viewer_fn = getattr(self, "_hub_is_links_viewer", None)
-            is_viewer = bool(callable(viewer_fn) and viewer_fn())
+            is_viewer = bool(callable(viewer_fn) and viewer_fn(cid))
             if tracker.record(
                 msg.sender,
                 msg.message,
@@ -28029,12 +28029,15 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 pinned_cid = pinned[1]
         if fid is not None:
             if pinned_cid:
-                tracker.log_fleet_id_match_once(fid, pinned_cid)
+                esi_auth = getattr(self, "esi_auth", None)
+                esi_name = str(getattr(esi_auth, "character_name", "") or "").strip()
+                same_char = bool(
+                    esi_name and tr and esi_name.casefold() == tr.strip().casefold()
+                )
+                if same_char:
+                    tracker.log_fleet_id_match_once(fid, pinned_cid)
                 ls = getattr(self, "_links_sync", None)
                 if ls is not None:
-                    esi_auth = getattr(self, "esi_auth", None)
-                    esi_name = str(getattr(esi_auth, "character_name", "") or "").strip()
-                    same_char = (not esi_name) or (not tr) or (esi_name.casefold() == tr.strip().casefold())
                     ls.note_fleet_channel_check(fid, pinned_cid, same_character=same_char)
             if self._links_read_session_for_channel(fid):
                 changed = True
@@ -30921,7 +30924,9 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # Expire pilots absent from boss member lists of THIS fleet for >= 3 min.
                     tracker = getattr(self, "charge_tracker", None)
                     reconcile_fn = getattr(tracker, "reconcile_fleet_members", None)
-                    if callable(reconcile_fn) and reconcile_fn(fleet_id, enriched):
+                    viewer_fn = getattr(self, "_hub_is_links_viewer", None)
+                    is_w = not bool(callable(viewer_fn) and viewer_fn(fleet_id))
+                    if callable(reconcile_fn) and reconcile_fn(fleet_id, enriched, is_writer=is_w):
                         self._schedule_booster_refresh()
                         ls = getattr(self, "_links_sync", None)
                         if ls is not None:

@@ -90,17 +90,7 @@ def _trim_pilots_to_limit(
     return rows, trimmed
 
 
-def _content_from_dict(data: dict[str, Any]) -> dict[str, Any] | None:
-    try:
-        fleet = int(data.get("fleet") or 0)
-        since = int(data.get("since") or 0)
-        upto = int(data.get("upto") or 0)
-        pilots = data.get("pilots")
-        if fleet <= 0 or since < 0 or upto < since or not isinstance(pilots, list):
-            return None
-        return hub_protocol.canonical_links_content(fleet, since, upto, pilots)
-    except (TypeError, ValueError, IndexError):
-        return None
+_content_from_dict = links_ledger.content_from_dict
 
 
 class LinksSyncController:
@@ -485,7 +475,19 @@ class LinksSyncController:
             return True
         if self._hub_content is None:
             return True
-        return pilots != self._hub_content.get("pilots")
+        hub_pilots = self._hub_content.get("pilots")
+        if pilots == hub_pilots:
+            return False
+        if self._fleet_id is not None:
+            cut_pilots, _ = _trim_pilots_to_limit(
+                self._fleet_id,
+                int(state["since"]),
+                int(state["upto"]),
+                pilots,
+                synced_tag,
+            )
+            return cut_pilots != hub_pilots
+        return True
 
     def _schedule_send_locked(self, now: float) -> None:
         if self._inflight_send or self._wait_for_next_change or self._stopped_for_room_rights:
@@ -691,6 +693,19 @@ class LinksSyncController:
                 self._inflight_send = False
                 return
             if not self._should_send_locked(state, is_writer=True):
+                self._inflight_send = False
+                return
+        state = self._ledger.prepare_send_state(fid, rid)
+        with self._lock:
+            if (
+                gen != self._generation
+                or self._closed
+                or self._room_id != rid
+                or self._fleet_id != fid
+                or not self._is_writer
+                or self._stopped_for_room_rights
+                or fid in self._mismatch_fleets
+            ):
                 self._inflight_send = False
                 return
             base_tag = str(state["synced_tag"] or "")
