@@ -7,12 +7,13 @@ tests run against a fake EVE with zero network calls and zero Tk imports.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import math
 import queue
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import fleet_esi
 import hub_protocol
@@ -53,6 +54,113 @@ _POST_CHANGE_REFRESH_ACTIONS = frozenset(
         "set_motd",
     }
 ) | _WING_SQUAD_ACTIONS
+
+_active_may_act_tls = threading.local()
+
+
+def current_may_act_fn() -> Callable[[], tuple[bool, str, int | None, dict[str, str]]] | None:
+    """Return the active executor's ``_may_act`` callback bound on this thread."""
+    return getattr(_active_may_act_tls, "fn", None)
+
+
+@contextmanager
+def _bind_may_act(
+    fn: Callable[[], tuple[bool, str, int | None, dict[str, str]]],
+) -> Iterator[None]:
+    prev = getattr(_active_may_act_tls, "fn", None)
+    _active_may_act_tls.fn = fn
+    try:
+        yield
+    finally:
+        _active_may_act_tls.fn = prev
+
+
+class _CommandAbortedError(fleet_esi.FleetESIError):
+    """Raised before an EVE request when ``_may_act`` denies continuing."""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        esi_status: int | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__("aborted", status=esi_status, detail=reason)
+        self.headers = dict(headers or {})
+
+
+class _KickPodsStopped(Exception):
+    """Raised before a kick_pods EVE read/delete when ``_may_act`` denies continuing."""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        esi_status: int | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.esi_status = esi_status
+        self.headers = dict(headers or {})
+
+
+class _GuardedSession:
+    """Thin session wrapper that enforces ``may_act_fn`` before every EVE request."""
+
+    def __init__(
+        self,
+        inner: Any,
+        may_act_fn: Callable[[], tuple[bool, str, int | None, dict[str, str]]],
+    ) -> None:
+        self._inner = inner
+        self._may_act_fn = may_act_fn
+
+    @property
+    def last_headers(self) -> Any:
+        return getattr(self._inner, "last_headers", {})
+
+    def request(self, method: str, path: str, json: Any = None) -> Any:
+        ok, msg, status, hdrs = self._may_act_fn()
+        if not ok:
+            raise _CommandAbortedError(msg, esi_status=status, headers=hdrs)
+        return self._inner.request(method, path, json=json)
+
+
+class _GuardedKickAuth:
+    """Thin auth wrapper for ``kick_pods.kick_confirmed`` enforcing ``may_act_fn``."""
+
+    def __init__(
+        self,
+        inner: Any,
+        may_act_fn: Callable[[], tuple[bool, str, int | None, dict[str, str]]],
+    ) -> None:
+        self._inner = inner
+        self._may_act_fn = may_act_fn
+        self.kicked_count = 0
+
+    def _check(self) -> None:
+        ok, msg, status, hdrs = self._may_act_fn()
+        if not ok:
+            raise _KickPodsStopped(msg, esi_status=status, headers=hdrs)
+
+    def get_fleet_members(self, fleet_id: Any = None) -> Any:
+        self._check()
+        return self._inner.get_fleet_members(fleet_id=fleet_id)
+
+    def get_fleet_members_ex(self, fleet_id: Any = None) -> Any:
+        self._check()
+        return self._inner.get_fleet_members_ex(fleet_id=fleet_id)
+
+    def esi_delete(self, path: str) -> bool:
+        self._check()
+        ok = bool(self._inner.esi_delete(path))
+        if ok:
+            self.kicked_count += 1
+        return ok
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 @dataclass
@@ -247,13 +355,31 @@ class MotdOverrideTracker:
         rearm_auto_update_fn: Callable[[], None],
         write_motd_fn: Callable[[str], tuple[bool, int | None, str, dict[str, str]]],
         ensure_code_and_check_fn: Callable[[str], tuple[bool, str, str]],
+        may_act_fn: Callable[[], tuple[bool, str, int | None, dict[str, str]]] | None = None,
     ) -> CommandResult:
+        check_may_act = may_act_fn if may_act_fn is not None else current_may_act_fn()
+
+        def _check_abort() -> CommandResult | None:
+            if check_may_act is None:
+                return None
+            ok_act, act_msg, act_status, act_hdrs = check_may_act()
+            if ok_act:
+                return None
+            return CommandResult(False, act_msg, esi_status=act_status, headers=act_hdrs)
+
         ok_text, final_text, text_err = ensure_code_and_check_fn(motd_text)
         if not ok_text:
             return CommandResult(False, text_err or "MOTD is invalid or too long.")
 
         if not wait_idle_fn():
+            aborted = _check_abort()
+            if aborted is not None:
+                return aborted
             return CommandResult(False, "Another MOTD update is still running. Try again.")
+
+        aborted = _check_abort()
+        if aborted is not None:
+            return aborted
 
         with self._lock:
             gen_before = self._fc_gen
@@ -267,7 +393,20 @@ class MotdOverrideTracker:
                     fc_touched = self._fc_gen != gen_before
                 if not fc_touched:
                     rearm_auto_update_fn()
+                aborted = _check_abort()
+                if aborted is not None:
+                    return aborted
                 return CommandResult(False, "Another MOTD update is still running. Try again.")
+
+        # V1: final gate right before write_motd_fn; "no" handled like a refusal so Auto-update re-arms.
+        aborted = _check_abort()
+        if aborted is not None:
+            if was_auto_on:
+                with self._lock:
+                    fc_touched = self._fc_gen != gen_before
+                if not fc_touched:
+                    rearm_auto_update_fn()
+            return aborted
 
         try:
             ok_write, status, err_msg, headers = write_motd_fn(final_text)
@@ -348,7 +487,7 @@ class FleetCommandExecutor:
         on_activity_event_fn: Callable[[dict[str, Any]], None] | None = None,
         resolve_char_name_fn: Callable[[int], str] | None = None,
         get_backoff_remaining_fn: Callable[[], float] | None = None,
-        move_coalesce_s: float = 0.75,
+        move_coalesce_s: float = 3.0,
         clock: Callable[[], float] = time.monotonic,
         refresh_min_interval_s: float = REFRESH_MIN_INTERVAL_S,
         post_change_refresh_delay_s: float = POST_CHANGE_REFRESH_DELAY_S,
@@ -386,6 +525,7 @@ class FleetCommandExecutor:
         self._lock = threading.Lock()
         self._done_cmds: OrderedDict[str, CommandResult] = OrderedDict()
         self._last_refresh_at: float = -1e9
+        self._last_refresh_ok: bool = True
         self._last_write_at: float = -1e9
         self._refresh_pending = False
         self._move_counts: dict[str, int] = {}
@@ -496,8 +636,12 @@ class FleetCommandExecutor:
         with self._lock:
             timer = self._move_timer
             self._move_timer = None
-            counts = dict(self._move_counts)
-            self._move_counts.clear()
+            if self._stopped:
+                self._move_counts.clear()
+                counts: dict[str, int] = {}
+            else:
+                counts = dict(self._move_counts)
+                self._move_counts.clear()
         if timer is not None:
             try:
                 timer.cancel()
@@ -516,19 +660,69 @@ class FleetCommandExecutor:
                 )
 
     def _bump_move_activity(self, actor_name: str) -> None:
+        old_timer: threading.Timer | None = None
         with self._lock:
             self._move_counts[actor_name] = self._move_counts.get(actor_name, 0) + 1
             if self._move_coalesce_s <= 0.0:
                 should_flush_now = True
             else:
                 should_flush_now = False
-                if self._move_timer is None and not self._stopped:
+                old_timer = self._move_timer
+                self._move_timer = None
+                if not self._stopped:
                     t = threading.Timer(self._move_coalesce_s, self._flush_move_activity)
                     t.daemon = True
                     self._move_timer = t
                     t.start()
+        if old_timer is not None:
+            try:
+                old_timer.cancel()
+            except Exception:
+                pass
         if should_flush_now:
             self._flush_move_activity()
+
+    def _may_act(
+        self,
+        actor_kind: str,
+        fleet_id: int,
+        action: str,
+        *,
+        check_backoff: bool = True,
+    ) -> tuple[bool, str, int | None, dict[str, str]]:
+        with self._lock:
+            if self._stopped:
+                return False, "Command cancelled.", None, {}
+        ok_auth, auth_msg = _actor_may_control(
+            actor_kind,
+            dict(self._get_controls_state() or {}),
+            str(self._get_fc_name() or ""),
+        )
+        if not ok_auth:
+            return False, auth_msg, None, {}
+        active_fid = self._get_active_fleet_id()
+        if active_fid is None or int(active_fid) != fleet_id:
+            return False, "Fleet ID does not match the active fleet.", None, {}
+        if not self._is_boss():
+            return False, "The FC is no longer fleet boss.", 403, {}
+        if self._is_local_busy():
+            return False, "The FC is changing the fleet. Try again.", None, {}
+        if action in _SORT_STRUCTURE_ACTIONS and self._is_fc_sorting():
+            return False, "The FC is sorting the fleet.", None, {}
+        if check_backoff and action in _ESI_WRITE_ACTIONS:
+            try:
+                rem = float(self._get_backoff_remaining_fn() or 0.0)
+            except Exception:
+                rem = 0.0
+            if rem > 0.0:
+                secs = max(1, int(math.ceil(rem)))
+                return (
+                    False,
+                    f"EVE is limiting requests. Try again in {secs} s.",
+                    429,
+                    {"Retry-After": str(secs)},
+                )
+        return True, "", None, {}
 
     def execute_one(self, cmd: dict[str, Any]) -> CommandResult:
         """Validate, claim, execute, cache, and report a single fleet command."""
@@ -630,21 +824,13 @@ class FleetCommandExecutor:
             self._report(cmd_id, res)
             return res
 
-        # T1 / T2: re-check stop and Pause/mode immediately after claiming, before touching EVE.
-        with self._lock:
-            stopped_now = self._stopped
-        if stopped_now:
-            res = CommandResult(False, "Command cancelled.")
-            self._store_done(cmd_id, res)
-            self._report(cmd_id, res)
-            return res
-        ok_auth2, auth_msg2 = _actor_may_control(
-            actor_kind,
-            dict(self._get_controls_state() or {}),
-            str(self._get_fc_name() or ""),
-        )
-        if not ok_auth2:
-            res = CommandResult(False, auth_msg2)
+        # V1: single gate right after claim (replaces separate stop/auth checks).
+        def _may_act_now() -> tuple[bool, str, int | None, dict[str, str]]:
+            return self._may_act(actor_kind, fleet_id, action)
+
+        ok_act, act_msg, act_status, act_hdrs = _may_act_now()
+        if not ok_act:
+            res = CommandResult(False, act_msg, esi_status=act_status, headers=act_hdrs)
             self._store_done(cmd_id, res)
             self._report(cmd_id, res)
             return res
@@ -652,7 +838,7 @@ class FleetCommandExecutor:
         if action != "move_member":
             self._flush_move_activity()
 
-        res = self._run_action(action, fleet_id, cmd, actor_name)
+        res = self._run_action(action, fleet_id, cmd, actor_name, may_act_cb=_may_act_now)
         if res.esi_status == 403 and self._on_boss_lost_fn is not None:
             try:
                 self._on_boss_lost_fn()
@@ -674,22 +860,28 @@ class FleetCommandExecutor:
         fleet_id: int,
         cmd: dict[str, Any],
         actor_name: str,
+        *,
+        may_act_cb: Callable[[], tuple[bool, str, int | None, dict[str, str]]] | None = None,
     ) -> CommandResult:
+        check_cb = may_act_cb or (lambda: (True, "", None, {}))
+
         if action == "refresh_fleet":
             now = self._clock()
             with self._lock:
-                if (
-                    (now - self._last_refresh_at) < self._refresh_min_interval_s
-                    and self._last_write_at <= self._last_refresh_at
-                ):
-                    return CommandResult(True, "Fleet list refreshed recently.")
+                within_window = (now - self._last_refresh_at) < self._refresh_min_interval_s
+                if within_window:
+                    if not self._last_refresh_ok:
+                        return CommandResult(False, "Could not refresh fleet list.")
+                    if self._last_write_at <= self._last_refresh_at:
+                        return CommandResult(True, "Fleet list refreshed recently.")
             if self._refresh_fleet_fn is None:
                 return CommandResult(False, "Fleet refresh unavailable.")
             ok, status, hdrs = self._refresh_fleet_fn()
-            # "For B2" #8: only advance _last_refresh_at when refresh succeeded.
-            if ok:
-                with self._lock:
-                    self._last_refresh_at = now
+            # V3: record EVERY attempt so failing refreshes also respect the 6s throttle.
+            with self._lock:
+                self._last_refresh_at = now
+                self._last_refresh_ok = bool(ok)
+                if ok:
                     self._refresh_pending = False
             if status == 403:
                 return CommandResult(False, "The FC is no longer fleet boss.", esi_status=403, headers=hdrs)
@@ -708,12 +900,20 @@ class FleetCommandExecutor:
             session = self._get_session()
             if session is None:
                 return CommandResult(False, "EVE session unavailable.")
+            guarded = _GuardedSession(session, check_cb)
             try:
                 resp = fleet_esi._call(
-                    session,
+                    guarded,
                     "DELETE",
                     f"/fleets/{fleet_id}/members/{cid}/",
                     expect=(204,),
+                )
+            except _CommandAbortedError as exc:
+                return CommandResult(
+                    False,
+                    exc.detail or "Command stopped.",
+                    esi_status=exc.status,
+                    headers=exc.headers,
                 )
             except fleet_esi.FleetESIError as exc:
                 if exc.reason == "boss_lost" or exc.status == 403:
@@ -770,13 +970,30 @@ class FleetCommandExecutor:
             if auth is None:
                 return CommandResult(False, "EVE login unavailable.")
             own_id = getattr(auth, "character_id", None)
-            kicked, failed, skipped, reread_ok = kick_pods.kick_confirmed(
-                auth,
-                fleet_id,
-                confirmed,
-                capsule_ids=set(self._get_capsule_ids() or ()),
-                own_id=own_id,
-            )
+            guarded_auth = _GuardedKickAuth(auth, check_cb)
+            try:
+                kicked, failed, skipped, reread_ok = kick_pods.kick_confirmed(
+                    guarded_auth,
+                    fleet_id,
+                    confirmed,
+                    capsule_ids=set(self._get_capsule_ids() or ()),
+                    own_id=own_id,
+                )
+            except _KickPodsStopped as exc:
+                k_done = guarded_auth.kicked_count
+                if k_done > 0:
+                    self._emit_activity(f"{actor_name} kicked {k_done} pod(s)")
+                return CommandResult(
+                    False,
+                    f"Stopped. Kicked {k_done} of {len(confirmed)}.",
+                    esi_status=exc.esi_status,
+                    headers=exc.headers,
+                    data={
+                        "kicked": k_done,
+                        "failed": 0,
+                        "skipped": max(0, len(confirmed) - k_done),
+                    },
+                )
             if not reread_ok:
                 # T12: inspect get_fleet_members_ex to surface 403 boss-lost clearly.
                 gex = getattr(auth, "get_fleet_members_ex", None)
@@ -818,14 +1035,22 @@ class FleetCommandExecutor:
             else:
                 wing_id = int(cmd["wing_id"]) if cmd.get("wing_id") is not None else None
                 squad_id = int(cmd["squad_id"]) if cmd.get("squad_id") is not None else None
+            guarded = _GuardedSession(session, check_cb)
             try:
                 fleet_esi.move_member(
-                    session,
+                    guarded,
                     fleet_id,
                     cid,
                     wing_id=wing_id,
                     squad_id=squad_id,
                     role=role,
+                )
+            except _CommandAbortedError as exc:
+                return CommandResult(
+                    False,
+                    exc.detail or "Command stopped.",
+                    esi_status=exc.status,
+                    headers=exc.headers,
                 )
             except fleet_esi.FleetESIError as exc:
                 if exc.reason == "boss_lost" or exc.status == 403:
@@ -848,8 +1073,16 @@ class FleetCommandExecutor:
             if session is None:
                 return CommandResult(False, "EVE session unavailable.")
             val = bool(cmd["free_move"])
+            guarded = _GuardedSession(session, check_cb)
             try:
-                fleet_esi.set_free_move(session, fleet_id, val)
+                fleet_esi.set_free_move(guarded, fleet_id, val)
+            except _CommandAbortedError as exc:
+                return CommandResult(
+                    False,
+                    exc.detail or "Command stopped.",
+                    esi_status=exc.status,
+                    headers=exc.headers,
+                )
             except fleet_esi.FleetESIError as exc:
                 if exc.reason == "boss_lost" or exc.status == 403:
                     return CommandResult(
@@ -870,7 +1103,8 @@ class FleetCommandExecutor:
         if action == "set_motd":
             if self._set_motd_fn is None:
                 return CommandResult(False, "MOTD changes are unavailable.")
-            res = self._set_motd_fn(str(cmd["motd"]), actor_name)
+            with _bind_may_act(check_cb):
+                res = self._set_motd_fn(str(cmd["motd"]), actor_name)
             if res.ok and res.reason:
                 self._emit_activity(res.reason)
             return res
@@ -884,7 +1118,7 @@ class FleetCommandExecutor:
             return res
 
         if action in _WING_SQUAD_ACTIONS:
-            return self._run_wing_squad_action(action, fleet_id, cmd, actor_name)
+            return self._run_wing_squad_action(action, fleet_id, cmd, actor_name, may_act_cb=check_cb)
 
         return CommandResult(False, f"Unknown action: {action!r}")
 
@@ -922,15 +1156,18 @@ class FleetCommandExecutor:
         fleet_id: int,
         cmd: dict[str, Any],
         actor_name: str,
+        *,
+        may_act_cb: Callable[[], tuple[bool, str, int | None, dict[str, str]]] | None = None,
     ) -> CommandResult:
         session = self._get_session()
         if session is None:
             return CommandResult(False, "EVE session unavailable.")
+        guarded = _GuardedSession(session, may_act_cb or (lambda: (True, "", None, {})))
         raw_name = cmd.get("name")
         clean_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
         try:
             if action == "create_wing":
-                wid = fleet_esi.create_wing(session, fleet_id, name=clean_name)
+                wid = fleet_esi.create_wing(guarded, fleet_id, name=clean_name)
                 return CommandResult(
                     True,
                     "",
@@ -939,13 +1176,13 @@ class FleetCommandExecutor:
                     data={"wing_id": int(wid)} if isinstance(wid, int) and not isinstance(wid, bool) else {},
                 )
             if action == "rename_wing":
-                fleet_esi.rename_wing(session, fleet_id, int(cmd["wing_id"]), str(cmd["name"]))
+                fleet_esi.rename_wing(guarded, fleet_id, int(cmd["wing_id"]), str(cmd["name"]))
                 return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
             if action == "delete_wing":
-                fleet_esi.delete_wing(session, fleet_id, int(cmd["wing_id"]))
+                fleet_esi.delete_wing(guarded, fleet_id, int(cmd["wing_id"]))
                 return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
             if action == "create_squad":
-                sid = fleet_esi.create_squad(session, fleet_id, int(cmd["wing_id"]), name=clean_name)
+                sid = fleet_esi.create_squad(guarded, fleet_id, int(cmd["wing_id"]), name=clean_name)
                 return CommandResult(
                     True,
                     "",
@@ -954,11 +1191,18 @@ class FleetCommandExecutor:
                     data={"squad_id": int(sid)} if isinstance(sid, int) and not isinstance(sid, bool) else {},
                 )
             if action == "rename_squad":
-                fleet_esi.rename_squad(session, fleet_id, int(cmd["squad_id"]), str(cmd["name"]))
+                fleet_esi.rename_squad(guarded, fleet_id, int(cmd["squad_id"]), str(cmd["name"]))
                 return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
             if action == "delete_squad":
-                fleet_esi.delete_squad(session, fleet_id, int(cmd["squad_id"]))
+                fleet_esi.delete_squad(guarded, fleet_id, int(cmd["squad_id"]))
                 return CommandResult(True, "", esi_status=204, headers=extract_retry_headers(session))
+        except _CommandAbortedError as exc:
+            return CommandResult(
+                False,
+                exc.detail or "Command stopped.",
+                esi_status=exc.status,
+                headers=exc.headers,
+            )
         except fleet_esi.FleetESIError as exc:
             return self._esi_error_result(exc, session, "EVE refused the fleet structure change.")
         return CommandResult(False, f"Unknown action: {action!r}")

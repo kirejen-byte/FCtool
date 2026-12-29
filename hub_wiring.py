@@ -5522,6 +5522,9 @@ class HubWiringMixin:
                 )
                 if not busy:
                     return True
+                may_act_fn = fleet_commands.current_may_act_fn()
+                if may_act_fn is not None and not may_act_fn()[0]:
+                    return False
                 if time.monotonic() >= deadline:
                     return False
                 time.sleep(0.05)
