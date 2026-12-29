@@ -367,9 +367,10 @@ class RelayFleetSession:
         ok_http, resp = self._send_and_await(action, fields)
         hdrs = dict(self.last_headers)
         if ok_http and resp.get("ok"):
-            with self._lock:
-                self._dirty = True
-                self._dirty_rev = pre_rev
+            if action != "set_free_move":
+                with self._lock:
+                    self._dirty = True
+                    self._dirty_rev = pre_rev
             raw_status = resp.get("esi_status")
             status = (
                 int(raw_status)
