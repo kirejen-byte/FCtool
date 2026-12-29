@@ -1038,6 +1038,12 @@ def _plural(n: int, one: str) -> str:
     return f"{n} {one}" + ("" if n == 1 else "s")
 
 
+def _too_long(what: str, text: str, limit: int) -> str:
+    """Why ``text`` cannot go out whole, "" if it can. (Counted as it is sent.)"""
+    over = len(hub_protocol.sanitize_text(text, len(text))) - limit
+    return f"Not sent: the {what} is {_plural(over, 'character')} too long." if over > 0 else ""
+
+
 @dataclass(eq=False)
 class _SentLine:
     """A manual line, a Local or a D-scan after its Send: out of the form, as it
@@ -1069,6 +1075,7 @@ class _IntelTabState:
     # System fields, by section
     sys_auto: dict[str, str] = field(default_factory=dict)     # text FCPilot put there
     sys_warned: dict[str, tuple] = field(default_factory=dict)  # doubts already told
+    sys_before: dict[str, str] = field(default_factory=dict)  # typed before, lookup running
     said: str = ""             # what the 1 s refresh said of the captures
     log_systems: set[str] = field(default_factory=set)         # names read from EVE's logs
     # "From a capture"
@@ -1082,6 +1089,9 @@ class _IntelTabState:
     cap_sent: set[str] = field(default_factory=set)  # ids queued or sent, unchanged since
     cap_sent_at: float | None = None                 # when the shown one was last confirmed
     cap_retry: dict[str, float] = field(default_factory=dict)  # auto-send had no link: id, when
+    #: Those whose Send came to nothing: id -> "not sent" or "not confirmed",
+    #: until they go out or are deleted.
+    cap_lost: dict[str, str] = field(default_factory=dict)
     adv_ep: str = ""           # the Advanced Capture window's list, as a capture
     adv_sent: bool = False     # that list was sent: the next scan starts a new one
     adv_live: bool = True      # the scan being read is a grab of the screen
@@ -2325,12 +2335,35 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if expand is not True:
             super()._intelflow_toggle_body(expand)
 
+    def _intelflow_render(self, select=None):
+        """Also "Past captures (3 not sent)"."""
+        lost = self._its().cap_lost
+        for ep_id in set(lost) - {ep.id for ep in self._intelflow_store.episodes}:
+            del lost[ep_id]
+        states = list(lost.values())
+        count = ", ".join(f"{states.count(word)} {word}" for word in ("not sent", "not confirmed")
+                          if word in states)
+        self._INTELFLOW_TITLE = f"Past captures ({count})" if count else "Past captures"
+        toggle = getattr(self, "_intelflow_toggle", None)
+        try:
+            if toggle is not None:
+                toggle.config(text=str(toggle.cget("text"))[:2] + self._INTELFLOW_TITLE)
+        except tk.TclError:         # the tab is switched off
+            pass
+        super()._intelflow_render(select)
+
     def _intelflow_render_episode(self, tree, ep, iid, blues, select, opened):
         """With the name check off, a capture's row counts pilots (not
         "hostiles") and unchecked names are plain, not doubtful."""
         super()._intelflow_render_episode(tree, ep, iid, blues, select, opened)
-        if self._intelflow_can_recheck() or ep.status != "ready":
-            return
+        if ep.status == "ready" and not self._intelflow_can_recheck():
+            self._plain_episode_row(tree, ep, iid)
+        lost = self._its().cap_lost.get(ep.id)
+        if lost:
+            tree.item(iid, text=f"{tree.item(iid, 'text')} · {lost}")
+
+    @staticmethod
+    def _plain_episode_row(tree, ep, iid):
         if not any(p.standing for p in ep.pilots):
             tree.item(iid, text=" · ".join(x for x in (
                 ep.stamp(), ep.source, _plural(len(ep.pilots), "pilot"),
@@ -4160,7 +4193,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         from screen_capture import FULLSCREEN_TIP
         old = self.__dict__.pop("_intel_tab_state", None)
         if old is not None:             # the tab was switched off and on again
-            for keep in ("tracked", "lines", "cap_sent", "cap_retry", "cap_systems",
+            for keep in ("tracked", "lines", "cap_sent", "cap_retry", "cap_lost", "cap_systems",
                          "adv_ep", "adv_sent", "adv_foreign"):
                 setattr(self._its(), keep, getattr(old, keep))
         self._cap_sys_var = tk.StringVar()
@@ -5956,16 +5989,19 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         still queued or the hub's answer may be on its way."""
         slots = getattr(self, "_pilot_slots", None)
         slot = item["slot"]
-        if slot is not None and isinstance(slots, dict) and slot not in slots.values():
-            return "that pilot is no longer tracked."
-        if FCToolPilotGUI._scout_state(item):
+        untracked = (slot is not None and isinstance(slots, dict)
+                     and slot not in slots.values())
+        state = FCToolPilotGUI._scout_state(item)
+        if state == "in_flight" or state and not untracked:
             item["gone_at"] = None
             return ""
         now = time.monotonic()
         if item["gone_at"] is None:
             item["gone_at"] = now
-        if now - item["gone_at"] < _SCOUT_LOST_S:
+        if now - item["gone_at"] < _SCOUT_LOST_S and not state:
             return ""
+        if untracked:
+            return "that pilot is no longer tracked."
         if int(st.get("scout_dropped_seq", 0) or 0) > item["dropped"]:
             if "accepted by the Hub" in str(st.get("scout_dropped_reason") or ""):
                 return "the Hub did not accept it."
@@ -5975,6 +6011,12 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if str(st.get("state") or "") != "linked":
             return "not linked to a Hub room."
         return "the Hub did not confirm it."
+
+    @staticmethod
+    def _scout_may_be_there(item: dict[str, Any]) -> bool:
+        """Did it leave, without an answer that says whether it arrived?"""
+        fn = getattr(item["beacon"], "scout_may_have_arrived", None)
+        return callable(fn) and bool(fn(item["key"]))
 
     def _refresh_scout_send_status(self, st: dict[str, Any] | None = None, *, slot: _PilotSlot | None = None) -> None:
         """What became of the reports sent (U13); runs after a Send and every
@@ -5990,7 +6032,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             reason = FCToolPilotGUI._scout_lost_reason(self, item, snap)
             if reason:
                 its.tracked.remove(item)
-                lost.append(self._cap_lost(item["ep"], reason))
+                lost.append(self._cap_lost(item["ep"], reason,
+                                           FCToolPilotGUI._scout_may_be_there(item)))
             else:
                 waiting.append({**item, "snap": snap})
         if waiting:
@@ -6026,16 +6069,30 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         word = "newer" if shown is not None and ep.created > shown.created else "earlier"
         return f"{word} capture ({_plural(len(self._cap_wire_episode(ep).pilots), 'pilot')})"
 
-    def _cap_lost(self, ep: ie.Episode, reason: str) -> str:
-        """A capture was not sent."""
+    def _cap_mark(self, ep: ie.Episode, lost: str) -> None:
+        """Keep in the list that this capture was not sent ("" = it is on its
+        way): the status line soon says something else."""
+        marks = FCToolPilotGUI._its(self).cap_lost
+        if marks.get(ep.id, "") == lost:
+            return
+        marks.pop(ep.id, None)
+        if lost:
+            marks[ep.id] = lost
+        self._intelflow_render()
+
+    def _cap_lost(self, ep: ie.Episode, reason: str, maybe: bool = False) -> str:
+        """A capture was not sent (``maybe``: it left, and nobody knows)."""
         its = self._its()
         its.cap_sent.discard(ep.id)
+        self._cap_mark(ep, "not confirmed" if maybe else "not sent")
         if ep.id == its.adv_ep:
             its.adv_sent = False
         if ep.id != its.cap_ready:
-            return (f"The {self._cap_other(ep)} was not sent: {reason} Pick it under "
+            what = "may have arrived, not confirmed:" if maybe else "was not sent:"
+            return (f"The {self._cap_other(ep)} {what} {reason} Pick it under "
                     "Past captures to send it again.")
-        return f"Not sent: {reason} Press Send again."
+        what = "Not confirmed, your FC may have it already:" if maybe else "Not sent:"
+        return f"{what} {reason} Press Send again."
 
     def _on_scout_delivered(self, sent: dict[str, Any]) -> None:
         """The hub took a packet: ``sent`` is the intel it carried."""
@@ -6077,7 +6134,9 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             # AN3: again under the same id, so that a late arrival is no second
             # report. But the hub keeps an id for the pilot it came from, and
             # takes no missing parts later.
-            if line.partly or line.item and line.item["slot"] is not slot:
+            # And one refused for the hub's limit is not stored: it goes as new.
+            if (line.partly or line.answer == "refused"
+                    or line.item and line.item["slot"] is not slot):
                 line.rid = secrets.token_hex(8)
             parts = line.content.build_wire_parts(report_id=line.rid)
             for part in parts:
@@ -6102,8 +6161,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         line.state, line.at = "waiting", time.monotonic()
         line.taken, line.first, line.last, line.answer = set(), 0.0, 0.0, ""
         line.partly = False
-        if line not in its.lines:
-            its.lines.append(line)
+        its.lines = [ln for ln in its.lines if ln is not line] + [line]     # sent last
         bcn.trigger_flush()
         self._follow_lines()
         self._scroll_to_lines(line.section)
@@ -6146,9 +6204,23 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
 
     @staticmethod
     def _line_failed(line: _SentLine, why: str) -> None:
-        line.state, line.partly = "failed", line.parts > 1 and bool(line.taken)
+        maybe = FCToolPilotGUI._scout_may_be_there(line.item)
+        line.state = "failed"
+        line.partly = line.parts > 1 and (maybe or bool(line.taken))
         line.why = (f"Only a part of it may have arrived: {why}" if line.partly
+                    else f"Not confirmed, your FC may have it already: {why}" if maybe
                     else f"Not sent: {why}")
+
+    @staticmethod
+    def _line_turn_text(line: _SentLine) -> str:
+        """For one that waits because the hub takes only a few at a time."""
+        fn = getattr(line.item["beacon"], "report_wait_s", None)
+        wait = fn(line.item["key"]) if callable(fn) else 0.0
+        if wait < 1.0:
+            return ""
+        when = ("a few seconds" if wait <= 15.0 else
+                f"about {math.ceil(wait / 10.0) * 10} seconds")
+        return f"waiting for its turn. It goes out by itself in {when}."
 
     def _line_text(self, line: _SentLine) -> tuple[str, str]:
         note = f' "{textwrap.shorten(line.note, 40, placeholder="…")}"' if line.note else ""
@@ -6161,6 +6233,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if left >= line.parts:
             return f"{head}: waiting for the Hub's answer…", FG_YELLOW
         text, color = self._scout_waiting_text(self._beacon_snapshot(line.item["beacon"]), 1)
+        if text == "Sending…":
+            text = self._line_turn_text(line) or text
         slots = getattr(self, "_pilot_slots", None)
         if isinstance(slots, dict) and len(slots) > 1:      # it stays with this one
             text = text.replace("you are", f"{getattr(line.item['slot'], 'name', '')} is")
@@ -6180,6 +6254,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             lines = [ln for ln in its.lines if ln.section == section]
             top = sorted(reversed(lines),       # the newest first, also in one clock tick
                          key=lambda ln: (rank[ln.state], -ln.at))[:_MAX_LINES]
+            if lines and lines[-1] not in top:      # what he has just sent is always seen
+                top[-1] = lines[-1]
             rows = []
             for line in top:
                 buttons = []
@@ -6285,7 +6361,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 draft.put_back(line.kind, line.content, line.made)
                 self._intel_rep_note_var.set(line.note)
                 self._refresh_intel_draft_ui()
-        self._set_section_status(line.section, "Taken back. It is not sent.")
+        if self._scout_may_be_there(line.item):
+            self._set_section_status(
+                line.section, "Taken back, but your FC may have it already.", FG_ORANGE)
+        else:
+            self._set_section_status(line.section, "Taken back. It is not sent.")
         self._line_drop(line)
 
     def _confirm_open_room_for_backfill_links(self, st: dict[str, Any], slot: _PilotSlot | None = None) -> None:
@@ -6887,6 +6967,26 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             except tk.TclError:
                 pass
 
+    def _sys_doubted(self, section: str) -> bool:
+        """The field shows what the user typed before the paste or the capture,
+        and the lookup for that has not ended."""
+        before = self._its().sys_before.get(section, "")
+        return bool(before) and self._section_system(section) == before
+
+    def _sys_found(self, section: str, name: str, src: str) -> str:
+        """The lookup ended. Its system stands, unless it found nothing or the
+        user typed one since. Returns the text to show if a name he had typed
+        before was replaced, else ""."""
+        doubted = self._sys_doubted(section)
+        before = self._its().sys_before.pop(section, "")
+        if not name or (self._section_system(section) and not doubted):
+            return ""
+        self._fill_section_system(section, name, src)
+        before = self._canonicalize_system_name(before) if doubted else ""
+        if before.casefold() in ("", name.casefold()):
+            return ""
+        return f"The System is now {name}, not {before}, which you typed."
+
     def _is_known_system(self, name: str) -> bool:
         _names, canon = self._pilot_system_names()
         return (not canon or name.casefold() in canon
@@ -7042,17 +7142,22 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         its = self._its()
         was = its.cap_ready
         if was != ep_id:
-            typed = self._sys_is_typed("capture")
-            if was:
+            typed = self._section_system("capture") if self._sys_is_typed("capture") else ""
+            if was:     # (a name typed for that one is not for this one)
                 its.cap_systems[was] = self._section_system("capture")
                 (its.cap_typed.add if typed else its.cap_typed.discard)(was)
-            # (a name typed for the capture before was meant for that one only)
-            self._fill_section_system("capture", its.cap_systems.get(ep_id, ""))
+                typed = ""
+            its.sys_before["capture"] = typed
+            said = ""
+            if not typed:
+                self._fill_section_system("capture", its.cap_systems.get(ep_id, ""))
+            else:                       # typed for no capture yet: for this one
+                said = self._sys_found("capture", its.cap_systems.get(ep_id, ""), "")
             if ep_id in its.cap_typed:
                 its.sys_auto["capture"] = ""
             its.cap_ready = ep_id
             its.sys_warned.pop("capture", None)
-            self._set_section_status("capture", "")
+            self._set_section_status("capture", said, FG_ORANGE)
         if fresh:
             its.cap_fresh = ep_id
         self._cap_refresh_summary()
@@ -7063,10 +7168,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         its = self._its()
         ep = self._intelflow_store.get(ep_id)
         foreign = ep is not None and ep.source == _NOT_LIVE_SOURCE
+        before = "" if its.cap_ready else self._section_system("capture")
         self._cap_show(ep_id, fresh=True)
         if not self._sys_is_typed("capture"):
             its.cap_systems.pop(ep_id, None)
             self._fill_section_system("capture", "")
+        elif before and not foreign:
+            its.sys_before["capture"] = before
         if foreign:
             its.cap_looking.pop(ep_id, None)
             return                      # nobody can tell where that was
@@ -7083,8 +7191,15 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         del its.cap_looking[ep_id]
         if name and not its.cap_systems.get(ep_id):
             its.cap_systems[ep_id] = name
-        if name and ep_id == its.cap_ready and not self._section_system("capture"):
-            self._fill_section_system("capture", name, src)
+        said = self._sys_found("capture", name, src) if ep_id == its.cap_ready else ""
+        if said and its.cap_wait == ep_id:      # not under a name he did not see
+            self._cap_unhold()
+            ep = self._intelflow_store.get(ep_id)
+            if ep is not None:
+                self._cap_mark(ep, "not sent")
+            said += " Press Send to send it."
+        if said:
+            self._set_section_status("capture", said, FG_ORANGE)
         if its.cap_wait == ep_id:
             self._cap_send_waiting()
 
@@ -7131,6 +7246,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             self._set_section_status(
                 "capture", "Not sent by itself: the list holds a screenshot or a table. "
                            "Fill in its System, then press Send.", FG_ORANGE)
+            self._cap_mark(ep, "not sent")
             return
         # Not a click: an unknown name is told every time, never sent.
         self._its().sys_warned.pop("capture", None)
@@ -7166,7 +7282,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         its = self._its()
         shown = ep.id == its.cap_ready
         if (not waited and ep.id in its.cap_looking
-                and not (shown and self._section_system("capture"))):
+                and not (shown and self._section_system("capture")
+                         and not self._sys_doubted("capture"))):
             # The system is still being looked up: hold the send for 1 s at most.
             if its.cap_wait != ep.id:
                 self._cap_send_waiting()        # an earlier one still held back
@@ -7179,6 +7296,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if shown:
             system = self._system_to_send("capture", self._cap_age_text(ep))
             if system is None:
+                self._cap_mark(ep, "not sent")
                 return
         else:       # another one is on the screen meanwhile
             system = self._canonicalize_system_name(its.cap_systems.get(ep.id, ""))
@@ -7189,6 +7307,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         self._send_episode_to_fc(ep, system)
 
     def _cap_send_waiting(self) -> None:
+        ep_id = self._cap_unhold()
+        ep = self._intelflow_store.get(ep_id) if ep_id else None
+        if ep is not None:
+            self._cap_send(ep, waited=True)
+
+    def _cap_unhold(self) -> str:
+        """End the hold of :meth:`_cap_send`. Returns the capture held."""
         its = self._its()
         after_id, its.cap_wait_after = its.cap_wait_after, None
         if after_id is not None:
@@ -7197,9 +7322,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             except Exception:
                 pass
         ep_id, its.cap_wait = its.cap_wait, ""
-        ep = self._intelflow_store.get(ep_id) if ep_id else None
-        if ep is not None:
-            self._cap_send(ep, waited=True)
+        return ep_id
 
     def _send_episode_to_fc(self, ep: ie.Episode, system: str = "") -> None:
         """Queue a capture as it is shown; an older copy still waiting is
@@ -7227,8 +7350,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                     text += (". It goes out by itself if the link is back soon." if n == 1 else
                              f". {n} captures go out by themselves if the link is back soon.")
                 FCToolPilotGUI._set_section_status(self, "capture", text, FG_ORANGE)
+                FCToolPilotGUI._cap_mark(self, ep, "" if ep.id in its.cap_retry else "not sent")
                 return
             its.cap_sent.add(ep.id)
+            FCToolPilotGUI._cap_mark(self, ep, "")
             its.adv_sent = its.adv_sent or ep.id == its.adv_ep
             its.cap_systems[ep.id] = payload["system"]
             its.tracked.append(FCToolPilotGUI._scout_item(self, key, slot, ep=ep))
@@ -7265,6 +7390,8 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 its.cap_fresh = ""
             self._fill_section_system("capture", "")
             self._set_section_status("capture", f"Sent{no_system}", FG_GREEN)
+            if its.tracked:     # so that the text of one still waiting replaces it
+                its.said = f"Sent{no_system}"
         else:
             its.cap_sent.discard(ep.id)
             self._set_section_status(
@@ -7283,6 +7410,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 self._set_section_status(
                     "manual", "Type what you see first. A system alone is not enough."
                     if self._section_system("manual") else "Type what you see first.", FG_ORANGE)
+            return
+        why = _too_long("text", summary, hub_protocol.MAX_TEXT_LEN)
+        if why:
+            self._set_section_status("manual", why, FG_ORANGE)
             return
         system = self._system_to_send("manual")
         if system is None:
@@ -7405,13 +7536,18 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if draft is not None:
             draft.system_from = "typed"
 
-    def _ld_find_system(self) -> None:
-        """AM3/PILOT-4: a new report: look its system up, unless it is typed."""
-        self._its().legacy_looked = True
-        if self._sys_is_typed("local"):
+    def _ld_find_system(self, before: str = "") -> None:
+        """AM3/PILOT-4: a new report: look its system up, unless it is typed.
+        ``before``: typed before there was anything to send."""
+        its = self._its()
+        its.legacy_looked = True
+        its.sys_before["local"] = before
+        if self._sys_is_typed("local") and not before:
             return
-        was = self._section_system("local")
-        self._fill_section_system("local", "")
+        was = ""
+        if not before:
+            was = self._section_system("local")
+            self._fill_section_system("local", "")
         done = threading.Event()        # set on the Tk thread, once the field is filled
         self._intel_sys_detect_done = done
 
@@ -7419,16 +7555,24 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             if done is not self._intel_sys_detect_done:
                 return                  # an older report's lookup
             done.set()
-            if name and not self._section_system("local"):
-                self._fill_section_system("local", name, src)
+            said = ""
+            if name and (not self._section_system("local") or self._sys_doubted("local")):
+                said = self._sys_found("local", name, src)
                 draft = self._intel_draft
                 draft.system, draft.system_from = name, "log"
                 self._refresh_intel_draft_ui()
                 if was and was != name and draft.local_names and draft.dscan is not None:
-                    self._set_section_status(
-                        "local", f"The system is now {name} for both, not {was}. Remove "
-                                 f"what is not from {name}.", FG_ORANGE)
-            if getattr(self, "_intel_send_when_sys_ready", False):
+                    said = (f"The system is now {name} for both, not {was}. Remove "
+                            f"what is not from {name}.")
+            its.sys_before["local"] = ""
+            held = getattr(self, "_intel_send_when_sys_ready", False)
+            if held and said and before:        # not under a name he did not see
+                self._ld_unhold()
+                said += " Press Send to send it."
+                held = False
+            if said:
+                self._set_section_status("local", said, FG_ORANGE)
+            if held:
                 self._flush_pending_intel_send()
 
         self._find_system_async(_found)
@@ -7452,14 +7596,14 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         if draft is None:
             draft = intel_report_builder.IntelReportDraft()
             self._intel_draft = draft
-        if not draft.has_content():     # a system typed for no report is not for this one
-            self._fill_section_system("local", "")
+        before = (self._section_system("local") if self._sys_is_typed("local")
+                  and (not draft.has_content() or self._sys_doubted("local")) else "")
         said: dict[str, list[str]] = {"Added": [], "Replaced": []}
         for part in parsed:
             had = draft.local_names if part.kind == "local" else draft.dscan
             said["Replaced" if had else "Added"].append(_LD_NAMES[part.kind])
             draft.apply_paste(part)
-        self._ld_find_system()          # a jump may lie between two pastes
+        self._ld_find_system(before)    # a jump may lie between two pastes
         left_out = parsed[0].left_out
         self._set_section_status("local", ". ".join(
             f"{verb} {' and '.join(kinds)}" for verb, kinds in said.items() if kinds
@@ -7486,6 +7630,13 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         """AY2: resume a deferred intel send once system search finishes (or 1s elapsed)."""
         if not getattr(self, "_intel_send_when_sys_ready", False):
             return
+        self._ld_unhold()
+        if self._its().legacy:
+            self._send_paste_intel(_skip_sys_wait=True)
+        else:
+            self._send_intel_report(_skip_sys_wait=True)
+
+    def _ld_unhold(self) -> None:
         self._intel_send_when_sys_ready = False
         after_id = getattr(self, "_intel_sys_wait_after", None)
         self._intel_sys_wait_after = None
@@ -7494,15 +7645,11 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 self.root.after_cancel(after_id)
             except Exception:
                 pass
-        if self._its().legacy:
-            self._send_paste_intel(_skip_sys_wait=True)
-        else:
-            self._send_intel_report(_skip_sys_wait=True)
 
     def _ld_lookup_running(self) -> bool:
         done = getattr(self, "_intel_sys_detect_done", None)
         return (isinstance(done, threading.Event) and not done.is_set()
-                and not self._section_system("local"))
+                and (not self._section_system("local") or self._sys_doubted("local")))
 
     @staticmethod
     def _paste_summary(text: str) -> tuple[str, int, int]:
@@ -7543,8 +7690,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
         return (list(draft.local_names) or None) if kind == "local" else draft.dscan
 
     def _ld_note(self) -> str:
-        return str(self._intel_rep_note_var.get() or "").strip()[
-            : hub_protocol.MAX_INTEL_REPORT_NOTE_LEN]
+        return str(self._intel_rep_note_var.get() or "").strip()
 
     def _ld_remove(self, kind: str) -> None:
         """The "x" of an attached row."""
@@ -7566,6 +7712,10 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
             return
         if not _skip_sys_wait and self._ld_lookup_running():
             self._hold_ld_send()
+            return
+        why = _too_long("note", self._ld_note(), hub_protocol.MAX_INTEL_REPORT_NOTE_LEN)
+        if why:
+            self._set_section_status("local", why, FG_ORANGE)
             return
         system = self._system_to_send("local")
         if system is None:
@@ -7697,7 +7847,7 @@ class FCToolPilotGUI(overview_scan_wiring.OverviewScanMixin, preview_wiring.Prev
                 line.item["beacon"].withdraw_scout(line.item["key"])
                 line.answer = "refused"
                 self._line_failed(line, "the Hub takes only a few reports at a time. "
-                                        "Wait 10 seconds, then send it again.")
+                                        "Press Send again.")
         self._follow_lines()
 
     # -- monitors & event handlers ------------------------------------------

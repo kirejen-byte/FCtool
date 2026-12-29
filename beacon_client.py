@@ -40,6 +40,7 @@ _CONFLICT_MSG = "Another client is already sending for this pilot. Your FC can s
 _MAX_ERROR_BODY_BYTES = 65_536
 _MAX_INGEST_REPLY_BYTES = 65_536
 _MAX_SEEN_MSG_IDS = 256
+_MAX_UNANSWERED = 100
 _MAX_FC_MESSAGES_PER_RESP = 20
 _IDLE_INTERVAL_MIN_MS = 5_000
 _IDLE_INTERVAL_MAX_MS = 60_000
@@ -546,6 +547,7 @@ class BeaconClient:
         self._dirty_token_keys: set[str] = set()
         self._beacon_tokens: dict[str, dict[str, str]] = self._load_token_store()
         self._retry_payload: dict[str, Any] | None = None
+        self._unanswered: dict[tuple, None] = {}     # see scout_may_have_arrived
         self._retry_created_mono: float = 0.0
         self._conflict: bool = False
         self._force_send_eve_jwt: bool = False
@@ -1112,9 +1114,34 @@ class BeaconClient:
             self._withdraw_queued_locked(key)
             return True
 
+    def scout_may_have_arrived(self, key: tuple) -> bool:
+        """Did a packet with the report ``key`` leave without an answer? Then the
+        hub may have it, also when it is no longer tried (until it is confirmed)."""
+        with self._lock:
+            return key in self._unanswered
+
+    def report_wait_s(self, key: tuple) -> float:
+        """How long a queued Local or D-scan still waits for its turn."""
+        return self.collector.report_wait_s(key)
+
     def _withdraw_queued_locked(self, key: tuple) -> None:
         self._retry_payload = without_scout(self._retry_payload, {key})
         self.collector.withdraw_scout(key)
+
+    def _note_answer(self, payload: dict[str, Any], *, taken: bool, unsure: bool) -> None:
+        """Remember the reports whose packet got no answer, or one that does not
+        say whether the hub has them."""
+        keys = scout_keys(payload)
+        with self._lock:
+            if taken:
+                for key in keys:
+                    self._unanswered.pop(key, None)
+            elif unsure:
+                self._unanswered.update(dict.fromkeys(keys))
+                while len(self._unanswered) > _MAX_UNANSWERED:
+                    del self._unanswered[next(iter(self._unanswered))]
+        if taken and payload.get("intel_report"):
+            self.collector.report_arrived()
 
     def _requeue_scout(self, payload: dict[str, Any]) -> None:
         with self._lock:
@@ -1586,6 +1613,12 @@ class BeaconClient:
                             pass
 
             now = time.monotonic()
+            if has_scout_in_flight:
+                self._note_answer(send_payload, taken=is_success and in_fleet is True,
+                                  unsure=not is_success and status in (None, 200, 408)
+                                  or (status or 0) >= 500)
+            if is_success and any(a.get("status") == "rate_limited" for a in received_intel_acks):
+                self.collector.reports_refused()
             closed_code = ""
             invalid_code = ""
             requeue_scout: dict[str, Any] | None = None
@@ -1890,7 +1923,7 @@ class BeaconClient:
                 except Exception:
                     log.warning("[beacon] on_role_state callback raised", exc_info=True)
 
-        if received_intel_acks and not off_target and is_success:
+        if received_intel_acks and is_success:      # (they name what was sent: also off target)
             cb_ia = getattr(self, "_on_intel_acks", None)
             if cb_ia is not None:
                 try:
@@ -1959,7 +1992,7 @@ class BeaconClient:
         if (
             ((status == 204) or (self._accept_messages and status == 200))
             and self._in_fleet is True
-            and self.collector.has_pending_intel_or_episodes()
+            and self.collector.has_scout_due()
         ):
             with self._lock:
                 self._next_send_at = time.monotonic() + 0.1

@@ -28,6 +28,9 @@ MAX_COMBAT_AGE_S = hp.MAX_COMBAT_AGE_S
 MAX_EVENTS_AGE_S = hp.MAX_EVENTS_AGE_S
 MAX_SCOUT_AGE_S = hp.MAX_SCOUT_AGE_S
 MAX_EWAR_AGE_S = hp.MAX_EWAR_AGE_S
+#: One new Local or D-scan per this long, after the first few (the hub's limit
+#: and a second to spare).
+_REPORT_PACE_S = hp.INTEL_REPORT_RATE_WINDOW_S + 1.0
 COMBAT_BUCKET_S = hp.COMBAT_BUCKET_S
 
 
@@ -157,6 +160,9 @@ class TelemetryCollector:
         self._scout_episodes: deque[dict[str, Any]] = deque()
         self._intel_report_parts: deque[dict[str, Any]] = deque()
         self._max_intel_report_parts = 30
+        self._report_tokens = float(hp.INTEL_REPORT_RATE_BURST)   # see _report_pace_locked
+        self._report_tokens_at = 0.0
+        self._report_last_id = ""
         self._fit_check_pending: dict[str, Any] | None = None
         self._scout_expired_count = 0
         self._last_cyno_mono: float | None = None
@@ -792,6 +798,52 @@ class TelemetryCollector:
                 self._intel_report_parts.append(entry)
             return True
 
+    # The hub refuses a pilot's new reports (Local, D-scan) beyond a few at a
+    # time. This is its token bucket, a little slower: the rest wait here.
+
+    def _report_pace_locked(self, now: float) -> float:
+        """How many new reports may go out now."""
+        return min(float(hp.INTEL_REPORT_RATE_BURST),
+                   self._report_tokens + (now - self._report_tokens_at) / _REPORT_PACE_S)
+
+    def _set_report_pace_locked(self, now: float, tokens: float) -> None:
+        self._report_tokens, self._report_tokens_at = tokens, now
+
+    def _report_wait_locked(self, now: float, key: tuple | None = None) -> float:
+        """Seconds until the report ``key`` (the next one, if None) may go out."""
+        new = 0
+        last = self._report_last_id
+        for part in self._intel_report_parts:
+            rid = part.get("report_id")
+            new += rid != last      # the other parts of a long Local are free
+            last = rid
+            if key is None or key == ("report", rid):
+                break
+        return max(0.0, (new - self._report_pace_locked(now)) * _REPORT_PACE_S)
+
+    def report_wait_s(self, key: tuple) -> float:
+        """How long the queued report ``key`` still waits for its turn."""
+        with self._lock:
+            return self._report_wait_locked(time.monotonic(), key)
+
+    def report_arrived(self) -> None:
+        """The hub has just taken a report. One that was held back by a bad
+        link counts from now: the hub saw nothing of it before."""
+        with self._lock:
+            now = time.monotonic()
+            self._set_report_pace_locked(
+                now, min(self._report_pace_locked(now), hp.INTEL_REPORT_RATE_BURST - 1.0))
+
+    def reports_refused(self) -> None:
+        """The hub has just refused one for its limit (it counts also what
+        FCPilot sent before a restart): the next one waits a full turn."""
+        with self._lock:
+            self._set_report_pace_locked(time.monotonic(), 0.0)
+            self._report_last_id = ""
+
+    def _report_due_locked(self, now: float) -> bool:
+        return bool(self._intel_report_parts) and self._report_wait_locked(now) <= 0.0
+
     def _scout_queues(self) -> tuple[tuple[str, deque], ...]:
         return (("scout_intel", self._scout_intel),
                 ("scout_episode", self._scout_episodes),
@@ -1076,7 +1128,7 @@ class TelemetryCollector:
                 or self._events
                 or self._scout_intel
                 or self._scout_episodes
-                or self._intel_report_parts
+                or self._report_due_locked(now_mono)
             )
 
     def has_pending_episodes(self) -> bool:
@@ -1088,6 +1140,13 @@ class TelemetryCollector:
         with self._lock:
             self._drop_stale_scout_locked()
             return bool(self._scout_intel or self._scout_episodes or self._intel_report_parts)
+
+    def has_scout_due(self) -> bool:
+        """Is there intel that may go out now?"""
+        with self._lock:
+            self._drop_stale_scout_locked()
+            return bool(self._scout_intel or self._scout_episodes
+                        or self._report_due_locked(time.monotonic()))
 
     def pop_payload(
         self,
@@ -1145,7 +1204,8 @@ class TelemetryCollector:
                 or self._ewar
                 or self._events
                 or self._fit_check_pending is not None
-                or (allow_scout_intel and (self._scout_intel or self._scout_episodes or self._intel_report_parts))
+                or (allow_scout_intel and (
+                    self._scout_intel or self._scout_episodes or self._report_due_locked(now_mono)))
             )
             if not has_data and not force_heartbeat:
                 return None
@@ -1217,13 +1277,17 @@ class TelemetryCollector:
 
             # AM7: Drain at most one structured intel_report part FIRST so combat data
             # cannot crowd it out. Only drop it if it exceeds budget completely alone.
-            if allow_scout_intel and self._intel_report_parts:
+            if allow_scout_intel and self._report_due_locked(now_mono):
                 raw_ir = self._intel_report_parts[0]
                 ir_mono = float(raw_ir.get("_mono", now_mono))
                 ir_wire = _strip_mono(raw_ir)
                 ir_wire["age_s"] = round(max(0.0, now_mono - ir_mono), 3)
                 base["intel_report"] = ir_wire
                 if _json_len(base) <= _MAX_UNCOMPRESSED_BYTES:
+                    if raw_ir.get("report_id") != self._report_last_id:
+                        self._report_last_id = raw_ir.get("report_id")
+                        self._set_report_pace_locked(
+                            now_mono, self._report_pace_locked(now_mono) - 1.0)
                     self._intel_report_parts.popleft()
                     added_any = True
                 elif not added_any:
