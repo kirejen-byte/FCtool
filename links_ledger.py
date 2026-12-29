@@ -235,6 +235,8 @@ class LinksLedger:
         self._fleets: dict[str, FleetLinksState] = {}
         self._pinned_fleet_key: str | None = None
         self._room_fleet_key: str | None = None
+        self._room_is_writer: bool = False
+        self._blocked_room_keys: set[str] = set()
         self._screen_hidden: bool = False
         self._dirty: bool = False
         self._save_timer: threading.Timer | None = None
@@ -285,10 +287,19 @@ class LinksLedger:
 
     def _active_key_locked(self) -> str | None:
         # Section 5 display order:
-        # 1. Writer in a hub room (populated in L2; _room_fleet_key stays None in L1).
-        if self._room_fleet_key and self._room_fleet_key in self._fleets:
-            return self._room_fleet_key
-        # 2. Pinned fleet log's fleet (if not hidden).
+        # 1. Writer in a hub room (if a line of its chat was read, or it has a hub list).
+        room_ok = bool(
+            self._room_fleet_key and self._room_fleet_key not in self._blocked_room_keys
+        )
+        if room_ok and self._room_is_writer:
+            st_room = self._fleets.get(self._room_fleet_key)
+            if st_room is not None and (
+                st_room.first_read_ts is not None
+                or bool(st_room.own_lines)
+                or st_room.has_hub_list
+            ):
+                return self._room_fleet_key
+        # 2. Pinned fleet log's fleet (if not hidden, or kept visible by hub list).
         if self._pinned_fleet_key is not None:
             st = self._fleets.get(self._pinned_fleet_key)
             if st is None:
@@ -296,9 +307,11 @@ class LinksLedger:
             if st.hidden and not st.has_hub_list:
                 return None
             return self._pinned_fleet_key
-        # 3. Room fleet fallback (L2 viewer without chat log).
-        if self._room_fleet_key and self._room_fleet_key in self._fleets:
-            return self._room_fleet_key
+        # 3. Room fleet fallback (viewer without chat log, or writer with hub list).
+        if room_ok:
+            st_room = self._fleets.get(self._room_fleet_key)
+            if st_room is not None and st_room.has_hub_list:
+                return self._room_fleet_key
         # Legacy fallback when no fleet channel ID was ever supplied.
         st_def = self._fleets.get(_DEFAULT_FLEET_KEY)
         if st_def is not None and not (st_def.hidden and not st_def.has_hub_list):
@@ -561,6 +574,269 @@ class LinksLedger:
             before_vis = self._visible_comb_locked()
             if new_key != self._pinned_fleet_key:
                 self._pinned_fleet_key = new_key
+            after_vis = self._visible_comb_locked()
+            return after_vis != before_vis
+
+    def set_room_fleet(self, fleet_id: str | int | None, *, is_writer: bool = False) -> bool:
+        """Select the active hub room's fleet and whether this FCTool writes it."""
+        new_key = canonical_fleet_key(fleet_id)
+        with self._lock:
+            before_vis = self._visible_comb_locked()
+            self._room_fleet_key = new_key
+            self._room_is_writer = bool(new_key and is_writer)
+            after_vis = self._visible_comb_locked()
+            return after_vis != before_vis
+
+    def set_room_fleet_blocked(self, fleet_id: str | int | None, blocked: bool) -> bool:
+        """Hide/disable hub room list display when chat channel ID != ESI fleet ID."""
+        key = canonical_fleet_key(fleet_id)
+        if not key:
+            return False
+        with self._lock:
+            before_vis = self._visible_comb_locked()
+            if blocked:
+                self._blocked_room_keys.add(key)
+            else:
+                self._blocked_room_keys.discard(key)
+            after_vis = self._visible_comb_locked()
+            return after_vis != before_vis
+
+    def get_sync_state(self, fleet_id: str | int | None, room_id: str) -> dict[str, Any]:
+        """Return a lock-safe snapshot of one fleet's sync inputs for LinksSyncController."""
+        key = canonical_fleet_key(fleet_id)
+        rid = str(room_id or "")
+        if not key:
+            return {
+                "exists": False,
+                "has_chat_read": False,
+                "log_read_pending": False,
+                "has_hub_list": False,
+                "synced_tag": "",
+                "room_id": "",
+                "open_removals": {},
+                "combined_pilots": [],
+                "since": 0,
+                "upto": 0,
+                "last": 0,
+            }
+        with self._lock:
+            st = self._fleets.get(key)
+            if st is None:
+                return {
+                    "exists": False,
+                    "has_chat_read": False,
+                    "log_read_pending": False,
+                    "has_hub_list": False,
+                    "synced_tag": "",
+                    "room_id": "",
+                    "open_removals": {},
+                    "combined_pilots": [],
+                    "since": 0,
+                    "upto": 0,
+                    "last": 0,
+                }
+            comb = _combined_map(st)
+            pilots = sorted(
+                [[n, int(m)] for n, m in comb.values()],
+                key=lambda r: (r[0].casefold(), r[0]),
+            )
+            max_own = max((t for _n, _m, t in st.own_lines.values()), default=0)
+            if st.since is not None:
+                eff_since = max(0, int(st.since))
+            elif st.first_read_ts is not None:
+                eff_since = max(0, int(st.first_read_ts))
+            else:
+                eff_since = 0
+            eff_upto = max(eff_since, int(st.upto), int(max_own))
+            return {
+                "exists": True,
+                "has_chat_read": bool(st.first_read_ts is not None or st.own_lines),
+                "log_read_pending": bool(not st.log_read_done and st.log_read_attempts_left > 0),
+                "has_hub_list": bool(st.has_hub_list),
+                "synced_tag": st.synced_tag if (rid and st.room_id == rid) else "",
+                "room_id": st.room_id,
+                "open_removals": dict(st.open_removals),
+                "combined_pilots": pilots,
+                "since": eff_since,
+                "upto": eff_upto,
+                "last": int(st.last),
+            }
+
+    def mark_sent(
+        self,
+        fleet_id: str | int | None,
+        *,
+        room_id: str,
+        tag: str,
+        sent_open_removals: dict[str, int] | None = None,
+    ) -> None:
+        """Record a confirmed POST /links (HTTP 200)."""
+        key = canonical_fleet_key(fleet_id)
+        if not key:
+            return
+        with self._lock:
+            st = self._get_or_create_locked(key, touch_wall=False)
+            st.room_id = str(room_id or "")
+            st.synced_tag = str(tag or "")
+            st.has_hub_list = True
+            if sent_open_removals:
+                for rk, rv in sent_open_removals.items():
+                    if st.open_removals.get(rk) == rv:
+                        st.open_removals.pop(rk, None)
+            st.updated_wall = float(self._clock_wall())
+            self._prune_fleets_locked(keep_key=key)
+            self._mark_dirty_locked()
+
+    def confirm_hub_list(
+        self,
+        fleet_id: str | int | None,
+        *,
+        room_id: str,
+        tag: str,
+    ) -> bool:
+        """Mark a persisted synced list confirmed when hub snapshot tag matches.
+
+        In-memory only (no disk write). Keeps L1 M1 intact when no hub confirms
+        the exact (room_id, tag) pair.
+        """
+        key = canonical_fleet_key(fleet_id)
+        rid = str(room_id or "")
+        t = str(tag or "").strip()
+        if not key or not rid or not t:
+            return False
+        with self._lock:
+            before_vis = self._visible_comb_locked()
+            st = self._fleets.get(key)
+            if st is None or st.room_id != rid or st.synced_tag != t:
+                return False
+            st.has_hub_list = True
+            if key not in self._blocked_room_keys:
+                st.hidden = False
+                self._screen_hidden = False
+            after_vis = self._visible_comb_locked()
+            return after_vis != before_vis
+
+    def clear_hub_list_empty(self, fleet_id: str | int | None, *, room_id: str) -> None:
+        """Record that the hub currently has no list for this room (tag == '')."""
+        key = canonical_fleet_key(fleet_id)
+        if not key:
+            return
+        with self._lock:
+            st = self._fleets.get(key)
+            if st is None:
+                return
+            changed = (st.room_id != str(room_id or "") or st.synced_tag != "")
+            st.room_id = str(room_id or "")
+            st.synced_tag = ""
+            st.has_hub_list = False
+            if changed:
+                st.updated_wall = float(self._clock_wall())
+                self._prune_fleets_locked(keep_key=key)
+                self._mark_dirty_locked()
+
+    def take_over_hub_list(
+        self,
+        fleet_id: str | int | None,
+        *,
+        room_id: str,
+        tag: str,
+        since: int,
+        upto: int,
+        pilots: list[Any],
+        is_writer: bool,
+    ) -> bool:
+        """Replace stored list with fetched hub list (preserving own lines per section 4).
+
+        When ``is_writer`` is True, re-applies open removals unless the pilot has a
+        newer own line (``own_t > rem_ts``). Returns True iff visible list changed.
+        """
+        key = canonical_fleet_key(fleet_id)
+        if not key:
+            return False
+        new_pilots: dict[str, tuple[str, int]] = {}
+        for row in pilots or ():
+            if isinstance(row, (list, tuple)) and len(row) == 2 and isinstance(row[0], str):
+                nm = row[0].strip()
+                m = row[1]
+                if nm and isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= 65535:
+                    new_pilots[nm.casefold()] = (nm, m)
+        with self._lock:
+            before_vis = self._visible_comb_locked()
+            st = self._get_or_create_locked(key, touch_wall=True)
+            st.pilots = new_pilots
+            st.since = max(0, int(since))
+            st.upto = max(st.since, int(upto))
+            if st.upto > st.last:
+                st.last = st.upto
+            st.room_id = str(room_id or "")
+            st.synced_tag = str(tag or "")
+            st.has_hub_list = True
+            if key not in self._blocked_room_keys:
+                st.hidden = False
+                self._screen_hidden = False
+
+            if is_writer and st.open_removals:
+                reset_ts = st.open_removals.get("*")
+                if reset_ts is not None:
+                    st.pilots.clear()
+                    st.since = 0
+                    if reset_ts > st.upto:
+                        st.upto = reset_ts
+                for pk in [k for k in list(st.open_removals) if k != "*"]:
+                    rem_ts = st.open_removals[pk]
+                    own = st.own_lines.get(pk)
+                    if own is not None and own[2] > rem_ts:
+                        st.open_removals.pop(pk, None)
+                    else:
+                        st.pilots.pop(pk, None)
+                        if rem_ts > st.upto:
+                            st.upto = rem_ts
+            elif not is_writer and st.open_removals:
+                st.open_removals.clear()
+
+            st.updated_wall = float(self._clock_wall())
+            self._prune_fleets_locked(keep_key=key)
+            self._mark_dirty_locked()
+            after_vis = self._visible_comb_locked()
+            return after_vis != before_vis
+
+    def on_lost_writer(self, fleet_id: str | int | None) -> bool:
+        """Drop open removals and forget synced_tag when no longer room writer."""
+        key = canonical_fleet_key(fleet_id)
+        with self._lock:
+            before_vis = self._visible_comb_locked()
+            if key and self._room_fleet_key == key:
+                self._room_is_writer = False
+            if key:
+                st = self._fleets.get(key)
+                if st is not None:
+                    changed = bool(st.open_removals or st.synced_tag)
+                    st.open_removals.clear()
+                    st.synced_tag = ""
+                    if changed:
+                        st.updated_wall = float(self._clock_wall())
+                        self._prune_fleets_locked(keep_key=key)
+                        self._mark_dirty_locked()
+            after_vis = self._visible_comb_locked()
+            return after_vis != before_vis
+
+    def viewer_reset(self, fleet_id: str | int | None = None) -> bool:
+        """Viewer reset (↻): drop own lines and synced_tag so next fetch reloads FC list."""
+        with self._lock:
+            before_vis = self._visible_comb_locked()
+            key = canonical_fleet_key(fleet_id) if fleet_id is not None else self._active_key_locked()
+            if key:
+                st = self._fleets.get(key)
+                if st is not None:
+                    st.own_lines.clear()
+                    st.pilots.clear()
+                    st.since = None
+                    st.upto = 0
+                    st.synced_tag = ""
+                    st.open_removals.clear()
+                    st.updated_wall = float(self._clock_wall())
+                    self._prune_fleets_locked(keep_key=key)
+                    self._mark_dirty_locked()
             after_vis = self._visible_comb_locked()
             return after_vis != before_vis
 

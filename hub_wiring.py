@@ -36,6 +36,8 @@ import hub_protocol
 import hub_toasts
 import intel_episodes as ie
 import intel_stream
+import links_ledger
+import links_sync
 import member_link
 import role_cap
 import role_presets
@@ -594,6 +596,8 @@ class HubWiringMixin:
 
     def _hub_init(self) -> None:
         self._hub_client = hub_client.HubClient()
+        self._links_sync = None
+        self._hub_links_log_read_inflight = False
         fleet_view_wiring.init_state(self)
         self._hub_toasts = hub_toasts.HubToastEngine(enabled=False)
         self._hub_room: dict[str, Any] | None = None
@@ -1765,6 +1769,9 @@ class HubWiringMixin:
                 sched_fn = getattr(self, "_schedule_booster_refresh", None)
                 if callable(sched_fn):
                     sched_fn()
+                ls = getattr(self, "_links_sync", None)
+                if ls is not None:
+                    ls.on_local_change()
             self._hub_alt_no_fleet_misses = 0
             with self._hub_get_fleet_log_lock():
                 self._fleet_nudge_until = 0.0
@@ -3452,6 +3459,9 @@ class HubWiringMixin:
             fleet_view_wiring.clear_mirror(self)
             self._fleet_view_doc_fits_ver = 0
             self._hub_doctrine_fits_payload = None
+            ls = getattr(self, "_links_sync", None)
+            if ls is not None:
+                ls.clear_room()
         if not meta.get("_auto_created") and not meta.get("is_cofc_secret"):
             self._hub_manual_open_inflight = False
         self._hub_cancel_auto_retry()
@@ -4153,6 +4163,10 @@ class HubWiringMixin:
         fleet_view_wiring.clear_mirror(self)
         self._fleet_view_doc_fits_ver = 0
         fleet_view_wiring.reset_fc_cache(self)
+        ls = getattr(self, "_links_sync", None)
+        if ls is not None:
+            ls.clear_room()
+        self._hub_sync_links_tooltip()
         self._hub_doc_fits_last_hash = ""
         self._hub_doc_fits_last_room = ""
         self._hub_doc_fits_last_rev = None
@@ -4551,6 +4565,54 @@ class HubWiringMixin:
             return False
         feats = snap.get("features")
         return isinstance(feats, (list, tuple, set, frozenset)) and "cofc_roles" in feats
+
+    def _hub_supports_links_ledger(self) -> bool:
+        snap = getattr(self, "_hub_latest_snapshot", None)
+        if not isinstance(snap, dict):
+            return False
+        feats = snap.get("features")
+        return isinstance(feats, (list, tuple, set, frozenset)) and "links_ledger" in feats
+
+    def _hub_is_links_viewer(self) -> bool:
+        room = getattr(self, "_hub_room", None)
+        if not room or not self._hub_supports_links_ledger():
+            return False
+        if self._hub_is_role_owner():
+            return False
+        ls = getattr(self, "_links_sync", None)
+        if ls is not None and ls.is_fleet_mismatched(room.get("eve_fleet_id")):
+            return False
+        return True
+
+    def _hub_ensure_links_sync(self) -> links_sync.LinksSyncController | None:
+        ls = getattr(self, "_links_sync", None)
+        if isinstance(ls, links_sync.LinksSyncController):
+            return ls
+        ct = getattr(self, "charge_tracker", None)
+        client = getattr(self, "_hub_client", None)
+        if not isinstance(ct, links_ledger.LinksLedger) or client is None:
+            return None
+        ls = links_sync.LinksSyncController(
+            ct,
+            client,
+            on_changed=lambda: self._post_ui(self._schedule_booster_refresh),
+        )
+        self._links_sync = ls
+        return ls
+
+    def _hub_sync_links_tooltip(self) -> None:
+        glyph = getattr(self, "_links_reset_glyph", None)
+        if glyph is None:
+            return
+        room = getattr(self, "_hub_room", None)
+        if room and self._hub_supports_links_ledger() and self._hub_is_role_owner():
+            tip = "Clears the list for everyone in the fleet"
+        else:
+            tip = "Reset link tracking"
+        try:
+            ui_helpers.update_tooltip(glyph, tip)
+        except Exception:
+            pass
 
     def _hub_can_send_role_commands(self) -> bool:
         if not getattr(self, "_hub_room", None):
@@ -6467,6 +6529,55 @@ class HubWiringMixin:
             self._hub_update_fit_compliance(snap)
             cur_rid = expected_room_id or str((getattr(self, "_hub_room", None) or {}).get("room_id") or "")
             fleet_view_wiring.on_snapshot(self, snap, cur_rid)
+            ls = self._hub_ensure_links_sync()
+            if ls is not None:
+                cur_room = getattr(self, "_hub_room", None) or {}
+                cur_fid = snap.get("eve_fleet_id")
+                if cur_fid is None:
+                    cur_fid = cur_room.get("eve_fleet_id")
+                ls.on_snapshot(
+                    room_id=cur_rid,
+                    fleet_id=cur_fid,
+                    links_tag=snap.get("links_tag"),
+                    is_writer=self._hub_is_role_owner(),
+                    supports_links=self._hub_supports_links_ledger(),
+                    token_override=str(getattr(self, "_hub_room_token_override", "") or ""),
+                )
+                fid_int = links_ledger.parse_fleet_channel_id(cur_fid)
+                tracker = getattr(self, "charge_tracker", None)
+                read_fn = getattr(self, "_links_read_session_for_channel", None)
+                if (
+                    fid_int is not None
+                    and self._hub_supports_links_ledger()
+                    and not ls.is_fleet_mismatched(fid_int)
+                    and isinstance(tracker, links_ledger.LinksLedger)
+                    and callable(read_fn)
+                    and not getattr(self, "_hub_links_log_read_inflight", False)
+                    and tracker.is_log_read_pending(fid_int)
+                ):
+                    self._hub_links_log_read_inflight = True
+
+                    def _read_links_log(_fid: int = fid_int, _read_fn: Any = read_fn, _tracker: links_ledger.LinksLedger = tracker) -> None:
+                        changed = False
+                        try:
+                            changed = bool(_read_fn(_fid))
+                        except Exception:
+                            log.debug("[LinksSync] hub room log read failed for %s", _fid, exc_info=True)
+                        finally:
+                            self._hub_links_log_read_inflight = False
+                        if changed:
+                            self._post_ui(self._schedule_booster_refresh)
+                        if changed or not _tracker.is_log_read_pending(_fid):
+                            ls_cur = getattr(self, "_links_sync", None)
+                            if ls_cur is not None:
+                                ls_cur.on_local_change()
+
+                    threading.Thread(
+                        target=_read_links_log,
+                        daemon=True,
+                        name="hub-links-log-read",
+                    ).start()
+            self._hub_sync_links_tooltip()
         # AF5: If we already have a pending own fleet (co-FC in ended room) and
         # the snapshot now reports fleet_ended=True, open our own room automatically.
         pending = getattr(self, "_hub_pending_own_fleet", None)
@@ -8475,6 +8586,9 @@ class HubWiringMixin:
 
     def _hub_shutdown(self) -> None:
         fleet_view_wiring.shutdown(self)
+        ls = getattr(self, "_links_sync", None)
+        if ls is not None:
+            ls.shutdown()
         self._hub_flush_episodes()
         self._hub_cancel_fleet_log_watch()
         self._hub_cancel_auto_retry()
