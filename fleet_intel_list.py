@@ -571,7 +571,7 @@ class FleetIntelList:
         somebody whose chat link was read here."""
         rid = str(row.report.extra.get("report_id") or "") if row.report else ""
         return (bool(getattr(self.host, "_hub_room", None)) and row.scout not in ("", OWN)
-                and not rid.startswith(("link-", "paste-")))
+                and not rid.startswith(("link-", "paste-", "fccap-")))
 
     def _share_visible(self) -> bool:
         fn = getattr(self.host, "_hub_supports_fc_intel_share", None)
@@ -749,8 +749,10 @@ class FleetIntelList:
                 pass
         self.host._intelflow_set_status("Sharing with room…")
 
-        def _done(_ok: bool, _msg: str) -> None:
+        def _done(ok: bool, msg: str) -> None:
             self.sync_share_visibility()
+            if not ok and msg:
+                self.say(msg)
 
         fn(row=row, ep=row.ep, on_done=_done)
 
@@ -963,12 +965,16 @@ class FleetIntelMixin:
         for key in row.keys:
             store.dismiss(key)
         if row.ep_id:
-            if self._intelflow_store.get(row.ep_id) is not None:
+            own_ep = self._intelflow_store.get(row.ep_id)
+            if own_ep is not None:
                 self._intelflow_store.remove(row.ep_id)
                 self._intelflow_save()
                 forget_own = getattr(self, "_hub_forget_own_shared_episode", None)
                 if callable(forget_own):
-                    forget_own(row.ep_id)
+                    try:
+                        forget_own(row.ep_id, own_ep)
+                    except TypeError:
+                        forget_own(row.ep_id)
             else:       # a scout's: the hub sends it again on each reconnect
                 store.dismiss(("episode", row.ep_id))
                 if not self._hub_delete_episode(row.ep_id):

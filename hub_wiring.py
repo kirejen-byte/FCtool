@@ -9601,22 +9601,46 @@ class HubWiringMixin:
                         return True
         return False
 
-    def _hub_forget_own_shared_episode(self, ep_id: str) -> None:
+    def _hub_capture_wire_rids(self, ep: Any) -> set[str]:
+        """Compute deterministic wire report IDs for an own capture (with/without blues)."""
+        import zlib
+        eid = str(getattr(ep, "id", "") or "").strip()
+        if not eid:
+            return set()
+        out: set[str] = set()
+        pilots_all = list(getattr(ep, "pilots", ()) or ())
+        non_friendly = list(ep.non_friendly()) if callable(getattr(ep, "non_friendly", None)) else pilots_all
+        unnamed = list(getattr(ep, "unnamed", ()) or ())
+        for cand_pilots in (non_friendly, pilots_all):
+            seen = json.dumps([
+                sorted([str(getattr(p, "name", "") or "")[:hub_protocol.MAX_NAME_LEN],
+                        str(getattr(p, "ship", "") or "")[:hub_protocol.MAX_NAME_LEN]]
+                       for p in cand_pilots[: hub_protocol.MAX_LIST_ITEMS]),
+                sorted(str(u or "")[:hub_protocol.MAX_NAME_LEN] for u in unnamed[: hub_protocol.MAX_LIST_ITEMS]),
+            ])
+            crc = zlib.crc32(seen.encode("utf-8"))
+            out.add(f"fccap-{eid[:24]}-{crc:08x}"[: hub_protocol.MAX_INTEL_REPORT_ID_LEN])
+        return out
+
+    def _hub_forget_own_shared_episode(self, ep_id: str, ep: Any = None) -> None:
         """Dismiss shared report IDs linked to a deleted own capture."""
         eid = str(ep_id or "").strip()
         if not eid:
             return
         _rids, ep_map, _inflight = self._hub_own_shared_sets()
-        linked = ep_map.pop(eid, None)
-        if not linked:
+        dismiss_ids: set[str] = set(ep_map.pop(eid, None) or ())
+        if ep is None:
+            own_store = getattr(self, "_intelflow_store", None)
+            if own_store is not None:
+                ep = own_store.get(eid)
+        if ep is not None:
+            dismiss_ids.update(self._hub_capture_wire_rids(ep))
+        if not dismiss_ids:
             return
         store = self._hub_get_intel_reports_store()
-        changed = False
-        for rid in linked:
+        for rid in dismiss_ids:
             store.dismiss(("intel_report", rid))
-            changed = True
-        if changed:
-            store.schedule_save(self._hub_intel_state_path())
+        store.schedule_save(self._hub_intel_state_path())
 
     @staticmethod
     def _hub_format_old_capture_note(created_ts: float) -> str:
@@ -9660,6 +9684,13 @@ class HubWiringMixin:
         ep_id_str = ""
         parts: list[dict[str, Any]] = []
         rid = ""
+        orig_rid = ""
+        is_paste = False
+        trunc_note = ""
+        retry_map = getattr(self, "_hub_own_shared_retry_rids", None)
+        if not isinstance(retry_map, dict):
+            retry_map = {}
+            self._hub_own_shared_retry_rids = retry_map
 
         if ep is not None:
             ep_id_str = str(getattr(ep, "id", "") or "")
@@ -9695,12 +9726,35 @@ class HubWiringMixin:
                     on_done(False, msg)
                 return False, msg
             row_sys = str(getattr(row, "system", "") or "").strip() if row is not None else ""
+            created_ts = float(getattr(ep, "created", 0.0) or 0.0)
             if row_sys:
                 system, sys_from = row_sys, "typed"
             else:
-                fleet_sys = str(self._hub_intel_merge_context().get("fleet_system") or "").strip()
-                system, sys_from = (fleet_sys, "log") if fleet_sys else ("", "")
+                ctx = self._hub_intel_merge_context()
+                fleet_sys = str(ctx.get("fleet_system") or "").strip()
+                entered_ts = ctx.get("fleet_system_entered_ts")
+                src_text = str(getattr(ep, "source", "") or "")
+                src_other = False
+                if " in " in src_text:
+                    src_char = src_text.split(" in ", 1)[0].strip()
+                    main_name = str(
+                        getattr(getattr(self, "esi_auth", None), "character_name", "") or ""
+                    ).strip()
+                    if not main_name or src_char.casefold() != main_name.casefold():
+                        src_other = True
+                if (
+                    fleet_sys
+                    and not src_other
+                    and entered_ts is not None
+                    and created_ts > 0.0
+                    and float(entered_ts) <= created_ts
+                ):
+                    system, sys_from = fleet_sys, "log"
+                else:
+                    system, sys_from = "", ""
             payload = hub_protocol.serialize_episode(wire_ep, system=system)
+            if len(wire_ep.pilots) > len(payload["pilots"]):
+                trunc_note = f"Shared the first {len(payload['pilots'])} of {len(wire_ep.pilots)} pilots."
             seen = json.dumps(
                 [
                     sorted([p["name"], p["ship"]] for p in payload["pilots"]),
@@ -9710,7 +9764,6 @@ class HubWiringMixin:
             crc = zlib.crc32(seen.encode("utf-8"))
             payload["id"] = f"{payload['id'][:55]}-{crc:08x}"
             rid = f"fccap-{ep_id_str[:24]}-{crc:08x}"[: hub_protocol.MAX_INTEL_REPORT_ID_LEN]
-            created_ts = float(getattr(ep, "created", 0.0) or 0.0)
             age = max(0.0, time.time() - created_ts) if created_ts > 0.0 else 0.0
             if age > hub_protocol.INTEL_REPORT_TTL_S and created_ts > 0.0:
                 old_txt = self._hub_format_old_capture_note(created_ts)
@@ -9748,22 +9801,23 @@ class HubWiringMixin:
                 if callable(on_done):
                     on_done(False, msg)
                 return False, msg
-            rid = hub_protocol.sanitize_text(
+            orig_rid = hub_protocol.sanitize_text(
                 extra.get("report_id") or "", hub_protocol.MAX_INTEL_REPORT_ID_LEN
             )
-            if not rid:
-                rid = f"fc-{secrets.token_hex(8)}"
+            if not orig_rid:
+                orig_rid = f"fc-{secrets.token_hex(8)}"
+            is_paste = True
+            rid = retry_map.get(orig_rid, orig_rid)
             system = str(getattr(row, "system", "") or "").strip()
             note = str(extra.get("note") or "").strip()
             rep_ts = float(getattr(row, "ts", 0.0) or 0.0)
             age = max(0.0, time.time() - rep_ts) if rep_ts > 0.0 else 0.0
             if age > hub_protocol.INTEL_REPORT_TTL_S and rep_ts > 0.0:
-                when = datetime.fromtimestamp(rep_ts, tz=timezone.utc)
-                old_prefix = f"Scanned {when:%H:%M} EVE"
-                note = f"{old_prefix}, {note}" if note else old_prefix
-                item_age_s = 0.0
-            else:
-                item_age_s = round(min(hub_protocol.INTEL_REPORT_TTL_S - 1.0, age), 1)
+                msg = "Not sent: it is more than 30 minutes old."
+                if callable(on_done):
+                    on_done(False, msg)
+                return False, msg
+            item_age_s = round(min(hub_protocol.INTEL_REPORT_TTL_S - 1.0, age), 1)
             draft = irb.IntelReportDraft(
                 system=system,
                 system_from=("typed" if system else ""),
@@ -9786,7 +9840,10 @@ class HubWiringMixin:
                 on_done(False, msg)
             return False, msg
         if rid in inflight:
-            return False, "Already sharing this report."
+            msg = "Already sharing this report."
+            if callable(on_done):
+                on_done(False, msg)
+            return False, msg
         inflight.add(rid)
         rids.add(rid)
         if ep_id_str:
@@ -9800,7 +9857,9 @@ class HubWiringMixin:
                     ep_map[ep_id_str].discard(rid)
                     if not ep_map[ep_id_str]:
                         ep_map.pop(ep_id_str, None)
-            msg_out = "Shared with room." if ok else (err_msg or "Could not share report.")
+            elif not ok and sent_any and is_paste and orig_rid:
+                retry_map[orig_rid] = f"fc-{secrets.token_hex(8)}"
+            msg_out = (trunc_note or "Shared with room.") if ok else (err_msg or "Could not share report.")
             set_st = getattr(self, "_intelflow_set_status", None)
             if callable(set_st):
                 try:
