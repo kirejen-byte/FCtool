@@ -43,7 +43,15 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store", "fleet_view", "links_ledger")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store", "fc_list", "fleet_view", "links_ledger")
+EVE_JWT_HEADER = "X-FCT-EVE-JWT"
+HUB_IDENTITY_SCOPE = "esi-location.read_online.v1"
+HUB_ALLOWED_IDENTITY_SCOPES: frozenset[str] = frozenset({HUB_IDENTITY_SCOPE})
+COFC_SESSION_PREFIX = "fcts_"
+COFC_SESSION_TTL_S = 12 * 3600.0
+COFC_ROSTER_GRACE_S = 120.0
+COFC_NEW_LINK_ROSTER_MAX_AGE_S = 900.0
+COFC_STREAM_RECHECK_S = 15.0
 LINKS_TAG_HEADER = "X-FCT-Links-Tag"
 MAX_LINKS_PILOTS = 128
 MAX_LINKS_BODY_BYTES = 4096
