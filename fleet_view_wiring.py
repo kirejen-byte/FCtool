@@ -800,6 +800,8 @@ def on_snapshot(host: Any, snap: dict[str, Any], room_id: str) -> None:
     if fv is None:
         return
     if fv["client_id"] and fv["client_id"] == getattr(host, "_fleet_view_client_id", ""):
+        if getattr(host, "_fleet_view_source", "") == "mirror":
+            clear_mirror(host)
         return          # my own list: never a mirror
 
     if has_own_boss_fleet(host):

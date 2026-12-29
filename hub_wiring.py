@@ -3445,6 +3445,7 @@ class HubWiringMixin:
         if old_rid and old_rid != str(meta.get("room_id") or ""):
             fleet_view_wiring.clear_mirror(self)
             self._fleet_view_doc_fits_ver = 0
+            self._hub_doctrine_fits_payload = None
         if not meta.get("_auto_created") and not meta.get("is_cofc_secret"):
             self._hub_manual_open_inflight = False
         self._hub_cancel_auto_retry()
