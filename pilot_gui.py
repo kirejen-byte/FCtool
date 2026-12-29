@@ -119,7 +119,7 @@ from ui_theme import (
     FG_YELLOW,
 )
 
-PILOT_VERSION = "0.1.0"
+PILOT_VERSION = "0.2.0"
 SHOW_CYNO_BUTTON = False
 PILOT_CONFIG_NAME = "pilot_config.json"
 PILOT_EPISODES_NAME = "pilot_intel_episodes.json"
