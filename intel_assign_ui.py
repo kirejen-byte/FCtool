@@ -125,7 +125,6 @@ class _PlanTab:
         self.result: ia.Result | None = None
         self.pairs: dict[str, str] = {}  # pilot -> target: kept while the target is one
         self.respread = False            # the FC changed this list: spread it anew
-        self._extras: tuple[str, ...] = ()
         self._rows: list[tuple[str, str, str]] = []     # as shown in ``results``
         nb = owner.notebook
         self.frame = tk.Frame(nb, bg=BG_DARK)
@@ -289,8 +288,9 @@ class _PlanTab:
             self.tree.item(iid, text=CHECK[state] + name)
 
     def _changed_by_fc(self):
-        """His own change (ticks, module, extra pilots) spreads the list anew;
-        what EVE answers later moves only the pilots who lost their target."""
+        """His own change (ticks, module) spreads the list anew. What EVE answers
+        later moves only the pilots who lost their target, and a pilot he types
+        in moves nobody: he gets the best open target."""
         self.respread = True
         self.owner.recompute()
 
@@ -362,9 +362,6 @@ class _PlanTab:
         if not self.extra.edit_modified():
             return
         self.extra.edit_modified(False)
-        names = self.extra_names()
-        self.respread |= names != self._extras
-        self._extras = names
         self.owner.names_changed()
 
     # -- results ------------------------------------------------------------
@@ -1180,7 +1177,7 @@ class AssignWindow:
         bits = [f"{sent} evemail(s) sent"]
         if halted:
             bits = [f"Stopped, {halted}: {sent} of {total} evemail(s) went out. Check the "
-                    "lists, then send the rest if you want to"]
+                    "lists before you press SEND again"]
         if failed:
             bits.append(f"{len(failed)} failed (" + "; ".join(
                 f"{m.subject}: {o.status} {o.detail}"[:120] for m, o in failed[:3]) + ")")

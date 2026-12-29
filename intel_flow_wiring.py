@@ -753,6 +753,10 @@ class IntelFlowMixin:
         unknown = sum(1 for p in ep.pilots if p.standing == "unknown")
         return f"{len(ep.hostiles())} hostile(s)" + (f", {unknown} unknown" if unknown else "")
 
+    def _intelflow_taken(self, ep):
+        """When the capture was taken, for an export."""
+        return ep.created
+
     def _intelflow_source_text(self, ep):
         """Where a capture came from, for an exported file. FCTool's
         ``FleetIntelMixin`` has its own, for a scout's captures."""
@@ -1331,7 +1335,7 @@ class IntelFlowMixin:
         ep = self._intelflow_selected()
         if not self._intelflow_ready(ep):
             return
-        default = time.strftime("hostiles_%Y%m%d_%H%M", time.localtime(ep.created))
+        default = time.strftime("hostiles_%Y%m%d_%H%M", time.localtime(self._intelflow_taken(ep)))
         path = filedialog.asksaveasfilename(
             parent=self.root, title="Export hostile list", initialfile=default,
             defaultextension=".md",
@@ -1343,7 +1347,8 @@ class IntelFlowMixin:
         self._intelflow_write(ep, path)
 
     def _intelflow_write(self, ep, path) -> bool:
-        text = ie.export_text(replace(ep, source=self._intelflow_source_text(ep)),
+        text = ie.export_text(replace(ep, source=self._intelflow_source_text(ep),
+                                      created=self._intelflow_taken(ep)),
                               path, self._intelflow_include_blues())
         enc = "utf-8-sig" if path.lower().endswith(".csv") else "utf-8"
         try:

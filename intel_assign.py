@@ -425,9 +425,11 @@ def assign(plan: Plan, roster: Sequence[Friendly], hostiles: Sequence[Hostile],
         _keep(pool, targets, out, keep)
         _fill(pool, _az(picked), out)
         _double_up(pool, sorted(picked, key=lambda h: _priority(h, tiers)), out)
-        if len(out) < len(picked):
-            notes.append(f"{len(picked) - len(out)} target(s) uncovered: only "
-                         f"{len(out)} pilot(s) for {len(picked)} targets (A-Z).")
+        open_ = len(picked) - len(_per_target(out))      # kept pilots can share a target
+        if open_:
+            notes.append(f"{open_} target(s) uncovered" + (
+                f": only {len(out)} pilot(s) for {len(picked)} targets (A-Z)."
+                if len(out) < len(picked) else "."))
     out.sort(key=lambda a: (a.friendly.name.casefold(), a.friendly.name))
     result = Result(plan, out, targets, mandatory, list(pool), notes)
     if keep and _missing(result):
