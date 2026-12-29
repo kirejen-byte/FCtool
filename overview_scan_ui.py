@@ -33,6 +33,7 @@ from typing import Callable
 
 import overview_scan as ovs
 from hotkey_service import capture_hint, event_to_hotkey
+from screen_capture import FULLSCREEN_TIP
 from ui_helpers import attach_tooltip, center_over
 from ui_theme import (BG_DARK, BG_ENTRY, BG_PANEL, BG_SELECT, BORDER_COLOR,
                       FG_ACCENT, FG_DIM, FG_GREEN, FG_ORANGE, FG_RED, FG_TEXT,
@@ -202,8 +203,9 @@ class OverviewScanWindow:
         self._session: ovs.ScanSession | None = None
         self._copiers: dict[str, _PartCopier] = {}
         self._capturing_hotkey = False
+        self.on_hide: Callable[[], None] | None = None    # the user closed it
         win = self.win = tk.Toplevel(parent)
-        win.title("Overview Scan")
+        win.title("Advanced Capture")
         win.configure(bg=BG_DARK)
         win.minsize(760, 520)
         win.protocol("WM_DELETE_WINDOW", self.hide)
@@ -229,6 +231,8 @@ class OverviewScanWindow:
     def hide(self):
         self._flush_ewar_text()
         self.win.withdraw()
+        if self.on_hide is not None:
+            self.on_hide()
 
     def is_shown(self) -> bool:
         return self.exists() and self.win.state() != "withdrawn"
@@ -256,10 +260,12 @@ class OverviewScanWindow:
         row.pack(fill=tk.X, padx=8, pady=6)
         self._btn(row, "Capture", self.a.capture,
                   "Read the overview inside the saved region and merge the "
-                  "pilots into the table (duplicates are folded together).")
+                  "pilots into the table (duplicates are folded together). "
+                  + FULLSCREEN_TIP)
         self._btn(row, "Pick region…", self.a.pick_region,
                   "Drag a box around the overview. Include the header row "
-                  "(Name / Type / Distance) so the columns are read exactly.")
+                  "(Name / Type / Distance) so the columns are read exactly. "
+                  + FULLSCREEN_TIP)
         self._btn(row, "Open screenshot…", self.a.open_image,
                   "Scan a saved screenshot (PNG / JPG / WebP), e.g. one a "
                   "scout posted. Large images let you box the overview first.")
@@ -741,7 +747,7 @@ class ImageCropDialog:
         win.bind("<Return>", lambda e: self._scan_box() if self._box else None)
         win.protocol("WM_DELETE_WINDOW", lambda: self._finish(None))
         win.transient(parent)
-        # Over the Overview Scan window that opened it (clamped on-screen).
+        # Over the Advanced Capture window that opened it (clamped on-screen).
         center_over(win, parent)
         win.lift()
         win.focus_force()

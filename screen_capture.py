@@ -27,6 +27,11 @@ from __future__ import annotations
 import sys
 
 
+#: The one hint about EVE's display mode, for every capture button.
+FULLSCREEN_TIP = ('EVE must run in "Fixed Window" or "Window Mode". '
+                  '"Full Screen" cannot be captured.')
+
+
 class CaptureError(RuntimeError):
     """The capture failed; the message is a user-facing sentence."""
 

@@ -102,7 +102,8 @@ from loss_reconciler import SOURCE_ESI as _LOSS_SOURCE_ESI, SOURCE_ZKILL as _LOS
 # the presence/roster/standings feeds and the 1 Hz Tk tick.
 import battle_ledger
 from battle_ledger_panel import BattleLedgerPanel
-from cyno_check import analyze_character as cyno_analyze_character
+from cyno_check import (analyze_character as cyno_analyze_character,
+                        format_result_lines as cyno_format_result_lines)
 from eve_paths import resolve_eve_logs_path, gamelogs_dir_for
 from default_config import DEFAULT_CONFIG
 import tts_helper
@@ -444,6 +445,8 @@ import app_restart
 # One FCTool per logon session (session-wide named mutex). main() claims it after
 # the re-exec and releases it before either relaunch.
 import single_instance
+# The main window reopens where it was closed (position, size, maximized).
+import window_placement
 # Group configuration inside the main window (Settings section, first-run
 # offer, tag under the logo, attention marks, structure check): the mixin
 # FCToolGUI inherits. Everything of the feature lives there, not here.
@@ -1453,6 +1456,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         for _boot_line in group_boot.log_lines():
             log.info("%s", _boot_line)
         self.config = self._load_config()
+        # Reopen where the window was closed. Before _build_ui: the first
+        # update_idletasks() there shows the window.
+        self._window_placement = window_placement.attach(
+            self.root, lambda: self.config, self._save_config)
         self._hub_ensure_key_encrypted()
         # One-time migration of the config-driven intel filter + coalition seed
         # (synchronous part; the Triumvirate. id is resolved off-thread later,
@@ -2597,7 +2604,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             print(f"[Cache] Pre-warmed {len(systems)} staging system(s)")
             try:
                 import system_cache
-                system_cache.get_region_map()  # build/load region label map off the UI thread
+                system_cache.get_region_map()  # build the region label map off the UI thread
             except Exception:
                 pass
 
@@ -6057,30 +6064,11 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     def _on_location_type_change(self):
         kind = self._loc_type_var.get()
         if kind == "Region":
-            # AX5/NET-3: NEVER fetch the region map on the Tk main thread.
+            # Bundled tables only (no network), so this is safe on the Tk thread.
             try:
-                cached = system_cache.load_region_cache() or system_cache._mem_partial_region_map
+                names = system_cache.get_region_names()
             except Exception:
-                cached = None
-            if cached:
-                names = sorted(set(cached.values()))
-            else:
                 names = []
-
-                def _load_regions_bg():
-                    try:
-                        rmap = get_region_map()
-                        rnames = sorted(set(rmap.values()))
-                    except Exception:
-                        rnames = []
-                    if rnames:
-                        self._post_ui(lambda n=rnames: (
-                            self._loc_add_entry.update_completions(n)
-                            if self._loc_type_var.get() == "Region"
-                            else None
-                        ))
-
-                threading.Thread(target=_load_regions_bg, daemon=True, name="region-map-load").start()
         else:
             names = list(self._system_names)
         self._loc_add_entry.update_completions(names)
@@ -7003,14 +6991,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                        command=self._on_intel_mute_toggle,
                        ).pack(side=tk.LEFT, padx=15)
 
-        # ── Fleet intel reports (dedicated top holder so late room opens stay on top) ──
-        self._intel_reports_slot = tk.Frame(body, bg=BG_DARK, height=1)
+        # ── Fleet Intel: every report and capture in one list (fleet_intel_list.py) ──
+        self._intel_reports_slot = tk.Frame(body, bg=BG_DARK)
         self._intel_reports_slot.pack(fill=tk.X)
-        build_fir = getattr(self, "_hub_build_intel_reports_panel", None)
-        if callable(build_fir):
-            build_fir(self._intel_reports_slot)
+        self._fleet_intel_build(self._intel_reports_slot)
 
-        # UX-7: slot for the live kill feed directly beneath fleet reports.
+        # UX-7: slot for the live kill feed directly beneath Fleet Intel.
         self._intel_feed_slot = tk.Frame(body, bg=BG_DARK)
         self._intel_feed_slot.pack(fill=tk.BOTH, expand=True)
 
@@ -7300,9 +7286,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # See _trim_zkill_alert_blocks.
         self._zkill_block_marks: "collections.deque[str]" = collections.deque()
         self._zkill_block_seq = 0
-
-        # ── Overview Scan: capture list + launcher (intel_flow_wiring.py) ──
-        self._build_overview_scan_row(body)
 
         # ── Cyno Check drawer (collapsible) ───────────────────────────────
         self._build_cyno_check_drawer(body)
@@ -9929,7 +9912,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _on_map_intel_click(self, system_id):
         """Map intel click (Task 31 + Step 4 + AO6): bring FCTool to front, focus
-        the Intelligence tab, and open the structured Fleet intel report for that
+        the Intelligence tab, and select the newest Fleet Intel report for that
         system if one exists (report wins over chat pulse)."""
         root = getattr(self, "root", None)
         if root is not None:
@@ -16364,6 +16347,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         self._motd_doctrine_var.set(name)
         self._motd_doctrine_prev = name
+        self._motd_doctrine_explicit = bool(name)
         self._motd_on_doctrine_change()
         self._motd_mark_dirty()
         # Auto-load the new doctrine's top template (if any) so the switch never
@@ -32308,13 +32292,6 @@ $bmp.Dispose()
             self._paste_body.pack_forget()
         self._resync_scroll(getattr(self, "_sync_intel_scroll", None))
 
-    # ── Overview Scan launcher ─────────────────────────────────────────────
-
-    def _build_overview_scan_row(self, tab):
-        """The Intel tab's Overview Scan block: the "Intel" capture list
-        (intel_flow_wiring) with the Scan window and New capture buttons."""
-        self._intelflow_build_panel(tab)
-
     # ── Cyno Check drawer ──────────────────────────────────────────────────
 
     def _build_cyno_check_drawer(self, tab):
@@ -32354,8 +32331,8 @@ $bmp.Dispose()
 
         tk.Label(
             self._cyno_body,
-            text=("Find a character's cyno-ship LOSSES over the last 6 months "
-                  "(public zKillboard data; no login required)."),
+            text=("Find a character's cyno LOSSES over the last 6 months and "
+                  "their group (public zKillboard data; no login required)."),
             font=("Consolas", 9), fg=FG_DIM, bg=BG_PANEL,
             justify=tk.LEFT, anchor="w",
         ).pack(fill=tk.X, padx=10, pady=(2, 4))
@@ -32398,7 +32375,7 @@ $bmp.Dispose()
         self._cyno_status.pack(fill=tk.X, padx=10, pady=(0, 2))
 
         self._cyno_result = scrolledtext.ScrolledText(
-            self._cyno_body, height=8, font=("Consolas", 10),
+            self._cyno_body, height=11, font=("Consolas", 10),
             bg=BG_ENTRY, fg=FG_TEXT, insertbackground=FG_TEXT,
             selectbackground=BG_SELECT, selectforeground=FG_WHITE,
             wrap=tk.WORD, state=tk.DISABLED,
@@ -32564,72 +32541,10 @@ $bmp.Dispose()
     def _cyno_render_result(self, name: str, result: dict):
         """Render a completed analysis into the result area (Tk thread)."""
         try:
-            total = int(result.get("total", 0) or 0)
-            breakdown = result.get("breakdown") or {}
             latest = result.get("latest")
-            association = result.get("association") or {"kind": "unknown"}
             status = result.get("status") or ""
-
-            lines = [f"{name}", ""]
-            if total == 0:
-                lines.append("No cyno-ship losses in the last 6 months.")
-            else:
-                lines.append(
-                    f"{total} cyno-ship loss"
-                    f"{'es' if total != 1 else ''} in the last 6 months")
-                if breakdown:
-                    parts = [f"{hull} {cnt}"
-                             for hull, cnt in sorted(breakdown.items())]
-                    lines.append("  " + " · ".join(parts))
-
-            # Association line. `basis` distinguishes the battle-inferred signal
-            # (who the pilot's blues were in the fights around recent losses)
-            # from the all-time stats fallback.
-            if isinstance(association, dict) and \
-                    association.get("kind") != "unknown" and \
-                    association.get("name"):
-                kind = association.get("kind", "")
-                basis = association.get("basis")
-                aname = association["name"]
-                if basis == "battles":
-                    bc = association.get("battle_count")
-                    sample = association.get("sample_total")
-                    confident = association.get("confident", True)
-                    if bc and sample:
-                        ratio = (f"{bc} of {sample} "
-                                 f"battle{'s' if sample != 1 else ''}")
-                    elif sample:
-                        ratio = (f"from {sample} "
-                                 f"battle{'s' if sample != 1 else ''}")
-                    else:
-                        ratio = "battles"
-                    if confident:
-                        lines.append(
-                            f"Flies with: {aname} ({kind} · {ratio})")
-                    else:
-                        lines.append(
-                            f"No clear bloc · top: {aname} ({kind} · {ratio})")
-                    runners = association.get("runners_up") or []
-                    extra = " · ".join(
-                        f"{r.get('name')} {r.get('battle_count')}"
-                        for r in runners
-                        if isinstance(r, dict) and r.get("name"))
-                    if extra:
-                        lines.append(f"  also: {extra}")
-                elif basis == "stats":
-                    lines.append(
-                        f"Flies with: {aname} ({kind} · all-time)")
-                else:
-                    lines.append(f"Flies with: {aname} ({kind})")
-            else:
-                lines.append("Association: unknown")
-
-            # Surface a partial/error note from the backend status if present.
-            low = status.lower()
-            if "partial" in low or "unavailable" in low:
-                lines.append(f"Note: {status}")
-
-            self._cyno_set_result("\n".join(lines) + "\n")
+            self._cyno_set_result(
+                "\n".join(cyno_format_result_lines(name, result)) + "\n")
 
             # Append the latest-loss link as a clickable tagged run.
             if isinstance(latest, dict) and latest.get("url"):
@@ -32642,7 +32557,8 @@ $bmp.Dispose()
                 self._cyno_result.insert(tk.END, "\n")
                 self._cyno_result.config(state=tk.DISABLED)
 
-            self._cyno_set_status(status or "Done", FG_GREEN)
+            self._cyno_set_status(
+                status or "Done", FG_YELLOW if result.get("partial") else FG_GREEN)
         finally:
             self._cyno_busy = False
             self._cyno_check_btn.config(state=tk.NORMAL)
@@ -34916,8 +34832,8 @@ $bmp.Dispose()
                 )
                 route_conns = conns if allow_ansiblex else None
                 result = checker.check_range(origin, dest, connections=route_conns)
-                # Add region names (local lookup; the region map is cached in
-                # regions_cache.json and prewarmed at startup — no per-check ESI).
+                # Add region names (local lookup in the bundled tables, prewarmed
+                # at startup; no ESI).
                 try:
                     region_map = system_cache.get_region_map()
                     result["origin_region"] = region_map.get(str(result.get("origin_id", 0)), "")
@@ -36737,6 +36653,13 @@ $bmp.Dispose()
     @single_instance.guard_close
     def _on_close(self):
         self._running = False
+        # First of the saves: a move in the last second is still unsaved.
+        try:
+            placement = getattr(self, "_window_placement", None)
+            if placement is not None:
+                placement.flush()
+        except Exception:
+            log.exception("[window] placement save at shutdown failed")
         # Save BEFORE anything is torn down. The map's camera / layer state is
         # otherwise persisted only when the Map tab is LEFT, so closing from
         # the map lost it (MAP-3). save_state(), never on_hidden(): on_hidden
@@ -36795,18 +36718,6 @@ $bmp.Dispose()
         except Exception:
             log.debug("[hub] shutdown failed", exc_info=True)
         self._stop_monitoring()
-        # Stop the region-map prewarm's ESI fan-out. Unlike every thread we
-        # start ourselves, ThreadPoolExecutor workers are NON-daemon, and
-        # CPython joins them at interpreter shutdown with no timeout after
-        # draining the whole queue — on a fresh install (no regions_cache.json)
-        # that is ~1100 rate-limited fetches, i.e. an invisible frozen exe that
-        # outlives its window by minutes. request_shutdown() is idempotent and
-        # a no-op when nothing is running.
-        try:
-            import system_cache
-            system_cache.request_shutdown()
-        except Exception:
-            pass
         # Intel ingest runs whether or not the Fusion panel was ever shown, and
         # the checkbox no longer stops it, so shutdown is the only place that
         # retires the poll thread + monitor + resolver. Guarded like the other

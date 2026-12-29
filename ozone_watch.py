@@ -266,8 +266,8 @@ GENERATOR_SHORT_DEFAULT = "Cyno"
 # members cannot fit them (an Etana is a Logistics cruiser, a Venture a plain
 # Frigate, a Penitence a Combat Recon).
 #
-# ``ship_classes.CYNO_LOSS_GROUPS`` stays a strict SUBSET (test-pinned): this
-# gate still covers every hull CynoCheck treats as a lightswitch.
+# ``ship_classes.CYNO_LOSS_GROUPS`` / ``CYNO_LOSS_TYPES`` stay SUBSETS
+# (test-pinned): this gate covers every hull class CynoCheck has a label for.
 CYNO_HULL_GROUP_NAMES = {
     28: "Hauler",                       # industrial cyno
     380: "Deep Space Transport",        # industrial cyno

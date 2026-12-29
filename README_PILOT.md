@@ -45,8 +45,12 @@ Caches, updates, and optional debug files:
 - **Inspect Outbound Data:** click **Inspect Outbound Data...** in **Settings** at any time to see exactly what would be sent for each tracked pilot.
 - **Role sign-ups:** click a role button to sign up; active sign-ups appear under **Your sign-ups** with a **Cancel** button.
 - **Command burst icons:** live command burst coverage icons with hover details.
-- **Quick scout & paste intel:** send quick reports or pasted intel to your FC. System name fields autocomplete K-space systems (free text such as wormholes stays unchanged).
-- **Optional Intelligence tab (default OFF):** local PP-OCRv6 overview scan with 1-click or auto send to your FC. FC-only **Assign...** and evemail sending are not included in FCToolPilot.
+- **Optional Intelligence tab (default OFF, turn it on in Settings):** three sections, each with its own **System** field and **Send to FC** button. System names autocomplete; free text such as wormholes stays unchanged.
+  - **From a capture:** **Quick Capture** reads pilots and ships from a picture of EVE's overview, on your PC. **Advanced Capture** opens a bigger window where you can correct the list. **Auto-send finished captures** sends them by itself.
+  - **Manual Intel:** type what you see.
+  - **Send Local/Dscan:** paste a copied Local list or D-scan. They go out as two separate reports, and a Local list goes out whole, friends included.
+  - Each report you send gets a line that says whether it was sent. A report that is still waiting can be taken back.
+  - FC-only **Assign** and evemail sending are not included in FCToolPilot.
 - **Optional Navigation & Map tab (default OFF):** star map with system autocomplete (lazy-loaded).
 
 ## Tracked pilots
