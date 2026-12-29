@@ -297,7 +297,7 @@ class FleetIntelList:
                 ("system", "System / ship", 104, 70, False),
                 ("scout", "From / class", 120, 70, False),
                 ("type", "Type / standing", 116, 70, False),
-                ("summary", "Summary", 160, 120, True)):     # 650 in all: fits 780 px
+                ("summary", "Summary", 160, 120, True)):     # 650 in all: fits 780 px
             tree.heading(col, text=text, anchor="w")
             tree.column(col, width=width, minwidth=least, stretch=grow, anchor="w")
         bar = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=tree.yview)
