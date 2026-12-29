@@ -970,18 +970,25 @@ def get_fleet_templates_info(host: Any) -> dict[str, Any] | None:
 
 
 def _latest_mirror_for_fleet(host: Any, fleet_id: int) -> Any:
-    best = None
-    best_rev = -1
-    for attr in ("_fleet_view_mirrored", "_relay_latest_mirror_view"):
-        cand = getattr(host, attr, None)
-        if cand is None or getattr(cand, "eve_fleet_id", None) != fleet_id:
-            continue
-        rev = getattr(cand, "rev", 0)
-        rev_i = int(rev) if isinstance(rev, int) and not isinstance(rev, bool) else 0
-        if rev_i >= best_rev:
-            best = cand
-            best_rev = rev_i
-    return best
+    cur = getattr(host, "_fleet_view_mirrored", None)
+    rel = getattr(host, "_relay_latest_mirror_view", None)
+    cur_ok = cur is not None and getattr(cur, "eve_fleet_id", None) == fleet_id
+    rel_ok = rel is not None and getattr(rel, "eve_fleet_id", None) == fleet_id
+    if cur_ok and rel_ok:
+        cur_vid = str(getattr(cur, "view_id", "") or "")
+        rel_vid = str(getattr(rel, "view_id", "") or "")
+        if cur_vid != rel_vid:
+            return cur
+        cur_rev = getattr(cur, "rev", 0)
+        rel_rev = getattr(rel, "rev", 0)
+        cur_rev_i = int(cur_rev) if isinstance(cur_rev, int) and not isinstance(cur_rev, bool) else 0
+        rel_rev_i = int(rel_rev) if isinstance(rel_rev, int) and not isinstance(rel_rev, bool) else 0
+        return rel if rel_rev_i >= cur_rev_i else cur
+    if cur_ok:
+        return cur
+    if rel_ok:
+        return rel
+    return None
 
 
 def get_fleet_templates_session(host: Any) -> Any:
@@ -1023,8 +1030,16 @@ def get_fleet_templates_session(host: Any) -> Any:
         raw = client.get_fleet_view(rid, token_override=tok)
         view = fleet_view_wiring.prime_and_resolve_view_names_worker(raw, type_catalog=cat)
         if getattr(view, "eve_fleet_id", None) == fid_int:
+            prev = getattr(host, "_fleet_view_mirrored", None)
+            prev_key = (
+                (str(getattr(prev, "view_id", "") or ""), int(getattr(prev, "rev", 0) or 0))
+                if prev is not None and getattr(prev, "eve_fleet_id", None) == fid_int
+                else None
+            )
+            new_key = (str(getattr(view, "view_id", "") or ""), int(getattr(view, "rev", 0) or 0))
             host._relay_latest_mirror_view = view
-            _post_ui(host, fleet_view_wiring.apply_mirrored_view, host, view, rid)
+            if new_key != prev_key:
+                _post_ui(host, fleet_view_wiring.apply_mirrored_view, host, view, rid)
         return view
 
     sess = fleet_relay_session.RelayFleetSession(

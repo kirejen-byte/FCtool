@@ -359,6 +359,7 @@ def _enrich_fleet_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]
             "wing_id": m.get("wing_id"),
             "squad_id": m.get("squad_id"),
             "role": m.get("role", ""),
+            "join_time": str(m.get("join_time") or "")[:40],
             "is_tackle": is_tackle(stid) if (stid and is_tackle) else False,
         })
     return enriched
@@ -5642,6 +5643,27 @@ class HubWiringMixin:
             return fleet_commands.CommandResult(False, err_holder[0])
         return fleet_commands.CommandResult(True, f"{sender} changed the doctrine to {dname}")
 
+    def _hub_is_fc_sorting(self) -> bool:
+        win = getattr(self, "_fleet_template_window", None)
+        if win is not None and not getattr(win, "_is_mirror_mode", False):
+            if getattr(win, "mode", "") == "live":
+                return True
+            ex_open = getattr(win, "_executor", None)
+            if ex_open is not None:
+                try:
+                    if ex_open.pending_pilot_ids():
+                        return True
+                except Exception:
+                    pass
+        ex_last = getattr(self, "_fleet_template_last_executor", None)
+        if ex_last is not None:
+            try:
+                if ex_last.pending_pilot_ids():
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _hub_ensure_fleet_cmd_executor(self, rid: str) -> fleet_commands.FleetCommandExecutor:
         cur = getattr(self, "_fleet_cmd_executor", None)
         if cur is not None and getattr(self, "_hub_fleet_cmd_exec_rid", "") == rid:
@@ -5732,9 +5754,7 @@ class HubWiringMixin:
                 getattr(getattr(self, "_disband_flow", None), "busy", False)
                 or getattr(self, "_kick_pods_inflight", False)
             ),
-            is_fc_sorting=lambda: bool(
-                getattr(getattr(self, "_fleet_template_window", None), "mode", "") == "live"
-            ),
+            is_fc_sorting=self._hub_is_fc_sorting,
             get_own_char_ids=self._hub_own_char_ids,
             get_fc_name=lambda: str(getattr(self._hub_active_boss_auth(), "character_name", "") or ""),
             get_session=_get_session,
@@ -8224,6 +8244,7 @@ class HubWiringMixin:
                 "structure_id": m.get("structure_id"),
                 "wing_id": m.get("wing_id"),
                 "squad_id": m.get("squad_id"),
+                "join_time": str(m.get("join_time") or "")[:40],
             }
             for m in (enriched_members or ())
             if (m.get("character_name") or m.get("name"))

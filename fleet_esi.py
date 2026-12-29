@@ -133,6 +133,11 @@ def clamp_name(name) -> str:
     return (name or "")[:_NAME_MAX]
 
 
+def match_name(name) -> str:
+    """Comparison key for wing/squad names (ignores trailing spaces stripped by hub/relay)."""
+    return clamp_name(name).rstrip()
+
+
 def clamp_collisions(wanted) -> list:
     """Names that become ONE live wing/squad after the 10-character clamp.
 
@@ -173,7 +178,7 @@ def ensure_structure(session, fleet_id, wanted, live_wings):
     Re-reads get_wings once after any wing creation to capture auto-created squads.
     """
     def _index(wings):
-        wmap = {clamp_name(w["name"]): w["id"] for w in wings}
+        wmap = {match_name(w["name"]): w["id"] for w in wings}
         squads = {w["id"]: [dict(s) for s in w.get("squads", [])] for w in wings}
         return wmap, squads
 
@@ -181,8 +186,8 @@ def ensure_structure(session, fleet_id, wanted, live_wings):
 
     created = False
     for wing_name, _squads in wanted:
-        if clamp_name(wing_name) not in wmap:
-            wmap[clamp_name(wing_name)] = create_wing(session, fleet_id, wing_name)
+        if match_name(wing_name) not in wmap:
+            wmap[match_name(wing_name)] = create_wing(session, fleet_id, wing_name)
             created = True
     if created:
         # Re-read to capture EVE's auto-created squads + the new wing ids.
@@ -190,14 +195,14 @@ def ensure_structure(session, fleet_id, wanted, live_wings):
 
     squad_ids: dict = {}
     for wing_name, squad_names in wanted:
-        wkey = clamp_name(wing_name)
+        wkey = match_name(wing_name)
         wing_id = wmap[wkey]
         existing = squads_by_wing.get(wing_id, [])
-        by_key = {clamp_name(s["name"]): s for s in existing}
-        wanted_keys = {clamp_name(sn) for sn in squad_names}
+        by_key = {match_name(s["name"]): s for s in existing}
+        wanted_keys = {match_name(sn) for sn in squad_names}
         claimed: set = set()
         for sn in squad_names:
-            skey = clamp_name(sn)
+            skey = match_name(sn)
             hit = by_key.get(skey)
             if hit is not None and hit["id"] not in claimed:
                 squad_ids[(wkey, skey)] = hit["id"]
@@ -207,7 +212,7 @@ def ensure_structure(session, fleet_id, wanted, live_wings):
             # this consumes EVE's auto-created "Squad 1" instead of duplicating.
             stray = next((s for s in existing
                           if s["id"] not in claimed
-                          and clamp_name(s["name"]) not in wanted_keys), None)
+                          and match_name(s["name"]) not in wanted_keys), None)
             if stray is not None:
                 rename_squad(session, fleet_id, stray["id"], sn)
                 stray["name"] = clamp_name(sn)   # reflect so it isn't reused twice

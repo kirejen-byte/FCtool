@@ -1268,10 +1268,10 @@ class FleetTemplateWindow:
         wing = t.wings[squad_path[0]]
         squad = wing.squads[squad_path[1]]
         # Build live id maps (drag targets concrete existing wings/squads).
-        wing_ids = {fleet_esi.clamp_name(w["name"]): w["id"]
+        wing_ids = {fleet_esi.match_name(w["name"]): w["id"]
                     for w in self._live_structure.get("wings", [])}
-        squad_ids = {(fleet_esi.clamp_name(w["name"]),
-                      fleet_esi.clamp_name(s["name"])): s["id"]
+        squad_ids = {(fleet_esi.match_name(w["name"]),
+                      fleet_esi.match_name(s["name"])): s["id"]
                      for w in self._live_structure.get("wings", [])
                      for s in w.get("squads", [])}
         moves = [fleet_composer.Move(pilot_id=cid,
@@ -1300,8 +1300,8 @@ class FleetTemplateWindow:
                       if w["id"] == wing_id
                       for s in w.get("squads", [])
                       if s["id"] == squad_id), None)
-        wkey = fleet_esi.clamp_name(wname) if wname is not None else None
-        skey = fleet_esi.clamp_name(sname) if sname is not None else None
+        wkey = fleet_esi.match_name(wname) if wname is not None else None
+        skey = fleet_esi.match_name(sname) if sname is not None else None
         wing_ids = {wkey: wing_id} if wkey is not None else {}
         squad_ids = {(wkey, skey): squad_id} if skey is not None else {}
         moves = [fleet_composer.Move(pilot_id=cid,
@@ -1605,8 +1605,11 @@ class FleetTemplateWindow:
         self._free_move_cb.grid(row=fm_row, column=1, padx=8, pady=6)
         self._free_move_cb.bind("<<ComboboxSelected>>",
                                 lambda e: self._on_free_move_changed())
-        tip = ("Apply sets the fleet's free-move to this value. "
-               "'Leave unchanged' does not touch it.")
+        tip = (
+            "Apply sets the fleet's free-move to this value. 'Leave unchanged' does not touch it."
+            if getattr(self, "_is_mirror_mode", False)
+            else "Apply sets the fleet's free-move to this value (fleet boss only). 'Leave unchanged' does not touch it."
+        )
         self._attach_tooltip(fm_label, tip)
         self._attach_tooltip(self._free_move_cb, tip)
         tk.Label(self._settings_tab,
@@ -1752,9 +1755,9 @@ class FleetTemplateWindow:
                 self._post(self._kick_pilot_failed, name, e)
                 return
             if session is None:
-                msg = ("Co-FC fleet session unavailable."
+                msg = (self._mirror_deny_reason()
                        if self._is_mirror_mode else "No fleet-boss session.")
-                self._post(lambda: self._status.config(text=msg, fg=FG_RED))
+                self._post(lambda m=msg: self._status.config(text=m, fg=FG_RED))
                 return
             try:
                 fleet_esi._call(
@@ -2032,7 +2035,7 @@ class FleetTemplateWindow:
         def worker():
             session = self._esi_session_provider()   # blocking get_fleet_info — off the Tk thread
             if session is None:
-                msg = ("Co-FC fleet session unavailable."
+                msg = (self._mirror_deny_reason()
                        if self._is_mirror_mode else "No fleet-boss session.")
                 self._post(lambda m=msg: self._status.config(
                     text=m, fg=FG_RED))
@@ -2169,10 +2172,10 @@ class FleetTemplateWindow:
             passes=(1, 2))
         self._ensure_executor()
         # id -> (wing, squad) live-name lookup for concrete ids.
-        wing_ids = {fleet_esi.clamp_name(w["name"]): w["id"]
+        wing_ids = {fleet_esi.match_name(w["name"]): w["id"]
                     for w in self._live_structure.get("wings", [])}
-        squad_ids = {(fleet_esi.clamp_name(w["name"]),
-                      fleet_esi.clamp_name(s["name"])): s["id"]
+        squad_ids = {(fleet_esi.match_name(w["name"]),
+                      fleet_esi.match_name(s["name"])): s["id"]
                      for w in self._live_structure.get("wings", [])
                      for s in w.get("squads", [])}
         import time
@@ -2191,10 +2194,10 @@ class FleetTemplateWindow:
             # still-misplaced pilot is re-enqueued on the next tick — no starvation.
             if self._executor.has_pending(mv.pilot_id):
                 continue
-            wkey = (fleet_esi.clamp_name(mv.target_wing_name)
+            wkey = (fleet_esi.match_name(mv.target_wing_name)
                     if mv.target_wing_name else None)
             wid = wing_ids.get(wkey) if wkey else None
-            sid = squad_ids.get((wkey, fleet_esi.clamp_name(mv.target_squad_name))) \
+            sid = squad_ids.get((wkey, fleet_esi.match_name(mv.target_squad_name))) \
                 if mv.target_squad_name and wid is not None else None
             reason = self._unresolved_reason(mv, wid, sid, "autosort")
             if reason is not None:             # FLEET-2: never send an id-less move
@@ -2321,11 +2324,12 @@ class FleetTemplateWindow:
             return
         if session is None:
             if self._is_mirror_mode:
+                deny_msg = self._mirror_deny_reason()
                 messagebox.showwarning(
                     "Apply",
-                    "Co-FC fleet controls are currently unavailable.",
+                    deny_msg,
                     parent=self.win)
-                self._status.config(text="Co-FC fleet session unavailable.", fg=FG_RED)
+                self._status.config(text=deny_msg, fg=FG_RED)
             else:
                 messagebox.showwarning(
                     "Apply", "No fleet-boss session — you must be the current fleet "
@@ -2414,9 +2418,23 @@ class FleetTemplateWindow:
             remaining_needed=self._job_still_needed,
             on_boss_lost=lambda: self._post(self._on_boss_lost))
 
+    def _mirror_deny_reason(self) -> str:
+        try:
+            info = self._fleet_info_provider() or {}
+        except Exception:
+            info = {}
+        return (
+            str(info.get("deny_reason") or "").strip()
+            or "Co-FC fleet controls are currently unavailable."
+        )
+
     def _executor_on_move(self, job):
         session = self._esi_session_provider()
         if session is None:
+            if self._is_mirror_mode:
+                raise fleet_esi.FleetESIError(
+                    "boss_lost", status=403, detail=self._mirror_deny_reason()
+                )
             raise fleet_esi.FleetESIError("no_token")
         # Point the executor at the freshest session each write.
         self._executor.session = session
@@ -2458,8 +2476,9 @@ class FleetTemplateWindow:
             self._sync_live(initial=False)
 
     def _on_boss_lost(self):
-        msg = ("The FC is no longer fleet boss — fleet ops aborted."
+        msg = (self._mirror_deny_reason()
                if self._is_mirror_mode else "Boss lost — fleet ops aborted.")
+        self._log_line(msg)
         self._status.config(text=msg, fg=FG_RED)
 
     def _log_line(self, line):
@@ -2515,7 +2534,8 @@ class FleetTemplateWindow:
                         # gone fleet or a non-boss caller. Every later write
                         # would fail the same way: stop the Apply the way a
                         # structure error does.
-                        self._post(self._apply_error, e.detail or e.reason)
+                        err_txt = (e.detail or e.reason) if self._is_mirror_mode else e.reason
+                        self._post(self._apply_error, err_txt)
                         return
                     # Anything else: report it, keep the structure + moves.
                     self._post(self._free_move_failed, state, e)
@@ -2528,23 +2548,28 @@ class FleetTemplateWindow:
                 else:
                     self._post(self._log_line, f"Free-move set {state}.")
             try:
+                live_wings = (
+                    fleet_esi.get_wings(session, fleet_id)
+                    if self._is_mirror_mode
+                    else self._live_structure.get("wings", [])
+                )
                 if materialize_template and t is not None:
                     wanted = [(w.name, [s.name for s in w.squads]) for w in t.wings]
                     wing_ids, squad_ids = fleet_esi.ensure_structure(
-                        session, fleet_id, wanted,
-                        self._live_structure.get("wings", []))
+                        session, fleet_id, wanted, live_wings)
                 else:
-                    wing_ids = {fleet_esi.clamp_name(w["name"]): w["id"]
-                                for w in self._live_structure.get("wings", [])}
-                    squad_ids = {(fleet_esi.clamp_name(w["name"]),
-                                  fleet_esi.clamp_name(s["name"])): s["id"]
-                                 for w in self._live_structure.get("wings", [])
+                    wing_ids = {fleet_esi.match_name(w["name"]): w["id"]
+                                for w in live_wings}
+                    squad_ids = {(fleet_esi.match_name(w["name"]),
+                                  fleet_esi.match_name(s["name"])): s["id"]
+                                 for w in live_wings
                                  for s in w.get("squads", [])}
             except fleet_esi.FleetESIError as e:
                 # Pass the reason, not a lambda over `e`: Python unbinds `e`
                 # when the except block ends, so a deferred closure over it
                 # raised NameError on the Tk thread and the status never showed.
-                self._post(self._apply_error, e.detail or e.reason)
+                err_txt = (e.detail or e.reason) if self._is_mirror_mode else e.reason
+                self._post(self._apply_error, err_txt)
                 return
             except Exception as e:
                 # Same as the free-move step: never let the worker die silently.
@@ -2604,13 +2629,13 @@ class FleetTemplateWindow:
         submitted = []
         skipped = []
         for mv in moves:
-            wkey = (fleet_esi.clamp_name(mv.target_wing_name)
+            wkey = (fleet_esi.match_name(mv.target_wing_name)
                     if mv.target_wing_name is not None else None)
             wing_id = wing_ids.get(wkey) if wkey is not None else None
             squad_id = None
             if mv.target_squad_name is not None and wing_id is not None:
                 squad_id = squad_ids.get(
-                    (wkey, fleet_esi.clamp_name(mv.target_squad_name)))
+                    (wkey, fleet_esi.match_name(mv.target_squad_name)))
             reason = self._unresolved_reason(mv, wing_id, squad_id, source)
             if reason is not None:
                 skipped.append(reason)

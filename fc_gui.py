@@ -17174,6 +17174,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         orig_destroy = win.destroy
 
         def _wrapped_destroy():
+            if not getattr(win, "_is_mirror_mode", False):
+                self._fleet_template_last_executor = getattr(win, "_executor", None)
             orig_destroy()
             self._fleet_template_window = None
 
@@ -31028,6 +31030,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                             "wing_id": m.get("wing_id"),
                             "squad_id": m.get("squad_id"),
                             "role": m.get("role", ""),
+                            "join_time": str(m.get("join_time") or "")[:40],
                             "is_tackle": is_tackle(stid) if stid else False,
                         })
                     self._post_ui(self._process_loss_tracking, fleet_id, enriched)
