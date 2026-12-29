@@ -9636,8 +9636,7 @@ class HubWiringMixin:
                 ep = own_store.get(eid)
         if ep is not None:
             dismiss_ids.update(self._hub_capture_wire_rids(ep))
-        if not dismiss_ids:
-            return
+        dismiss_ids.add(f"fccap-{eid[:24]}-")
         store = self._hub_get_intel_reports_store()
         for rid in dismiss_ids:
             store.dismiss(("intel_report", rid))
@@ -9687,6 +9686,7 @@ class HubWiringMixin:
         rid = ""
         orig_rid = ""
         is_paste = False
+        partial_retry = False
         trunc_note = ""
         retry_map = getattr(self, "_hub_own_shared_retry_rids", None)
         if not isinstance(retry_map, dict):
@@ -9734,18 +9734,36 @@ class HubWiringMixin:
                 ctx = self._hub_intel_merge_context()
                 fleet_sys = str(ctx.get("fleet_system") or "").strip()
                 entered_ts = ctx.get("fleet_system_entered_ts")
-                src_text = str(getattr(ep, "source", "") or "")
+                src_text = str(getattr(ep, "source", "") or "").strip()
+                main_name = str(
+                    getattr(getattr(self, "esi_auth", None), "character_name", "") or ""
+                ).strip()
                 src_other = False
                 if " in " in src_text:
                     src_char = src_text.split(" in ", 1)[0].strip()
-                    main_name = str(
-                        getattr(getattr(self, "esi_auth", None), "character_name", "") or ""
-                    ).strip()
                     if not main_name or src_char.casefold() != main_name.casefold():
                         src_other = True
+                elif src_text.casefold() == "manual":
+                    accs = getattr(self, "esi_accounts", None)
+                    if isinstance(accs, (list, tuple)):
+                        signed = sum(1 for a in accs if getattr(a, "is_authenticated", True))
+                        if signed > 1:
+                            src_other = True
+                else:
+                    if not main_name or src_text.casefold() != main_name.casefold():
+                        src_other = True
+                ep_age_s = max(0.0, time.time() - created_ts) if created_ts > 0.0 else 0.0
+                poll_mono = getattr(self, "_own_location_mono", None)
+                poll_fresh = (
+                    isinstance(poll_mono, (int, float))
+                    and not isinstance(poll_mono, bool)
+                    and float(poll_mono) > 0.0
+                    and (time.monotonic() - float(poll_mono)) + 5.0 <= ep_age_s
+                )
                 if (
                     fleet_sys
                     and not src_other
+                    and poll_fresh
                     and entered_ts is not None
                     and created_ts > 0.0
                     and float(entered_ts) <= created_ts
@@ -9808,7 +9826,23 @@ class HubWiringMixin:
             if not orig_rid:
                 orig_rid = f"fc-{secrets.token_hex(8)}"
             is_paste = True
-            rid = retry_map.get(orig_rid, orig_rid)
+            prev_retry = retry_map.get(orig_rid)
+            if isinstance(prev_retry, tuple) and len(prev_retry) == 2:
+                prev_rid, prev_mono = prev_retry
+                if (
+                    prev_mono is None
+                    or (time.monotonic() - float(prev_mono)) < hub_protocol.INTEL_REPORT_PART_TIMEOUT_S
+                ):
+                    rid = str(prev_rid)
+                    if prev_mono is not None:
+                        partial_retry = True
+                else:
+                    rid = f"fc-{secrets.token_hex(8)}"
+                    store = self._hub_get_intel_reports_store()
+                    store.dismiss(("intel_report", rid))
+                    store.schedule_save(self._hub_intel_state_path())
+            else:
+                rid = str(prev_retry) if prev_retry else orig_rid
             system = str(getattr(row, "system", "") or "").strip()
             note = str(extra.get("note") or "").strip()
             rep_ts = float(getattr(row, "ts", 0.0) or 0.0)
@@ -9850,16 +9884,41 @@ class HubWiringMixin:
         if ep_id_str:
             ep_map.setdefault(ep_id_str, set()).add(rid)
 
-        def _finish(ok: bool, err_msg: str, sent_any: bool) -> None:
+        def _finish(
+            ok: bool,
+            err_msg: str,
+            sent_any: bool,
+            first_part_mono: float = 0.0,
+            final_rid: str = "",
+            rotated: bool = False,
+        ) -> None:
+            final_rid = final_rid or rid
             inflight.discard(rid)
+            if rotated:
+                rids.add(final_rid)
             if not ok and not sent_any:
-                rids.discard(rid)
+                if rotated:
+                    rids.discard(final_rid)
+                else:
+                    prev = retry_map.get(orig_rid) if is_paste and orig_rid else None
+                    if not (isinstance(prev, tuple) and len(prev) == 2 and prev[0] == rid):
+                        rids.discard(rid)
                 if ep_id_str and ep_id_str in ep_map:
                     ep_map[ep_id_str].discard(rid)
                     if not ep_map[ep_id_str]:
                         ep_map.pop(ep_id_str, None)
+            elif ok and is_paste and orig_rid:
+                if orig_rid in retry_map or rotated:
+                    retry_map[orig_rid] = (final_rid, None)
             elif not ok and sent_any and is_paste and orig_rid:
-                retry_map[orig_rid] = f"fc-{secrets.token_hex(8)}"
+                prev = retry_map.get(orig_rid)
+                if rotated or not (
+                    isinstance(prev, tuple)
+                    and len(prev) == 2
+                    and prev[0] == final_rid
+                    and prev[1] is not None
+                ):
+                    retry_map[orig_rid] = (final_rid, first_part_mono or time.monotonic())
             msg_out = (trunc_note or "Shared with room.") if ok else (err_msg or "Could not share report.")
             set_st = getattr(self, "_intelflow_set_status", None)
             if callable(set_st):
@@ -9871,21 +9930,47 @@ class HubWiringMixin:
                 on_done(ok, msg_out)
 
         def _work() -> None:
+            cur_rid = rid
+            cur_parts = parts
+            rotated = False
             sent_any = False
+            first_part_mono = 0.0
+            idx = 0
             try:
-                for part in parts:
+                while idx < len(cur_parts):
                     ok, resp = self._hub_client.send_intel_report(
-                        room_id, part, token_override=tok_override
+                        room_id, cur_parts[idx], token_override=tok_override
                     )
                     if not ok:
                         err = str((resp or {}).get("error") or "Could not share report.")
-                        self._post_ui(_finish, False, err, sent_any)
+                        self._post_ui(_finish, False, err, sent_any, first_part_mono, cur_rid, rotated)
                         return
+                    if (
+                        idx == 0
+                        and partial_retry
+                        and not rotated
+                        and len(cur_parts) > 1
+                        and isinstance(resp, dict)
+                        and resp.get("ready") is True
+                    ):
+                        cur_rid = f"fc-{secrets.token_hex(8)}"
+                        rotated = True
+                        store = self._hub_get_intel_reports_store()
+                        store.dismiss(("intel_report", cur_rid))
+                        store.schedule_save(self._hub_intel_state_path())
+                        cur_parts = [{**p, "report_id": cur_rid} for p in cur_parts]
+                        sent_any = False
+                        first_part_mono = 0.0
+                        idx = 0
+                        continue
+                    if not sent_any:
+                        first_part_mono = time.monotonic()
                     sent_any = True
-                self._post_ui(_finish, True, "", sent_any)
+                    idx += 1
+                self._post_ui(_finish, True, "", sent_any, first_part_mono, cur_rid, rotated)
             except Exception as exc:
                 log.warning("[hub] intel share worker failed: %s", exc)
-                self._post_ui(_finish, False, "Could not reach the hub.", sent_any)
+                self._post_ui(_finish, False, "Could not reach the hub.", sent_any, first_part_mono, cur_rid, rotated)
 
         threading.Thread(target=_work, daemon=True, name="hub-intel-share").start()
         return True, "Sharing with room…"

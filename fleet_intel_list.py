@@ -571,7 +571,7 @@ class FleetIntelList:
         somebody whose chat link was read here."""
         rid = str(row.report.extra.get("report_id") or "") if row.report else ""
         return (bool(getattr(self.host, "_hub_room", None)) and row.scout not in ("", OWN)
-                and not rid.startswith(("link-", "paste-", "fccap-")))
+                and not rid.startswith(("link-", "paste-", "fccap-", "fc-")))
 
     def _share_visible(self) -> bool:
         fn = getattr(self.host, "_hub_supports_fc_intel_share", None)

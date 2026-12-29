@@ -451,6 +451,15 @@ class FleetIntelReportStore:
             self._trim_locked()
             return (rec, True)
 
+    def _is_rid_dismissed_locked(self, rid: str) -> bool:
+        if rid in self._dismissed_report_ids:
+            return True
+        if rid.startswith("fccap-"):
+            head, sep, _tail = rid.rpartition("-")
+            if sep and head != "fccap" and f"{head}-" in self._dismissed_report_ids:
+                return True
+        return False
+
     def add_intel_report(
         self, item: dict[str, Any], *, now: float | None = None
     ) -> tuple[FleetIntelReport | None, bool]:
@@ -469,7 +478,7 @@ class FleetIntelReportStore:
         # SYS-1 / FCHUB-11: check known or dismissed report_id BEFORE cleaning names.
         key = ("intel_report", rid)
         with self._lock:
-            if rid in self._dismissed_report_ids:
+            if self._is_rid_dismissed_locked(rid):
                 return (None, False)
             existing = self._by_key.get(key)
             if existing is not None:
@@ -996,7 +1005,7 @@ class FleetIntelReportStore:
         if not rid:
             return False
         with self._lock:
-            if rid in self._dismissed_report_ids:
+            if self._is_rid_dismissed_locked(rid):
                 return True
             return ("intel_report", rid) in self._by_key
 
@@ -1099,7 +1108,10 @@ class FleetIntelReportStore:
 
     def is_dismissed(self, key: tuple[Any, ...]) -> bool:
         with self._lock:
-            return dismiss_id(key) in self._dismissed_report_ids
+            did = dismiss_id(key)
+            if key[0] == "intel_report":
+                return self._is_rid_dismissed_locked(did)
+            return did in self._dismissed_report_ids
 
     def undismiss(self, key: tuple[Any, ...]) -> bool:
         """The scout sent a deleted capture again himself: let it in as new."""
