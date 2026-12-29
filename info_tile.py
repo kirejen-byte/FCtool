@@ -61,7 +61,7 @@ import tkinter as tk
 
 import preview_layout
 import ui_theme
-from ui_helpers import attach_tooltip
+from ui_helpers import attach_tooltip, update_tooltip
 
 log = logging.getLogger(__name__)
 
@@ -834,6 +834,14 @@ class InfoTileWindow:
         drift apart (the close glyph got this right first; an action glyph
         that forgot it would move the tile on a click-with-a-twitch)."""
         self._strip_move.root = None
+
+    def set_action_tooltip(self, index: int, tip: str) -> None:
+        """Update an existing strip action glyph's tooltip in place."""
+        if 0 <= index < len(self._action_lbls):
+            try:
+                update_tooltip(self._action_lbls[index], str(tip))
+            except tk.TclError:
+                pass
 
     def _on_close_press(self, _event):
         self._close_pressed = True

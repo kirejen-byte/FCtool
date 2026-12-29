@@ -510,6 +510,29 @@ class HubClient:
             "GET", f"/fc/v1/rooms/{rid}/fleet-view", token_override=token_override
         )
 
+    def get_links(self, room_id: str, *, token_override: str = "") -> dict[str, Any]:
+        """Fetch the room's shared command-burst links list (or ``{"tag": ""}``)."""
+        rid = _validate_room_id(room_id)
+        return self._request_json(
+            "GET", f"/fc/v1/rooms/{rid}/links", token_override=token_override
+        )
+
+    def post_links(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        *,
+        token_override: str = "",
+    ) -> dict[str, Any]:
+        """Publish an updated shared command-burst links list using tag CAS."""
+        rid = _validate_room_id(room_id)
+        return self._request_json(
+            "POST",
+            f"/fc/v1/rooms/{rid}/links",
+            body=payload,
+            token_override=token_override,
+        )
+
     def get_doctrine_fits(
         self, room_id: str, *, token_override: str = ""
     ) -> dict[str, Any] | None:

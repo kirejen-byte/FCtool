@@ -7,6 +7,7 @@ FCToolPilot.exe gain zero extra dependencies. Mirrors
 from __future__ import annotations
 
 import gzip
+import hashlib
 import ipaddress
 import json
 import math
@@ -42,7 +43,45 @@ MEMBER_CODE_BODY_LEN = 6
 
 # Part 9: minimal FC -> pilot ship-group message protocol (mirror of hub/protocol.py)
 FEATURES_HEADER = "X-FCT-Features"
-HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store", "fleet_view")
+HUB_FEATURES: tuple[str, ...] = ("fc_readouts", "fast_calls", "role_signup", "intel_reports", "fit_check", "message_targets", "fc_keys", "cofc_roles", "fc_list_store", "fleet_view", "links_ledger")
+LINKS_TAG_HEADER = "X-FCT-Links-Tag"
+MAX_LINKS_PILOTS = 128
+MAX_LINKS_BODY_BYTES = 4096
+MAX_LINKS_TAG_LEN = 32
+MAX_LINKS_MASK = 65535
+
+
+def canonical_links_content(
+    fleet: int,
+    since: int,
+    upto: int,
+    pilots: list[Any],
+) -> dict[str, Any]:
+    """Return canonical content dict for a room's shared command-burst links list."""
+    rows: list[list[Any]] = []
+    for entry in pilots:
+        name = str(entry[0]).strip()
+        mask = int(entry[1])
+        rows.append([name, mask])
+    rows.sort(key=lambda r: (r[0].casefold(), r[0]))
+    return {
+        "fleet": int(fleet),
+        "since": int(since),
+        "upto": int(upto),
+        "pilots": rows,
+    }
+
+
+def compute_links_tag(content: dict[str, Any]) -> str:
+    """First 12 lowercase hex chars of SHA-256 over canonical stored links JSON."""
+    raw = json.dumps(
+        content,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
 MAX_FC_BODY_BYTES = 262_144
 MAX_GROUPS = 20
 MAX_ACTIVE_KEYS_PER_GROUP = 100

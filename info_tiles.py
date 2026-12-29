@@ -4010,6 +4010,7 @@ class InfoTileController:
         self._fleet_stats_request = fleet_stats_request
         self._tiles: dict = {}
         self._renderers: dict = {}
+        self._strip_action_tips: dict[tuple[str, int], str] = {}
         self._enabled = False
         #: GLOBAL visibility layer. True while every tile is WITHDRAWN because
         #: the host's ``should_show`` seam says no -- no EVE client on screen,
@@ -4450,7 +4451,7 @@ class InfoTileController:
         logged at debug: a missing optional seam is a configuration fact, not
         an error, and this runs while the HUD is coming up."""
         out = []
-        for entry in (spec.get("strip_actions") or ()):
+        for idx, entry in enumerate(spec.get("strip_actions") or ()):
             try:
                 glyph, tip, seam = entry
             except (TypeError, ValueError):
@@ -4463,8 +4464,17 @@ class InfoTileController:
                 log.debug("info tiles: the %s tile's %r strip action has no "
                           "host seam -- skipped", key, seam)
                 continue
-            out.append((glyph, tip, fn))
+            out.append((glyph, self._strip_action_tips.get((key, idx), tip), fn))
         return out
+
+    def _set_strip_action_tooltip(self, tile_key: str, tip: str, index: int = 0) -> None:
+        """Remember and apply a strip action glyph tooltip (live or before spawn)."""
+        text = str(tip)
+        self._strip_action_tips[(tile_key, index)] = text
+        tile = self._tiles.get(tile_key)
+        setter = getattr(tile, "set_action_tooltip", None)
+        if callable(setter):
+            setter(index, text)
 
     def _spawn(self, key):
         if key in self._tiles or key not in TILE_SPECS:

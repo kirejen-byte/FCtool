@@ -27872,17 +27872,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             if cid:
                 changed = self._links_read_session_for_channel(cid)
             read_pending = bool(cid and tracker.is_log_read_pending(cid))
+            viewer_fn = getattr(self, "_hub_is_links_viewer", None)
+            is_viewer = bool(callable(viewer_fn) and viewer_fn(cid))
             if tracker.record(
                 msg.sender,
                 msg.message,
                 timestamp=getattr(msg, "timestamp", None),
                 channel_id=cid or None,
                 live=bool(getattr(self, "_chat_initial_pass_done", False)),
-                is_writer=(not read_pending),
+                is_writer=(not read_pending and not is_viewer),
             ):
                 changed = True
             if changed:
                 self._schedule_booster_refresh()
+                ls = getattr(self, "_links_sync", None)
+                if ls is not None:
+                    ls.on_local_change()
         # AY7/MAP-5/AX9: ignore replayed old fleet chat lines; warn once if PC clock
         # looks fast ONLY for lines written after the first full poll pass.
         ts = getattr(msg, "timestamp", None)
@@ -28024,7 +28029,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 pinned_cid = pinned[1]
         if fid is not None:
             if pinned_cid:
-                tracker.log_fleet_id_match_once(fid, pinned_cid)
+                esi_auth = getattr(self, "esi_auth", None)
+                esi_name = str(getattr(esi_auth, "character_name", "") or "").strip()
+                same_char = bool(
+                    esi_name and tr and esi_name.casefold() == tr.strip().casefold()
+                )
+                if same_char:
+                    tracker.log_fleet_id_match_once(fid, pinned_cid)
+                ls = getattr(self, "_links_sync", None)
+                if ls is not None:
+                    ls.note_fleet_channel_check(fid, pinned_cid, same_character=same_char)
             if self._links_read_session_for_channel(fid):
                 changed = True
             if tracker.unhide(fid):
@@ -28461,10 +28475,22 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         seam is reachable from a tile press before the Fleet tab is built.
         """
         tracker = getattr(self, "charge_tracker", None)
+        viewer_fn = getattr(self, "_hub_is_links_viewer", None)
+        is_viewer = bool(callable(viewer_fn) and viewer_fn())
         coverage = {}
         if tracker is not None:
             try:
-                tracker.clear()
+                if is_viewer:
+                    ls = getattr(self, "_links_sync", None)
+                    if ls is not None:
+                        ls.on_viewer_reset()
+                    elif hasattr(tracker, "viewer_reset"):
+                        tracker.viewer_reset()
+                else:
+                    tracker.clear()
+                    ls = getattr(self, "_links_sync", None)
+                    if ls is not None:
+                        ls.on_local_change()
                 coverage = tracker.coverage()
             except Exception:
                 log.exception("Links reset failed to clear the tracker")
@@ -28494,8 +28520,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         with an X to remove just that one. Additive to the fleet-wide clear —
         uses the backend ChargeTracker.remove_pilot and mirrors the add-path
         refresh (_schedule_booster_refresh)."""
+        viewer_fn = getattr(self, "_hub_is_links_viewer", None)
+        is_viewer = bool(callable(viewer_fn) and viewer_fn())
         pilots = sorted(name for (name, _charges) in self.charge_tracker.snapshot())
-        if not pilots:
+        if not pilots and not is_viewer:
             messagebox.showinfo(
                 "Remove link",
                 "There are no tracked command-burst links to remove.",
@@ -28513,9 +28541,14 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         except tk.TclError:
             pass
 
+        dialog_text = (
+            "The FC keeps this list."
+            if is_viewer
+            else "Remove a single pilot's tracked command-burst charges. "
+                 "This does not clear the whole fleet."
+        )
         tk.Label(win,
-                 text="Remove a single pilot's tracked command-burst charges. "
-                      "This does not clear the whole fleet.",
+                 text=dialog_text,
                  font=("Consolas", 10), fg=FG_TEXT, bg=BG_DARK,
                  anchor=tk.W, justify=tk.LEFT, wraplength=310).pack(
                      anchor=tk.W, padx=12, pady=(12, 4))
@@ -28549,13 +28582,19 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 tk.Label(row, text=label, font=("Consolas", 9), fg=FG_TEXT,
                          bg=BG_PANEL, anchor=tk.W).pack(
                              side=tk.LEFT, fill=tk.X, expand=True)
-                ttk.Button(row, text="X", style="Red.TButton", width=2,
-                           command=lambda n=name: _remove(n)).pack(side=tk.RIGHT)
+                if not is_viewer:
+                    ttk.Button(row, text="X", style="Red.TButton", width=2,
+                               command=lambda n=name: _remove(n)).pack(side=tk.RIGHT)
 
         def _remove(name):
+            if is_viewer:
+                return
             try:
                 removed = self.charge_tracker.remove_pilot(name)
                 if removed:
+                    ls = getattr(self, "_links_sync", None)
+                    if ls is not None:
+                        ls.on_local_change()
                     self._schedule_booster_refresh()
                     _rebuild()
             except Exception:
@@ -30885,8 +30924,13 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     # Expire pilots absent from boss member lists of THIS fleet for >= 3 min.
                     tracker = getattr(self, "charge_tracker", None)
                     reconcile_fn = getattr(tracker, "reconcile_fleet_members", None)
-                    if callable(reconcile_fn) and reconcile_fn(fleet_id, enriched):
+                    viewer_fn = getattr(self, "_hub_is_links_viewer", None)
+                    is_w = not bool(callable(viewer_fn) and viewer_fn(fleet_id))
+                    if callable(reconcile_fn) and reconcile_fn(fleet_id, enriched, is_writer=is_w):
                         self._schedule_booster_refresh()
+                        ls = getattr(self, "_links_sync", None)
+                        if ls is not None:
+                            ls.on_local_change()
                     # Read this fleet's chat log once if unread, unhide, and log ID match.
                     self._links_backfill_current_session()
                 elif verdict == FLEET_POLL_NOT_BOSS:
