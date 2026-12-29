@@ -845,6 +845,13 @@ class BeaconClient:
         if changed:
             self._wake.set()
 
+    def reset_links_tag(self) -> None:
+        """Forget cached links tag so the next hub request reloads the FC's list."""
+        with self._lock:
+            self._links_tag = ""
+            self._links_data = None
+        self._wake.set()
+
     def _clear_doctrine_state_locked(self) -> bool:
         had = (self._hub_doctrine_version > 0 or self._doctrine_fits_version > 0)
         self._hub_doctrine_version = 0

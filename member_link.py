@@ -644,6 +644,8 @@ class MemberLinkManager:
         on_fit_check_changed: Callable[[], None] | None = None,
         on_links: Callable[[dict[str, Any]], None] | None = None,
         get_fc_room_fleet_id: Callable[[], int | None] | None = None,
+        get_screen_fleet_id: Callable[[], int | None] | None = None,
+        get_tracked_char: Callable[[], str] | None = None,
     ) -> None:
         self._app_dir = str(app_dir or "")
         self._get_hub_url = get_hub_url
@@ -665,6 +667,8 @@ class MemberLinkManager:
         self._on_fit_check_changed = on_fit_check_changed
         self._on_links_cb = on_links
         self._get_fc_room_fleet_id = get_fc_room_fleet_id
+        self._get_screen_fleet_id = get_screen_fleet_id
+        self._get_tracked_char = get_tracked_char
         self._links_payload: dict[str, Any] | None = None
         self._links_requester_key: str = ""
         self._fit_assets_cache: dict[str, tuple[list[Any], float | None, float, float]] = {}
@@ -1406,7 +1410,7 @@ class MemberLinkManager:
             return dict(self._links_payload) if isinstance(self._links_payload, dict) else None
 
     def sync_links_requester(self) -> str:
-        """Let at most one linked member slot ask for links; skip open FC room's fleet."""
+        """Let at most one linked member slot ask for links; prefer the fleet on screen."""
         import links_ledger
 
         fc_fid: int | None = None
@@ -1416,10 +1420,24 @@ class MemberLinkManager:
                 fc_fid = links_ledger.parse_fleet_channel_id(fc_fn())
             except Exception:
                 fc_fid = None
+        screen_fid: int | None = None
+        scr_fn = getattr(self, "_get_screen_fleet_id", None)
+        if callable(scr_fn):
+            try:
+                screen_fid = links_ledger.parse_fleet_channel_id(scr_fn())
+            except Exception:
+                screen_fid = None
+        tracked_key = ""
+        tr_fn = getattr(self, "_get_tracked_char", None)
+        if callable(tr_fn):
+            try:
+                tracked_key = str(tr_fn() or "").strip().casefold()
+            except Exception:
+                tracked_key = ""
         disabled = self._disabled_keys()
         with self._lock:
             slot_items = sorted(self._slots.items())
-        chosen = ""
+        eligible: list[tuple[str, MemberSlot, int | None]] = []
         for k, slot in slot_items:
             if k in disabled or slot.fcpilot_active:
                 continue
@@ -1436,8 +1454,20 @@ class MemberLinkManager:
             slot_fid = links_ledger.parse_fleet_channel_id(slot.current_fleet_channel_id)
             if fc_fid is not None and slot_fid == fc_fid:
                 continue
-            chosen = k
-            break
+            eligible.append((k, slot, slot_fid))
+        chosen = ""
+        if screen_fid is not None:
+            in_screen = [k for k, _s, fid in eligible if fid == screen_fid]
+            if tracked_key and tracked_key in in_screen:
+                chosen = tracked_key
+            elif in_screen:
+                chosen = in_screen[0]
+        else:
+            elig_keys = [k for k, _s, _fid in eligible]
+            if tracked_key and tracked_key in elig_keys:
+                chosen = tracked_key
+            elif elig_keys:
+                chosen = elig_keys[0]
         for k, slot in slot_items:
             setter = getattr(slot.beacon, "set_want_links", None)
             if callable(setter):
@@ -1445,6 +1475,20 @@ class MemberLinkManager:
         with self._lock:
             self._links_requester_key = chosen
         return chosen
+
+    def reset_links_for_viewer(self) -> None:
+        """Forget cached links tag on the active requester so the next reply reloads it."""
+        with self._lock:
+            self._links_payload = None
+            req_k = self._links_requester_key
+            if req_k and req_k in self._slots:
+                targets = [self._slots[req_k]]
+            else:
+                targets = list(self._slots.values())
+        for slot in targets:
+            rst = getattr(slot.beacon, "reset_links_tag", None)
+            if callable(rst):
+                rst()
 
     def _on_links(self, _key: str, payload: dict[str, Any]) -> None:
         import links_ledger
