@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 import requests
+import urllib3
 
 import app_io
 import hub_protocol as hp
@@ -1460,6 +1461,7 @@ class BeaconClient:
         in_fleet: bool | None = None
         should_emit = True
         is_success = False
+        never_left = False
         try:
             resp = None
             try:
@@ -1601,6 +1603,9 @@ class BeaconClient:
                     log.warning("[beacon] HTTP %d ingest error", status)
             except requests.RequestException as exc:
                 transient = True
+                reason = getattr(exc.args[0] if exc.args else None, "reason", None)
+                never_left = isinstance(exc, requests.ConnectTimeout) or isinstance(
+                    reason, urllib3.exceptions.NewConnectionError)     # no connection at all
                 err = "Cannot reach the Hub right now. Retrying shortly."
                 log.warning("[beacon] request failed: %s", type(exc).__name__)
             finally:
@@ -1615,8 +1620,8 @@ class BeaconClient:
             now = time.monotonic()
             if has_scout_in_flight:
                 self._note_answer(send_payload, taken=is_success and in_fleet is True,
-                                  unsure=not is_success and status in (None, 200, 408)
-                                  or (status or 0) >= 500)
+                                  unsure=not is_success and not never_left
+                                  and status in (None, 200, 408) or (status or 0) >= 500)
             if is_success and any(a.get("status") == "rate_limited" for a in received_intel_acks):
                 self.collector.reports_refused()
             closed_code = ""
