@@ -2198,6 +2198,10 @@ class FleetTemplateWindow:
             if self._executor.has_pending(mv.pilot_id):
                 continue
             wid, sid = self._resolve_move_ids(mv, wing_ids, squad_ids, tpl=t)
+            if not mv.target_wing_name:        # auto-move never uses unnamed targets
+                wid = sid = None
+            elif not mv.target_squad_name:
+                sid = None
             reason = self._unresolved_reason(mv, wid, sid, "autosort")
             if reason is not None:             # FLEET-2: never send an id-less move
                 skipped.append(reason)
@@ -2657,12 +2661,12 @@ class FleetTemplateWindow:
         if t is None and callable(getattr(self, "current_template", None)):
             t = self.current_template()
         tpl_w = {fleet_esi.clamp_name(w.name) for w in t.wings} if t is not None else set()
-        wk_tpl = fleet_esi.clamp_name(mv.target_wing_name) if mv.target_wing_name else None
+        wk_tpl = fleet_esi.clamp_name(mv.target_wing_name) if mv.target_wing_name is not None else None
         lw = (self._resolve_clamped_key(mv.target_wing_name, wing_ids, tpl_w)
-              if mv.target_wing_name else None)
+              if mv.target_wing_name is not None else None)
         wing_id = wing_ids.get(lw) if lw is not None else None
         squad_id = None
-        if mv.target_squad_name and wing_id is not None:
+        if mv.target_squad_name is not None and wing_id is not None:
             here = {sk: v for (wk, sk), v in squad_ids.items() if wk == lw}
             tpl_s_here = (
                 {fleet_esi.clamp_name(s.name)
