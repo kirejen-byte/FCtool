@@ -8463,9 +8463,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._last_polled_fleet_id = None
             self._last_polled_fleet_is_boss = False
             try:
-                end_ctrl = getattr(self, "_hub_on_fleet_ended_controls", None)
-                if callable(end_ctrl):
-                    end_ctrl()
+                if getattr(self, "_hub_boss_auth", None) is None:
+                    end_ctrl = getattr(self, "_hub_on_fleet_ended_controls", None)
+                    if callable(end_ctrl):
+                        end_ctrl()
                 self._hub_on_fleet_ended()
             except Exception:
                 pass
