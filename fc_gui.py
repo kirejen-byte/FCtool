@@ -6991,14 +6991,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                        command=self._on_intel_mute_toggle,
                        ).pack(side=tk.LEFT, padx=15)
 
-        # ── Fleet intel reports (dedicated top holder so late room opens stay on top) ──
-        self._intel_reports_slot = tk.Frame(body, bg=BG_DARK, height=1)
+        # ── Fleet Intel: every report and capture in one list (fleet_intel_list.py) ──
+        self._intel_reports_slot = tk.Frame(body, bg=BG_DARK)
         self._intel_reports_slot.pack(fill=tk.X)
-        build_fir = getattr(self, "_hub_build_intel_reports_panel", None)
-        if callable(build_fir):
-            build_fir(self._intel_reports_slot)
+        self._fleet_intel_build(self._intel_reports_slot)
 
-        # UX-7: slot for the live kill feed directly beneath fleet reports.
+        # UX-7: slot for the live kill feed directly beneath Fleet Intel.
         self._intel_feed_slot = tk.Frame(body, bg=BG_DARK)
         self._intel_feed_slot.pack(fill=tk.BOTH, expand=True)
 
@@ -7288,9 +7286,6 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # See _trim_zkill_alert_blocks.
         self._zkill_block_marks: "collections.deque[str]" = collections.deque()
         self._zkill_block_seq = 0
-
-        # ── Overview Scan: capture list + launcher (intel_flow_wiring.py) ──
-        self._build_overview_scan_row(body)
 
         # ── Cyno Check drawer (collapsible) ───────────────────────────────
         self._build_cyno_check_drawer(body)
@@ -9917,7 +9912,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
     def _on_map_intel_click(self, system_id):
         """Map intel click (Task 31 + Step 4 + AO6): bring FCTool to front, focus
-        the Intelligence tab, and open the structured Fleet intel report for that
+        the Intelligence tab, and select the newest Fleet Intel report for that
         system if one exists (report wins over chat pulse)."""
         root = getattr(self, "root", None)
         if root is not None:
@@ -16352,6 +16347,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         self._motd_doctrine_var.set(name)
         self._motd_doctrine_prev = name
+        self._motd_doctrine_explicit = bool(name)
         self._motd_on_doctrine_change()
         self._motd_mark_dirty()
         # Auto-load the new doctrine's top template (if any) so the switch never
@@ -32295,13 +32291,6 @@ $bmp.Dispose()
             self._paste_toggle_btn.config(text="▶ Paste Intel")
             self._paste_body.pack_forget()
         self._resync_scroll(getattr(self, "_sync_intel_scroll", None))
-
-    # ── Overview Scan launcher ─────────────────────────────────────────────
-
-    def _build_overview_scan_row(self, tab):
-        """The Intel tab's Overview Scan block: the "Intel" capture list
-        (intel_flow_wiring) with the Scan window and New capture buttons."""
-        self._intelflow_build_panel(tab)
 
     # ── Cyno Check drawer ──────────────────────────────────────────────────
 

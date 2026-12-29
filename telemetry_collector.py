@@ -28,6 +28,9 @@ MAX_COMBAT_AGE_S = hp.MAX_COMBAT_AGE_S
 MAX_EVENTS_AGE_S = hp.MAX_EVENTS_AGE_S
 MAX_SCOUT_AGE_S = hp.MAX_SCOUT_AGE_S
 MAX_EWAR_AGE_S = hp.MAX_EWAR_AGE_S
+#: One new Local or D-scan per this long, after the first few (the hub's limit
+#: and a second to spare).
+_REPORT_PACE_S = hp.INTEL_REPORT_RATE_WINDOW_S + 1.0
 COMBAT_BUCKET_S = hp.COMBAT_BUCKET_S
 
 
@@ -37,6 +40,39 @@ def _parse_age_s(raw: Any) -> float | None:
         if math.isfinite(val) and val >= 0.0:
             return val
     return None
+
+
+def scout_keys(payload: dict[str, Any] | None) -> set[tuple]:
+    """What tells each report in a packet apart. The same key names the report
+    while it is queued, on its way and delivered; a capture's key holds its
+    system, because the same capture can be sent again with another one."""
+    keys: set[tuple] = set()
+    if not isinstance(payload, dict):
+        return keys
+    ep = payload.get("scout_episode")
+    if isinstance(ep, dict):
+        keys.add(("episode", ep.get("id"), ep.get("system")))
+    rep = payload.get("intel_report")
+    if isinstance(rep, dict):
+        keys.add(("report", rep.get("report_id")))
+    for it in payload.get("scout_intel") or ():
+        if isinstance(it, dict):
+            keys.add(("intel", it.get("kind"), it.get("system"), it.get("summary")))
+    return keys
+
+
+def without_scout(payload: dict[str, Any] | None, keys: set[tuple]) -> dict[str, Any] | None:
+    """``payload`` without the reports named by ``keys`` (a copy if any was in it)."""
+    if not payload or not keys & scout_keys(payload):
+        return payload
+    out = dict(payload)
+    for name in ("scout_episode", "intel_report"):
+        if scout_keys({name: out.get(name)}) & keys:
+            del out[name]
+    if out.get("scout_intel"):
+        out["scout_intel"] = [it for it in out["scout_intel"]
+                              if not scout_keys({"scout_intel": [it]}) & keys]
+    return out
 
 
 def _strip_mono(entry: dict[str, Any]) -> dict[str, Any]:
@@ -124,6 +160,9 @@ class TelemetryCollector:
         self._scout_episodes: deque[dict[str, Any]] = deque()
         self._intel_report_parts: deque[dict[str, Any]] = deque()
         self._max_intel_report_parts = 30
+        self._report_tokens = float(hp.INTEL_REPORT_RATE_BURST)   # see _report_pace_locked
+        self._report_tokens_at = 0.0
+        self._report_last_id = ""
         self._fit_check_pending: dict[str, Any] | None = None
         self._scout_expired_count = 0
         self._last_cyno_mono: float | None = None
@@ -696,8 +735,10 @@ class TelemetryCollector:
         summary: str,
         kind: str = "chat",
         rows: list[dict[str, Any]] | None = None,
+        age_s: float = 0.0,
     ) -> bool:
-        """Queue a scout intel item if active and not full; return True if queued."""
+        """Queue a scout intel item if active and not full; return True if queued.
+        ``age_s``: how old it is already."""
         clean_summary = _clip(summary, hp.MAX_TEXT_LEN)
         clean_system = _clip(system, hp.MAX_NAME_LEN)
         if not clean_summary and not clean_system:
@@ -711,7 +752,7 @@ class TelemetryCollector:
             if len(self._scout_intel) >= self._max_scout_intel:
                 return False
             self._scout_intel.append({
-                "_mono": now_mono,
+                "_mono": now_mono - age_s,
                 "kind": _clip(kind or "chat", 32),
                 "system": clean_system,
                 "summary": clean_summary,
@@ -738,7 +779,8 @@ class TelemetryCollector:
             return True
 
     def queue_intel_report_parts(self, parts: list[dict[str, Any]]) -> bool:
-        """Queue sanitized multi-part ``intel_report`` dicts atomically if active."""
+        """Queue sanitized multi-part ``intel_report`` dicts atomically if active.
+        Their ``age_s`` is how old they are already."""
         clean_parts = [hp.sanitize_intel_report_part(p) for p in (parts or ())]
         valid = [p for p in clean_parts if p is not None]
         if not valid:
@@ -752,12 +794,85 @@ class TelemetryCollector:
                 return False
             for part in valid:
                 entry = dict(part)
-                entry["_mono"] = now_mono
+                entry["_mono"] = now_mono - entry["age_s"]
                 self._intel_report_parts.append(entry)
             return True
 
+    # The hub refuses a pilot's new reports (Local, D-scan) beyond a few at a
+    # time. This is its token bucket, a little slower: the rest wait here.
+
+    def _report_pace_locked(self, now: float) -> float:
+        """How many new reports may go out now."""
+        return min(float(hp.INTEL_REPORT_RATE_BURST),
+                   self._report_tokens + (now - self._report_tokens_at) / _REPORT_PACE_S)
+
+    def _set_report_pace_locked(self, now: float, tokens: float) -> None:
+        self._report_tokens, self._report_tokens_at = tokens, now
+
+    def _report_wait_locked(self, now: float, key: tuple | None = None) -> float:
+        """Seconds until the report ``key`` (the next one, if None) may go out."""
+        new = 0
+        last = self._report_last_id
+        for part in self._intel_report_parts:
+            rid = part.get("report_id")
+            new += rid != last      # the other parts of a long Local are free
+            last = rid
+            if key is None or key == ("report", rid):
+                break
+        return max(0.0, (new - self._report_pace_locked(now)) * _REPORT_PACE_S)
+
+    def report_wait_s(self, key: tuple) -> float:
+        """How long the queued report ``key`` still waits for its turn."""
+        with self._lock:
+            return self._report_wait_locked(time.monotonic(), key)
+
+    def report_arrived(self) -> None:
+        """The hub has just taken a report. One that was held back by a bad
+        link counts from now: the hub saw nothing of it before."""
+        with self._lock:
+            now = time.monotonic()
+            self._set_report_pace_locked(
+                now, min(self._report_pace_locked(now), hp.INTEL_REPORT_RATE_BURST - 1.0))
+
+    def reports_refused(self) -> None:
+        """The hub has just refused one for its limit (it counts also what
+        FCPilot sent before a restart): the next one waits a full turn."""
+        with self._lock:
+            self._set_report_pace_locked(time.monotonic(), 0.0)
+            self._report_last_id = ""
+
+    def _report_due_locked(self, now: float) -> bool:
+        return bool(self._intel_report_parts) and self._report_wait_locked(now) <= 0.0
+
+    def _scout_queues(self) -> tuple[tuple[str, deque], ...]:
+        return (("scout_intel", self._scout_intel),
+                ("scout_episode", self._scout_episodes),
+                ("intel_report", self._intel_report_parts))
+
+    @staticmethod
+    def _entry_keys(name: str, entry: dict[str, Any]) -> set[tuple]:
+        return scout_keys({name: [entry] if name == "scout_intel" else entry})
+
+    def holds_scout(self, key: tuple) -> int:
+        """How many parts of the report ``key`` (see :func:`scout_keys`) are
+        queued here."""
+        with self._lock:
+            self._drop_stale_scout_locked()
+            return sum(key in self._entry_keys(name, e)
+                       for name, q in self._scout_queues() for e in q)
+
+    def withdraw_scout(self, key: tuple) -> None:
+        """Take the report ``key`` (all its parts) off the queue."""
+        with self._lock:
+            for name, q in self._scout_queues():
+                kept = [e for e in q if key not in self._entry_keys(name, e)]
+                if len(kept) != len(q):
+                    q.clear()
+                    q.extend(kept)
+
     def queue_scout_episode(self, episode_dict: dict[str, Any]) -> bool:
-        """Queue a serialized ``ScoutEpisodePayload`` dict (FIFO) if active and not full."""
+        """Queue a serialized ``ScoutEpisodePayload`` dict (FIFO) if active and
+        not full. Its ``age_s``, if any, is how old it is already."""
         if not isinstance(episode_dict, dict):
             return False
         with self._lock:
@@ -768,7 +883,7 @@ class TelemetryCollector:
             if len(self._scout_episodes) >= self._max_scout_episodes:
                 return False
             entry = dict(episode_dict)
-            entry["_mono"] = now_mono
+            entry["_mono"] = now_mono - (_parse_age_s(entry.pop("age_s", None)) or 0.0)
             self._scout_episodes.append(entry)
             return True
 
@@ -1013,7 +1128,7 @@ class TelemetryCollector:
                 or self._events
                 or self._scout_intel
                 or self._scout_episodes
-                or self._intel_report_parts
+                or self._report_due_locked(now_mono)
             )
 
     def has_pending_episodes(self) -> bool:
@@ -1025,6 +1140,13 @@ class TelemetryCollector:
         with self._lock:
             self._drop_stale_scout_locked()
             return bool(self._scout_intel or self._scout_episodes or self._intel_report_parts)
+
+    def has_scout_due(self) -> bool:
+        """Is there intel that may go out now?"""
+        with self._lock:
+            self._drop_stale_scout_locked()
+            return bool(self._scout_intel or self._scout_episodes
+                        or self._report_due_locked(time.monotonic()))
 
     def pop_payload(
         self,
@@ -1082,7 +1204,8 @@ class TelemetryCollector:
                 or self._ewar
                 or self._events
                 or self._fit_check_pending is not None
-                or (allow_scout_intel and (self._scout_intel or self._scout_episodes or self._intel_report_parts))
+                or (allow_scout_intel and (
+                    self._scout_intel or self._scout_episodes or self._report_due_locked(now_mono)))
             )
             if not has_data and not force_heartbeat:
                 return None
@@ -1154,13 +1277,17 @@ class TelemetryCollector:
 
             # AM7: Drain at most one structured intel_report part FIRST so combat data
             # cannot crowd it out. Only drop it if it exceeds budget completely alone.
-            if allow_scout_intel and self._intel_report_parts:
+            if allow_scout_intel and self._report_due_locked(now_mono):
                 raw_ir = self._intel_report_parts[0]
                 ir_mono = float(raw_ir.get("_mono", now_mono))
                 ir_wire = _strip_mono(raw_ir)
                 ir_wire["age_s"] = round(max(0.0, now_mono - ir_mono), 3)
                 base["intel_report"] = ir_wire
                 if _json_len(base) <= _MAX_UNCOMPRESSED_BYTES:
+                    if raw_ir.get("report_id") != self._report_last_id:
+                        self._report_last_id = raw_ir.get("report_id")
+                        self._set_report_pace_locked(
+                            now_mono, self._report_pace_locked(now_mono) - 1.0)
                     self._intel_report_parts.popleft()
                     added_any = True
                 elif not added_any:

@@ -27,10 +27,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 import requests
+import urllib3
 
 import app_io
 import hub_protocol as hp
-from telemetry_collector import TelemetryCollector
+from telemetry_collector import TelemetryCollector, scout_keys, without_scout
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ _CONFLICT_MSG = "Another client is already sending for this pilot. Your FC can s
 _MAX_ERROR_BODY_BYTES = 65_536
 _MAX_INGEST_REPLY_BYTES = 65_536
 _MAX_SEEN_MSG_IDS = 256
+_MAX_UNANSWERED = 100
 _MAX_FC_MESSAGES_PER_RESP = 20
 _IDLE_INTERVAL_MIN_MS = 5_000
 _IDLE_INTERVAL_MAX_MS = 60_000
@@ -479,6 +481,7 @@ class BeaconClient:
         on_role_state: Callable[[dict[str, Any]], None] | None = None,
         on_role_ops_accepted: Callable[[list[tuple[str, int]]], None] | None = None,
         on_intel_acks: Callable[[list[dict[str, str]]], None] | None = None,
+        on_scout_delivered: Callable[[dict[str, Any]], None] | None = None,
         on_doctrine_version: Callable[[int], None] | None = None,
         accept_messages: bool = True,
         token_store_path: str | None = None,
@@ -500,6 +503,7 @@ class BeaconClient:
         self._on_role_state = on_role_state
         self._on_role_ops_accepted = on_role_ops_accepted
         self._on_intel_acks = on_intel_acks
+        self._on_scout_delivered = on_scout_delivered
         self._on_doctrine_version = on_doctrine_version
         self._hub_doctrine_version: int = 0
         self._doctrine_fits_version: int = 0  # AP4: updated ONLY after HTTP 200 download succeeds!
@@ -528,9 +532,10 @@ class BeaconClient:
         self._pilot_name: str = ""
         self._fleet_channel_id: str = ""
         self._last_closed_channel_id: str = ""
-        self._inflight_scout_intel: int = 0
-        self._inflight_scout_episodes: int = 0
-        self._inflight_scout_count: int = 0
+        # The packet being sent right now, and the reports in it that the host
+        # took back meanwhile: if it fails, those are not kept for a retry.
+        self._inflight_payload: dict[str, Any] | None = None
+        self._withdrawn: set[tuple] = set()
         self._scout_dropped_seq: int = 0
         self._scout_dropped_reason: str = ""
         self._scout_expired_count: int = 0
@@ -543,6 +548,7 @@ class BeaconClient:
         self._dirty_token_keys: set[str] = set()
         self._beacon_tokens: dict[str, dict[str, str]] = self._load_token_store()
         self._retry_payload: dict[str, Any] | None = None
+        self._unanswered: dict[tuple, None] = {}     # see scout_may_have_arrived
         self._retry_created_mono: float = 0.0
         self._conflict: bool = False
         self._force_send_eve_jwt: bool = False
@@ -1076,9 +1082,72 @@ class BeaconClient:
     def has_pending_scout(self) -> bool:
         """Return True if any scout intel or capture is queued, held, or in flight."""
         with self._lock:
-            retry_has = _payload_has_scout(self._retry_payload)
-            inflight_has = self._inflight_scout_count > 0
-        return retry_has or inflight_has or self.collector.has_pending_intel_or_episodes()
+            if _payload_has_scout(self._retry_payload) or _payload_has_scout(self._inflight_payload):
+                return True
+            return self.collector.has_pending_intel_or_episodes()
+
+    def scout_state(self, key: tuple) -> str:
+        """Where the report ``key`` (``telemetry_collector.scout_keys``) is:
+        "in_flight" (in the packet being sent now), "queued" (still to go out)
+        or "" (not here, or not any more)."""
+        with self._lock:
+            if key in scout_keys(self._inflight_payload) and key not in self._withdrawn:
+                return "in_flight"
+            if key in scout_keys(self._retry_payload) or self.collector.holds_scout(key):
+                return "queued"
+        return ""
+
+    def withdraw_scout(self, key: tuple) -> None:
+        """Take a report back. One in the packet being sent now may still
+        arrive, but is not tried again."""
+        with self._lock:
+            if key in scout_keys(self._inflight_payload):
+                self._withdrawn.add(key)
+            self._withdraw_queued_locked(key)
+
+    def take_back_scout(self, key: tuple, parts: int) -> bool:
+        """Take a report back only if nothing of it has left: all its ``parts``
+        are still queued and none is being sent now."""
+        with self._lock:
+            held = self.collector.holds_scout(key) + (key in scout_keys(self._retry_payload))
+            if held < parts or key in scout_keys(self._inflight_payload):
+                return False
+            self._withdraw_queued_locked(key)
+            return True
+
+    def scout_may_have_arrived(self, key: tuple) -> bool:
+        """Did a packet with the report ``key`` leave without an answer? Then the
+        hub may have it, also when it is no longer tried (until it is confirmed)."""
+        with self._lock:
+            return key in self._unanswered
+
+    def report_wait_s(self, key: tuple) -> float:
+        """How long a queued Local or D-scan still waits for its turn."""
+        return self.collector.report_wait_s(key)
+
+    def _withdraw_queued_locked(self, key: tuple) -> None:
+        self._retry_payload = without_scout(self._retry_payload, {key})
+        self.collector.withdraw_scout(key)
+
+    def _note_answer(self, payload: dict[str, Any], *, taken: bool, unsure: bool) -> None:
+        """Remember the reports whose packet got no answer, or one that does not
+        say whether the hub has them."""
+        keys = scout_keys(payload)
+        with self._lock:
+            if taken:
+                for key in keys:
+                    self._unanswered.pop(key, None)
+            elif unsure:
+                self._unanswered.update(dict.fromkeys(keys))
+                while len(self._unanswered) > _MAX_UNANSWERED:
+                    del self._unanswered[next(iter(self._unanswered))]
+        if taken and payload.get("intel_report"):
+            self.collector.report_arrived()
+
+    def _requeue_scout(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self.collector.requeue_payload(
+                without_scout(payload, self._withdrawn) or {}, force_scout=True)
 
     def status_snapshot(self) -> dict[str, Any]:
         stats_fn = getattr(self.collector, "scout_queue_stats", None)
@@ -1110,9 +1179,10 @@ class BeaconClient:
                 state = "conflict"
             else:
                 state = "linked"
-            retry_i, retry_e = _count_payload_scout(self._retry_payload)
-            pending_i = col_stats["intel_count"] + retry_i + self._inflight_scout_intel
-            pending_e = col_stats["episode_count"] + retry_e + self._inflight_scout_episodes
+            # (a held packet stays held while it is being sent again)
+            held_i, held_e = _count_payload_scout(self._inflight_payload or self._retry_payload)
+            pending_i = col_stats["intel_count"] + held_i
+            pending_e = col_stats["episode_count"] + held_e
             pending_total = pending_i + pending_e
             snap = {
                 "state": state,
@@ -1202,6 +1272,17 @@ class BeaconClient:
 
     def send_once(self, *, force_heartbeat: bool = False) -> int | None:
         """Synchronously attempt one send (used by worker and tests)."""
+        try:
+            return self._send_once(force_heartbeat=force_heartbeat)
+        finally:
+            self._clear_inflight()
+
+    def _clear_inflight(self) -> None:
+        with self._lock:
+            self._inflight_payload = None
+            self._withdrawn.clear()
+
+    def _send_once(self, *, force_heartbeat: bool) -> int | None:
         with self._lock:
             enabled = self._enabled
             hub_url = self._hub_url
@@ -1227,7 +1308,7 @@ class BeaconClient:
                     self._dirty_token_keys.add(token_key)
                     self._save_token_store_locked()
             jwt_provider = self._eve_jwt_provider
-            held_payload = self._retry_payload
+            held_payload = self._inflight_payload = self._retry_payload
             held_created_mono = self._retry_created_mono
             in_fleet_state = self._in_fleet
             accept_messages = self._accept_messages
@@ -1285,27 +1366,29 @@ class BeaconClient:
                         self._retry_created_mono = 0.0
 
         if send_payload is None:
-            if in_fleet_state is not True:
-                fresh = self.collector.pop_payload(
-                    code=room_code,
-                    pilot=pilot,
-                    client_ver=self.client_ver,
-                    window_ms=interval_ms,
-                    force_heartbeat=force_heartbeat,
-                    heartbeat_only=True,
-                    discard_ephemeral=(in_fleet_state is False),
-                    allow_scout_intel=False,
-                )
-            else:
-                fresh = self.collector.pop_payload(
-                    code=room_code,
-                    pilot=pilot,
-                    client_ver=self.client_ver,
-                    window_ms=interval_ms,
-                    force_heartbeat=force_heartbeat,
-                    heartbeat_only=False,
-                    allow_scout_intel=True,
-                )
+            with self._lock:        # a report is never out of sight in between
+                if in_fleet_state is not True:
+                    fresh = self.collector.pop_payload(
+                        code=room_code,
+                        pilot=pilot,
+                        client_ver=self.client_ver,
+                        window_ms=interval_ms,
+                        force_heartbeat=force_heartbeat,
+                        heartbeat_only=True,
+                        discard_ephemeral=(in_fleet_state is False),
+                        allow_scout_intel=False,
+                    )
+                else:
+                    fresh = self.collector.pop_payload(
+                        code=room_code,
+                        pilot=pilot,
+                        client_ver=self.client_ver,
+                        window_ms=interval_ms,
+                        force_heartbeat=force_heartbeat,
+                        heartbeat_only=False,
+                        allow_scout_intel=True,
+                    )
+                self._inflight_payload = fresh
             if fresh is None:
                 return None
             base_payload = fresh
@@ -1359,13 +1442,7 @@ class BeaconClient:
                 log.warning("[beacon] optional EVE login check failed", exc_info=True)
         sent_eve_jwt = "X-FCT-EVE-JWT" in headers
 
-        inflight_i, inflight_e = _count_payload_scout(send_payload)
-        has_scout_in_flight = bool(inflight_i or inflight_e)
-        if has_scout_in_flight:
-            with self._lock:
-                self._inflight_scout_intel += inflight_i
-                self._inflight_scout_episodes += inflight_e
-                self._inflight_scout_count += inflight_i + inflight_e
+        has_scout_in_flight = _payload_has_scout(send_payload)
 
         status: int | None = None
         err = ""
@@ -1384,6 +1461,7 @@ class BeaconClient:
         in_fleet: bool | None = None
         should_emit = True
         is_success = False
+        never_left = False
         try:
             resp = None
             try:
@@ -1525,6 +1603,9 @@ class BeaconClient:
                     log.warning("[beacon] HTTP %d ingest error", status)
             except requests.RequestException as exc:
                 transient = True
+                reason = getattr(exc.args[0] if exc.args else None, "reason", None)
+                never_left = isinstance(exc, requests.ConnectTimeout) or isinstance(
+                    reason, urllib3.exceptions.NewConnectionError)     # no connection at all
                 err = "Cannot reach the Hub right now. Retrying shortly."
                 log.warning("[beacon] request failed: %s", type(exc).__name__)
             finally:
@@ -1537,6 +1618,12 @@ class BeaconClient:
                             pass
 
             now = time.monotonic()
+            if has_scout_in_flight:
+                self._note_answer(send_payload, taken=is_success and in_fleet is True,
+                                  unsure=not is_success and not never_left
+                                  and status in (None, 200, 408) or (status or 0) >= 500)
+            if is_success and any(a.get("status") == "rate_limited" for a in received_intel_acks):
+                self.collector.reports_refused()
             closed_code = ""
             invalid_code = ""
             requeue_scout: dict[str, Any] | None = None
@@ -1727,7 +1814,7 @@ class BeaconClient:
                             self._deleted_token_keys.discard(token_key)
                             self._dirty_token_keys.add(token_key)
                             self._save_token_store_locked()
-                        self._retry_payload = base_payload
+                        self._retry_payload = without_scout(base_payload, self._withdrawn)
                         self._retry_created_mono = attempt_created_mono
                         if not was_conflict and not sent_nonce:
                             self._next_send_at = now
@@ -1735,12 +1822,12 @@ class BeaconClient:
                             self._next_send_at = now + self._conflict_backoff_s
                     elif status == 429:
                         self.packets_failed += 1
-                        self._retry_payload = base_payload
+                        self._retry_payload = without_scout(base_payload, self._withdrawn)
                         self._retry_created_mono = attempt_created_mono
                         self._next_send_at = now + retry_after_s
                     elif transient:
                         self.packets_failed += 1
-                        self._retry_payload = base_payload
+                        self._retry_payload = without_scout(base_payload, self._withdrawn)
                         self._retry_created_mono = attempt_created_mono
                         delay = _BACKOFF_STEPS_S[min(self._backoff_idx, len(_BACKOFF_STEPS_S) - 1)]
                         self._backoff_idx = min(self._backoff_idx + 1, len(_BACKOFF_STEPS_S) - 1)
@@ -1771,12 +1858,12 @@ class BeaconClient:
 
             if off_target:
                 if requeue_off_target is not None:
-                    self.collector.requeue_payload(requeue_off_target, force_scout=True)
+                    self._requeue_scout(requeue_off_target)
                 should_emit = emit_off_target
             elif status == 410:
                 self._sync_collector_active(False, clear_now=True, keep_scout=True)
                 if requeue_scout is not None:
-                    self.collector.requeue_payload(requeue_scout, force_scout=True)
+                    self._requeue_scout(requeue_scout)
                 cb_closed = self._on_room_closed
                 if cb_closed is not None:
                     try:
@@ -1785,7 +1872,7 @@ class BeaconClient:
                         log.warning("[beacon] on_room_closed callback raised", exc_info=True)
             else:
                 if requeue_scout is not None:
-                    self.collector.requeue_payload(requeue_scout, force_scout=True)
+                    self._requeue_scout(requeue_scout)
                 if status == 401:
                     had_col_scout = self.collector.has_pending_intel_or_episodes()
                     self._sync_collector_active(False, clear_now=True)
@@ -1802,13 +1889,19 @@ class BeaconClient:
                         except Exception:
                             log.warning("[beacon] on_invalid_code callback raised", exc_info=True)
         finally:
-            if has_scout_in_flight:
-                with self._lock:
-                    self._inflight_scout_intel = max(0, self._inflight_scout_intel - inflight_i)
-                    self._inflight_scout_episodes = max(0, self._inflight_scout_episodes - inflight_e)
-                    self._inflight_scout_count = max(
-                        0, self._inflight_scout_count - (inflight_i + inflight_e)
-                    )
+            self._clear_inflight()
+
+        # The hub took this packet from a pilot on the fleet list: tell the host
+        # which reports it carried (also when the room changed meanwhile, as
+        # they are not sent again). Before _emit_status, so a host that sees an
+        # empty queue already knows what became of its reports.
+        if has_scout_in_flight and is_success and in_fleet is True:
+            cb_sd = self._on_scout_delivered
+            if cb_sd is not None:
+                try:
+                    cb_sd(_extract_scout_only(send_payload) or {})
+                except Exception:
+                    log.warning("[beacon] on_scout_delivered callback raised", exc_info=True)
 
         if new_fc_messages:
             cb_msg = self._on_fc_message
@@ -1835,7 +1928,7 @@ class BeaconClient:
                 except Exception:
                     log.warning("[beacon] on_role_state callback raised", exc_info=True)
 
-        if received_intel_acks and not off_target and is_success:
+        if received_intel_acks and is_success:      # (they name what was sent: also off target)
             cb_ia = getattr(self, "_on_intel_acks", None)
             if cb_ia is not None:
                 try:
@@ -1904,7 +1997,7 @@ class BeaconClient:
         if (
             ((status == 204) or (self._accept_messages and status == 200))
             and self._in_fleet is True
-            and self.collector.has_pending_intel_or_episodes()
+            and self.collector.has_scout_due()
         ):
             with self._lock:
                 self._next_send_at = time.monotonic() + 0.1

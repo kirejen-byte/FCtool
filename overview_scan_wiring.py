@@ -117,15 +117,56 @@ def resolve_buckets(names, auth, friendly_ids, own_ids, is_friendly):
     the affiliations: for a name the user typed, which is trusted as typed
     (D4)."""
     buckets, canonical, _ids, _suspect, _affs = resolve_names(
-        names, auth, friendly_ids, own_ids, is_friendly)
+        names, auth, friendly_ids, own_ids, is_friendly, second_try=True)
     return buckets, canonical
 
 
 #: NPC corporation ids (starter / faction corps): ``range(1_000_000, 2_000_000)``.
 NPC_CORP_IDS = range(1_000_000, 2_000_000)
 
+#: Seconds before :func:`resolve_names`' one second try.
+RETRY_PAUSE_S = 2.0
+_sleep = time.sleep          # the pause itself (tests replace it)
 
-def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
+
+def _esi_hold_s() -> float:
+    """Seconds left of a rate-limit hold (HTTP 420 / 429) on the two routes
+    :func:`resolve_names` posts to; 0.0 when there is none."""
+    from rate_limiter import backoff_remaining
+    return max(backoff_remaining("esi", route_group="universe"),
+               backoff_remaining("esi", route_group="characters"))
+
+
+def _second_try_ok() -> bool:
+    """Wait the short pause; False while EVE has us on hold (the name stays
+    "unknown" and the later re-check picks it up)."""
+    if _esi_hold_s() > 0.0:
+        return False
+    _sleep(RETRY_PAUSE_S)
+    return _esi_hold_s() <= 0.0
+
+
+def _ask_ids(auth, names) -> tuple[dict, list]:
+    """``({ESI's spelling: id}, [names EVE did not answer for])``. An auth
+    without the ``_ex`` method cannot tell, so nothing counts as failed."""
+    if hasattr(auth, "resolve_names_to_ids_ex"):
+        found, failed, _err = auth.resolve_names_to_ids_ex(names)
+        return dict(found or {}), list(failed or ())
+    return dict(auth.resolve_names_to_ids(names) or {}), []
+
+
+def _ask_affiliations(auth, ids) -> tuple[list, list]:
+    """``([affiliation dicts], [ids EVE did not answer for])``."""
+    if not ids:
+        return [], []
+    if hasattr(auth, "get_affiliations_ex"):
+        rows, failed, _err = auth.get_affiliations_ex(ids)
+        return list(rows or ()), list(failed or ())
+    return list(auth.get_affiliations(ids) or ()), []
+
+
+def resolve_names(names, auth, friendly_ids, own_ids, is_friendly, *,
+                  second_try=False):
     """ESI: ``({name: "friendly"|"enemies"|"unresolved"}, {name: canonical},
     {name: character_id}, suspect, {character_id: affiliation})``.
 
@@ -137,22 +178,30 @@ def resolve_names(names, auth, friendly_ids, own_ids, is_friendly):
     word of a longer name that happens to be some idle character (D4). The
     affiliations (ESI's dicts: ``character_id``, ``corporation_id``,
     ``alliance_id``?) are the ones fetched for the buckets, suspects
-    included: the Intel name rescue reuses them instead of asking ESI again."""
+    included: the Intel name rescue reuses them instead of asking ESI again.
+
+    What EVE did not answer for is "unknown". With ``second_try`` ONLY those
+    names and affiliations are asked once more first, after a short pause
+    (never during a rate-limit hold). That can double the wait, so a caller
+    whose result is not on screen yet leaves it out and asks again later.
+    WORKER THREADS ONLY: every caller is one, and the pause sleeps."""
     names = [n for n in dict.fromkeys(names) if 3 <= len(n) <= 37]
     if not names:
         return {}, {}, {}, set(), {}
-    if hasattr(auth, "resolve_names_to_ids_ex"):
-        found, failed_names, _err = auth.resolve_names_to_ids_ex(names)
-    else:
-        found = auth.resolve_names_to_ids(names) or {}
-        failed_names = []
-    failed_cf = {n.casefold() for n in (failed_names or ())}
-    by_fold = {k.casefold(): (k, v) for k, v in (found or {}).items()}
-    if hasattr(auth, "get_affiliations_ex"):
-        affs, _failed_ids, _aff_err = auth.get_affiliations_ex(list((found or {}).values())) if found else ([], [], "")
-    else:
-        affs = auth.get_affiliations(list((found or {}).values())) if found else []
-    aff = {a.get("character_id"): a for a in affs or [] if isinstance(a, dict)}
+    found, failed_names = _ask_ids(auth, names)
+    affs, failed_ids = _ask_affiliations(auth, list(found.values()))
+    if second_try and (failed_names or failed_ids) and _second_try_ok():
+        try:
+            if failed_names:
+                more, failed_names = _ask_ids(auth, failed_names)
+                found.update(more)
+                failed_ids = [*failed_ids, *more.values()]
+            affs += _ask_affiliations(auth, list(dict.fromkeys(failed_ids)))[0]
+        except Exception as exc:     # the first answer must survive this
+            log.warning("[ovscan] second name check failed: %s", _where(exc))
+    failed_cf = {n.casefold() for n in failed_names}
+    by_fold = {k.casefold(): (k, v) for k, v in found.items()}
+    aff = {a.get("character_id"): a for a in affs if isinstance(a, dict)}
     buckets, canonical, ids, suspect = {}, {}, {}, set()
     for n in names:
         hit = by_fold.get(n.casefold())
@@ -360,7 +409,7 @@ class OverviewScanMixin(IntelFlowMixin):
         return self._ovscan_window
 
     def _ovscan_open(self):
-        """The Intel tab's "Overview Scan" button."""
+        """The "Advanced Capture" button."""
         self._ovscan_get_window().show()
 
     def _ovscan_status(self, text, color=None):
@@ -394,9 +443,6 @@ class OverviewScanMixin(IntelFlowMixin):
                 win.show()
             if box is None:
                 self._ovscan_status("Region pick cancelled.")
-                cancel_cb = getattr(self, "_on_ovscan_capture_cancelled", None)
-                if callable(cancel_cb):
-                    cancel_cb()
                 return
             self._ovscan_cfg()["region"] = list(box)
             self._save_config()
@@ -434,17 +480,11 @@ class OverviewScanMixin(IntelFlowMixin):
             w, h, pixels = grab(*region)
         except CaptureError as exc:
             self._ovscan_busy = False
-            cancel_cb = getattr(self, "_on_ovscan_capture_cancelled", None)
-            if callable(cancel_cb):
-                cancel_cb()
             self._ovscan_after_capture(reshow, from_hotkey)
             self._ovscan_status(str(exc), "#ff4444")
             return
         except Exception as exc:   # ctypes/OS surprises: never kill the Tk loop
             self._ovscan_busy = False
-            cancel_cb = getattr(self, "_on_ovscan_capture_cancelled", None)
-            if callable(cancel_cb):
-                cancel_cb()
             log.warning("[ovscan] capture failed: %s", _where(exc))
             self._ovscan_after_capture(reshow, from_hotkey)
             self._ovscan_status("Screen capture failed (see fctool.log).", "#ff4444")
@@ -657,6 +697,21 @@ class OverviewScanMixin(IntelFlowMixin):
                     esi_note = "ESI check failed"
         self._post_ui(self._ovscan_finish, parsed, buckets, canonical,
                       t_ocr, esi_note, suspect)
+        # That result waits for nothing more: ask again what EVE did not answer.
+        failed = [n for n, b in buckets.items() if b == "unknown"]
+        if not failed or not _second_try_ok():
+            return
+        try:
+            buckets, canonical, _ids, suspect, _affs = resolve_names(
+                failed, snap["auth"], snap["friendly_ids"], snap["own_ids"],
+                is_friendly)
+        except Exception as exc:
+            log.warning("[ovscan] second name check failed: %s", _where(exc))
+            return
+        # a suspect match (D4) stays unknown: this path cannot flag it
+        got = {n: b for n, b in buckets.items() if b != "unknown" and n not in suspect}
+        if got:
+            self._post_ui(self._ovscan_more_answers, got, canonical)
 
     def _ovscan_failed(self, message):
         self._ovscan_busy = False
@@ -750,6 +805,14 @@ class OverviewScanMixin(IntelFlowMixin):
             self._post_ui(self._ovscan_apply_recheck, *res)
 
         threading.Thread(target=work, daemon=True, name="overview-scan-esi").start()
+
+    def _ovscan_more_answers(self, buckets, canonical):
+        """EVE's answer to the second try."""
+        self._ovscan_apply_recheck(buckets, canonical)
+        if not self._ovscan_busy:       # else "Reading…" of the next capture
+            n = len(buckets)
+            self._ovscan_status(
+                f"EVE answered for {n} more pilot{'s' if n != 1 else ''}.", "#00ff88")
 
     def _ovscan_apply_recheck(self, buckets, canonical):
         self._ovscan_session.apply_standings(buckets, canonical)
