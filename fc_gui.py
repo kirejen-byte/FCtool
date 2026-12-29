@@ -123,6 +123,7 @@ import role_cofc_view
 import spec_roles
 import spec_roles_ui
 import charge_tracker
+import links_ledger
 import command_bursts
 import burst_ui
 # Fitting / doctrine / MOTD service layer (Fittings tab). Tk-free pure modules;
@@ -1505,19 +1506,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         # parsed from fleet chat; the roster maps lowercased pilot name ->
         # ship_type_id (rebuilt each fleet poll) so build_pilot_rows can match
         # charge senders to their booster ships off-thread.
-        self.charge_tracker = charge_tracker.ChargeTracker()
-        # Budget for the one-shot startup backfill of the current fleet's chat
-        # log (see _links_backfill_current_session). Charged when a fleet chat
-        # monitor is built (Tk thread), spent by the fleet poller on an in-fleet
-        # verdict (worker thread). Lock-free on purpose, like
-        # _booster_refresh_pending nearby: the worst a race can cost is one
-        # redundant re-read of a log whose ingest is idempotent.
-        # _links_backfill_key is the (logs_path, channel, tracked_char) the
-        # budget was charged FOR. Settings->Save rebuilds the chat monitor even
-        # when none of the three changed, and re-charging there would re-read
-        # the same log and resurrect links the FC deliberately removed
-        # (ChargeTracker.remove_pilot). A different key is a different log
-        # universe, so that one does charge.
+        self.charge_tracker = links_ledger.LinksLedger(
+            state_path=os.path.join(app_dir(), links_ledger.STATE_FILENAME)
+        )
+        # Retained as 0/None for compatibility with partial test hosts.
         self._links_backfill_attempts = 0
         self._links_backfill_key = None
         self._booster_roster: dict[str, int] = {}   # lowercased name -> ship_type_id
@@ -26500,6 +26492,8 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
 
         self.config["tracked_character"] = new_tracked
         self._save_config()
+        if isinstance(getattr(self, "charge_tracker", None), links_ledger.LinksLedger):
+            self.charge_tracker.set_tracked_character(new_tracked or None)
 
         # Recreate the chat monitor with the new listener_filter
         logs_path = self.config.get("eve_logs_path", "")
@@ -26536,12 +26530,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             # rebuilding both for a character it has already applied.
             self._chat_tail_sig = FCToolGUI._chat_tail_signature(
                 self.config, logs_path, channel, tracked_char)
-            # New listener = a new log universe, so the backfill budget charges
-            # (and records the key, so the Save that may follow does not).
-            key = (logs_path, channel, tracked_char)
-            if key != self._links_backfill_key:
-                self._links_backfill_key = key
-                self._links_backfill_attempts = self._LINKS_BACKFILL_ATTEMPTS
+            self._chat_initial_pass_done = False
             char_label = f" ({tracked_char})" if tracked_char else ""
             self._set_chat_status_text(f"CHAT: ON{char_label}", fg=FG_GREEN)
         # Intel ingest is deliberately character-AGNOSTIC (it tails every
@@ -27615,13 +27604,7 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 # why its kwargs are what they are.
                 self._build_range_monitor(logs_path, channel)
                 self._chat_tail_sig = tail_sig
-            # This method also runs on every Settings->Save, so charge the
-            # one-shot backfill budget only when the log universe actually
-            # changed — see _links_backfill_key in __init__.
-            key = (logs_path, channel, tracked_char)
-            if key != self._links_backfill_key:
-                self._links_backfill_key = key
-                self._links_backfill_attempts = self._LINKS_BACKFILL_ATTEMPTS
+                self._chat_initial_pass_done = False
             char_label = f" ({tracked_char})" if tracked_char else ""
             self._set_chat_status_text(f"CHAT: ON{char_label}", fg=FG_GREEN)
         else:
@@ -27822,6 +27805,17 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                 if monitor:
                     monitor.poll()
                     self._chat_initial_pass_done = True
+                    tracker = getattr(self, "charge_tracker", None)
+                    if isinstance(tracker, links_ledger.LinksLedger):
+                        ch = self.config.get("xup", {}).get("channel_name", "Fleet")
+                        tr = self.config.get("tracked_character", "") or None
+                        tracker.set_tracked_character(tr)
+                        pinned_fn = getattr(monitor, "pinned_session_file", None)
+                        if callable(pinned_fn):
+                            pinned = pinned_fn(ch, tr)
+                            cid = pinned[1] if (pinned and pinned[1]) else None
+                            if tracker.set_pinned_fleet(cid):
+                                self._schedule_booster_refresh()
             except Exception:
                 pass
             # A successor generation already owns the tails (this thread
@@ -27869,6 +27863,26 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
         self._xup_status.config(text=message, fg=FG_ORANGE)
 
     def _on_chat_message(self, msg: ChatMessage):
+        # Record command-burst links BEFORE the 10-minute freshness filter so
+        # older fleet posts survive restarts, reading the session log first.
+        tracker = getattr(self, "charge_tracker", None)
+        if isinstance(tracker, links_ledger.LinksLedger):
+            cid = getattr(msg, "channel_id", "") or ""
+            changed = False
+            if cid:
+                changed = self._links_read_session_for_channel(cid)
+            read_pending = bool(cid and tracker.is_log_read_pending(cid))
+            if tracker.record(
+                msg.sender,
+                msg.message,
+                timestamp=getattr(msg, "timestamp", None),
+                channel_id=cid or None,
+                live=bool(getattr(self, "_chat_initial_pass_done", False)),
+                is_writer=(not read_pending),
+            ):
+                changed = True
+            if changed:
+                self._schedule_booster_refresh()
         # AY7/MAP-5/AX9: ignore replayed old fleet chat lines; warn once if PC clock
         # looks fast ONLY for lines written after the first full poll pass.
         ts = getattr(msg, "timestamp", None)
@@ -27886,15 +27900,10 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             return
         if self.xup_counter:
             self.xup_counter.process_message(msg)
-        # Record command-burst "charge up" calls. This callback is only ever
-        # registered on self.chat_monitor, which is constructed with
-        # channel_filter=<fleet channel name>; the monitor only tails log files
-        # whose basename starts with that channel (chat_monitor._discover_files),
-        # so every msg reaching here is already a fleet-channel message — the
-        # same structural filter the x-up counter above relies on. There is no
-        # per-message channel predicate to reuse, so we record unconditionally.
-        if self.charge_tracker.record(msg.sender, msg.message):
-            self._schedule_booster_refresh()
+        # Legacy ChargeTracker hosts (e.g. bare test doubles) keep their 2-arg call.
+        if tracker is not None and not isinstance(tracker, links_ledger.LinksLedger):
+            if tracker.record(msg.sender, msg.message):
+                self._schedule_booster_refresh()
         # Check role tracker letters (must run on main thread for UI updates)
         self._post_ui(self._check_role_letters, msg)
         # The fleet-chat RANGE CHECK is deliberately NOT here any more
@@ -27943,54 +27952,86 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
     # session with nothing said in it still ends the matter.
     _LINKS_BACKFILL_ATTEMPTS = 3
 
-    def _links_backfill_current_session(self):
-        """Feed the CURRENT fleet session's chat log to the charge tracker once.
+    def _links_read_session_for_channel(self, channel_id, filepath=None) -> bool:
+        """Read a fleet's session log once from byte 0 before live lines count.
 
-        Runs on the fleet-poll worker thread, called only from an in-fleet ESI
-        verdict. Two invariants make that gate load-bearing:
-
-          (a) EVE allows one fleet at a time, so "we are in a fleet now" means
-              the newest session log IS this fleet's — a previous fleet's log is
-              structurally excluded and never read. EVE writes the fleet log at
-              JOIN (verified 2026-08-11: header-only session files exist), which
-              is what makes newest == current sound.
-          (b) Overlapping the live tail is harmless. The tail stays EOF-seeded
-              (chat_monitor's discovery is untouched) and ChargeTracker.record
-              REPLACES a pilot's whole set, so re-seeing a line changes nothing.
-
-        Nothing here needs the Tk thread: the file IO is deliberately off it,
-        ChargeTracker is internally locked, and _schedule_booster_refresh is
-        safe from any thread. A failure leaves the DECREMENTED counter, so a
-        transient file lock retries on the next fleet poll rather than losing
-        the backfill; success zeroes it, making this one-shot. Failure is what
-        backfill_current_session reports as None — an int (0 included: a
-        readable session nobody has spoken in) is a final answer.
+        Worker-thread only. Verifies exact channel_id match when searching by prefix.
         """
-        if self._links_backfill_attempts <= 0:
-            return
-        self._links_backfill_attempts -= 1
-        changed = 0
+        tracker = getattr(self, "charge_tracker", None)
+        if not isinstance(tracker, links_ledger.LinksLedger):
+            return False
+        fid = links_ledger.parse_fleet_channel_id(channel_id)
+        if fid is None:
+            return False
 
-        def sink(msg):
-            nonlocal changed
-            if self.charge_tracker.record(msg.sender, msg.message):
-                changed += 1
-
-        try:
-            # Resolved exactly as the chat monitor's own construction does.
+        def _find() -> str | None:
+            if filepath:
+                return filepath
             logs_path = self.config.get("eve_logs_path", "")
             channel = self.config.get("xup", {}).get("channel_name", "Fleet")
             tracked_char = self.config.get("tracked_character", "") or None
-            result = chat_monitor.backfill_current_session(
-                logs_path, channel, tracked_char, sink)
+            want_cid = f"fleet_{fid}"
+            mon = getattr(self, "chat_monitor", None)
+            pinned_fn = getattr(mon, "pinned_session_file", None)
+            if callable(pinned_fn):
+                pinned = pinned_fn(channel, tracked_char)
+                if pinned and pinned[0] and links_ledger.canonical_fleet_key(pinned[1]) == want_cid:
+                    return pinned[0]
+            cand = chat_monitor.find_current_session_file(
+                logs_path,
+                channel,
+                tracked_char,
+                channel_id_prefix=want_cid,
+                max_age_s=86400,
+            )
+            if not cand:
+                return None
+            # Guard against prefix collisions (e.g. fleet_123 vs fleet_1234).
+            # Let OSError propagate so LinksLedger retries with backoff instead of
+            # treating a transient file lock as "no log yet".
+            lf = chat_monitor.ChatLogFile(cand)
+            with open(cand, "rb") as fh:
+                raw = fh.read(2048)
+            if len(raw) % 2 == 1:
+                raw = raw[:-1]
+            lf._parse_header(raw.decode("utf-16-le", errors="replace").split("\n"))
+            if lf.channel_id and links_ledger.canonical_fleet_key(lf.channel_id) != want_cid:
+                return None
+            return cand
+
+        try:
+            return tracker.read_session_log_if_needed(fid, _find)
         except Exception:
-            log.exception("Links startup backfill failed")
+            log.exception("Links session-log read failed")
+            return False
+
+    def _links_backfill_current_session(self, fleet_id=None):
+        """Read the active fleet's session log once, unhide it, and log ID match."""
+        tracker = getattr(self, "charge_tracker", None)
+        if not isinstance(tracker, links_ledger.LinksLedger):
             return
-        if result is None:
-            # Contained IO failure. Leave the counter DECREMENTED, not zeroed:
-            # the next fleet poll retries, which is the whole point of a budget.
-            return
-        self._links_backfill_attempts = 0
+        tr = self.config.get("tracked_character", "") or None
+        tracker.set_tracked_character(tr)
+        fid = fleet_id if fleet_id is not None else getattr(self, "_last_polled_fleet_id", None)
+        changed = False
+        pinned_cid = ""
+        mon = getattr(self, "chat_monitor", None)
+        pinned_fn = getattr(mon, "pinned_session_file", None)
+        if callable(pinned_fn):
+            ch = self.config.get("xup", {}).get("channel_name", "Fleet")
+            pinned = pinned_fn(ch, tr)
+            if pinned and pinned[1]:
+                pinned_cid = pinned[1]
+        if fid is not None:
+            if pinned_cid:
+                tracker.log_fleet_id_match_once(fid, pinned_cid)
+            if self._links_read_session_for_channel(fid):
+                changed = True
+            if tracker.unhide(fid):
+                changed = True
+        elif pinned_cid:
+            if self._links_read_session_for_channel(pinned_cid):
+                changed = True
         if changed:
             self._schedule_booster_refresh()
 
@@ -28358,10 +28399,16 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
             self._build_decorated_pilot_row(self._links_content, prow.name, "", prow)
 
     def _clear_booster_state(self):
-        """Reset charge tracking + roster when the fleet/auth context goes away.
+        """Hide charge tracking + clear roster when the fleet/auth context goes away.
         Safe to call from any thread: it only touches plain attributes and
         schedules the refresh via root.after (Tk-thread-safe)."""
-        self.charge_tracker.clear()
+        tracker = getattr(self, "charge_tracker", None)
+        if tracker is not None:
+            hide_fn = getattr(tracker, "hide", None)
+            if callable(hide_fn):
+                hide_fn()
+            else:
+                tracker.clear()
         self._booster_roster = {}
         self._schedule_booster_refresh()
 
@@ -30835,9 +30882,12 @@ class FCToolGUI(group_wiring.GroupConfigMixin, ping_wiring.PingWiringMixin,
                     self._post_ui(self._push_fleet_to_map, enriched)
                     # Sync fleet roster + auto-create/rejoin Hub room.
                     self._post_ui(self._hub_on_fleet_roster, fleet_id, enriched)
-                    # An in-fleet verdict is the gate for the one-shot chat-log
-                    # backfill: it is what proves the newest session log belongs
-                    # to THIS fleet. Runs here, on the worker thread, on purpose.
+                    # Expire pilots absent from boss member lists of THIS fleet for >= 3 min.
+                    tracker = getattr(self, "charge_tracker", None)
+                    reconcile_fn = getattr(tracker, "reconcile_fleet_members", None)
+                    if callable(reconcile_fn) and reconcile_fn(fleet_id, enriched):
+                        self._schedule_booster_refresh()
+                    # Read this fleet's chat log once if unread, unhide, and log ID match.
                     self._links_backfill_current_session()
                 elif verdict == FLEET_POLL_NOT_BOSS:
                     # In a fleet but not boss (can't read members → members is None).
@@ -36745,6 +36795,12 @@ $bmp.Dispose()
             self._hub_shutdown()
         except Exception:
             log.debug("[hub] shutdown failed", exc_info=True)
+        try:
+            _ct_flush = getattr(getattr(self, "charge_tracker", None), "flush", None)
+            if callable(_ct_flush):
+                _ct_flush()
+        except Exception:
+            log.debug("[links] flush failed", exc_info=True)
         self._stop_monitoring()
         # Intel ingest runs whether or not the Fusion panel was ever shown, and
         # the checkbox no longer stops it, so shutdown is the only place that

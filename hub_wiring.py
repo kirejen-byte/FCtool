@@ -1759,6 +1759,12 @@ class HubWiringMixin:
                     active_alt_end_mark = True
                 continue
             enriched = _enrich_fleet_members(members)
+            ct = getattr(self, "charge_tracker", None)
+            reconcile_fn = getattr(ct, "reconcile_fleet_members", None)
+            if callable(reconcile_fn) and reconcile_fn(fleet_id, enriched):
+                sched_fn = getattr(self, "_schedule_booster_refresh", None)
+                if callable(sched_fn):
+                    sched_fn()
             self._hub_alt_no_fleet_misses = 0
             with self._hub_get_fleet_log_lock():
                 self._fleet_nudge_until = 0.0
