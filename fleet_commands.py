@@ -619,6 +619,7 @@ class FleetCommandExecutor:
         with self._lock:
             self._refresh_pending = False
             self._last_refresh_at = self._clock()
+            self._last_refresh_ok = True
 
     def _emit_activity(self, text: str, *, event: dict[str, Any] | None = None) -> None:
         if self._on_activity_event_fn is not None and event is not None:
@@ -996,7 +997,7 @@ class FleetCommandExecutor:
                 )
             if not reread_ok:
                 # T12: inspect get_fleet_members_ex to surface 403 boss-lost clearly.
-                gex = getattr(auth, "get_fleet_members_ex", None)
+                gex = getattr(guarded_auth, "get_fleet_members_ex", None)
                 if callable(gex):
                     try:
                         _m, st_re = gex(fleet_id=fleet_id)
